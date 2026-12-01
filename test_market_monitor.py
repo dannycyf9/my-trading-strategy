@@ -1,14 +1,19 @@
+import io
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from local_paper import ShadowBook
-from market_monitor import (DataUnavailable, Store, assert_discover,
-                            fetch_spx_spot_now, mark_open_position_1m,
-                            next_mark_tick, next_tick, normalize_bars, osi_put,
-                            publish_daily_report, run_once, select_strikes)
-from nightwatch_client import NightwatchError
+from market_monitor import (DataUnavailable, Store, _aggregate_ticks_to_5m_bar,
+                            assert_discover, fetch_spx_spot_now,
+                            mark_open_position_1m, next_mark_tick, next_tick,
+                            normalize_bars, osi_put, publish_daily_report,
+                            run_once, select_strikes)
+from nightwatch_client import NightwatchClient, NightwatchError
 from test_strategy import ET, bearish_fixture, fixture
 
 
@@ -339,6 +344,103 @@ class MonitorTests(unittest.TestCase):
                 self.assertIsNone(book.open_position())
             finally:
                 book.close()
+
+    def test_nightwatch_client_503_long_retry_after_fails_fast(self):
+        attempts = 0
+
+        def fake_opener(req, timeout=15):
+            nonlocal attempts
+            attempts += 1
+            body = json.dumps({
+                "error": {"code": "READ_MODEL_UNAVAILABLE", "retry_after_seconds": 3474}
+            }).encode("utf-8")
+            raise HTTPError(req.full_url, 503, "Service Unavailable", hdrs=None, fp=io.BytesIO(body))
+
+        client = NightwatchClient(key="fake-key", opener=fake_opener, min_interval_seconds=0.0)
+        with patch("nightwatch_client.time.sleep") as mock_sleep:
+            with self.assertRaises(NightwatchError) as ctx:
+                client.get("/v1/stocks/bars/SPX?interval=1m")
+        self.assertEqual(attempts, 1)
+        mock_sleep.assert_not_called()
+        self.assertEqual(ctx.exception.retry_after_seconds, 3474.0)
+
+    def test_run_once_falls_back_to_cached_spx_ticks_when_bars_503(self):
+        b_cur = datetime(2026, 11, 11, 10, 5, 0, tzinfo=ET)
+        t_cur = b_cur + timedelta(seconds=25)
+        b_next = b_cur + timedelta(minutes=5)
+        t_next = b_next + timedelta(seconds=25)
+        ex0 = fixture(b_cur)
+        ex1 = fixture(b_next)
+        hm_old = ex0["heatmap_30m_ago"]
+        hm_cur = ex0["heatmap_now"]
+        hm_next = ex1["heatmap_now"]
+
+        class TickFallbackClient:
+            def __init__(self, snapshots):
+                self.snapshots = iter(snapshots)
+                self.bars_calls = 0
+                self.tick_windows: list[tuple[str, str]] = []
+                self.quote_calls = 0
+
+            def heatmap_snapshot(self, ticker):
+                assert ticker == "SPX"
+                return next(self.snapshots)
+
+            def spx_five_minute_bars(self, session_date_et=None):
+                self.bars_calls += 1
+                raise NightwatchError("Nightwatch read model unavailable", retry_after_seconds=3474.0)
+
+            def spx_index_ticks_window(self, session_date_et, start_time_et, end_time_et, *, limit=500):
+                self.tick_windows.append((start_time_et, end_time_et))
+                start_dt = datetime.fromisoformat(f"{session_date_et}T{start_time_et}").replace(tzinfo=ET)
+                return [
+                    {
+                        "observed_at": (start_dt + timedelta(seconds=10 * i)).isoformat(),
+                        "index_points": 6000.0 + (i * 0.25),
+                    }
+                    for i in range(12)
+                ]
+
+            def option_quotes(self, symbols):
+                self.quote_calls += 1
+                return {"data": {"quotes": [
+                    {"contract_symbol": symbols[0], "bid_usd": 2.0, "ask_usd": 2.1,
+                     "quoted_at": t_next.isoformat()},
+                    {"contract_symbol": symbols[1], "bid_usd": 0.9, "ask_usd": 1.0,
+                     "quoted_at": t_next.isoformat()},
+                ], "unavailable": []}, "_meta": {"stale": False}}
+
+        # Verify < 10 ticks fails closed
+        b_start = b_cur.replace(hour=9, minute=30, second=0, microsecond=0)
+        b_end = b_start + timedelta(minutes=5)
+        few_ticks = [{"observed_at": (b_start + timedelta(seconds=i)).isoformat(), "index_points": 6000.0} for i in range(9)]
+        with self.assertRaisesRegex(DataUnavailable, "insufficient SPX index ticks"):
+            _aggregate_ticks_to_5m_bar(few_ticks, b_start, b_end)
+
+        client = TickFallbackClient([hm_cur, hm_next])
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "monitor.sqlite3")
+            try:
+                # Seed 30m-ago snapshots for both t_cur and t_next
+                store.save_snapshot(hm_old, t_cur - timedelta(minutes=30))
+                store.save_snapshot(ex1["heatmap_30m_ago"], t_next - timedelta(minutes=30))
+                res1 = run_once(client, store, t_cur, allow_candidate_quotes=False)
+                self.assertIn(res1["status"], ("NO_TRADE", "RESEARCH_CANDIDATE"))
+                self.assertEqual(client.bars_calls, 1)
+                # 09:30..10:05 ET = 7 completed 5m windows fetched once
+                self.assertEqual(len(client.tick_windows), 7)
+                cached = store.load_bars_5m(t_cur.date().isoformat())
+                self.assertEqual(len(cached), 7)
+
+                # Second cycle 5m later skips spx_five_minute_bars (cooldown active) and fetches ONLY 1 new window
+                res2 = run_once(client, store, t_next, allow_candidate_quotes=False)
+                self.assertIn(res2["status"], ("NO_TRADE", "RESEARCH_CANDIDATE"))
+                self.assertEqual(client.bars_calls, 1)
+                self.assertEqual(len(client.tick_windows), 8)
+                self.assertEqual(client.tick_windows[-1], ("10:05:00", "10:10:00"))
+                self.assertEqual(len(store.load_bars_5m(t_cur.date().isoformat())), 8)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

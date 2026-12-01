@@ -207,7 +207,10 @@ class GexBuyerBook:
                 continue
             try:
                 q_stamp = parse_ts(str(q.get("quoted_at", "")))
-                if not (now - timedelta(seconds=15) <= q_stamp <= now + timedelta(seconds=2)):
+                if (
+                    q_stamp.astimezone(ET).date() != now_et.date()
+                    or not (now - timedelta(seconds=120) <= q_stamp <= now + timedelta(seconds=5))
+                ):
                     raise BuyerBookError("closing bid quote stale")
                 bid = float(q["bid_usd"])
             except (ValueError, KeyError, TypeError) as exc:

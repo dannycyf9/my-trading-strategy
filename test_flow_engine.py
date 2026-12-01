@@ -385,31 +385,23 @@ class FlowEngineTests(unittest.TestCase):
                     client, book, hm_cache, self.cfg, self.now_et, decision_log_path=decision_log
                 )
                 self.assertEqual(scan["opened_main"], 1)
+                self.assertEqual(scan["shadow_events"][0]["status"], "SHADOW_OPEN")
                 # Verify Heatmap API was NOT called because shared cache hit!
                 self.assertFalse(any(call[0] == "heatmap" for call in client.calls))
                 self.assertTrue(decision_log.exists())
 
-                # Deliver open event to Discord flow channel
-                with patch.dict("os.environ", {"DISCORD_FLOW_WEBHOOK_URL": "https://discord.com/api/webhooks/111/fake_flow_hook"}):
-                    for ev in scan["shadow_events"]:
-                        status = discord_notifier.deliver(
-                            {
-                                "event_type": "shadow_open",
-                                "title_prefix": "Flow 异动归因",
-                                "signal_id": ev["position_id"],
-                                "session_date_et": "2026-12-01",
-                                "ticker": ev["ticker"],
-                                "gex_label": ev["gex_label"],
-                                "anchor_state": ev["anchor_permission"],
-                            },
-                            db_path=str(discord_db),
-                            opener=fake_opener,
-                            channel="flow",
-                        )
-                        self.assertEqual(status, "sent")
+                # Deliver open event via publish_shadow_events to Discord flow channel
+                flow_url = "https://discord.com/api/webhooks/111/fake_flow_hook"
+                ops_url = "https://discord.com/api/webhooks/222/fake_ops_hook"
+                with patch("secrets_loader.DEFAULT_ENV_PATH", tmp_dir / "missing.env"), \
+                     patch("secrets_loader.read_keychain", return_value=None), \
+                     patch("flow_monitor.deliver", side_effect=lambda ev, channel=None: discord_notifier.deliver(ev, db_path=str(discord_db), opener=fake_opener, channel=channel)), \
+                     patch.dict("os.environ", {"DISCORD_FLOW_WEBHOOK_URL": flow_url, "DISCORD_OPS_WEBHOOK_URL": ops_url}, clear=True):
+                    flow_monitor.publish_shadow_events(scan["shadow_events"], self.now_et)
+                self.assertEqual(len(sent_urls), 1)
                 self.assertIn("fake_flow_hook", sent_urls[0])
 
-                # 2 consecutive -25% bid marks close the position
+                # 2 consecutive -25% bid marks close the position and emit SHADOW_CLOSE -> Discord flow channel
                 t1 = self.now_et + timedelta(minutes=1)
                 quotes_map[sym] = {"contract_symbol": sym, "bid_usd": 3.70, "ask_usd": 3.85, "quoted_at": t1.isoformat()}
                 m1 = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t1)
@@ -419,7 +411,103 @@ class FlowEngineTests(unittest.TestCase):
                 quotes_map[sym] = {"contract_symbol": sym, "bid_usd": 3.65, "ask_usd": 3.80, "quoted_at": t2.isoformat()}
                 m2 = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t2)
                 self.assertEqual(m2["open_count"], 0)
+                self.assertEqual(m2["shadow_events"][0]["status"], "SHADOW_CLOSE")
                 self.assertEqual(m2["shadow_events"][0]["exit_reason"], "HARD_STOP_20PCT")
+
+                with patch("secrets_loader.DEFAULT_ENV_PATH", tmp_dir / "missing.env"), \
+                     patch("secrets_loader.read_keychain", return_value=None), \
+                     patch("flow_monitor.deliver", side_effect=lambda ev, channel=None: discord_notifier.deliver(ev, db_path=str(discord_db), opener=fake_opener, channel=channel)), \
+                     patch.dict("os.environ", {"DISCORD_FLOW_WEBHOOK_URL": flow_url, "DISCORD_OPS_WEBHOOK_URL": ops_url}, clear=True):
+                    flow_monitor.publish_shadow_events(m2["shadow_events"], t2)
+                self.assertEqual(len(sent_urls), 2)
+                self.assertIn("fake_flow_hook", sent_urls[1])
+            finally:
+                book.close()
+
+    def test_mark_quote_freshness_window_and_scan_wall_clock_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            shared_db = tmp_dir / "gex_buyer_snapshots.sqlite3"
+            flow_db = tmp_dir / "flow_book.sqlite3"
+            decision_log = tmp_dir / "flow_decisions.jsonl"
+            discord_db = tmp_dir / "discord_events.sqlite3"
+            sym = "GRRR270319P00022500"
+            row = _sample_flow_row(
+                self.now_et,
+                aggregate_id="agg-grrr-1",
+                contract_symbol=sym,
+                avg_price_usd=17.20,
+                contracts=14,
+                premium_usd=240_800.0,
+            )
+            # Live quote arrives at cycle_start + 12s while cycle started at self.now_et
+            quote_time = self.now_et + timedelta(seconds=12)
+            quotes_map = {
+                sym: {
+                    "contract_symbol": sym,
+                    "bid_usd": 17.00,
+                    "ask_usd": 17.40,
+                    "quoted_at": quote_time.isoformat(),
+                }
+            }
+            client = FakeFlowClient(
+                [{"data": [row]}],
+                quotes_map,
+                heatmaps={"GRRR": _sample_heatmap(self.now_et, spot=20.0)},
+            )
+            hm_cache = flow_monitor.HeatmapCache(shared_db=shared_db)
+            book = FlowBook(flow_db)
+            try:
+                scan = flow_monitor.run_flow_scan_cycle(
+                    client,
+                    book,
+                    hm_cache,
+                    self.cfg,
+                    self.now_et,
+                    decision_log_path=decision_log,
+                    now_fn=lambda: quote_time,
+                )
+                self.assertEqual(scan["opened_main"], 1)
+                self.assertEqual(scan["shadow_events"][0]["status"], "SHADOW_OPEN")
+
+                # Quiet same-session mark quote 600s old marks cleanly without SHADOW_URGENT_REVIEW
+                t_quiet = self.now_et + timedelta(minutes=11)
+                quotes_map[sym]["quoted_at"] = (t_quiet - timedelta(seconds=600)).isoformat()
+                m_quiet = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t_quiet)
+                self.assertEqual(m_quiet["shadow_events"], [])
+
+                # >1800s stale mark quote DOES emit SHADOW_URGENT_REVIEW (deduped in 30m buckets)
+                quotes_map[sym]["quoted_at"] = (t_quiet - timedelta(seconds=1850)).isoformat()
+                m_stale = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t_quiet)
+                self.assertEqual(m_stale["shadow_events"][0]["status"], "SHADOW_URGENT_REVIEW")
+
+                # Prior-day mark quote also emits SHADOW_URGENT_REVIEW
+                quotes_map[sym]["quoted_at"] = (t_quiet - timedelta(days=1)).isoformat()
+                m_prev_day = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t_quiet)
+                self.assertEqual(m_prev_day["shadow_events"][0]["status"], "SHADOW_URGENT_REVIEW")
+                self.assertIn("not from current session", m_prev_day["shadow_events"][0]["reason"])
+
+                sent_urls: list[str] = []
+                class DummyResp:
+                    def __enter__(self): return self
+                    def __exit__(self, *args): return False
+                    def read(self): return b'{"id": "ops-1"}'
+                def fake_opener(req, timeout=20):
+                    sent_urls.append(req.full_url)
+                    return DummyResp()
+
+                ops_url = "https://discord.com/api/webhooks/222/fake_ops_hook"
+                with patch("secrets_loader.DEFAULT_ENV_PATH", tmp_dir / "missing.env"), \
+                     patch("secrets_loader.read_keychain", return_value=None), \
+                     patch("flow_monitor.deliver", side_effect=lambda ev, channel=None: discord_notifier.deliver(ev, db_path=str(discord_db), opener=fake_opener, channel=channel)), \
+                     patch.dict("os.environ", {"DISCORD_OPS_WEBHOOK_URL": ops_url}, clear=True):
+                    # Two faults in same 30m window (10:41 and 10:56) only send once
+                    flow_monitor.publish_shadow_events(m_stale["shadow_events"], self.now_et + timedelta(minutes=11))
+                    flow_monitor.publish_shadow_events(m_stale["shadow_events"], self.now_et + timedelta(minutes=26))
+                    self.assertEqual(len(sent_urls), 1)
+                    # Next 30m bucket (11:01) sends again
+                    flow_monitor.publish_shadow_events(m_stale["shadow_events"], self.now_et + timedelta(minutes=31))
+                    self.assertEqual(len(sent_urls), 2)
             finally:
                 book.close()
 

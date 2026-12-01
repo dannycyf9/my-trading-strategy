@@ -13,7 +13,9 @@ from secrets_loader import SecretError, get_secret
 
 
 class NightwatchError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, retry_after_seconds: float | None = None):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class NightwatchClient:
@@ -63,15 +65,25 @@ class NightwatchClient:
                 try:
                     body = None
                     if exc.code == 503:
+                        wait = 5.0
                         try:
                             body = json.load(exc)
-                            wait = body.get("error", {}).get("retry_after_seconds", 5)
-                        except (ValueError, AttributeError):
-                            wait = 5
+                            raw_wait = body.get("error", {}).get("retry_after_seconds", 5)
+                            wait = float(raw_wait)
+                        except (ValueError, TypeError, AttributeError):
+                            wait = 5.0
+                        if wait > 60.0:
+                            raise NightwatchError(
+                                f"Nightwatch read model unavailable (retry_after={int(wait)}s)",
+                                retry_after_seconds=wait,
+                            ) from None
                         if attempt + 1 < max_attempts:
-                            time.sleep(max(1.0, min(30.0, float(wait))))
+                            time.sleep(max(1.0, min(30.0, wait)))
                             continue
-                        raise NightwatchError("Nightwatch read model unavailable") from None
+                        raise NightwatchError(
+                            "Nightwatch read model unavailable",
+                            retry_after_seconds=wait,
+                        ) from None
                     if exc.code == 429:
                         try:
                             body = json.load(exc)
@@ -179,6 +191,62 @@ class NightwatchClient:
     def index_price_ticks(self, ticker: str = "SPX", params: dict | None = None) -> dict:
         self._validate_ticker(ticker)
         return self.get("/v1/stocks/index-price-ticks/" + quote(ticker) + self._query_suffix(params))
+
+    def spx_index_ticks_window(
+        self,
+        session_date_et: str,
+        start_time_et: str,
+        end_time_et: str,
+        *,
+        limit: int = 500,
+    ) -> list[dict]:
+        """Fetch raw SPX 1-second index ticks inside one intraday ET window."""
+        if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", session_date_et):
+            raise ValueError("session_date_et must be YYYY-MM-DD")
+        time_re = re.compile(r"^\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\Z")
+        if not time_re.fullmatch(start_time_et) or not time_re.fullmatch(end_time_et):
+            raise ValueError("start_time_et/end_time_et must be HH:MM:SS[.sss]")
+        lim = int(limit)
+        if not 1 <= lim <= 500:
+            raise ValueError("limit must be 1..500")
+
+        base_params: dict[str, str] = {
+            "date": session_date_et,
+            "start_time": start_time_et,
+            "end_time": end_time_et,
+            "limit": str(lim),
+        }
+        first = self.index_price_ticks("SPX", base_params)
+        if not isinstance(first, dict) or (isinstance(first.get("_meta"), dict) and first["_meta"].get("stale")):
+            raise NightwatchError("SPX index ticks response stale or invalid")
+        data = first.get("data")
+        if not isinstance(data, dict) or data.get("ticker") != "SPX" or not isinstance(data.get("ticks"), list):
+            raise NightwatchError("SPX index ticks response shape unverified")
+
+        ticks = list(data["ticks"])
+        cursor = (
+            (first.get("_meta") or {}).get("next_cursor")
+            if isinstance(first.get("_meta"), dict)
+            else None
+        ) or data.get("next_cursor")
+        pages = 1
+        while cursor and pages < 4:
+            page = self.index_price_ticks("SPX", {**base_params, "cursor": str(cursor)})
+            if not isinstance(page, dict) or (isinstance(page.get("_meta"), dict) and page["_meta"].get("stale")):
+                raise NightwatchError("SPX index ticks page stale or invalid")
+            pdata = page.get("data")
+            if not isinstance(pdata, dict) or pdata.get("ticker") != "SPX" or not isinstance(pdata.get("ticks"), list):
+                raise NightwatchError("SPX index ticks page shape unverified")
+            if not pdata["ticks"]:
+                break
+            ticks.extend(pdata["ticks"])
+            pages += 1
+            cursor = (
+                (page.get("_meta") or {}).get("next_cursor")
+                if isinstance(page.get("_meta"), dict)
+                else None
+            ) or pdata.get("next_cursor")
+        return ticks
 
     def stock_bars(self, ticker: str, params: dict | None = None) -> dict:
         self._validate_ticker(ticker)

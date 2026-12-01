@@ -9,6 +9,7 @@ NBBO + parity-spot marking while any local shadow position is open (through
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import fcntl
 import json
 import math
@@ -150,6 +151,7 @@ def run_scan_cycle(
     now: datetime,
     *,
     allow_new_entries: bool = True,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> dict:
     session = now.astimezone(ET).date().isoformat()
     open_rows = book.open_positions() if book else []
@@ -187,6 +189,7 @@ def run_scan_cycle(
         except (NightwatchError, ValueError) as exc:
             quote_error = str(exc)
 
+    quote_now = now_fn() if now_fn is not None else now
     shadow_events: list[dict] = []
     if book and open_rows:
         if quote_error:
@@ -199,7 +202,7 @@ def run_scan_cycle(
                     "reason": quote_error,
                 })
         else:
-            shadow_events.extend(book.mark_open_positions(quotes_map, latest_spots, now))
+            shadow_events.extend(book.mark_open_positions(quotes_map, latest_spots, quote_now))
 
     candidates.sort(key=lambda c: c.score, reverse=True)
     if book and allow_new_entries and candidates and not quote_error:
@@ -208,7 +211,7 @@ def run_scan_cycle(
             if q is None:
                 continue
             try:
-                opened = book.open_from_candidate(cand, q, now)
+                opened = book.open_from_candidate(cand, q, quote_now)
                 shadow_events.append(opened)
             except BuyerBookError as exc:
                 shadow_events.append({
@@ -245,6 +248,8 @@ def run_mark_cycle(
     store: SnapshotStore,
     book: GexBuyerBook,
     now: datetime,
+    *,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> dict:
     session = now.astimezone(ET).date().isoformat()
     open_rows = book.open_positions()
@@ -257,7 +262,8 @@ def run_mark_cycle(
     latest_spots = store.latest_spots(session)
     try:
         quotes_map = _fetch_quotes_map(client, symbols)
-        shadow_events = book.mark_open_positions(quotes_map, latest_spots, now)
+        quote_now = now_fn() if now_fn is not None else now
+        shadow_events = book.mark_open_positions(quotes_map, latest_spots, quote_now)
     except (NightwatchError, ValueError) as exc:
         shadow_events = [
             {
@@ -509,9 +515,17 @@ def main() -> int:
                     )
                     if args.watch and open_count > 0 and (et.minute % 5 != 0 or et.time() >= time(15, 0, 25)):
                         assert book is not None
-                        out = run_mark_cycle(client, store, book, now)
+                        out = run_mark_cycle(client, store, book, now, now_fn=lambda: datetime.now(timezone.utc))
                     else:
-                        out = run_scan_cycle(client, store, book, tickers, now, allow_new_entries=allow_new)
+                        out = run_scan_cycle(
+                            client,
+                            store,
+                            book,
+                            tickers,
+                            now,
+                            allow_new_entries=allow_new,
+                            now_fn=lambda: datetime.now(timezone.utc),
+                        )
                     _check_quota(client.monthly_remaining)
                     print(json.dumps(out, ensure_ascii=False), flush=True)
                     if args.discord and out.get("shadow_events"):

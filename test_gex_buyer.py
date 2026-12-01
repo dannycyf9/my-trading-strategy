@@ -390,6 +390,65 @@ class GexBuyerTests(unittest.TestCase):
                 store.close()
                 book.close()
 
+    def test_scan_cycle_uses_post_scan_quote_timestamp_after_23s_loop(self):
+        hist = _springboard_history(self.now)
+        raw_frames = [
+            _hm_payload(
+                "NVDA",
+                fr.bucket_at,
+                fr.spot,
+                list(fr.cells),
+                {e: m for e, m in fr.by_exp.items() if e != fr.exp},
+            )
+            for fr in hist
+        ]
+
+        class DriftBuyerClient:
+            def __init__(self, now_dt: datetime):
+                self.now_dt = now_dt
+
+            def heatmap_snapshot_for(self, ticker):
+                return raw_frames[2]
+
+            def option_quotes_batch(self, symbols):
+                quote_stamp = (self.now_dt + timedelta(seconds=23)).isoformat()
+                return {
+                    "_meta": {"stale": False},
+                    "data": {
+                        "quotes": [
+                            {
+                                "contract_symbol": s,
+                                "bid_usd": 3.05,
+                                "ask_usd": 3.20,
+                                "quoted_at": quote_stamp,
+                            }
+                            for s in symbols
+                        ]
+                    },
+                }
+
+        client = DriftBuyerClient(self.now)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SnapshotStore(Path(tmp) / "snaps.sqlite3")
+            book = GexBuyerBook(Path(tmp) / "book.sqlite3")
+            try:
+                for i in range(2):
+                    store.save("NVDA", raw_frames[i], hist[i].bucket_at + timedelta(minutes=5))
+                out = run_scan_cycle(
+                    client,
+                    store,
+                    book,
+                    ("NVDA",),
+                    self.now,
+                    allow_new_entries=True,
+                    now_fn=lambda: self.now + timedelta(seconds=23),
+                )
+                self.assertEqual(len(out["candidates"]), 1)
+                self.assertEqual(out["shadow_events"][0]["status"], "SHADOW_OPEN")
+            finally:
+                store.close()
+                book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

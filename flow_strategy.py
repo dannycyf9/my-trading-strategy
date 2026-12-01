@@ -57,6 +57,7 @@ class FlowConfig:
     max_spread_pct: float = 0.10
     max_chase_pct: float = 0.10
     max_quote_age_sec: float = 15.0
+    max_mark_quote_age_sec: float = 1800.0
     require_quote: bool = True
 
     # Layer 4: Sizing

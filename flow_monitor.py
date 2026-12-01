@@ -12,6 +12,7 @@ Never submits broker orders.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import contextlib
 import fcntl
 import json
@@ -241,6 +242,7 @@ def run_flow_scan_cycle(
     *,
     allow_new_entries: bool = True,
     decision_log_path: Path = DEFAULT_DECISION_LOG,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     et = now_et.astimezone(ET)
     session = et.date().isoformat()
@@ -344,7 +346,8 @@ def run_flow_scan_cycle(
             quote = None
             base_log["quote_error"] = str(exc)
 
-        gate = execution_gate(alert, quote, et, cfg)
+        quote_now = now_fn().astimezone(ET) if now_fn is not None else et
+        gate = execution_gate(alert, quote, quote_now, cfg)
         base_log["execution"] = {
             "ok": gate.ok,
             "reason": gate.reason,
@@ -380,10 +383,10 @@ def run_flow_scan_cycle(
                 gate=gate,
                 gex=gex,
                 quantity=qty,
-                now_et=et,
+                now_et=quote_now,
             )
             counts["opened_main"] += 1
-            shadow_events.append({"status": "SHADOW_OPEN", **pos})
+            shadow_events.append({**pos, "status": "SHADOW_OPEN"})
             append_decision_log(
                 {
                     **base_log,
@@ -403,7 +406,7 @@ def run_flow_scan_cycle(
                     gate=gate,
                     gex=gex,
                     quantity=1,
-                    now_et=et,
+                    now_et=quote_now,
                     reject_reason=cap_why,
                 )
                 counts["opened_f1_shadow"] += 1
@@ -443,7 +446,11 @@ def _extract_fresh_bid(quote: dict[str, Any] | None, now_et: datetime, max_age_s
     q_dt = parse_ts_tz(quote.get("quoted_at"))
     if q_dt is None:
         return None, "closing quote missing quoted_at"
-    age = (now_et.astimezone(ET) - q_dt.astimezone(ET)).total_seconds()
+    now_ref = now_et.astimezone(ET)
+    q_et = q_dt.astimezone(ET)
+    if q_et.date() != now_ref.date():
+        return None, f"closing quote not from current session ({q_et.date().isoformat()})"
+    age = (now_ref - q_et).total_seconds()
     if age > max_age_sec or age < -5.0:
         return None, f"closing quote stale ({age:.0f}s)"
     try:
@@ -460,6 +467,8 @@ def run_flow_mark_cycle(
     book: FlowBook,
     cfg: FlowConfig,
     now_et: datetime,
+    *,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     et = now_et.astimezone(ET)
     open_rows = book.open_positions()
@@ -483,10 +492,11 @@ def run_flow_mark_cycle(
         ]
         return {"status": "FLOW_MARK", "checked_at": et.isoformat(), "open_count": len(open_rows), "shadow_events": urgent}
 
+    quote_now = now_fn().astimezone(ET) if now_fn is not None else et
     shadow_events: list[dict[str, Any]] = []
     for row in open_rows:
         sym = str(row["contract_symbol"])
-        bid, quote_err = _extract_fresh_bid(quotes.get(sym), et, cfg.max_quote_age_sec)
+        bid, quote_err = _extract_fresh_bid(quotes.get(sym), quote_now, cfg.max_mark_quote_age_sec)
         if quote_err is not None or bid is None:
             if row["ledger"] == "MAIN":
                 shadow_events.append({
@@ -498,7 +508,7 @@ def run_flow_mark_cycle(
                 })
             continue
 
-        decision = evaluate_flow_exit(row, bid, et, cfg)
+        decision = evaluate_flow_exit(row, bid, quote_now, cfg)
         book.update_mark(
             row["position_id"],
             peak_bid_usd=decision.next_peak_bid_usd,
@@ -510,14 +520,14 @@ def run_flow_mark_cycle(
                 row["position_id"],
                 exit_bid_usd=bid,
                 exit_reason=decision.reason,
-                now_et=et,
+                now_et=quote_now,
             )
             if row["ledger"] == "MAIN":
-                shadow_events.append({"status": "SHADOW_CLOSE", **closed})
+                shadow_events.append({**closed, "status": "SHADOW_CLOSE"})
 
     return {
         "status": "FLOW_MARK",
-        "checked_at": et.isoformat(),
+        "checked_at": quote_now.isoformat(),
         "open_count": len(book.open_positions()),
         "shadow_events": shadow_events,
     }
@@ -583,7 +593,7 @@ def publish_shadow_events(events: list[dict[str, Any]], now_et: datetime) -> Non
             }, channel="flow")
         elif status == "SHADOW_URGENT_REVIEW":
             et = now_et.astimezone(ET)
-            floored = et.replace(minute=et.minute - (et.minute % 5), second=0, microsecond=0)
+            floored = et.replace(minute=et.minute - (et.minute % 30), second=0, microsecond=0)
             _safe_deliver({
                 "event_type": "fault",
                 "title_prefix": "Flow 异动归因",
@@ -741,7 +751,9 @@ def main() -> int:
                     if args.watch:
                         if et.time() >= flat_cutoff:
                             if open_count > 0:
-                                final_mark = run_flow_mark_cycle(client, book, cfg, et)
+                                final_mark = run_flow_mark_cycle(
+                                    client, book, cfg, et, now_fn=lambda: datetime.now(ET)
+                                )
                                 print(json.dumps(final_mark, ensure_ascii=False), flush=True)
                                 if args.discord and final_mark.get("shadow_events"):
                                     publish_shadow_events(final_mark["shadow_events"], et)
@@ -759,7 +771,9 @@ def main() -> int:
                     )
 
                     if open_count > 0:
-                        mark_out = run_flow_mark_cycle(client, book, cfg, et)
+                        mark_out = run_flow_mark_cycle(
+                            client, book, cfg, et, now_fn=lambda: datetime.now(ET)
+                        )
                         print(json.dumps(mark_out, ensure_ascii=False), flush=True)
                         if args.discord and mark_out.get("shadow_events"):
                             publish_shadow_events(mark_out["shadow_events"], et)
@@ -773,6 +787,7 @@ def main() -> int:
                             cfg,
                             et,
                             allow_new_entries=allow_new,
+                            now_fn=lambda: datetime.now(ET),
                         )
                         print(json.dumps(scan_out, ensure_ascii=False), flush=True)
                         if args.discord and scan_out.get("shadow_events"):

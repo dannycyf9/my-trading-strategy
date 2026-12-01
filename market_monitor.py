@@ -9,6 +9,7 @@ remain research observations because Nightwatch has no public paper-order API.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import fcntl
 import json
 import math
@@ -116,6 +117,53 @@ def _aggregate_1m_to_5m(raw: list[dict], session_date, now: datetime) -> list[di
     return bars
 
 
+def _validate_spx_5m_bars(bars: list[dict]) -> list[dict]:
+    bars.sort(key=lambda b: b["end_at"])
+    if len(bars) < 6 or len({b["end_at"] for b in bars}) != len(bars):
+        raise DataUnavailable("missing or duplicate SPX 5m bars")
+    if ts(bars[0]["end_at"]).astimezone(ET).time() != time(9, 35):
+        raise DataUnavailable("SPX bars do not cover session open")
+    for a, b in zip(bars, bars[1:]):
+        if ts(b["end_at"]) - ts(a["end_at"]) != timedelta(minutes=5):
+            raise DataUnavailable("gap in SPX 5m bars")
+    return bars
+
+
+def _aggregate_ticks_to_5m_bar(
+    ticks: list[dict],
+    bucket_start_et: datetime,
+    bucket_end_et: datetime,
+) -> dict:
+    """Aggregate raw 1s SPX index ticks into a causal 5-minute OHLC bar."""
+    valid: list[tuple[datetime, float]] = []
+    for item in ticks:
+        if not isinstance(item, dict) or "observed_at" not in item:
+            continue
+        raw_pts = item.get("index_points")
+        if isinstance(raw_pts, bool) or raw_pts is None:
+            continue
+        try:
+            obs_et = ts(str(item["observed_at"])).astimezone(ET)
+            pts = float(raw_pts)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(pts) or pts <= 0:
+            continue
+        if bucket_start_et <= obs_et < bucket_end_et:
+            valid.append((obs_et, pts))
+    if len(valid) < 10:
+        raise DataUnavailable("insufficient SPX index ticks for 5m bucket")
+    valid.sort(key=lambda row: row[0])
+    prices = [p for _, p in valid]
+    return {
+        "open": prices[0],
+        "high": max(prices),
+        "low": min(prices),
+        "close": prices[-1],
+        "end_at": bucket_end_et.isoformat(),
+    }
+
+
 def normalize_bars(response: dict, now: datetime) -> list[dict]:
     """Normalize SPX 5m bars from explicit 5m candles or Nightwatch 1m SPX bars."""
     data = _market_data(response)
@@ -148,15 +196,7 @@ def normalize_bars(response: dict, now: datetime) -> list[dict]:
             bar = _parse_ohlc_row(item)
             bar["end_at"] = end_at.isoformat()
             bars.append(bar)
-    bars.sort(key=lambda b: b["end_at"])
-    if len(bars) < 6 or len({b["end_at"] for b in bars}) != len(bars):
-        raise DataUnavailable("missing or duplicate SPX 5m bars")
-    if ts(bars[0]["end_at"]).astimezone(ET).time() != time(9, 35):
-        raise DataUnavailable("SPX bars do not cover session open")
-    for a, b in zip(bars, bars[1:]):
-        if ts(b["end_at"]) - ts(a["end_at"]) != timedelta(minutes=5):
-            raise DataUnavailable("gap in SPX 5m bars")
-    return bars
+    return _validate_spx_5m_bars(bars)
 
 
 def snapshot_bucket(response: dict, now: datetime) -> str:
@@ -179,6 +219,20 @@ class Store:
                         "(bucket_at TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, payload TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS observations "
                         "(bucket_at TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT NOT NULL)")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS bars_5m (
+            session_date_et TEXT NOT NULL,
+            end_at TEXT NOT NULL,
+            open REAL NOT NULL,
+            high REAL NOT NULL,
+            low REAL NOT NULL,
+            close REAL NOT NULL,
+            source TEXT NOT NULL,
+            PRIMARY KEY (session_date_et, end_at)
+        )""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS runtime_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )""")
         self.db.commit()
 
     def close(self) -> None:
@@ -203,6 +257,53 @@ class Store:
                                  (bucket_at, output["status"], json.dumps(output)))
         self.db.commit()
         return cursor.rowcount == 1
+
+    def save_bars_5m(self, session_date_et: str, bars: list[dict], source: str) -> None:
+        for b in bars:
+            self.db.execute(
+                "INSERT OR IGNORE INTO bars_5m VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_date_et,
+                    str(b["end_at"]),
+                    float(b["open"]),
+                    float(b["high"]),
+                    float(b["low"]),
+                    float(b["close"]),
+                    source,
+                ),
+            )
+        self.db.commit()
+
+    def load_bars_5m(self, session_date_et: str, max_end_at: datetime | None = None) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT end_at, open, high, low, close FROM bars_5m WHERE session_date_et = ?",
+            (session_date_et,),
+        ).fetchall()
+        bars: list[dict] = []
+        for end_at, o, h, lo, c in rows:
+            end_dt = ts(str(end_at))
+            if max_end_at is not None and end_dt > max_end_at:
+                continue
+            bars.append({
+                "open": float(o),
+                "high": float(h),
+                "low": float(lo),
+                "close": float(c),
+                "end_at": str(end_at),
+            })
+        bars.sort(key=lambda b: ts(b["end_at"]))
+        return bars
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM runtime_meta WHERE key = ?", (key,)).fetchone()
+        return str(row[0]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.db.execute(
+            "INSERT INTO runtime_meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self.db.commit()
 
 
 def osi_option(expiration: str, right: str, strike: float) -> str:
@@ -297,7 +398,7 @@ def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
     qshort, qlong = quotes[symbols[0]], quotes[symbols[1]]
     for q in (qshort, qlong):
         stamp = ts(q["quoted_at"])
-        if not now - timedelta(seconds=15) <= stamp <= now:
+        if not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2):
             raise DataUnavailable("SPXW quote older than 15 seconds")
     try:
         short_bid, long_ask = float(qshort["bid_usd"]), float(qlong["ask_usd"])
@@ -327,8 +428,68 @@ def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
     return out
 
 
+def fetch_spx_5m_bars(
+    client: NightwatchClient,
+    store: Store,
+    session: str,
+    bucket_end_et: datetime,
+    now: datetime,
+) -> list[dict]:
+    """Fetch SPX 5m bars from 1m bars or fall back to cached native SPX 1s ticks."""
+    cooldown_raw = store.get_meta("bars_503_cooldown_until")
+    in_cooldown = False
+    if cooldown_raw:
+        try:
+            in_cooldown = now < ts(cooldown_raw)
+        except ValueError:
+            in_cooldown = False
+
+    if not in_cooldown:
+        try:
+            try:
+                raw_bars = client.spx_five_minute_bars(session)
+            except TypeError:
+                raw_bars = client.spx_five_minute_bars()
+            bars = normalize_bars(raw_bars, now)
+            store.save_bars_5m(session, bars, "stocks_bars_1m")
+            return bars
+        except NightwatchError as exc:
+            retry_after = getattr(exc, "retry_after_seconds", None)
+            if retry_after is not None and float(retry_after) > 60.0:
+                until = now + timedelta(seconds=min(float(retry_after), 3600.0))
+                store.set_meta("bars_503_cooldown_until", until.isoformat())
+            if not hasattr(client, "spx_index_ticks_window"):
+                raise
+
+    if not hasattr(client, "spx_index_ticks_window"):
+        raise DataUnavailable("SPX bars endpoint in 503 cooldown and tick fallback unavailable")
+
+    max_end = min(bucket_end_et.astimezone(ET), now.astimezone(ET))
+    cached = store.load_bars_5m(session, max_end)
+    cached_ends = {ts(b["end_at"]).astimezone(ET) for b in cached}
+
+    session_start_et = max_end.replace(hour=9, minute=30, second=0, microsecond=0)
+    b_start = session_start_et
+    while b_start + timedelta(minutes=5) <= max_end:
+        b_end = b_start + timedelta(minutes=5)
+        if b_end not in cached_ends:
+            ticks = client.spx_index_ticks_window(
+                session,
+                b_start.strftime("%H:%M:%S"),
+                b_end.strftime("%H:%M:%S"),
+                limit=500,
+            )
+            bar = _aggregate_ticks_to_5m_bar(ticks, b_start, b_end)
+            store.save_bars_5m(session, [bar], "index_price_ticks")
+        b_start = b_end
+
+    bars = store.load_bars_5m(session, max_end)
+    return _validate_spx_5m_bars(bars)
+
+
 def run_once(client: NightwatchClient, store: Store, now: datetime,
-             *, allow_candidate_quotes: bool = True) -> dict:
+             *, allow_candidate_quotes: bool = True,
+             now_fn: Callable[[], datetime] | None = None) -> dict:
     session = now.astimezone(ET).date().isoformat()
     raw = client.heatmap_snapshot("SPX")
     bucket = store.save_snapshot(raw, now)
@@ -337,13 +498,10 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
         return {"status": "WAITING", "bucket_at": bucket,
                 "spot_usd": float(raw["data"]["spot_usd"]),
                 "reason": "need an observed snapshot from 30 minutes earlier"}
-    try:
-        raw_bars = client.spx_five_minute_bars(session)
-    except TypeError:
-        raw_bars = client.spx_five_minute_bars()
-    bars = normalize_bars(raw_bars, now)
+    bucket_end_et = ts(bucket).astimezone(ET) + timedelta(minutes=5)
+    bars = fetch_spx_5m_bars(client, store, session, bucket_end_et, now)
     spot = float(raw["data"]["spot_usd"])
-    if ts(bars[-1]["end_at"]) != ts(bucket) + timedelta(minutes=5):
+    if ts(bars[-1]["end_at"]) != bucket_end_et:
         raise DataUnavailable("SPX bars and Heatmap bucket are not aligned")
     atr = median(b["high"] - b["low"] for b in bars[-min(14, len(bars)):])
     base_payload = {"bars": bars, "heatmap_30m_ago": old, "heatmap_now": raw,
@@ -368,10 +526,11 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
     # The first pass lacks a quote by design. Spend quote units only when that
     # is the sole remaining gate after structure, timing and pullback checks.
     if allow_candidate_quotes and chosen_side is not None:
-        q = indicative_quote(client, bars, spot, atr, session, now, side=chosen_side, heatmap_now=raw)
+        quote_now = now_fn() if now_fn is not None else now
+        q = indicative_quote(client, bars, spot, atr, session, quote_now, side=chosen_side, heatmap_now=raw)
         eval_payload = {**base_payload, "side": chosen_side,
                         "quote": {k: v for k, v in q.items() if not k.startswith("indicative_")}}
-        result = evaluate(eval_payload, now)
+        result = evaluate(eval_payload, quote_now)
         output["status"] = (
             "RESEARCH_CANDIDATE"
             if result.status in ("CANDIDATE_PUT_CREDIT", "CANDIDATE_CALL_CREDIT")
@@ -616,6 +775,7 @@ def main() -> int:
                                 store,
                                 now,
                                 allow_candidate_quotes=(not had_open and allow_new_entries),
+                                now_fn=lambda: datetime.now(timezone.utc),
                             )
                         except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError) as exc:
                             result = {"status": "DATA_FAILURE", "reason": str(exc),
