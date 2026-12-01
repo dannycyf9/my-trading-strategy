@@ -8,6 +8,7 @@ and are not blindly retried.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import json
 import os
@@ -92,13 +93,20 @@ def build_message(event: dict) -> str:
         raise ValueError("signal_id and session_date_et required")
     if kind in ("filled", "exit_fill") and not event.get("broker_order_id"):
         raise ValueError("broker_order_id required for claimed fills")
-    lines = [f"【SPX 研究策略｜{ALLOWED_EVENTS[kind]}】",
+    title = str(event.get("title_prefix") or "SPX 研究策略")
+    lines = [f"【{title}｜{ALLOWED_EVENTS[kind]}】",
              f"交易日（ET）：{session_date}", f"信号 ID：{signal_id}"]
     for key, label in (
         ("strategy_version", "版本"), ("data_at", "数据时间"),
+        ("ticker", "标的"), ("structure", "结构原型"), ("score", "综合评分"),
         ("direction", "方向"), ("expiration", "到期日"),
+        ("contract", "合约"),
         ("short_leg", "短腿"), ("long_leg", "长腿"),
-        ("quantity", "组数"), ("credit_usd", "净权利金/股"),
+        ("quantity", "组数"),
+        ("entry_price", "模拟入场价"), ("exit_price", "模拟出场价"),
+        ("roi_pct", "收益率%"),
+        ("target_spot", "目标现货价"), ("stop_spot", "现货止损价"),
+        ("credit_usd", "净权利金/股"),
         ("debit_usd", "回购价/股"), ("max_loss_usd", "最大理论亏损"),
         ("realized_pnl_usd", "本地模拟盈亏/美元"),
         ("invalidation_spot", "现货失效价"), ("reason", "原因"),
@@ -106,6 +114,11 @@ def build_message(event: dict) -> str:
         ("session_summary", "当日汇总"),
         ("cumulative_summary", "累计汇总"),
         ("broker_order_id", "券商订单 ID"),
+        ("ledger", "账本"),
+        ("notional_usd", "大单金额"),
+        ("gex_label", "GEX三维标签"),
+        ("anchor_state", "ANCHOR归因"),
+        ("f1_tag", "F1价差标签"),
     ):
         value = event.get(key)
         if value is not None:
@@ -140,7 +153,7 @@ def deliver(event: dict, *, db_path: str = "state/discord_events.sqlite3",
     key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS deliveries "
                      "(event_key TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL)")
         prior = conn.execute("SELECT status FROM deliveries WHERE event_key = ?", (key,)).fetchone()

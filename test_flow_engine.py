@@ -1,0 +1,428 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import discord_notifier
+import flow_monitor
+from flow_paper import FlowBook
+from flow_strategy import (
+    FlowAlert,
+    FlowConfig,
+    classify_gex_3d,
+    compute_flow_quantity,
+    evaluate_flow_exit,
+    execution_gate,
+    extract_flow_rows,
+    hard_filter,
+    normalize_flow_trade,
+    parse_occ_symbol,
+)
+from nightwatch_client import NightwatchClient
+
+ET = ZoneInfo("America/New_York")
+
+
+def _sample_heatmap(
+    now_et: datetime,
+    *,
+    spot: float = 100.0,
+    exp: str = "2026-12-18",
+    cells: list[dict] | None = None,
+) -> dict:
+    if cells is None:
+        cells = [
+            {"strike_usd": 92.0, "expiration": exp, "net_dealer_gex_usd": 700_000.0},
+            {"strike_usd": 99.0, "expiration": exp, "net_dealer_gex_usd": 800_000.0},
+            {"strike_usd": 102.0, "expiration": exp, "net_dealer_gex_usd": -1_000_000.0},
+            {"strike_usd": 110.0, "expiration": exp, "net_dealer_gex_usd": 700_000.0},
+        ]
+    return {
+        "data": {
+            "spot_usd": spot,
+            "generated_at": (now_et - timedelta(minutes=2)).isoformat(),
+            "cells": cells,
+        }
+    }
+
+
+def _sample_flow_row(now_et: datetime, **overrides) -> dict:
+    row = {
+        "aggregate_id": "agg-nvda-001",
+        "kind": "order",
+        "contract_symbol": "O:NVDA261218C00105000",
+        "side": "AA",
+        "contracts": 500,
+        "premium_usd": 260_000.0,
+        "avg_price_usd": 5.20,
+        "occurred_at": (now_et - timedelta(seconds=30)).isoformat(),
+    }
+    row.update(overrides)
+    return row
+
+
+class FakeFlowClient(NightwatchClient):
+    def __init__(self, flow_payloads: list[dict], quotes_map: dict[str, dict], heatmaps: dict[str, dict] | None = None):
+        self._key = "fake-test-key"
+        self._opener = None
+        self._min_interval = 0.0
+        self._last_request = 0.0
+        self.monthly_remaining = 95_000
+        self.flow_payloads = list(flow_payloads)
+        self.quotes_map = quotes_map
+        self.heatmaps = heatmaps or {}
+        self.calls: list[tuple[str, object]] = []
+
+    def flow_trades(self, params: dict | None = None) -> dict:
+        if params and "limit" in params and not (1 <= int(params["limit"]) <= 25):
+            raise ValueError("limit out of bounds")
+        self.calls.append(("flow_trades", params))
+        if self.flow_payloads:
+            return self.flow_payloads.pop(0)
+        return {"data": []}
+
+    def heatmap_snapshot_for(self, ticker: str) -> dict:
+        self.calls.append(("heatmap", ticker))
+        return self.heatmaps[ticker]
+
+    def option_quotes_batch(self, contracts: list[str]) -> dict:
+        self.calls.append(("quotes", tuple(contracts)))
+        quotes = [self.quotes_map[c] for c in contracts if c in self.quotes_map]
+        return {"data": {"quotes": quotes}, "_meta": {"stale": False}}
+
+
+class FlowEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.now_et = datetime(2026, 12, 1, 10, 30, 0, tzinfo=ET)
+        self.cfg = FlowConfig()
+
+    def test_occ_parsing_and_normalize_flow_trade(self):
+        tk, exp, right, strike = parse_occ_symbol("O:NVDA261218C00105000")
+        self.assertEqual((tk, exp, right, strike), ("NVDA", "2026-12-18", "C", 105.0))
+        self.assertEqual(parse_occ_symbol("AAPL261218P00220000"), ("AAPL", "2026-12-18", "P", 220.0))
+        with self.assertRaises(ValueError):
+            parse_occ_symbol("INVALID")
+
+        # Valid AA single-leg order with avg fallback
+        row = _sample_flow_row(self.now_et, avg_price_usd=None, contracts=400, premium_usd=220_000.0)
+        alert = normalize_flow_trade(row, self.now_et)
+        self.assertIsNotNone(alert)
+        assert alert is not None
+        self.assertEqual(alert.ticker, "NVDA")
+        self.assertEqual(alert.contract_symbol, "NVDA261218C00105000")
+        self.assertAlmostEqual(alert.avg_price_usd, 5.50)
+        self.assertEqual(alert.dte, 17)
+
+        # Reject multi-leg package & Bid print
+        self.assertIsNone(normalize_flow_trade(_sample_flow_row(self.now_et, kind="package"), self.now_et))
+        self.assertIsNone(normalize_flow_trade(_sample_flow_row(self.now_et, side="B"), self.now_et))
+        # Reject naive timestamp
+        self.assertIsNone(
+            normalize_flow_trade(_sample_flow_row(self.now_et, occurred_at="2026-12-01T10:29:00"), self.now_et)
+        )
+        # extract_flow_rows handles dict/list shapes
+        self.assertEqual(len(extract_flow_rows({"data": {"rows": [row]}})), 1)
+        self.assertEqual(len(extract_flow_rows({"data": [row]})), 1)
+
+    def test_hard_filter_layer1_gates(self):
+        alert = normalize_flow_trade(_sample_flow_row(self.now_et), self.now_et)
+        assert alert is not None
+        self.assertIsNone(hard_filter(alert, self.cfg, self.now_et))
+
+        # Blacklist
+        spx = FlowAlert(**{**alert.__dict__, "ticker": "SPXW"})
+        self.assertEqual(hard_filter(spx, self.cfg, self.now_et), "黑名单")
+        # Low avg price
+        cheap = FlowAlert(**{**alert.__dict__, "avg_price_usd": 1.75})
+        self.assertIn("单价", hard_filter(cheap, self.cfg, self.now_et) or "")
+        # DTE < 2 or > 120
+        dte0 = FlowAlert(**{**alert.__dict__, "dte": 1})
+        self.assertIn("DTE", hard_filter(dte0, self.cfg, self.now_et) or "")
+        # Premium < 200k
+        small = FlowAlert(**{**alert.__dict__, "premium_usd": 180_000.0})
+        self.assertIn("权利金", hard_filter(small, self.cfg, self.now_et) or "")
+        # Stale age > 300s
+        old = FlowAlert(**{**alert.__dict__, "occurred_at_et": self.now_et - timedelta(seconds=350)})
+        self.assertIn("告警已过", hard_filter(old, self.cfg, self.now_et) or "")
+
+    def test_classify_gex_3d_springboard_cliff_and_anchor_room(self):
+        # Springboard: pos=99 (< spot=100) < neg=102, thin path to dominant wall -102
+        hm_spring = _sample_heatmap(self.now_et, spot=100.0)
+        res = classify_gex_3d(
+            hm_spring, right="C", strike=105.0, expiration="2026-12-18",
+            dte=17, now_et=self.now_et, cfg=self.cfg,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.structure, "跳板")
+        self.assertEqual((res.dom_sign, res.dom_side), ("-", "上"))
+        self.assertEqual(res.path_density_label, "薄")
+        self.assertEqual(res.label, "GEX 跳板结构 | 主导墙-上 | 路径薄")
+        self.assertTrue(res.anchor_room_ok)
+        self.assertEqual(res.anchor_permission, "可执行")
+
+        # Cliff: pos=101 (> spot=100) > neg=98, and ANCHOR opposing wall < 1% away (100.8 vs 100.0)
+        hm_cliff = _sample_heatmap(
+            self.now_et,
+            spot=100.0,
+            cells=[
+                {"strike_usd": 100.8, "expiration": "2026-12-18", "net_dealer_gex_usd": 900_000.0},
+                {"strike_usd": 98.0, "expiration": "2026-12-18", "net_dealer_gex_usd": -500_000.0},
+            ],
+        )
+        res2 = classify_gex_3d(
+            hm_cliff, right="C", strike=102.0, expiration="2026-12-18",
+            dte=17, now_et=self.now_et, cfg=self.cfg,
+        )
+        self.assertTrue(res2.ok)
+        self.assertEqual(res2.structure, "悬崖")
+        self.assertFalse(res2.anchor_room_ok)
+        self.assertEqual(res2.anchor_permission, "剩余空间不足")
+
+        # Stale heatmap fails cleanly
+        stale_hm = {
+            "data": {
+                "spot_usd": 100.0,
+                "generated_at": (self.now_et - timedelta(minutes=20)).isoformat(),
+                "cells": hm_spring["data"]["cells"],
+            }
+        }
+        res_stale = classify_gex_3d(
+            stale_hm, right="C", strike=105.0, expiration="2026-12-18",
+            dte=17, now_et=self.now_et, cfg=self.cfg,
+        )
+        self.assertFalse(res_stale.ok)
+
+    def test_execution_gate_and_sizing(self):
+        alert = normalize_flow_trade(_sample_flow_row(self.now_et, avg_price_usd=5.00), self.now_et)
+        assert alert is not None
+
+        # Valid ask below alert avg (F1=True)
+        q_ok = {
+            "contract_symbol": alert.contract_symbol,
+            "bid_usd": 4.75,
+            "ask_usd": 4.90,
+            "quoted_at": (self.now_et - timedelta(seconds=3)).isoformat(),
+        }
+        g_ok = execution_gate(alert, q_ok, self.now_et, self.cfg)
+        self.assertTrue(g_ok.ok)
+        self.assertEqual(g_ok.fill_ask_usd, 4.90)
+        self.assertTrue(g_ok.f1_below_avg)
+
+        # Wide spread > 10% rejected
+        q_wide = {
+            "contract_symbol": alert.contract_symbol,
+            "bid_usd": 4.00,
+            "ask_usd": 5.00,
+            "quoted_at": self.now_et.isoformat(),
+        }
+        self.assertFalse(execution_gate(alert, q_wide, self.now_et, self.cfg).ok)
+
+        # Chase > +10% rejected
+        q_chase = {
+            "contract_symbol": alert.contract_symbol,
+            "bid_usd": 5.45,
+            "ask_usd": 5.60,
+            "quoted_at": self.now_et.isoformat(),
+        }
+        self.assertFalse(execution_gate(alert, q_chase, self.now_et, self.cfg).ok)
+
+        # Sizing checks
+        self.assertEqual(compute_flow_quantity(5.00, self.cfg), 3)
+        self.assertEqual(compute_flow_quantity(16.00, self.cfg), 1)
+        self.assertEqual(compute_flow_quantity(22.00, self.cfg), 0)
+
+    def test_exit_rules_two_tick_stop_trailing_and_early_close(self):
+        pos = {
+            "entry_ask_usd": 5.00,
+            "peak_bid_usd": 5.00,
+            "stop_hits": 0,
+            "trailing_armed": 0,
+            "expiration": "2026-12-18",
+            "session_date_et": "2026-12-01",
+        }
+        # 1st -22% tick -> HOLD with stop_hits=1
+        d1 = evaluate_flow_exit(pos, 3.90, self.now_et, self.cfg)
+        self.assertFalse(d1.should_exit)
+        self.assertEqual(d1.next_stop_hits, 1)
+
+        # Recovery tick -> resets stop_hits to 0
+        pos_breach1 = {**pos, "stop_hits": d1.next_stop_hits}
+        d_rec = evaluate_flow_exit(pos_breach1, 4.40, self.now_et, self.cfg)
+        self.assertFalse(d_rec.should_exit)
+        self.assertEqual(d_rec.next_stop_hits, 0)
+
+        # 2nd consecutive breach -> HARD_STOP_20PCT
+        d2 = evaluate_flow_exit(pos_breach1, 3.85, self.now_et, self.cfg)
+        self.assertTrue(d2.should_exit)
+        self.assertEqual(d2.reason, "HARD_STOP_20PCT")
+
+        # +60% peak arms trailing -> floor at +40% (+60% - 20pp) -> bid 6.95 <= 7.00 triggers TRAILING_STOP_20PP
+        pos_trail = {**pos, "peak_bid_usd": 8.00, "trailing_armed": 1}
+        d_trail = evaluate_flow_exit(pos_trail, 6.95, self.now_et, self.cfg)
+        self.assertTrue(d_trail.should_exit)
+        self.assertEqual(d_trail.reason, "TRAILING_STOP_20PP")
+
+        # Regular EOD 15:50 ET flatten
+        eod_regular = datetime(2026, 12, 1, 15, 50, 0, tzinfo=ET)
+        self.assertEqual(evaluate_flow_exit(pos, 5.10, eod_regular, self.cfg).reason, "EOD_FLATTEN")
+
+        # NYSE Early-Close 12:50 ET flatten (Day after Thanksgiving 2026-11-27 & Christmas Eve 2026-12-24)
+        eod_early_1 = datetime(2026, 11, 27, 12, 50, 0, tzinfo=ET)
+        pos_early1 = {**pos, "session_date_et": "2026-11-27"}
+        self.assertEqual(evaluate_flow_exit(pos_early1, 5.10, eod_early_1, self.cfg).reason, "EOD_FLATTEN")
+
+        eod_early_2 = datetime(2026, 12, 24, 12, 50, 0, tzinfo=ET)
+        pos_early2 = {**pos, "session_date_et": "2026-12-24", "expiration": "2026-12-31"}
+        self.assertEqual(evaluate_flow_exit(pos_early2, 5.10, eod_early_2, self.cfg).reason, "EOD_FLATTEN")
+
+        # DTE <= 1 exit
+        next_day_exp = datetime(2026, 12, 17, 10, 0, 0, tzinfo=ET)
+        self.assertEqual(evaluate_flow_exit(pos, 5.10, next_day_exp, self.cfg).reason, "DTE_EXIT")
+
+    def test_flow_book_main_f1_shadow_fees_and_loss_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "flow_book.sqlite3"
+            book = FlowBook(db_path)
+            try:
+                alert = normalize_flow_trade(_sample_flow_row(self.now_et), self.now_et)
+                assert alert is not None
+                gex = classify_gex_3d(
+                    _sample_heatmap(self.now_et),
+                    right="C", strike=105.0, expiration="2026-12-18",
+                    dte=17, now_et=self.now_et, cfg=self.cfg,
+                )
+                quote = {"bid_usd": 4.90, "ask_usd": 5.00, "quoted_at": self.now_et.isoformat()}
+                gate = execution_gate(alert, quote, self.now_et, self.cfg)
+
+                main_pos = book.open_position(
+                    ledger="MAIN", alert=alert, gate=gate, gex=gex, quantity=2, now_et=self.now_et
+                )
+                self.assertEqual(main_pos["entry_fee_usd"], 0.08)
+
+                # Same ticker+right rejected for capacity -> routed to F1_SHADOW
+                cap_why = book.check_main_capacity(
+                    "2026-12-01", "NVDA", "C", "NVDA261218C00110000"
+                )
+                self.assertEqual(cap_why, "同标的同方向已有仓")
+                alert2 = FlowAlert(**{**alert.__dict__, "contract_symbol": "NVDA261218C00110000", "aggregate_id": "agg-2"})
+                f1_pos = book.open_position(
+                    ledger="F1_SHADOW", alert=alert2, gate=gate, gex=gex,
+                    quantity=1, now_et=self.now_et, reject_reason=cap_why,
+                )
+                self.assertEqual(f1_pos["quantity"], 1)
+                self.assertEqual(f1_pos["entry_fee_usd"], 0.04)
+
+                # Close MAIN with $200 gross profit -> net $200 - $0.16 fees = $199.84
+                closed = book.close_position(
+                    main_pos["position_id"], exit_bid_usd=6.00, exit_reason="TRAILING_STOP_20PP", now_et=self.now_et
+                )
+                self.assertEqual(closed["net_pnl_usd"], 199.84)
+
+                summary = book.summary("2026-12-01")
+                self.assertEqual(summary["main"]["closed_count"], 1)
+                self.assertEqual(summary["main"]["net_pnl_usd"], 199.84)
+                self.assertEqual(summary["f1_shadow"]["open_count"], 1)
+            finally:
+                book.close()
+
+    def test_monitor_shared_cache_end_to_end_and_discord_flow_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            shared_db = tmp_dir / "gex_buyer_snapshots.sqlite3"
+            flow_db = tmp_dir / "flow_book.sqlite3"
+            decision_log = tmp_dir / "flow_decisions.jsonl"
+            discord_db = tmp_dir / "discord_events.sqlite3"
+
+            # Populate Engine 2 shared snapshot cache for NVDA -> Engine 3 must NOT spend a heatmap unit
+            hm_payload = _sample_heatmap(self.now_et, spot=100.0)
+            with sqlite3.connect(shared_db) as sconn:
+                sconn.execute(
+                    "CREATE TABLE snapshots (ticker TEXT NOT NULL, bucket_at TEXT NOT NULL, "
+                    "session_date_et TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (ticker, bucket_at))"
+                )
+                sconn.execute(
+                    "INSERT INTO snapshots VALUES (?, ?, ?, ?)",
+                    ("NVDA", (self.now_et - timedelta(minutes=2)).isoformat(), "2026-12-01", json.dumps(hm_payload)),
+                )
+                sconn.commit()
+            sconn.close()
+
+            sym = "NVDA261218C00105000"
+            row = _sample_flow_row(self.now_et, avg_price_usd=5.00)
+            quotes_map = {
+                sym: {
+                    "contract_symbol": sym,
+                    "bid_usd": 4.80,
+                    "ask_usd": 4.95,
+                    "quoted_at": (self.now_et - timedelta(seconds=2)).isoformat(),
+                }
+            }
+            client = FakeFlowClient([{"data": [row]}], quotes_map)
+            hm_cache = flow_monitor.HeatmapCache(shared_db=shared_db)
+            book = FlowBook(flow_db)
+            sent_urls: list[str] = []
+
+            class DummyResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self):
+                    return b'{"id": "msg-flow-1"}'
+
+            def fake_opener(req, timeout=20):
+                sent_urls.append(req.full_url)
+                return DummyResp()
+
+            try:
+                scan = flow_monitor.run_flow_scan_cycle(
+                    client, book, hm_cache, self.cfg, self.now_et, decision_log_path=decision_log
+                )
+                self.assertEqual(scan["opened_main"], 1)
+                # Verify Heatmap API was NOT called because shared cache hit!
+                self.assertFalse(any(call[0] == "heatmap" for call in client.calls))
+                self.assertTrue(decision_log.exists())
+
+                # Deliver open event to Discord flow channel
+                with patch.dict("os.environ", {"DISCORD_FLOW_WEBHOOK_URL": "https://discord.com/api/webhooks/111/fake_flow_hook"}):
+                    for ev in scan["shadow_events"]:
+                        status = discord_notifier.deliver(
+                            {
+                                "event_type": "shadow_open",
+                                "title_prefix": "Flow 异动归因",
+                                "signal_id": ev["position_id"],
+                                "session_date_et": "2026-12-01",
+                                "ticker": ev["ticker"],
+                                "gex_label": ev["gex_label"],
+                                "anchor_state": ev["anchor_permission"],
+                            },
+                            db_path=str(discord_db),
+                            opener=fake_opener,
+                            channel="flow",
+                        )
+                        self.assertEqual(status, "sent")
+                self.assertIn("fake_flow_hook", sent_urls[0])
+
+                # 2 consecutive -25% bid marks close the position
+                t1 = self.now_et + timedelta(minutes=1)
+                quotes_map[sym] = {"contract_symbol": sym, "bid_usd": 3.70, "ask_usd": 3.85, "quoted_at": t1.isoformat()}
+                m1 = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t1)
+                self.assertEqual(m1["open_count"], 1)
+
+                t2 = self.now_et + timedelta(minutes=2)
+                quotes_map[sym] = {"contract_symbol": sym, "bid_usd": 3.65, "ask_usd": 3.80, "quoted_at": t2.isoformat()}
+                m2 = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t2)
+                self.assertEqual(m2["open_count"], 0)
+                self.assertEqual(m2["shadow_events"][0]["exit_reason"], "HARD_STOP_20PCT")
+            finally:
+                book.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

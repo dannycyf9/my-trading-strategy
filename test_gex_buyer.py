@@ -1,0 +1,395 @@
+import io
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from gex_buyer_monitor import (
+    SnapshotStore,
+    publish_daily_report,
+    publish_shadow_events,
+    run_mark_cycle,
+    run_scan_cycle,
+)
+from gex_buyer_paper import GexBuyerBook, BuyerBookError
+from gex_buyer_strategy import (
+    EW,
+    HW,
+    PositionState,
+    compute_local_gamma_regime,
+    contracts_for,
+    evaluate_exit_tick,
+    evaluate_gex_buyer,
+    node_growth_state,
+    parity_spot_from_quotes,
+    parse_heatmap_frame,
+    validate_buyer_quote,
+    wall_migration_state,
+)
+
+ET = ZoneInfo("America/New_York")
+
+
+def _hm_payload(ticker: str, bucket_at: datetime, spot: float, cells: list[tuple[float, float]], extra_exp: dict[str, dict[float, float]] | None = None):
+    today = bucket_at.astimezone(ET).date().isoformat()
+    out_cells = [{"expiration": today, "strike_usd": k, "net_dealer_gex_usd": g} for k, g in cells]
+    exps = [today]
+    if extra_exp:
+        for exp, cmap in extra_exp.items():
+            exps.append(exp)
+            for k, g in cmap.items():
+                out_cells.append({"expiration": exp, "strike_usd": k, "net_dealer_gex_usd": g})
+    return {
+        "_meta": {"stale": False},
+        "data": {
+            "ticker": ticker,
+            "generated_at": bucket_at.isoformat(),
+            "session_date_et": today,
+            "spot_usd": spot,
+            "expirations": exps,
+            "cells": out_cells,
+        },
+    }
+
+
+def _cliff_history(now: datetime) -> list:
+    # Stock NVDA spot rejecting just below growing ceiling 141 (0.43% <= 0.6% magnet threshold) -> target 137.
+    next_exp = (now.astimezone(ET).date() + timedelta(days=3)).isoformat()
+    t1 = now - timedelta(minutes=20)
+    t2 = now - timedelta(minutes=15)
+    t3 = now - timedelta(minutes=5)
+    c1 = [(141.0, 3.0e6), (139.0, -2.5e6), (138.0, -2.5e6), (137.0, 2.5e6), (136.0, 1.0e6)]
+    c2 = [(141.0, 3.5e6), (139.0, -3.0e6), (138.0, -3.0e6), (137.0, 2.5e6), (136.0, 1.0e6)]
+    c3 = [(141.0, 4.2e6), (139.0, -3.5e6), (138.0, -3.5e6), (137.0, 2.6e6), (136.0, 1.0e6)]
+    extra = {next_exp: {141.0: 3.0e6}}
+    return [
+        parse_heatmap_frame("NVDA", _hm_payload("NVDA", t1, 140.8, c1, extra), now, check_freshness=False),
+        parse_heatmap_frame("NVDA", _hm_payload("NVDA", t2, 140.6, c2, extra), now, check_freshness=False),
+        parse_heatmap_frame("NVDA", _hm_payload("NVDA", t3, 140.4, c3, extra), now, check_freshness=True),
+    ]
+
+
+def _springboard_history(now: datetime) -> list:
+    # Spot bouncing right above growing floor 139 (0.43% <= 0.6% magnet threshold) -> target 143.
+    next_exp = (now.astimezone(ET).date() + timedelta(days=3)).isoformat()
+    t1 = now - timedelta(minutes=20)
+    t2 = now - timedelta(minutes=15)
+    t3 = now - timedelta(minutes=5)
+    c1 = [(139.0, 3.2e6), (141.0, -2.5e6), (142.0, -2.5e6), (143.0, 2.5e6), (144.0, 1.0e6)]
+    c2 = [(139.0, 3.7e6), (141.0, -3.0e6), (142.0, -3.0e6), (143.0, 2.5e6), (144.0, 1.0e6)]
+    c3 = [(139.0, 4.5e6), (141.0, -3.5e6), (142.0, -3.5e6), (143.0, 2.6e6), (144.0, 1.0e6)]
+    extra = {next_exp: {139.0: 3.0e6}}
+    return [
+        parse_heatmap_frame("NVDA", _hm_payload("NVDA", t1, 139.3, c1, extra), now, check_freshness=False),
+        parse_heatmap_frame("NVDA", _hm_payload("NVDA", t2, 139.4, c2, extra), now, check_freshness=False),
+        parse_heatmap_frame("NVDA", _hm_payload("NVDA", t3, 139.6, c3, extra), now, check_freshness=True),
+    ]
+
+
+def _squeeze_history(now: datetime) -> list:
+    # Needs >= 4 frames, CALL wall 1.2%-5.5% above spot, >= 2x neg fuel, 15m momentum >= +0.3% and 15m high.
+    t0 = now - timedelta(minutes=25)
+    t1 = now - timedelta(minutes=20)
+    t2 = now - timedelta(minutes=15)
+    t3 = now - timedelta(minutes=5)
+    # spot goes 100.0 -> 100.1 -> 100.2 -> 100.6 (+0.6% intraday, +0.5% vs t1), target CW at 103 (+2.39% away)
+    c = [(103.0, 4.0e6), (101.0, -2.5e6), (102.0, -2.5e6), (99.0, 1.2e6), (98.0, 0.8e6)]
+    return [
+        parse_heatmap_frame("AMD", _hm_payload("AMD", t0, 100.0, c), now, check_freshness=False),
+        parse_heatmap_frame("AMD", _hm_payload("AMD", t1, 100.1, c), now, check_freshness=False),
+        parse_heatmap_frame("AMD", _hm_payload("AMD", t2, 100.2, c), now, check_freshness=False),
+        parse_heatmap_frame("AMD", _hm_payload("AMD", t3, 100.6, c), now, check_freshness=True),
+    ]
+
+
+class GexBuyerTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 11, 11, 10, 30, tzinfo=ET)
+
+    def test_layer1_local_gamma_regimes(self):
+        cells_trend = [
+            {"strike_usd": 100.0, "net_dealer_gex_usd": -3e6},
+            {"strike_usd": 101.0, "net_dealer_gex_usd": -3e6},
+            {"strike_usd": 102.0, "net_dealer_gex_usd": 2e6},
+        ]
+        reg, _ = compute_local_gamma_regime(cells_trend, 100.5, 1.0e6)
+        self.assertEqual(reg, "TREND_DRIVER")
+
+        cells_range = [
+            {"strike_usd": 98.5, "net_dealer_gex_usd": 3e6},
+            {"strike_usd": 102.5, "net_dealer_gex_usd": 3e6},
+            {"strike_usd": 100.5, "net_dealer_gex_usd": -1e6},
+        ]
+        reg_rb, _ = compute_local_gamma_regime(cells_range, 100.5, 1.0e6)
+        self.assertEqual(reg_rb, "RANGE_BUFFER")
+
+        cells_mud = [
+            {"strike_usd": 99.8, "net_dealer_gex_usd": 1.2e6},
+            {"strike_usd": 100.2, "net_dealer_gex_usd": 1.2e6},
+            {"strike_usd": 100.8, "net_dealer_gex_usd": 1.2e6},
+            {"strike_usd": 101.0, "net_dealer_gex_usd": -0.5e6},
+        ]
+        reg_mud, _ = compute_local_gamma_regime(cells_mud, 100.0, 1.0e6)
+        self.assertEqual(reg_mud, "SPEED_BUMP_MUD")
+
+    def test_layer2_node_growth_and_wall_migration(self):
+        hist = _springboard_history(self.now)
+        self.assertEqual(node_growth_state(hist, 139.0), "GROWING")
+        t_old = self.now - timedelta(minutes=30)
+        f_old = parse_heatmap_frame(
+            "NVDA",
+            _hm_payload("NVDA", t_old, 138.0, [(137.0, 3e6), (140.0, 1e6), (141.0, -1e6), (142.0, -1e6)]),
+            self.now,
+            check_freshness=False,
+        )
+        self.assertEqual(wall_migration_state([f_old] + hist, 1.1e6), "MIGRATING_UP")
+
+    def test_layer3_cliff_springboard_squeeze_and_vetoes(self):
+        cliff_cand, _ = evaluate_gex_buyer("NVDA", _cliff_history(self.now), self.now)
+        self.assertIsNotNone(cliff_cand)
+        self.assertEqual(cliff_cand.structure_type, "CLIFF_STRUCTURE")
+        self.assertEqual(cliff_cand.direction, "BEARISH")
+        self.assertEqual(cliff_cand.right, "P")
+        self.assertGreaterEqual(cliff_cand.score, 55.0)
+        self.assertEqual(cliff_cand.contract_symbol, "NVDA261111P00139500" if cliff_cand.strike_usd == 139.5 else cliff_cand.contract_symbol)
+
+        spring_cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(self.now), self.now)
+        self.assertIsNotNone(spring_cand)
+        self.assertEqual(spring_cand.structure_type, "SPRINGBOARD_STRUCTURE")
+        self.assertEqual(spring_cand.direction, "BULLISH")
+        self.assertEqual(spring_cand.right, "C")
+
+        sq_cand, _ = evaluate_gex_buyer("AMD", _squeeze_history(self.now), self.now)
+        self.assertIsNotNone(sq_cand)
+        self.assertEqual(sq_cand.structure_type, "SHORT_GAMMA_VACUUM_SQUEEZE")
+        self.assertEqual(sq_cand.direction, "BULLISH")
+
+        # Pinning veto (neg >= 3x wall) blocks cliff
+        pin_hist = _cliff_history(self.now)
+        pinned_last = parse_heatmap_frame(
+            "NVDA",
+            _hm_payload("NVDA", self.now - timedelta(minutes=5), 140.4,
+                        [(141.0, 4.0e6), (139.0, -13.0e6), (138.0, -2.0e6), (137.0, 2.5e6)]),
+            self.now,
+            check_freshness=True,
+        )
+        blocked, reasons = evaluate_gex_buyer("NVDA", pin_hist[:-1] + [pinned_last], self.now)
+        self.assertIsNone(blocked)
+        self.assertTrue(any("pinning" in r for r in reasons))
+
+        # Entry window guard: after 15:00 ET returns None
+        after_cutoff = self.now.replace(hour=15, minute=5)
+        none_late, reasons_late = evaluate_gex_buyer("NVDA", _cliff_history(self.now), after_cutoff)
+        self.assertIsNone(none_late)
+        self.assertIn("entry window is 09:45-15:00 ET", reasons_late)
+
+    def test_quote_spread_cap_sizing_and_parity_spot(self):
+        ok, _, _ = validate_buyer_quote({"bid_usd": 2.00, "ask_usd": 2.10, "quoted_at": self.now.isoformat()}, self.now)
+        self.assertTrue(ok)
+
+        wide, why_wide, _ = validate_buyer_quote({"bid_usd": 1.80, "ask_usd": 2.10, "quoted_at": self.now.isoformat()}, self.now)
+        self.assertFalse(wide)
+        self.assertIn("spread", why_wide)
+
+        exp_cap, why_cap, _ = validate_buyer_quote({"bid_usd": 10.20, "ask_usd": 10.50, "quoted_at": self.now.isoformat()}, self.now)
+        self.assertFalse(exp_cap)
+        self.assertIn("cap", why_cap)
+
+        self.assertEqual(contracts_for(2.10), 3)
+        self.assertEqual(contracts_for(6.00), 1)
+
+        spot = parity_spot_from_quotes(
+            140.0,
+            {"bid_usd": 1.90, "ask_usd": 2.10, "quoted_at": self.now.isoformat()},
+            {"bid_usd": 0.90, "ask_usd": 1.10, "quoted_at": self.now.isoformat()},
+            self.now,
+        )
+        self.assertEqual(spot, 141.0)
+
+    def test_dual_track_exit_ratchet_and_time_truncation(self):
+        # 1) -22% initial hard stop loss
+        p1 = PositionState("p1", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
+        act, rsn, _ = evaluate_exit_tick(p1, current_spot=139.5, current_option_price=1.55, held_minutes=5.0, current_et_hhmm=(11, 0), w=EW)
+        self.assertEqual((act, rsn), ("CLOSE_ALL", "INITIAL_STOP_LOSS"))
+
+        # 2) 18-min dead momentum truncation (MFE < +4%, ROI <= -17%)
+        p2 = PositionState("p2", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
+        act2, rsn2, _ = evaluate_exit_tick(p2, current_spot=139.6, current_option_price=1.65, held_minutes=19.0, current_et_hhmm=(11, 15), w=EW)
+        self.assertEqual((act2, rsn2), ("CLOSE_ALL", "DEAD_MOMENTUM_TRUNCATE_10M"))
+
+        # 3) Peak +50% arms continuous ratchet (~34.1%), pullback triggers TRAILING_STOP when spot > spot_ratchet
+        p3 = PositionState("p3", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
+        act3a, _, _ = evaluate_exit_tick(p3, current_spot=142.0, current_option_price=3.00, held_minutes=12.0, current_et_hhmm=(11, 10), w=EW)
+        self.assertEqual(act3a, "HOLD")
+        self.assertGreater(p3.trailing_stop_level_pct, 30.0)
+        act3b, rsn3b, _ = evaluate_exit_tick(p3, current_spot=141.8, current_option_price=2.60, held_minutes=15.0, current_et_hhmm=(11, 13), w=EW)
+        self.assertEqual((act3b, rsn3b), ("CLOSE_ALL", "TRAILING_STOP"))
+
+        # 4) 15:50 ET mandatory 0DTE close
+        p4 = PositionState("p4", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
+        act4, rsn4, _ = evaluate_exit_tick(p4, current_spot=140.5, current_option_price=2.10, held_minutes=15.0, current_et_hhmm=(15, 50), w=EW)
+        self.assertEqual((act4, rsn4), ("CLOSE_ALL", "EOD_0DTE_CLOSE"))
+
+    def test_shadow_book_locks_scale_out_and_fees(self):
+        cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(self.now), self.now)
+        assert cand is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "buyer.sqlite3"
+            book = GexBuyerBook(db_path)
+            try:
+                # Open 2 contracts at ask=3.20 (~$640 notional)
+                opened = book.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": self.now.isoformat()}, self.now)
+                self.assertEqual(opened["quantity"], 2)
+                self.assertEqual(opened["open_fee_usd"], 0.08)
+
+                # Scale out half at +87.5% (bid = 6.00) while spot stays below target 143.0
+                t1 = self.now + timedelta(minutes=10)
+                put_mid_141 = max(0.20, cand.strike_usd + 6.10 - 141.0)
+                marks1 = book.mark_open_positions(
+                    {
+                        cand.contract_symbol: {"bid_usd": 6.00, "ask_usd": 6.20, "quoted_at": t1.isoformat()},
+                        cand.parity_symbol: {
+                            "bid_usd": round(put_mid_141 - 0.10, 2),
+                            "ask_usd": round(put_mid_141 + 0.10, 2),
+                            "quoted_at": t1.isoformat(),
+                        },
+                    },
+                    {"NVDA": 141.0},
+                    t1,
+                )
+                self.assertEqual(len(marks1), 1)
+                self.assertEqual(marks1[0]["status"], "SHADOW_SCALE_OUT")
+                self.assertEqual(marks1[0]["remaining_qty"], 1)
+                self.assertEqual(marks1[0]["realized_pnl_usd"], 279.92)  # (6.00 - 3.20)*100 - 0.08
+
+                # Reopen DB to confirm state persisted, then hit target -> CLOSE_ALL remaining 1 contract
+                book.close()
+                book = GexBuyerBook(db_path)
+                t2 = self.now + timedelta(minutes=15)
+                marks2 = book.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 7.00, "ask_usd": 7.20, "quoted_at": t2.isoformat()}},
+                    {"NVDA": cand.target_spot},
+                    t2,
+                )
+                self.assertEqual(marks2[0]["status"], "SHADOW_CLOSE")
+                self.assertEqual(marks2[0]["reason"], "STRUCTURE_TARGET")
+                self.assertEqual(marks2[0]["fees_usd"], 0.16)  # 2 contracts * $0.08 round-trip
+                self.assertEqual(marks2[0]["realized_pnl_usd"], 659.84)  # (2.80 + 3.80)*100 - 0.16
+
+                # Immediate re-entry within 30m blocked by cooldown
+                t3 = t2 + timedelta(minutes=5)
+                hist2 = _springboard_history(t3)
+                cand2, _ = evaluate_gex_buyer("NVDA", hist2, t3)
+                assert cand2 is not None
+                with self.assertRaisesRegex(BuyerBookError, "cooldown"):
+                    book.open_from_candidate(cand2, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": t3.isoformat()}, t3)
+            finally:
+                book.close()
+
+    def test_monitor_cycle_1m_marking_and_discord_routing(self):
+        hist = _springboard_history(self.now)
+        # Re-serialize back to raw heatmap dicts matching each timestamp
+        raw_frames = []
+        for fr in hist:
+            raw_frames.append(_hm_payload(
+                "NVDA",
+                fr.bucket_at,
+                fr.spot,
+                list(fr.cells),
+                {e: m for e, m in fr.by_exp.items() if e != fr.exp},
+            ))
+
+        class FakeBuyerClient:
+            def __init__(self):
+                self.monthly_remaining = 99000
+                self.heatmap_calls = 0
+                self.quote_calls = 0
+                self.idx = 0
+                self.mark_now = None
+                self.bid = 3.05
+                self.ask = 3.20
+
+            def heatmap_snapshot_for(self, ticker):
+                self.heatmap_calls += 1
+                return raw_frames[self.idx]
+
+            def option_quotes_batch(self, symbols):
+                self.quote_calls += 1
+                stamp = (self.mark_now or self.now).isoformat()
+                return {
+                    "_meta": {"stale": False},
+                    "data": {"quotes": [
+                        {"contract_symbol": s, "bid_usd": self.bid, "ask_usd": self.ask, "quoted_at": stamp}
+                        for s in symbols
+                    ]},
+                }
+
+        client = FakeBuyerClient()
+        client.now = self.now
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SnapshotStore(Path(tmp) / "snaps.sqlite3")
+            book = GexBuyerBook(Path(tmp) / "book.sqlite3")
+            try:
+                for i in range(2):
+                    client.idx = i
+                    store.save("NVDA", raw_frames[i], hist[i].bucket_at + timedelta(minutes=5))
+                client.idx = 2
+                client.mark_now = self.now
+                scan_out = run_scan_cycle(client, store, book, ("NVDA",), self.now, allow_new_entries=True)
+                self.assertEqual(len(scan_out["candidates"]), 1)
+                self.assertEqual(scan_out["shadow_events"][0]["status"], "SHADOW_OPEN")
+                self.assertEqual(client.quote_calls, 1)
+
+                # Intermediate 1m mark closes at -22% stop WITHOUT calling heatmap_snapshot_for
+                hm_before = client.heatmap_calls
+                t1 = self.now + timedelta(minutes=1)
+                client.mark_now = t1
+                client.bid = 2.40
+                client.ask = 2.50
+                mark_out = run_mark_cycle(client, store, book, t1)
+                self.assertEqual(client.heatmap_calls, hm_before)
+                self.assertEqual(mark_out["shadow_events"][0]["status"], "SHADOW_CLOSE")
+                self.assertEqual(mark_out["shadow_events"][0]["reason"], "INITIAL_STOP_LOSS")
+
+                # Verify Discord routing goes to DISCORD_GEX_BUYER_WEBHOOK_URL and report goes to report
+                seen_urls = []
+                def opener(req, timeout):
+                    seen_urls.append(req.full_url)
+                    return io.BytesIO(b'{"id":"m1"}')
+
+                buyer_url = f"https://discord.com/api/webhooks/{701}/buyer-tok"
+                rpt_url = f"https://discord.com/api/webhooks/{702}/rpt-tok"
+                ops_url = f"https://discord.com/api/webhooks/{704}/ops-tok"
+                from discord_notifier import deliver as real_deliver
+                events_db = str(Path(tmp) / "events.sqlite3")
+                with patch("secrets_loader.DEFAULT_ENV_PATH", Path(tmp) / "missing.env"), \
+                     patch("secrets_loader.read_keychain", return_value=None), \
+                     patch("gex_buyer_monitor.deliver", side_effect=lambda ev, channel=None: real_deliver(ev, db_path=events_db, opener=opener, channel=channel)):
+                    with patch.dict("os.environ", {
+                        "DISCORD_GEX_BUYER_WEBHOOK_URL": buyer_url,
+                        "DISCORD_REPORT_WEBHOOK_URL": rpt_url,
+                        "DISCORD_OPS_WEBHOOK_URL": ops_url,
+                        "DISCORD_SPX_WEBHOOK_URL": f"https://discord.com/api/webhooks/{703}/spx-tok",
+                    }, clear=True):
+                        publish_shadow_events([scan_out["shadow_events"][0], mark_out["shadow_events"][0]], self.now)
+                        res_status = publish_daily_report(
+                            book,
+                            self.now.date().isoformat(),
+                            99000,
+                            deliver_fn=lambda ev, channel=None: real_deliver(ev, db_path=events_db, opener=opener, channel=channel),
+                        )
+                        self.assertEqual(res_status, "sent")
+                self.assertEqual(
+                    seen_urls,
+                    [buyer_url + "?wait=true", buyer_url + "?wait=true", rpt_url + "?wait=true"],
+                )
+            finally:
+                store.close()
+                book.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

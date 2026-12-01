@@ -5,7 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from manage_schedule import LABEL, build_plist_dict, default_local_start_hm
-from market_calendar import is_nyse_trading_day
+from market_calendar import is_nyse_early_close, is_nyse_trading_day, nyse_flat_by_hm
 
 
 class ScheduleAndCalendarTests(unittest.TestCase):
@@ -49,6 +49,53 @@ class ScheduleAndCalendarTests(unittest.TestCase):
         xml_text = xml_bytes.decode("utf-8")
         self.assertNotIn("YEHANGSHE_API_KEY", xml_text)
         self.assertNotIn("DISCORD_SPX_WEBHOOK_URL", xml_text)
+
+    def test_build_gex_buyer_plist_and_start_time(self):
+        pt = ZoneInfo("America/Los_Angeles")
+        sample_now = datetime(2026, 11, 30, 8, 0, tzinfo=pt)
+        hour, minute = default_local_start_hm(sample_now, service="gex-buyer")
+        self.assertEqual((hour, minute), (6, 22))
+
+        plist_data = build_plist_dict(Path("/tmp/repo"), "/usr/bin/python3", hour, minute, service="gex-buyer")
+        xml_text = plistlib.dumps(plist_data).decode("utf-8")
+        parsed = plistlib.loads(xml_text.encode("utf-8"))
+        self.assertEqual(parsed["Label"], "com.mytradingstrategy.gex-buyer")
+        self.assertEqual(
+            parsed["ProgramArguments"],
+            [
+                "/usr/bin/caffeinate",
+                "-ims",
+                "/usr/bin/python3",
+                "/tmp/repo/gex_buyer_monitor.py",
+                "--watch",
+                "--shadow",
+                "--discord",
+            ],
+        )
+        self.assertTrue(parsed["StandardOutPath"].endswith("/logs/gex_buyer.stdout.log"))
+        self.assertNotIn("YEHANGSHE_API_KEY", xml_text)
+
+    def test_nyse_early_close_and_flow_plist(self):
+        # Day after Thanksgiving 2026 & Christmas Eve 2026 (Thu) -> 13:00 ET close -> 12:50 ET flatten
+        self.assertTrue(is_nyse_early_close(date(2026, 11, 27)))
+        self.assertEqual(nyse_flat_by_hm(date(2026, 11, 27)), (12, 50))
+        self.assertTrue(is_nyse_early_close(date(2026, 12, 24)))
+        self.assertEqual(nyse_flat_by_hm(date(2026, 12, 24)), (12, 50))
+        # Regular trading day -> 15:50 ET flatten
+        self.assertFalse(is_nyse_early_close(date(2026, 12, 1)))
+        self.assertEqual(nyse_flat_by_hm(date(2026, 12, 1)), (15, 50))
+        # 2026-07-03 is observed Independence Day holiday (market closed, not early close)
+        self.assertFalse(is_nyse_trading_day(date(2026, 7, 3)))
+        self.assertFalse(is_nyse_early_close(date(2026, 7, 3)))
+
+        pt = ZoneInfo("America/Los_Angeles")
+        sample_now = datetime(2026, 11, 30, 8, 0, tzinfo=pt)
+        hour, minute = default_local_start_hm(sample_now, service="flow")
+        self.assertEqual((hour, minute), (6, 24))
+        plist_data = build_plist_dict(Path("/tmp/repo"), "/usr/bin/python3", hour, minute, service="flow")
+        self.assertEqual(plist_data["Label"], "com.mytradingstrategy.flow-engine")
+        self.assertTrue(plist_data["ProgramArguments"][3].endswith("/flow_monitor.py"))
+        self.assertTrue(plist_data["StandardOutPath"].endswith("/logs/flow_engine.stdout.log"))
 
 
 if __name__ == "__main__":

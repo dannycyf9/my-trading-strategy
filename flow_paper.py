@@ -1,0 +1,410 @@
+"""Durable local shadow ledger (MAIN + F1_SHADOW) for Flow x GEX Attribution.
+
+Stores hypothetical Flow option buys (always filled at live ask) and F1
+capacity-rejected shadow trades in `state/flow_book.sqlite3`, plus decision
+attribution rows in `logs/flow_decisions.jsonl`. Never submits broker orders.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import statistics
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from flow_strategy import ExecutionGateResult, FlowAlert, Gex3DResult
+
+ET = ZoneInfo("America/New_York")
+DEFAULT_DB = Path("state/flow_book.sqlite3")
+DEFAULT_DECISION_LOG = Path("logs/flow_decisions.jsonl")
+OPTION_FEE_PER_CONTRACT_SIDE = 0.04
+MAX_OPEN_MAIN = 5
+MAX_NEW_PER_DAY_MAIN = 5
+MAX_OPEN_F1_SHADOW = 60
+DAILY_LOSS_LIMIT_USD = -500.0
+F1_CAPACITY_REASONS = ("持仓已满", "今日开仓数已满", "同标的同方向已有仓")
+
+
+class FlowBookError(ValueError):
+    pass
+
+
+class FlowBook:
+    def __init__(self, path: Path = DEFAULT_DB):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout = 5000")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS positions (
+            position_id TEXT PRIMARY KEY,
+            ledger TEXT NOT NULL,
+            status TEXT NOT NULL,
+            session_date_et TEXT NOT NULL,
+            aggregate_id TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            contract_symbol TEXT NOT NULL,
+            expiration TEXT NOT NULL,
+            right TEXT NOT NULL,
+            strike_usd REAL NOT NULL,
+            dte_at_open INTEGER NOT NULL,
+            flow_side TEXT NOT NULL,
+            flow_premium_usd REAL NOT NULL,
+            flow_avg_price_usd REAL NOT NULL,
+            quantity INTEGER NOT NULL,
+            entry_ask_usd REAL NOT NULL,
+            entry_bid_usd REAL,
+            peak_bid_usd REAL NOT NULL,
+            stop_hits INTEGER NOT NULL DEFAULT 0,
+            trailing_armed INTEGER NOT NULL DEFAULT 0,
+            gex_ok INTEGER NOT NULL DEFAULT 0,
+            gex_structure TEXT,
+            gex_dom_sign TEXT,
+            gex_dom_side TEXT,
+            gex_path_density TEXT,
+            gex_score INTEGER NOT NULL DEFAULT 0,
+            gex_label TEXT,
+            anchor_permission TEXT,
+            anchor_room_pct REAL,
+            f1_below_avg INTEGER,
+            f1_gap_pct REAL,
+            reject_reason TEXT,
+            opened_at TEXT NOT NULL,
+            open_quote_at TEXT,
+            entry_fee_usd REAL NOT NULL DEFAULT 0.0,
+            exit_fee_usd REAL NOT NULL DEFAULT 0.0,
+            closed_at TEXT,
+            exit_bid_usd REAL,
+            exit_reason TEXT,
+            net_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            roi_pct REAL
+        )""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS seen_aggregates (
+            aggregate_id TEXT PRIMARY KEY,
+            session_date_et TEXT NOT NULL,
+            first_seen_at TEXT NOT NULL
+        )""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )""")
+        self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def is_seen(self, aggregate_id: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM seen_aggregates WHERE aggregate_id = ?", (aggregate_id,)
+        ).fetchone()
+        return row is not None
+
+    def mark_seen(self, aggregate_id: str, session_date_et: str, now_iso: str) -> None:
+        self.db.execute(
+            "INSERT OR IGNORE INTO seen_aggregates VALUES (?, ?, ?)",
+            (aggregate_id, session_date_et, now_iso),
+        )
+        self.db.commit()
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.db.execute(
+            "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self.db.commit()
+
+    def open_positions(self, ledger: str | None = None) -> list[dict[str, Any]]:
+        if ledger:
+            rows = self.db.execute(
+                "SELECT * FROM positions WHERE status = 'OPEN' AND ledger = ? ORDER BY opened_at ASC",
+                (ledger,),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM positions WHERE status = 'OPEN' ORDER BY opened_at ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def daily_realized_pnl(self, session_date_et: str, ledger: str = "MAIN") -> float:
+        row = self.db.execute(
+            "SELECT COALESCE(SUM(net_pnl_usd), 0.0) FROM positions "
+            "WHERE session_date_et = ? AND ledger = ? AND status = 'CLOSED'",
+            (session_date_et, ledger),
+        ).fetchone()
+        return round(float(row[0]), 2)
+
+    def check_main_capacity(
+        self,
+        session_date_et: str,
+        ticker: str,
+        right: str,
+        contract_symbol: str,
+    ) -> str | None:
+        if self.daily_realized_pnl(session_date_et, "MAIN") <= DAILY_LOSS_LIMIT_USD:
+            return "日内亏损达限"
+        dup = self.db.execute(
+            "SELECT 1 FROM positions WHERE session_date_et = ? AND ledger = 'MAIN' AND contract_symbol = ?",
+            (session_date_et, contract_symbol),
+        ).fetchone()
+        if dup is not None:
+            return "同合约今日已做过"
+        open_main = self.open_positions("MAIN")
+        if len(open_main) >= MAX_OPEN_MAIN:
+            return "持仓已满"
+        opened_today = self.db.execute(
+            "SELECT COUNT(*) FROM positions WHERE session_date_et = ? AND ledger = 'MAIN'",
+            (session_date_et,),
+        ).fetchone()[0]
+        if int(opened_today) >= MAX_NEW_PER_DAY_MAIN:
+            return "今日开仓数已满"
+        if any(r["ticker"] == ticker and r["right"] == right for r in open_main):
+            return "同标的同方向已有仓"
+        return None
+
+    def open_position(
+        self,
+        *,
+        ledger: str,
+        alert: FlowAlert,
+        gate: ExecutionGateResult,
+        gex: Gex3DResult,
+        quantity: int,
+        now_et: datetime,
+        reject_reason: str | None = None,
+    ) -> dict[str, Any]:
+        if ledger not in ("MAIN", "F1_SHADOW"):
+            raise FlowBookError(f"invalid ledger: {ledger}")
+        if not gate.ok or gate.fill_ask_usd is None or gate.fill_ask_usd <= 0:
+            raise FlowBookError("execution gate not satisfied")
+
+        qty = 1 if ledger == "F1_SHADOW" else int(quantity)
+        if qty <= 0:
+            raise FlowBookError("quantity must be positive")
+
+        et = now_et.astimezone(ET)
+        session = et.date().isoformat()
+        prefix = "FLOW" if ledger == "MAIN" else "F1"
+        day_compact = session.replace("-", "")
+        entry_fee = round(qty * OPTION_FEE_PER_CONTRACT_SIDE, 2)
+
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            if ledger == "F1_SHADOW":
+                open_f1 = self.db.execute(
+                    "SELECT COUNT(*) FROM positions WHERE status = 'OPEN' AND ledger = 'F1_SHADOW'"
+                ).fetchone()[0]
+                if int(open_f1) >= MAX_OPEN_F1_SHADOW:
+                    raise FlowBookError("F1_SHADOW capacity limit reached")
+                dup_f1 = self.db.execute(
+                    "SELECT 1 FROM positions WHERE ledger = 'F1_SHADOW' AND contract_symbol = ? "
+                    "AND (status = 'OPEN' OR session_date_et = ?)",
+                    (alert.contract_symbol, session),
+                ).fetchone()
+                if dup_f1 is not None:
+                    raise FlowBookError("duplicate F1_SHADOW contract")
+
+            seq = int(
+                self.db.execute(
+                    "SELECT COUNT(*) FROM positions WHERE ledger = ? AND session_date_et = ?",
+                    (ledger, session),
+                ).fetchone()[0]
+            ) + 1
+            pos_id = f"{prefix}-{day_compact}-{seq:03d}"
+            while self.db.execute(
+                "SELECT 1 FROM positions WHERE position_id = ?", (pos_id,)
+            ).fetchone():
+                seq += 1
+                pos_id = f"{prefix}-{day_compact}-{seq:03d}"
+
+            self.db.execute(
+                """INSERT INTO positions (
+                    position_id, ledger, status, session_date_et, aggregate_id,
+                    ticker, contract_symbol, expiration, right, strike_usd, dte_at_open,
+                    flow_side, flow_premium_usd, flow_avg_price_usd, quantity,
+                    entry_ask_usd, entry_bid_usd, peak_bid_usd, stop_hits, trailing_armed,
+                    gex_ok, gex_structure, gex_dom_sign, gex_dom_side, gex_path_density,
+                    gex_score, gex_label, anchor_permission, anchor_room_pct,
+                    f1_below_avg, f1_gap_pct, reject_reason, opened_at, open_quote_at, entry_fee_usd
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    pos_id, ledger, "OPEN", session, alert.aggregate_id,
+                    alert.ticker, alert.contract_symbol, alert.expiration, alert.right,
+                    alert.strike_usd, alert.dte, alert.side, alert.premium_usd,
+                    alert.avg_price_usd, qty, gate.fill_ask_usd, gate.bid_usd,
+                    gate.fill_ask_usd, 0, 0,
+                    int(gex.ok), gex.structure, gex.dom_sign, gex.dom_side,
+                    gex.path_density_label, gex.score, gex.label, gex.anchor_permission,
+                    gex.anchor_room_pct,
+                    None if gate.f1_below_avg is None else int(gate.f1_below_avg),
+                    gate.f1_gap_pct, reject_reason, et.isoformat(), gate.quoted_at, entry_fee,
+                ),
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        row = self.db.execute(
+            "SELECT * FROM positions WHERE position_id = ?", (pos_id,)
+        ).fetchone()
+        return dict(row)
+
+    def update_mark(
+        self,
+        position_id: str,
+        *,
+        peak_bid_usd: float,
+        stop_hits: int,
+        trailing_armed: bool,
+    ) -> None:
+        self.db.execute(
+            """UPDATE positions
+               SET peak_bid_usd = ?, stop_hits = ?, trailing_armed = ?
+               WHERE position_id = ? AND status = 'OPEN'""",
+            (round(peak_bid_usd, 4), int(stop_hits), int(trailing_armed), position_id),
+        )
+        self.db.commit()
+
+    def close_position(
+        self,
+        position_id: str,
+        *,
+        exit_bid_usd: float,
+        exit_reason: str,
+        now_et: datetime,
+    ) -> dict[str, Any]:
+        et = now_et.astimezone(ET)
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'",
+                (position_id,),
+            ).fetchone()
+            if row is None:
+                raise FlowBookError(f"open position not found: {position_id}")
+            qty = int(row["quantity"])
+            entry_ask = float(row["entry_ask_usd"])
+            entry_fee = float(row["entry_fee_usd"])
+            exit_fee = round(qty * OPTION_FEE_PER_CONTRACT_SIDE, 2)
+            gross_pnl = (float(exit_bid_usd) - entry_ask) * 100.0 * qty
+            net_pnl = round(gross_pnl - entry_fee - exit_fee, 2)
+            roi_pct = round(((float(exit_bid_usd) - entry_ask) / entry_ask) * 100.0, 2)
+
+            self.db.execute(
+                """UPDATE positions SET
+                    status = 'CLOSED', closed_at = ?, exit_bid_usd = ?,
+                    exit_reason = ?, exit_fee_usd = ?, net_pnl_usd = ?, roi_pct = ?
+                   WHERE position_id = ?""",
+                (
+                    et.isoformat(), round(float(exit_bid_usd), 4), exit_reason,
+                    exit_fee, net_pnl, roi_pct, position_id,
+                ),
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        closed = self.db.execute(
+            "SELECT * FROM positions WHERE position_id = ?", (position_id,)
+        ).fetchone()
+        return dict(closed)
+
+    def _ledger_summary(self, ledger: str, session_date_et: str | None) -> dict[str, Any]:
+        params: list[Any] = [ledger]
+        where_session = ""
+        if session_date_et:
+            where_session = " AND session_date_et = ?"
+            params.append(session_date_et)
+
+        open_count = int(
+            self.db.execute(
+                f"SELECT COUNT(*) FROM positions WHERE ledger = ? AND status = 'OPEN'{where_session}",
+                params,
+            ).fetchone()[0]
+        )
+        closed_rows = self.db.execute(
+            f"SELECT net_pnl_usd, roi_pct, entry_fee_usd, exit_fee_usd, f1_below_avg "
+            f"FROM positions WHERE ledger = ? AND status = 'CLOSED'{where_session} ORDER BY closed_at ASC",
+            params,
+        ).fetchall()
+
+        closed_count = len(closed_rows)
+        wins = sum(1 for r in closed_rows if float(r["net_pnl_usd"]) > 0)
+        losses = sum(1 for r in closed_rows if float(r["net_pnl_usd"]) < 0)
+        win_rate = round((wins / closed_count) * 100.0, 1) if closed_count else None
+        net_pnl = round(sum(float(r["net_pnl_usd"]) for r in closed_rows), 2)
+        fees = round(sum(float(r["entry_fee_usd"]) + float(r["exit_fee_usd"]) for r in closed_rows), 2)
+
+        peak = 0.0
+        eq = 0.0
+        max_dd = 0.0
+        for r in closed_rows:
+            eq += float(r["net_pnl_usd"])
+            peak = max(peak, eq)
+            max_dd = max(max_dd, peak - eq)
+
+        f1_stats: dict[str, dict[str, Any]] = {}
+        for label, flag in (("true", 1), ("false", 0)):
+            subset = [r for r in closed_rows if r["f1_below_avg"] == flag and r["roi_pct"] is not None]
+            if subset:
+                f1_wins = sum(1 for r in subset if float(r["net_pnl_usd"]) > 0)
+                f1_stats[label] = {
+                    "n": len(subset),
+                    "win_rate_pct": round((f1_wins / len(subset)) * 100.0, 1),
+                    "mean_roi_pct": round(statistics.mean(float(r["roi_pct"]) for r in subset), 2),
+                }
+            else:
+                f1_stats[label] = {"n": 0, "win_rate_pct": None, "mean_roi_pct": None}
+
+        return {
+            "open_count": open_count,
+            "closed_count": closed_count,
+            "wins": wins,
+            "losses": losses,
+            "win_rate_pct": win_rate,
+            "net_pnl_usd": net_pnl,
+            "total_fees_usd": fees,
+            "max_drawdown_usd": round(max_dd, 2),
+            "f1_below_avg_stats": f1_stats,
+        }
+
+    def summary(self, session_date_et: str | None = None) -> dict[str, Any]:
+        return {
+            "session_date_et": session_date_et,
+            "main": self._ledger_summary("MAIN", session_date_et),
+            "f1_shadow": self._ledger_summary("F1_SHADOW", session_date_et),
+        }
+
+
+def append_decision_log(record: dict[str, Any], path: Path = DEFAULT_DECISION_LOG) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Flow x GEX shadow ledger summary")
+    parser.add_argument("--summary", action="store_true", help="print JSON ledger summary")
+    parser.add_argument("--session", help="filter by ET session YYYY-MM-DD")
+    parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite ledger path")
+    args = parser.parse_args()
+
+    book = FlowBook(Path(args.db))
+    try:
+        if args.summary or True:
+            print(json.dumps(book.summary(session_date_et=args.session), ensure_ascii=False, indent=2))
+    finally:
+        book.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

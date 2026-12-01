@@ -21,30 +21,65 @@ from zoneinfo import ZoneInfo
 LABEL = "com.mytradingstrategy.spx-monitor"
 ET = ZoneInfo("America/New_York")
 REPO_DIR = Path(__file__).resolve().parent
+SERVICES = {
+    "spx": {
+        "label": "com.mytradingstrategy.spx-monitor",
+        "script": "market_monitor.py",
+        "et_hour": 9,
+        "et_minute": 20,
+        "stdout": "spx_monitor.stdout.log",
+        "stderr": "spx_monitor.stderr.log",
+    },
+    "gex-buyer": {
+        "label": "com.mytradingstrategy.gex-buyer",
+        "script": "gex_buyer_monitor.py",
+        "et_hour": 9,
+        "et_minute": 22,
+        "stdout": "gex_buyer.stdout.log",
+        "stderr": "gex_buyer.stderr.log",
+    },
+    "flow": {
+        "label": "com.mytradingstrategy.flow-engine",
+        "script": "flow_monitor.py",
+        "et_hour": 9,
+        "et_minute": 24,
+        "stdout": "flow_engine.stdout.log",
+        "stderr": "flow_engine.stderr.log",
+    },
+}
 
 
-def plist_path() -> Path:
-    return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+def plist_path(service: str = "spx") -> Path:
+    label = SERVICES[service]["label"]
+    return Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
 
 
-def default_local_start_hm(now: datetime | None = None) -> tuple[int, int]:
+def default_local_start_hm(now: datetime | None = None, service: str = "spx") -> tuple[int, int]:
+    spec = SERVICES[service]
     local_tz = (now or datetime.now().astimezone()).tzinfo
     today_et = (now.astimezone(ET) if now else datetime.now(ET)).date()
-    target_et = datetime(today_et.year, today_et.month, today_et.day, 9, 20, tzinfo=ET)
+    target_et = datetime(
+        today_et.year, today_et.month, today_et.day, spec["et_hour"], spec["et_minute"], tzinfo=ET
+    )
     target_local = target_et.astimezone(local_tz)
     return target_local.hour, target_local.minute
 
 
-def build_plist_dict(repo_dir: Path, python_bin: str, hour: int, minute: int) -> dict:
+def build_plist_dict(
+    repo_dir: Path, python_bin: str, hour: int, minute: int, service: str = "spx"
+) -> dict:
+    if service not in SERVICES:
+        raise ValueError(f"unknown service: {service}")
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("hour must be 0..23 and minute must be 0..59")
+    spec = SERVICES[service]
     return {
-        "Label": LABEL,
+        "Label": spec["label"],
         "ProgramArguments": [
             "/usr/bin/caffeinate",
             "-ims",
             python_bin,
-            str(repo_dir / "market_monitor.py"),
+            str(repo_dir / spec["script"]),
             "--watch",
             "--shadow",
             "--discord",
@@ -54,8 +89,8 @@ def build_plist_dict(repo_dir: Path, python_bin: str, hour: int, minute: int) ->
             {"Weekday": day, "Hour": hour, "Minute": minute}
             for day in range(1, 6)
         ],
-        "StandardOutPath": str(repo_dir / "logs" / "spx_monitor.stdout.log"),
-        "StandardErrorPath": str(repo_dir / "logs" / "spx_monitor.stderr.log"),
+        "StandardOutPath": str(repo_dir / "logs" / spec["stdout"]),
+        "StandardErrorPath": str(repo_dir / "logs" / spec["stderr"]),
         "EnvironmentVariables": {
             "PYTHONUNBUFFERED": "1",
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
@@ -72,33 +107,37 @@ def _run_launchctl(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Manage macOS LaunchAgent for SPX monitor")
+    parser = argparse.ArgumentParser(description="Manage macOS LaunchAgent for trading monitors")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--preview", action="store_true", help="print generated XML plist without installing")
     group.add_argument("--install", action="store_true", help="write LaunchAgent plist and bootstrap via launchctl")
     group.add_argument("--uninstall", action="store_true", help="bootout and remove LaunchAgent plist")
     group.add_argument("--status", action="store_true", help="check plist existence and launchctl status")
+    parser.add_argument("--service", choices=tuple(SERVICES.keys()), default="spx",
+                        help="which monitor LaunchAgent to manage (default: spx)")
     parser.add_argument("--hour", type=int, help="override local start hour (0-23)")
     parser.add_argument("--minute", type=int, help="override local start minute (0-59)")
     args = parser.parse_args()
 
-    default_h, default_m = default_local_start_hm()
+    label = SERVICES[args.service]["label"]
+    default_h, default_m = default_local_start_hm(service=args.service)
     hour = default_h if args.hour is None else args.hour
     minute = default_m if args.minute is None else args.minute
-    target_plist = plist_path()
+    target_plist = plist_path(args.service)
 
     if args.preview:
-        payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute)
+        payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service)
         print(plistlib.dumps(payload).decode("utf-8"), end="")
         return 0
 
     if args.status:
         loaded = False
         if sys.platform == "darwin":
-            proc = _run_launchctl(["print", f"{_launchctl_domain()}/{LABEL}"])
+            proc = _run_launchctl(["print", f"{_launchctl_domain()}/{label}"])
             loaded = proc.returncode == 0
         print(json.dumps({
-            "label": LABEL,
+            "service": args.service,
+            "label": label,
             "plist_path": str(target_plist),
             "plist_exists": target_plist.exists(),
             "loaded": loaded,
@@ -111,14 +150,15 @@ def main() -> int:
 
     domain = _launchctl_domain()
     if args.uninstall:
-        _run_launchctl(["bootout", f"{domain}/{LABEL}"])
+        _run_launchctl(["bootout", f"{domain}/{label}"])
         removed = False
         if target_plist.exists():
             target_plist.unlink()
             removed = True
         print(json.dumps({
             "status": "UNINSTALLED",
-            "label": LABEL,
+            "service": args.service,
+            "label": label,
             "plist_removed": removed,
         }, ensure_ascii=False, indent=2))
         return 0
@@ -126,10 +166,10 @@ def main() -> int:
     # --install
     (REPO_DIR / "logs").mkdir(parents=True, exist_ok=True)
     target_plist.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute)
+    payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service)
     target_plist.write_bytes(plistlib.dumps(payload))
 
-    _run_launchctl(["bootout", f"{domain}/{LABEL}"])
+    _run_launchctl(["bootout", f"{domain}/{label}"])
     boot = _run_launchctl(["bootstrap", domain, str(target_plist)])
     if boot.returncode != 0:
         print(json.dumps({
@@ -140,7 +180,8 @@ def main() -> int:
 
     print(json.dumps({
         "status": "INSTALLED",
-        "label": LABEL,
+        "service": args.service,
+        "label": label,
         "plist_path": str(target_plist),
         "local_start_time": f"{hour:02d}:{minute:02d}",
         "note": "Keep Mac mini AC sleep disabled: System Settings -> Energy -> Prevent automatic sleeping when display is off",

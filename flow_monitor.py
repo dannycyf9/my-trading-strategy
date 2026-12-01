@@ -1,0 +1,811 @@
+"""Timed, read-only Unusual Options Flow x GEX Attribution monitor.
+
+Polls Nightwatch `GET /v1/flow/trades` (limit <= 25) every 2 minutes during
+09:35-15:50 ET (clamped cleanly on NYSE 13:00 ET early-close sessions), reuses
+fresh 5-minute GEX Heatmap snapshots cached by Engine 2 before fetching 1-unit
+snapshots on demand, simulates Ask fills / Bid exits in `MAIN` + `F1_SHADOW`
+ledgers (`state/flow_book.sqlite3`), and routes alerts to Discord `#flow`.
+
+Never submits broker orders.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import math
+import sqlite3
+import sys
+import time as wall_time
+from datetime import datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from discord_notifier import DeliveryError, deliver
+from flow_paper import (
+    DEFAULT_DECISION_LOG,
+    F1_CAPACITY_REASONS,
+    FlowBook,
+    FlowBookError,
+    append_decision_log,
+)
+from flow_strategy import (
+    STRATEGY_VERSION,
+    FlowAlert,
+    FlowConfig,
+    classify_gex_3d,
+    compute_flow_quantity,
+    evaluate_flow_exit,
+    execution_gate,
+    extract_flow_rows,
+    hard_filter,
+    normalize_flow_trade,
+    parse_ts_tz,
+)
+from market_calendar import is_nyse_early_close, is_nyse_trading_day, nyse_flat_by_hm
+from market_monitor import DataUnavailable, assert_discover
+from nightwatch_client import NightwatchClient, NightwatchError
+
+ET = ZoneInfo("America/New_York")
+LOCK_PATH = Path("state/flow_engine.lock")
+SHARED_HEATMAP_DB = Path("state/gex_buyer_snapshots.sqlite3")
+QUOTA_WARN_THRESHOLD = 15000
+QUOTA_PAUSE_ENTRIES_THRESHOLD = 3000
+
+
+def read_shared_heatmap_snapshot(
+    ticker: str,
+    session_date_et: str,
+    now_et: datetime,
+    *,
+    shared_db: Path = SHARED_HEATMAP_DB,
+    max_age_sec: float = 360.0,
+) -> dict[str, Any] | None:
+    """Read a fresh Heatmap snapshot cached by Engine 2 without spending quota."""
+    if not shared_db.exists():
+        return None
+    try:
+        uri = f"file:{shared_db.resolve()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            row = conn.execute(
+                "SELECT payload FROM snapshots WHERE ticker = ? AND session_date_et = ? "
+                "ORDER BY bucket_at DESC LIMIT 1",
+                (ticker.upper(), session_date_et),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    try:
+        payload = json.loads(row[0])
+    except ValueError:
+        return None
+    data = payload.get("data", payload) if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None
+    gen_dt = parse_ts_tz(data.get("generated_at") or data.get("bucket_at"))
+    if gen_dt is None:
+        return None
+    age = (now_et.astimezone(ET) - gen_dt.astimezone(ET)).total_seconds()
+    if age < -5.0 or age > max_age_sec:
+        return None
+    return payload
+
+
+class HeatmapCache:
+    """In-memory + shared SQLite Heatmap snapshot cache to minimize API units."""
+
+    def __init__(
+        self,
+        shared_db: Path = SHARED_HEATMAP_DB,
+        *,
+        ttl_seconds: float = 300.0,
+    ):
+        self.shared_db = shared_db
+        self.ttl_seconds = ttl_seconds
+        self._mem: dict[str, tuple[datetime, dict[str, Any]]] = {}
+
+    def get(
+        self,
+        client: NightwatchClient,
+        ticker: str,
+        session_date_et: str,
+        now_et: datetime,
+    ) -> dict[str, Any] | None:
+        tk = ticker.upper()
+        cached = self._mem.get(tk)
+        if cached is not None:
+            fetched_at, payload = cached
+            if (now_et - fetched_at).total_seconds() <= self.ttl_seconds:
+                return payload
+
+        shared = read_shared_heatmap_snapshot(
+            tk,
+            session_date_et,
+            now_et,
+            shared_db=self.shared_db,
+            max_age_sec=self.ttl_seconds + 60.0,
+        )
+        if shared is not None:
+            self._mem[tk] = (now_et, shared)
+            return shared
+
+        try:
+            payload = client.heatmap_snapshot_for(tk)
+        except NightwatchError:
+            return None
+        if isinstance(payload, dict):
+            self._mem[tk] = (now_et, payload)
+            return payload
+        return None
+
+
+def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str, dict[str, Any]]:
+    unique = list(dict.fromkeys(s for s in symbols if s))
+    out: dict[str, dict[str, Any]] = {}
+    for idx in range(0, len(unique), 50):
+        chunk = unique[idx : idx + 50]
+        resp = client.option_quotes_batch(chunk)
+        if not isinstance(resp, dict) or resp.get("_meta", {}).get("stale"):
+            raise NightwatchError("option quotes response stale or invalid")
+        data = resp.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("quotes"), list):
+            raise NightwatchError("option quotes response shape unverified")
+        for quote in data["quotes"]:
+            if isinstance(quote, dict) and quote.get("contract_symbol"):
+                sym = str(quote["contract_symbol"]).strip().upper().split(":")[-1]
+                out[sym] = quote
+    return out
+
+
+def poll_flow_trades(
+    client: NightwatchClient,
+    session_date_et: str,
+    cursor_newest: str | None,
+    *,
+    min_premium_usd: int = 200_000,
+    max_pages: int = 2,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch recent Ask-side Flow orders cleanly within limit<=25 page bounds."""
+    rows_out: list[dict[str, Any]] = []
+    next_cursor: str | None = None
+    use_sides_filter = True
+    newest_dt = parse_ts_tz(cursor_newest) if cursor_newest else None
+    top_seen_iso: str | None = cursor_newest
+    top_seen_dt = newest_dt
+
+    pages_limit = 1 if cursor_newest is None else max(1, max_pages)
+    for _ in range(pages_limit):
+        params: dict[str, Any] = {
+            "kind": "order",
+            "min_premium_usd": int(min_premium_usd),
+            "session_date": session_date_et,
+            "sort_by": "occurredAt",
+            "direction": "desc",
+            "limit": 25,
+        }
+        if use_sides_filter:
+            params["sides"] = "A,AA"
+        if next_cursor:
+            params["cursor"] = next_cursor
+        try:
+            payload = client.flow_trades(params)
+        except NightwatchError as exc:
+            if use_sides_filter and "HTTP 400" in str(exc):
+                use_sides_filter = False
+                params.pop("sides", None)
+                payload = client.flow_trades(params)
+            else:
+                raise
+
+        batch = extract_flow_rows(payload)
+        reached_prior = False
+        for row in batch:
+            occ_raw = row.get("occurred_at") or row.get("occurredAt") or row.get("executed_at")
+            occ_dt = parse_ts_tz(occ_raw)
+            if occ_dt is not None:
+                if top_seen_dt is None or occ_dt > top_seen_dt:
+                    top_seen_dt = occ_dt
+                    top_seen_iso = str(occ_raw)
+                if newest_dt is not None and occ_dt < newest_dt:
+                    reached_prior = True
+                    break
+            rows_out.append(row)
+
+        meta = payload.get("_meta") if isinstance(payload, dict) else None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        next_cursor = None
+        if isinstance(meta, dict) and meta.get("next_cursor"):
+            next_cursor = str(meta["next_cursor"])
+        elif isinstance(data, dict) and data.get("next_cursor"):
+            next_cursor = str(data["next_cursor"])
+        if reached_prior or not next_cursor or not batch:
+            break
+
+    return rows_out, top_seen_iso
+
+
+def entry_cutoff_hm(d) -> tuple[int, int]:
+    return (11, 30) if is_nyse_early_close(d) else (14, 30)
+
+
+def run_flow_scan_cycle(
+    client: NightwatchClient,
+    book: FlowBook,
+    hm_cache: HeatmapCache,
+    cfg: FlowConfig,
+    now_et: datetime,
+    *,
+    allow_new_entries: bool = True,
+    decision_log_path: Path = DEFAULT_DECISION_LOG,
+) -> dict[str, Any]:
+    et = now_et.astimezone(ET)
+    session = et.date().isoformat()
+    newest_key = f"flow_newest:{session}"
+    prior_newest = book.get_meta(newest_key)
+
+    raw_rows, updated_newest = poll_flow_trades(
+        client,
+        session,
+        prior_newest,
+        min_premium_usd=int(cfg.min_premium_usd),
+    )
+    if updated_newest and updated_newest != prior_newest:
+        book.set_meta(newest_key, updated_newest)
+
+    cutoff_hm = entry_cutoff_hm(et.date())
+    shadow_events: list[dict[str, Any]] = []
+    counts = {
+        "polled": len(raw_rows),
+        "new_alerts": 0,
+        "opened_main": 0,
+        "opened_f1_shadow": 0,
+        "rejected": 0,
+    }
+
+    for raw in raw_rows:
+        alert = normalize_flow_trade(raw, et)
+        if alert is None:
+            continue
+        if book.is_seen(alert.aggregate_id):
+            continue
+        book.mark_seen(alert.aggregate_id, session, et.isoformat())
+        counts["new_alerts"] += 1
+
+        base_log: dict[str, Any] = {
+            "ts_et": et.isoformat(),
+            "session_date_et": session,
+            "aggregate_id": alert.aggregate_id,
+            "ticker": alert.ticker,
+            "contract_symbol": alert.contract_symbol,
+            "right": alert.right,
+            "expiration": alert.expiration,
+            "dte": alert.dte,
+            "side": alert.side,
+            "premium_usd": alert.premium_usd,
+            "avg_price_usd": alert.avg_price_usd,
+        }
+
+        hard_why = hard_filter(alert, cfg, et)
+        if hard_why is not None:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "hard_filter", "reason": hard_why},
+                decision_log_path,
+            )
+            continue
+
+        if not allow_new_entries:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "quota_paused", "reason": "配额低于安全阈值暂停新仓"},
+                decision_log_path,
+            )
+            continue
+
+        if (et.hour, et.minute) >= cutoff_hm:
+            counts["rejected"] += 1
+            append_decision_log(
+                {
+                    **base_log,
+                    "stage": "entry_cutoff",
+                    "reason": f"超过入场截止时间 {cutoff_hm[0]:02d}:{cutoff_hm[1]:02d} ET",
+                },
+                decision_log_path,
+            )
+            continue
+
+        hm_payload = hm_cache.get(client, alert.ticker, session, et)
+        gex = classify_gex_3d(
+            hm_payload,
+            right=alert.right,
+            strike=alert.strike_usd,
+            expiration=alert.expiration,
+            dte=alert.dte,
+            now_et=et,
+            cfg=cfg,
+        )
+        base_log["gex"] = {
+            "ok": gex.ok,
+            "label": gex.label,
+            "score": gex.score,
+            "structure": gex.structure,
+            "anchor_permission": gex.anchor_permission,
+            "anchor_room_pct": gex.anchor_room_pct,
+        }
+
+        try:
+            quotes = _fetch_quotes_map(client, [alert.contract_symbol])
+            quote = quotes.get(alert.contract_symbol)
+        except NightwatchError as exc:
+            quote = None
+            base_log["quote_error"] = str(exc)
+
+        gate = execution_gate(alert, quote, et, cfg)
+        base_log["execution"] = {
+            "ok": gate.ok,
+            "reason": gate.reason,
+            "fill_ask_usd": gate.fill_ask_usd,
+            "spread_pct": gate.spread_pct,
+            "f1_below_avg": gate.f1_below_avg,
+            "f1_gap_pct": gate.f1_gap_pct,
+        }
+        if not gate.ok or gate.fill_ask_usd is None:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "execution_gate", "reason": gate.reason},
+                decision_log_path,
+            )
+            continue
+
+        qty = compute_flow_quantity(gate.fill_ask_usd, cfg)
+        if qty <= 0:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "sizing", "reason": "单张超预算"},
+                decision_log_path,
+            )
+            continue
+
+        cap_why = book.check_main_capacity(
+            session, alert.ticker, alert.right, alert.contract_symbol
+        )
+        if cap_why is None:
+            pos = book.open_position(
+                ledger="MAIN",
+                alert=alert,
+                gate=gate,
+                gex=gex,
+                quantity=qty,
+                now_et=et,
+            )
+            counts["opened_main"] += 1
+            shadow_events.append({"status": "SHADOW_OPEN", **pos})
+            append_decision_log(
+                {
+                    **base_log,
+                    "stage": "filled",
+                    "ledger": "MAIN",
+                    "position_id": pos["position_id"],
+                    "quantity": qty,
+                },
+                decision_log_path,
+            )
+        elif cap_why in F1_CAPACITY_REASONS:
+            counts["rejected"] += 1
+            try:
+                f1_pos = book.open_position(
+                    ledger="F1_SHADOW",
+                    alert=alert,
+                    gate=gate,
+                    gex=gex,
+                    quantity=1,
+                    now_et=et,
+                    reject_reason=cap_why,
+                )
+                counts["opened_f1_shadow"] += 1
+                append_decision_log(
+                    {
+                        **base_log,
+                        "stage": "f1_shadow_open",
+                        "ledger": "F1_SHADOW",
+                        "position_id": f1_pos["position_id"],
+                        "reason": cap_why,
+                    },
+                    decision_log_path,
+                )
+            except FlowBookError as exc:
+                append_decision_log(
+                    {**base_log, "stage": "portfolio_rejected", "reason": f"{cap_why} ({exc})"},
+                    decision_log_path,
+                )
+        else:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "portfolio_rejected", "reason": cap_why},
+                decision_log_path,
+            )
+
+    return {
+        "status": "FLOW_SCAN",
+        "checked_at": et.isoformat(),
+        **counts,
+        "shadow_events": shadow_events,
+    }
+
+
+def _extract_fresh_bid(quote: dict[str, Any] | None, now_et: datetime, max_age_sec: float) -> tuple[float | None, str | None]:
+    if not isinstance(quote, dict):
+        return None, "missing closing quote"
+    q_dt = parse_ts_tz(quote.get("quoted_at"))
+    if q_dt is None:
+        return None, "closing quote missing quoted_at"
+    age = (now_et.astimezone(ET) - q_dt.astimezone(ET)).total_seconds()
+    if age > max_age_sec or age < -5.0:
+        return None, f"closing quote stale ({age:.0f}s)"
+    try:
+        bid = float(quote["bid_usd"])
+    except (KeyError, TypeError, ValueError):
+        return None, "invalid closing bid_usd"
+    if not math.isfinite(bid) or bid <= 0:
+        return None, "non-positive closing bid_usd"
+    return round(bid, 4), None
+
+
+def run_flow_mark_cycle(
+    client: NightwatchClient,
+    book: FlowBook,
+    cfg: FlowConfig,
+    now_et: datetime,
+) -> dict[str, Any]:
+    et = now_et.astimezone(ET)
+    open_rows = book.open_positions()
+    if not open_rows:
+        return {"status": "FLOW_MARK", "checked_at": et.isoformat(), "open_count": 0, "shadow_events": []}
+
+    symbols = [str(r["contract_symbol"]) for r in open_rows]
+    try:
+        quotes = _fetch_quotes_map(client, symbols)
+    except (NightwatchError, ValueError) as exc:
+        urgent = [
+            {
+                "status": "SHADOW_URGENT_REVIEW",
+                "position_id": r["position_id"],
+                "ticker": r["ticker"],
+                "contract_symbol": r["contract_symbol"],
+                "reason": str(exc),
+            }
+            for r in open_rows
+            if r["ledger"] == "MAIN"
+        ]
+        return {"status": "FLOW_MARK", "checked_at": et.isoformat(), "open_count": len(open_rows), "shadow_events": urgent}
+
+    shadow_events: list[dict[str, Any]] = []
+    for row in open_rows:
+        sym = str(row["contract_symbol"])
+        bid, quote_err = _extract_fresh_bid(quotes.get(sym), et, cfg.max_quote_age_sec)
+        if quote_err is not None or bid is None:
+            if row["ledger"] == "MAIN":
+                shadow_events.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "position_id": row["position_id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "reason": quote_err,
+                })
+            continue
+
+        decision = evaluate_flow_exit(row, bid, et, cfg)
+        book.update_mark(
+            row["position_id"],
+            peak_bid_usd=decision.next_peak_bid_usd,
+            stop_hits=decision.next_stop_hits,
+            trailing_armed=decision.next_trailing_armed,
+        )
+        if decision.should_exit:
+            closed = book.close_position(
+                row["position_id"],
+                exit_bid_usd=bid,
+                exit_reason=decision.reason,
+                now_et=et,
+            )
+            if row["ledger"] == "MAIN":
+                shadow_events.append({"status": "SHADOW_CLOSE", **closed})
+
+    return {
+        "status": "FLOW_MARK",
+        "checked_at": et.isoformat(),
+        "open_count": len(book.open_positions()),
+        "shadow_events": shadow_events,
+    }
+
+
+def _safe_deliver(event: dict[str, Any], *, channel: str | None = None) -> None:
+    try:
+        status = deliver(event, channel=channel)
+        print(json.dumps({"discord": status, "channel": channel}, ensure_ascii=False), flush=True)
+    except (DeliveryError, ValueError) as exc:
+        print(
+            json.dumps({"discord": "FAILED", "channel": channel, "reason": str(exc)}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+
+
+def publish_shadow_events(events: list[dict[str, Any]], now_et: datetime) -> None:
+    session = now_et.astimezone(ET).date().isoformat()
+    for ev in events:
+        status = ev.get("status")
+        if status == "SHADOW_OPEN":
+            f1_text = None
+            if ev.get("f1_below_avg") is not None and ev.get("f1_gap_pct") is not None:
+                tag = "ask < avg" if ev["f1_below_avg"] else "ask >= avg"
+                f1_text = f"{tag} ({float(ev['f1_gap_pct']):+.1f}%)"
+            _safe_deliver({
+                "event_type": "shadow_open",
+                "title_prefix": "Flow 异动归因",
+                "strategy_version": STRATEGY_VERSION,
+                "signal_id": ev["position_id"],
+                "session_date_et": session,
+                "ledger": ev.get("ledger", "MAIN"),
+                "ticker": ev["ticker"],
+                "direction": "CALL" if ev["right"] == "C" else "PUT",
+                "expiration": ev["expiration"],
+                "contract": f"{ev['contract_symbol']} × {ev['quantity']}",
+                "notional_usd": f"${float(ev['flow_premium_usd']):,.0f} ({ev['flow_side']}, 均价 ${float(ev['flow_avg_price_usd']):.2f})",
+                "gex_label": ev.get("gex_label"),
+                "anchor_state": ev.get("anchor_permission"),
+                "f1_tag": f1_text,
+                "entry_price": f"${float(ev['entry_ask_usd']):.2f}",
+                "reason": "本地模拟开仓（实盘 Ask 成交；非券商订单）",
+            }, channel="flow")
+        elif status == "SHADOW_CLOSE":
+            total_fee = round(float(ev.get("entry_fee_usd", 0.0)) + float(ev.get("exit_fee_usd", 0.0)), 2)
+            _safe_deliver({
+                "event_type": "shadow_close",
+                "title_prefix": "Flow 异动归因",
+                "strategy_version": STRATEGY_VERSION,
+                "signal_id": f"{ev['position_id']}-close",
+                "session_date_et": session,
+                "ledger": ev.get("ledger", "MAIN"),
+                "ticker": ev["ticker"],
+                "direction": "CALL" if ev["right"] == "C" else "PUT",
+                "expiration": ev["expiration"],
+                "contract": f"{ev['contract_symbol']} × {ev['quantity']}",
+                "gex_label": ev.get("gex_label"),
+                "entry_price": f"${float(ev['entry_ask_usd']):.2f}",
+                "exit_price": f"${float(ev['exit_bid_usd']):.2f}",
+                "roi_pct": f"{float(ev['roi_pct']):+.1f}%",
+                "realized_pnl_usd": ev["net_pnl_usd"],
+                "reason": f"{ev.get('exit_reason')}（含估算手续费 ${total_fee:.2f}）",
+            }, channel="flow")
+        elif status == "SHADOW_URGENT_REVIEW":
+            et = now_et.astimezone(ET)
+            floored = et.replace(minute=et.minute - (et.minute % 5), second=0, microsecond=0)
+            _safe_deliver({
+                "event_type": "fault",
+                "title_prefix": "Flow 异动归因",
+                "signal_id": f"flow-fault-{ev.get('ticker', 'unknown')}-{floored.isoformat()}",
+                "session_date_et": session,
+                "ticker": ev.get("ticker"),
+                "contract": ev.get("contract_symbol"),
+                "reason": ev.get("reason", "closing quote unavailable while Flow position open"),
+            }, channel="ops")
+
+
+def _format_flow_summary(stats: dict[str, Any]) -> str:
+    main = stats["main"]
+    f1 = stats["f1_shadow"]
+    main_wr = f"{main['win_rate_pct']}%" if main.get("win_rate_pct") is not None else "N/A"
+    f1_wr = f"{f1['win_rate_pct']}%" if f1.get("win_rate_pct") is not None else "N/A"
+    return (
+        f"主账本 平仓{main['closed_count']}笔/胜率{main_wr}/净盈亏${main['net_pnl_usd']}/持仓{main['open_count']} | "
+        f"F1影子 平仓{f1['closed_count']}笔/胜率{f1_wr}/净盈亏${f1['net_pnl_usd']}/持仓{f1['open_count']}"
+    )
+
+
+def publish_daily_report(
+    book: FlowBook,
+    session_date: str,
+    quota_remaining: int | None,
+    *,
+    deliver_fn=deliver,
+) -> str:
+    event = {
+        "event_type": "report",
+        "title_prefix": "Flow 异动归因",
+        "strategy_version": STRATEGY_VERSION,
+        "signal_id": "flow-daily-close",
+        "session_date_et": session_date,
+        "session_summary": _format_flow_summary(book.summary(session_date_et=session_date)),
+        "cumulative_summary": _format_flow_summary(book.summary()),
+        "quota_remaining": quota_remaining,
+        "reason": "Flow 异常大单 × GEX 三维归因收盘自动汇总（含 F1 容量拒单影子对照）",
+    }
+    return deliver_fn(event, channel="report")
+
+
+def _next_tick(now_et: datetime, *, interval_minutes: int) -> datetime:
+    et = now_et.astimezone(ET)
+    start = et.replace(hour=9, minute=35, second=25, microsecond=0)
+    if et < start:
+        return start
+    elapsed = (et - start).total_seconds()
+    step = interval_minutes * 60
+    return start + timedelta(seconds=step * (math.floor(elapsed / step) + 1))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Flow x GEX Attribution Paper Monitor")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--once", action="store_true", help="run one scan + mark cycle")
+    group.add_argument("--watch", action="store_true", help="watch RTH and flatten before EOD")
+    group.add_argument("--summary", action="store_true", help="print FlowBook JSON summary")
+    parser.add_argument("--shadow", action="store_true", help="use durable local shadow ledger")
+    parser.add_argument("--discord", action="store_true", help="send notifications to Discord")
+    args = parser.parse_args()
+
+    if args.summary:
+        book = FlowBook()
+        try:
+            print(json.dumps(book.summary(), ensure_ascii=False, indent=2))
+        finally:
+            book.close()
+        return 0
+
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another flow_monitor is already running", file=sys.stderr)
+            return 1
+
+        now_et = datetime.now(ET)
+        if args.watch and not is_nyse_trading_day(now_et.date()):
+            print(json.dumps({"status": "MARKET_CLOSED", "reason": "weekend or NYSE holiday"}), flush=True)
+            if args.discord:
+                _safe_deliver({
+                    "event_type": "ops",
+                    "title_prefix": "Flow 异动归因",
+                    "signal_id": "flow-market-closed",
+                    "session_date_et": now_et.date().isoformat(),
+                    "reason": "周末或 NYSE 法定假日，今日休市跳过 Flow 大单归因监控",
+                }, channel="ops")
+            return 0
+
+        cfg = FlowConfig()
+        try:
+            client = NightwatchClient(min_interval_seconds=1.5)
+            remaining = assert_discover(client.discover())
+            print(json.dumps({
+                "status": "READY_FLOW_ENGINE",
+                "version": STRATEGY_VERSION,
+                "quota_monthly_remaining": remaining,
+            }), flush=True)
+            if args.watch and args.discord:
+                _safe_deliver({
+                    "event_type": "ops",
+                    "title_prefix": "Flow 异动归因",
+                    "strategy_version": STRATEGY_VERSION,
+                    "signal_id": "flow-monitor-start",
+                    "session_date_et": now_et.date().isoformat(),
+                    "quota_remaining": remaining,
+                    "reason": "Flow 大单×GEX 三维归因已就绪（>=20万 Ask买单｜-20%双tick/+50%回吐20pp｜含F1影子账本）",
+                }, channel="ops")
+
+            book = FlowBook()
+            hm_cache = HeatmapCache()
+            quota_warned = False
+            quota_paused = False
+
+            def _check_quota(rem: int | None) -> None:
+                nonlocal quota_warned, quota_paused
+                if rem is None:
+                    return
+                session_et = datetime.now(ET).date().isoformat()
+                if rem < QUOTA_PAUSE_ENTRIES_THRESHOLD and not quota_paused:
+                    quota_paused = True
+                    quota_warned = True
+                    if args.watch and args.discord:
+                        _safe_deliver({
+                            "event_type": "ops",
+                            "title_prefix": "Flow 异动归因",
+                            "signal_id": "flow-quota-pause-entries",
+                            "session_date_et": session_et,
+                            "quota_remaining": rem,
+                            "reason": f"Nightwatch 月剩余额度仅 {rem} (< {QUOTA_PAUSE_ENTRIES_THRESHOLD})，Flow 引擎暂停新仓，仅保留平仓盯盘",
+                        }, channel="ops")
+                elif rem < QUOTA_WARN_THRESHOLD and not quota_warned:
+                    quota_warned = True
+                    if args.watch and args.discord:
+                        _safe_deliver({
+                            "event_type": "ops",
+                            "title_prefix": "Flow 异动归因",
+                            "signal_id": "flow-quota-warning",
+                            "session_date_et": session_et,
+                            "quota_remaining": rem,
+                            "reason": f"Nightwatch 月剩余额度低于预警线：{rem} (< {QUOTA_WARN_THRESHOLD})",
+                        }, channel="ops")
+
+            _check_quota(remaining)
+            try:
+                while True:
+                    et = datetime.now(ET)
+                    flat_h, flat_m = nyse_flat_by_hm(et.date(), cfg.flat_by_hm, lead_minutes=10)
+                    flat_cutoff = time(flat_h, flat_m, 25)
+                    open_count = len(book.open_positions())
+
+                    if args.watch:
+                        if et.time() >= flat_cutoff:
+                            if open_count > 0:
+                                final_mark = run_flow_mark_cycle(client, book, cfg, et)
+                                print(json.dumps(final_mark, ensure_ascii=False), flush=True)
+                                if args.discord and final_mark.get("shadow_events"):
+                                    publish_shadow_events(final_mark["shadow_events"], et)
+                            break
+                        due = _next_tick(et, interval_minutes=1 if open_count > 0 else 2)
+                        if due.time() > flat_cutoff:
+                            due = et.replace(hour=flat_h, minute=flat_m, second=25, microsecond=0)
+                        wall_time.sleep(max(0.0, (due - et).total_seconds()))
+                        et = datetime.now(ET)
+
+                    _check_quota(client.monthly_remaining)
+                    allow_new = (
+                        client.monthly_remaining is None
+                        or client.monthly_remaining >= QUOTA_PAUSE_ENTRIES_THRESHOLD
+                    )
+
+                    if open_count > 0:
+                        mark_out = run_flow_mark_cycle(client, book, cfg, et)
+                        print(json.dumps(mark_out, ensure_ascii=False), flush=True)
+                        if args.discord and mark_out.get("shadow_events"):
+                            publish_shadow_events(mark_out["shadow_events"], et)
+
+                    should_poll_flow = (not args.watch) or (et.minute % 2 == 1) or (open_count == 0)
+                    if should_poll_flow and et.time() < flat_cutoff:
+                        scan_out = run_flow_scan_cycle(
+                            client,
+                            book,
+                            hm_cache,
+                            cfg,
+                            et,
+                            allow_new_entries=allow_new,
+                        )
+                        print(json.dumps(scan_out, ensure_ascii=False), flush=True)
+                        if args.discord and scan_out.get("shadow_events"):
+                            publish_shadow_events(scan_out["shadow_events"], et)
+
+                    _check_quota(client.monthly_remaining)
+                    if args.once:
+                        return 0
+
+                if args.watch and args.discord:
+                    try:
+                        status = publish_daily_report(
+                            book, datetime.now(ET).date().isoformat(), client.monthly_remaining
+                        )
+                        print(json.dumps({"discord": status, "channel": "report"}, ensure_ascii=False), flush=True)
+                    except (DeliveryError, ValueError) as exc:
+                        print(json.dumps({"discord": "FAILED", "channel": "report", "reason": str(exc)}),
+                              file=sys.stderr)
+            finally:
+                book.close()
+        except (NightwatchError, DataUnavailable, FlowBookError) as exc:
+            print(json.dumps({"status": "STARTUP_FAILURE", "reason": str(exc)}), file=sys.stderr)
+            if args.discord:
+                _safe_deliver({
+                    "event_type": "fault",
+                    "title_prefix": "Flow 异动归因",
+                    "signal_id": "flow-startup-failure",
+                    "session_date_et": datetime.now(ET).date().isoformat(),
+                    "reason": str(exc),
+                }, channel="ops")
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

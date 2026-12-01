@@ -71,3 +71,39 @@ def is_nyse_trading_day(d: date) -> bool:
     if d.weekday() >= 5:
         return False
     return d not in nyse_holidays(d.year)
+
+
+def nyse_early_closes(year: int) -> set[date]:
+    """Return NYSE 13:00 ET early-close session dates for `year`."""
+    holidays = nyse_holidays(year)
+    closes: set[date] = set()
+    day_after_thanksgiving = _nth_weekday(year, 11, 3, 4) + timedelta(days=1)
+    if day_after_thanksgiving not in holidays:
+        closes.add(day_after_thanksgiving)
+    christmas_eve = date(year, 12, 24)
+    if christmas_eve.weekday() < 4 and christmas_eve not in holidays:
+        closes.add(christmas_eve)
+    july_third = date(year, 7, 3)
+    if july_third.weekday() < 4 and july_third not in holidays:
+        closes.add(july_third)
+    return closes
+
+
+def is_nyse_early_close(d: date) -> bool:
+    return is_nyse_trading_day(d) and d in nyse_early_closes(d.year)
+
+
+def nyse_close_hm(d: date) -> tuple[int, int]:
+    return (13, 0) if is_nyse_early_close(d) else (16, 0)
+
+
+def nyse_flat_by_hm(
+    d: date,
+    default_hm: tuple[int, int] = (15, 50),
+    lead_minutes: int = 10,
+) -> tuple[int, int]:
+    """Return intraday flatten (hour, minute) clamped to `lead_minutes` before NYSE close."""
+    close_h, close_m = nyse_close_hm(d)
+    total_min = close_h * 60 + close_m - max(0, lead_minutes)
+    clamp_hm = (total_min // 60, total_min % 60)
+    return min(default_hm, clamp_hm)

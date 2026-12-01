@@ -1,0 +1,468 @@
+"""Durable local shadow ledger for GEX Heatmap 0DTE/1DTE directional buyer.
+
+Records hypothetical option buys, partial scale-outs, and ratchet exits using
+real Nightwatch option NBBO quotes (ask on open, bid on close). Never sends
+broker orders.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from gex_buyer_strategy import (
+    BuyerCandidate,
+    EW,
+    ExitWeights,
+    PositionState,
+    contracts_for,
+    evaluate_exit_tick,
+    parity_spot_from_quotes,
+    parse_ts,
+    validate_buyer_quote,
+)
+
+ET = ZoneInfo("America/New_York")
+STATE = Path("state/gex_buyer_book.sqlite3")
+FEE_PER_CONTRACT_SIDE_USD = 0.04
+MAX_CONCURRENT_POSITIONS = 3
+MAX_TRADES_PER_TICKER_DAY = 2
+COOLDOWN_MINUTES = 30
+DAILY_LOSS_LIMIT_USD = -500.0
+
+
+class BuyerBookError(ValueError):
+    pass
+
+
+class GexBuyerBook:
+    def __init__(self, path: Path = STATE, exit_weights: ExitWeights = EW):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout = 5000")
+        self.ew = exit_weights
+        self.db.execute("""CREATE TABLE IF NOT EXISTS positions (
+            id TEXT PRIMARY KEY,
+            session_date_et TEXT NOT NULL,
+            status TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            right TEXT NOT NULL,
+            structure_type TEXT NOT NULL,
+            score REAL NOT NULL,
+            expiration TEXT NOT NULL,
+            is_0dte INTEGER NOT NULL,
+            strike_usd REAL NOT NULL,
+            contract_symbol TEXT NOT NULL,
+            parity_symbol TEXT NOT NULL,
+            initial_qty INTEGER NOT NULL,
+            remaining_qty INTEGER NOT NULL,
+            entry_spot REAL NOT NULL,
+            entry_option_price REAL NOT NULL,
+            initial_stop_loss_spot REAL NOT NULL,
+            stop_loss_spot REAL NOT NULL,
+            target_spot REAL NOT NULL,
+            opened_at TEXT NOT NULL,
+            open_quote_at TEXT NOT NULL,
+            peak_spot REAL NOT NULL DEFAULT 0.0,
+            peak_option_price REAL NOT NULL DEFAULT 0.0,
+            peak_roi_pct REAL NOT NULL DEFAULT 0.0,
+            soft_stop_level_pct REAL NOT NULL DEFAULT -22.0,
+            trailing_stop_level_pct REAL NOT NULL DEFAULT -999.0,
+            breakeven_locked INTEGER NOT NULL DEFAULT 0,
+            trailing_active INTEGER NOT NULL DEFAULT 0,
+            partial_harvested INTEGER NOT NULL DEFAULT 0,
+            closed_at TEXT,
+            close_quote_at TEXT,
+            exit_option_price REAL,
+            realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            fees_usd REAL NOT NULL DEFAULT 0.0,
+            close_reason TEXT
+        )""")
+        self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def open_positions(self) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM positions WHERE status = 'OPEN' ORDER BY opened_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def day_pnl(self, session: str) -> float:
+        row = self.db.execute(
+            "SELECT COALESCE(SUM(realized_pnl_usd), 0) FROM positions WHERE session_date_et = ?",
+            (session,),
+        ).fetchone()
+        return round(float(row[0]), 2)
+
+    def open_from_candidate(self, candidate: BuyerCandidate, quote: dict[str, Any], now: datetime) -> dict:
+        ok, why, clean_q = validate_buyer_quote(quote, now)
+        if not ok or clean_q is None:
+            raise BuyerBookError(why)
+        ask = float(clean_q["ask_usd"])
+        qty = contracts_for(ask)
+        open_fee = round(qty * FEE_PER_CONTRACT_SIDE_USD, 2)
+        sim_id = f"{candidate.ticker}:{candidate.bucket_at}"
+        session = candidate.session_date_et
+
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT 1 FROM positions WHERE id = ?", (sim_id,)).fetchone():
+                raise BuyerBookError("signal already simulated")
+            open_rows = self.db.execute(
+                "SELECT ticker FROM positions WHERE status = 'OPEN'"
+            ).fetchall()
+            if len(open_rows) >= MAX_CONCURRENT_POSITIONS:
+                raise BuyerBookError(f"max concurrent positions ({MAX_CONCURRENT_POSITIONS}) reached")
+            if any(r["ticker"] == candidate.ticker for r in open_rows):
+                raise BuyerBookError(f"{candidate.ticker} already has open shadow position")
+            if self.day_pnl(session) <= DAILY_LOSS_LIMIT_USD:
+                raise BuyerBookError("daily realized loss gate reached")
+            today_rows = self.db.execute(
+                "SELECT status, closed_at FROM positions WHERE session_date_et = ? AND ticker = ?",
+                (session, candidate.ticker),
+            ).fetchall()
+            if len(today_rows) >= MAX_TRADES_PER_TICKER_DAY:
+                raise BuyerBookError(f"{candidate.ticker} reached {MAX_TRADES_PER_TICKER_DAY} trades today")
+            for row in today_rows:
+                if row["status"] == "CLOSED" and row["closed_at"]:
+                    if now - parse_ts(row["closed_at"]) < timedelta(minutes=COOLDOWN_MINUTES):
+                        raise BuyerBookError(f"{candidate.ticker} in {COOLDOWN_MINUTES}m post-close cooldown")
+
+            self.db.execute(
+                """INSERT INTO positions (
+                    id, session_date_et, status, ticker, direction, right,
+                    structure_type, score, expiration, is_0dte, strike_usd,
+                    contract_symbol, parity_symbol, initial_qty, remaining_qty,
+                    entry_spot, entry_option_price, initial_stop_loss_spot,
+                    stop_loss_spot, target_spot, opened_at, open_quote_at,
+                    peak_spot, peak_option_price, soft_stop_level_pct, fees_usd
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    sim_id, session, "OPEN", candidate.ticker, candidate.direction,
+                    candidate.right, candidate.structure_type, candidate.score,
+                    candidate.expiration, int(candidate.is_0dte), candidate.strike_usd,
+                    candidate.contract_symbol, candidate.parity_symbol, qty, qty,
+                    candidate.spot_usd, ask, candidate.stop_loss_spot,
+                    candidate.stop_loss_spot, candidate.target_spot,
+                    now.isoformat(), str(clean_q["quoted_at"]),
+                    candidate.spot_usd, ask, self.ew.initial_stop_loss_roi_pct, open_fee,
+                ),
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        return {
+            "status": "SHADOW_OPEN",
+            "simulation_id": sim_id,
+            "ticker": candidate.ticker,
+            "direction": candidate.direction,
+            "structure_type": candidate.structure_type,
+            "score": candidate.score,
+            "expiration": candidate.expiration,
+            "contract_symbol": candidate.contract_symbol,
+            "strike_usd": candidate.strike_usd,
+            "right": candidate.right,
+            "quantity": qty,
+            "entry_price": ask,
+            "entry_spot": candidate.spot_usd,
+            "stop_loss_spot": candidate.stop_loss_spot,
+            "target_spot": candidate.target_spot,
+            "open_fee_usd": open_fee,
+            "note": "local hypothetical buy at real ask; no broker order",
+        }
+
+    def mark_open_positions(
+        self,
+        quotes_by_symbol: dict[str, dict[str, Any]],
+        fallback_spots: dict[str, float],
+        now: datetime,
+    ) -> list[dict]:
+        """Evaluate every open shadow position against fresh bid quotes & parity spot."""
+        results: list[dict] = []
+        now_et = now.astimezone(ET)
+        et_hhmm = (now_et.hour, now_et.minute)
+        for row in self.open_positions():
+            sym = row["contract_symbol"]
+            q = quotes_by_symbol.get(sym)
+            if not isinstance(q, dict):
+                results.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "reason": "missing closing bid quote",
+                })
+                continue
+            try:
+                q_stamp = parse_ts(str(q.get("quoted_at", "")))
+                if not (now - timedelta(seconds=15) <= q_stamp <= now + timedelta(seconds=2)):
+                    raise BuyerBookError("closing bid quote stale")
+                bid = float(q["bid_usd"])
+            except (ValueError, KeyError, TypeError) as exc:
+                results.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "reason": str(exc),
+                })
+                continue
+            if not math.isfinite(bid) or bid < 0:
+                results.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "reason": "invalid closing bid_usd",
+                })
+                continue
+
+            parity_q = quotes_by_symbol.get(row["parity_symbol"])
+            call_q, put_q = (q, parity_q) if row["right"] == "C" else (parity_q, q)
+            spot = parity_spot_from_quotes(float(row["strike_usd"]), call_q, put_q, now)
+            if spot is None:
+                fb = fallback_spots.get(row["ticker"])
+                spot = float(fb) if fb is not None and math.isfinite(float(fb)) and float(fb) > 0 else None
+
+            pos = PositionState(
+                position_id=row["id"],
+                ticker=row["ticker"],
+                direction=row["direction"],
+                entry_spot=float(row["entry_spot"]),
+                entry_option_price=float(row["entry_option_price"]),
+                initial_stop_loss_spot=float(row["initial_stop_loss_spot"]),
+                stop_loss_spot=float(row["stop_loss_spot"]),
+                target_spot=float(row["target_spot"]),
+                is_0dte=bool(row["is_0dte"]),
+                quantity=int(row["remaining_qty"]),
+                partial_harvested=bool(row["partial_harvested"]),
+                peak_spot=float(row["peak_spot"]),
+                peak_option_price=float(row["peak_option_price"]),
+                peak_roi_pct=float(row["peak_roi_pct"]),
+                soft_stop_level_pct=float(row["soft_stop_level_pct"]),
+                trailing_stop_level_pct=float(row["trailing_stop_level_pct"]),
+                breakeven_locked=bool(row["breakeven_locked"]),
+                trailing_active=bool(row["trailing_active"]),
+            )
+            held_min = max(0.0, (now - parse_ts(row["opened_at"])).total_seconds() / 60.0)
+            action, reason, exit_px = evaluate_exit_tick(
+                pos,
+                current_spot=spot,
+                current_option_price=bid,
+                held_minutes=held_min,
+                current_et_hhmm=et_hhmm,
+                w=self.ew,
+            )
+            roi_pct = round(((exit_px - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
+
+            if action == "HOLD":
+                self.db.execute(
+                    """UPDATE positions SET
+                        peak_spot=?, peak_option_price=?, peak_roi_pct=?,
+                        soft_stop_level_pct=?, trailing_stop_level_pct=?,
+                        stop_loss_spot=?, breakeven_locked=?, trailing_active=?
+                       WHERE id=? AND status='OPEN'""",
+                    (
+                        pos.peak_spot, pos.peak_option_price, pos.peak_roi_pct,
+                        pos.soft_stop_level_pct, pos.trailing_stop_level_pct,
+                        pos.stop_loss_spot, int(pos.breakeven_locked), int(pos.trailing_active),
+                        row["id"],
+                    ),
+                )
+                self.db.commit()
+                results.append({
+                    "status": "SHADOW_HOLD",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "remaining_qty": pos.quantity,
+                    "roi_pct": roi_pct,
+                    "peak_roi_pct": pos.peak_roi_pct,
+                    "spot_verified": spot is not None,
+                })
+                continue
+
+            if action == "SCALE_OUT_50" and row["remaining_qty"] >= 2:
+                sold_qty = max(1, int(row["remaining_qty"]) // 2)
+                new_rem = int(row["remaining_qty"]) - sold_qty
+                close_fee = round(sold_qty * FEE_PER_CONTRACT_SIDE_USD, 2)
+                round_trip_fee = round(sold_qty * 2.0 * FEE_PER_CONTRACT_SIDE_USD, 2)
+                part_pnl = round((exit_px - pos.entry_option_price) * 100.0 * sold_qty - round_trip_fee, 2)
+                try:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    self.db.execute(
+                        """UPDATE positions SET
+                            remaining_qty=?, partial_harvested=1,
+                            peak_spot=?, peak_option_price=?, peak_roi_pct=?,
+                            soft_stop_level_pct=?, trailing_stop_level_pct=?,
+                            stop_loss_spot=?, breakeven_locked=?, trailing_active=?,
+                            realized_pnl_usd = realized_pnl_usd + ?,
+                            fees_usd = fees_usd + ?
+                           WHERE id=? AND status='OPEN'""",
+                        (
+                            new_rem, pos.peak_spot, pos.peak_option_price, pos.peak_roi_pct,
+                            pos.soft_stop_level_pct, pos.trailing_stop_level_pct,
+                            pos.stop_loss_spot, int(pos.breakeven_locked), int(pos.trailing_active),
+                            part_pnl, close_fee, row["id"],
+                        ),
+                    )
+                    self.db.commit()
+                except Exception:
+                    self.db.rollback()
+                    raise
+                results.append({
+                    "status": "SHADOW_SCALE_OUT",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "direction": row["direction"],
+                    "structure_type": row["structure_type"],
+                    "expiration": row["expiration"],
+                    "contract_symbol": sym,
+                    "sold_qty": sold_qty,
+                    "remaining_qty": new_rem,
+                    "entry_price": pos.entry_option_price,
+                    "exit_price": exit_px,
+                    "roi_pct": roi_pct,
+                    "realized_pnl_usd": part_pnl,
+                    "reason": reason or "SCALE_OUT_50",
+                })
+                continue
+
+            # CLOSE_ALL (or SCALE_OUT_50 fallback if remaining_qty == 1)
+            rem_qty = int(row["remaining_qty"])
+            close_fee = round(rem_qty * FEE_PER_CONTRACT_SIDE_USD, 2)
+            round_trip_fee = round(rem_qty * 2.0 * FEE_PER_CONTRACT_SIDE_USD, 2)
+            final_part_pnl = round((exit_px - pos.entry_option_price) * 100.0 * rem_qty - round_trip_fee, 2)
+            total_net_pnl = round(float(row["realized_pnl_usd"]) + final_part_pnl, 2)
+            total_fees = round(float(row["fees_usd"]) + close_fee, 2)
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                updated = self.db.execute(
+                    """UPDATE positions SET
+                        status='CLOSED', remaining_qty=0,
+                        peak_spot=?, peak_option_price=?, peak_roi_pct=?,
+                        soft_stop_level_pct=?, trailing_stop_level_pct=?,
+                        stop_loss_spot=?, breakeven_locked=?, trailing_active=?,
+                        closed_at=?, close_quote_at=?, exit_option_price=?,
+                        realized_pnl_usd=?, fees_usd=?, close_reason=?
+                       WHERE id=? AND status='OPEN'""",
+                    (
+                        pos.peak_spot, pos.peak_option_price, pos.peak_roi_pct,
+                        pos.soft_stop_level_pct, pos.trailing_stop_level_pct,
+                        pos.stop_loss_spot, int(pos.breakeven_locked), int(pos.trailing_active),
+                        now.isoformat(), q_stamp.isoformat(), exit_px,
+                        total_net_pnl, total_fees, reason or "CLOSED", row["id"],
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise BuyerBookError("shadow position changed during close")
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            results.append({
+                "status": "SHADOW_CLOSE",
+                "simulation_id": row["id"],
+                "ticker": row["ticker"],
+                "direction": row["direction"],
+                "structure_type": row["structure_type"],
+                "expiration": row["expiration"],
+                "contract_symbol": sym,
+                "quantity": int(row["initial_qty"]),
+                "entry_price": pos.entry_option_price,
+                "exit_price": exit_px,
+                "roi_pct": roi_pct,
+                "realized_pnl_usd": total_net_pnl,
+                "fees_usd": total_fees,
+                "reason": reason or "CLOSED",
+                "spot_verified": spot is not None,
+                "note": "local hypothetical close at real bid; no broker order",
+            })
+        return results
+
+    def summary(self, session: str | None = None) -> dict:
+        if session is not None:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT * FROM positions WHERE session_date_et = ? ORDER BY opened_at ASC", (session,)
+            ).fetchall()]
+        else:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT * FROM positions ORDER BY opened_at ASC"
+            ).fetchall()]
+
+        open_rows = [r for r in rows if r["status"] == "OPEN"]
+        closed = [r for r in rows if r["status"] == "CLOSED"]
+        closed.sort(key=lambda r: (r["closed_at"] or "", r["opened_at"] or ""))
+
+        wins = sum(1 for r in closed if float(r["realized_pnl_usd"] or 0.0) > 0)
+        losses = sum(1 for r in closed if float(r["realized_pnl_usd"] or 0.0) < 0)
+        breakeven = sum(1 for r in closed if float(r["realized_pnl_usd"] or 0.0) == 0)
+        closed_trades = len(closed)
+        win_rate_pct = round(100.0 * wins / closed_trades, 2) if closed_trades > 0 else None
+
+        cumulative = 0.0
+        peak = 0.0
+        max_drawdown = 0.0
+        by_close_reason: dict[str, int] = {}
+        by_ticker: dict[str, dict[str, Any]] = {}
+        for row in closed:
+            pnl = float(row["realized_pnl_usd"] or 0.0)
+            cumulative += pnl
+            if cumulative > peak:
+                peak = cumulative
+            max_drawdown = max(max_drawdown, peak - cumulative)
+            reason = str(row["close_reason"] or "UNKNOWN")
+            by_close_reason[reason] = by_close_reason.get(reason, 0) + 1
+            tk = str(row["ticker"])
+            bucket = by_ticker.setdefault(tk, {"trades": 0, "pnl_usd": 0.0})
+            bucket["trades"] += 1
+            bucket["pnl_usd"] = round(bucket["pnl_usd"] + pnl, 2)
+
+        total_fees = round(sum(float(r["fees_usd"] or 0.0) for r in rows), 2)
+        return {
+            "session_filter": session,
+            "open_count": len(open_rows),
+            "open_positions": [r["contract_symbol"] for r in open_rows],
+            "closed_trades": closed_trades,
+            "wins": wins,
+            "losses": losses,
+            "breakeven": breakeven,
+            "win_rate_pct": win_rate_pct,
+            "total_realized_pnl_usd": round(cumulative, 2),
+            "total_fees_usd": total_fees,
+            "max_drawdown_usd": round(max_drawdown, 2),
+            "by_close_reason": by_close_reason,
+            "by_ticker": by_ticker,
+        }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect GEX Buyer shadow simulation ledger")
+    parser.add_argument("--summary", action="store_true", help="print JSON performance summary")
+    parser.add_argument("--session", help="filter by ET session date YYYY-MM-DD")
+    parser.add_argument("--db", default=str(STATE), help="path to GEX buyer SQLite database")
+    args = parser.parse_args()
+    if not args.summary:
+        parser.error("--summary is required")
+    book = GexBuyerBook(Path(args.db))
+    try:
+        print(json.dumps(book.summary(session=args.session), ensure_ascii=False, indent=2))
+    finally:
+        book.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

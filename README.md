@@ -2,6 +2,28 @@
 
 当前代码**只输出候选信号和退出判断，不会连接 Robinhood 下单**。尚未完成真实行情与订单接口验收，也没有可证明的胜率或日收益。`$100–200/天`不是系统保证或仓位目标。
 
+## 多引擎架构总览（统一 Nightwatch 只读接口｜月配额可控）
+
+本仓库现包含三套相互隔离的盘中研究与本地影子模拟引擎，均采用零外部依赖的 Python 3 标准库实现，并通过三个错峰 `LaunchAgent` 在每个交易日开盘前自动就绪：
+
+1. **引擎 1 · SPX 0DTE 垂直价差卖方 (`market_monitor.py`)** — `09:20 ET`（`06:20 AM PT`）启动
+   - 仅使用 `SPX` Heatmap + 5 分钟 K 线，10:00–12:00 ET 入场、13:00 ET 强平，推送至 `#spx日内垂直交易`。
+2. **引擎 2 · GEX 0DTE/1DTE 方向买方 (`gex_buyer_monitor.py`)** — `09:22 ET`（`06:22 AM PT`）启动
+   - 扫描 15 只高流动性核心标的（5 分钟 Heatmap 快照 + 1 分钟批量报价与 Parity 现货校验），3 层评分≥55，-22%/+150% 双轨棘轮管理，15:50 ET 强平 0DTE，推送至 `#gex-0dte方向买方`。
+3. **引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — `09:24 ET`（`06:24 AM PT`）启动
+   - 每 2 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–120 DTE、告警年龄 ≤ 5 分钟），**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签（跳板/悬崖/无序、主导墙 `+/- 上/下`、路径厚/薄）、ANCHOR 空间余量与执行价差/追高门禁（Ask 入场）。
+   - 同时维护 `MAIN` 主影子账本与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），持仓按实时 Bid 执行 `-20%` 双确认硬止损、`+50%` 回吐 `20pp`（底线 `+30%`）移动止盈及 NYSE 常规/半日市收盘强平（`15:50` / `12:50 ET`），推送至 `#flow异常大单归因`。
+
+```bash
+# 管理三套无人值守 LaunchAgent（--service spx | gex-buyer | flow）
+python3 manage_schedule.py --service flow --install
+python3 manage_schedule.py --service flow --status
+python3 flow_paper.py --summary
+python3 gex_buyer_paper.py --summary
+```
+
+三套引擎共享全局 60 RPM 节流与月度配额保护（`< 15,000` 预警、`< 3,000` 暂停开新仓），正常交易日合计月消耗约占 100,000 配额的 35%–40%。
+
 ## 策略版本 2.3（SPX 0DTE 双向垂直价差）
 
 - 只研究 `SPX` 的当日到期 `SPXW`，美东 `10:00–12:00 ET` 入场（至少需要 6 根已完成 5 分钟 K 线），`13:00 ET` 强制平仓；内置 NYSE 交易日与美国法定假日日历（休市日自动退出）。

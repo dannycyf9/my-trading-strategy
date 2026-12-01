@@ -17,7 +17,7 @@ class NightwatchError(RuntimeError):
 
 
 class NightwatchClient:
-    def __init__(self, key: str | None = None, opener=urlopen):
+    def __init__(self, key: str | None = None, opener=urlopen, *, min_interval_seconds: float = 1.2):
         if key:
             self._key = key
         else:
@@ -28,6 +28,7 @@ class NightwatchClient:
         if not self._key:
             raise NightwatchError("YEHANGSHE_API_KEY is not set")
         self._opener = opener
+        self._min_interval = max(0.0, float(min_interval_seconds))
         self._last_request = 0.0
         self.monthly_remaining = None
 
@@ -36,7 +37,7 @@ class NightwatchClient:
             raise ValueError("unexpected API path")
         for attempt in range(max_attempts):
             # Account is shared; this client stays below 50 RPM and <=1 snapshot/sec.
-            delay = 1.2 - (time.monotonic() - self._last_request)
+            delay = self._min_interval - (time.monotonic() - self._last_request)
             if delay > 0:
                 time.sleep(delay)
             self._last_request = time.monotonic()
@@ -125,6 +126,10 @@ class NightwatchClient:
             raise ValueError("this strategy requires SPX")
         return self.get("/v1/derived/heatmap/" + quote(ticker) + "/snapshot")
 
+    def heatmap_snapshot_for(self, ticker: str) -> dict:
+        self._validate_ticker(ticker)
+        return self.get("/v1/derived/heatmap/" + quote(ticker) + "/snapshot")
+
     def heatmap_live(self, ticker: str = "SPX", metric: str = "gex") -> dict:
         self._validate_ticker(ticker)
         if metric not in ("gex", "vex"):
@@ -185,3 +190,19 @@ class NightwatchClient:
         if any(not c.startswith("SPXW") or not c.isalnum() for c in contracts):
             raise ValueError("only SPXW option contracts are accepted")
         return self.get("/v1/options/quotes?" + urlencode({"contracts": ",".join(contracts)}))
+
+    def option_quotes_batch(self, contracts: list[str]) -> dict:
+        if not contracts or len(contracts) > 50:
+            raise ValueError("request 1-50 option contracts")
+        occ_re = re.compile(r"^[A-Z]{1,6}[0-9]{6}[CP][0-9]{8}\Z")
+        if any(not isinstance(c, str) or not occ_re.fullmatch(c) for c in contracts):
+            raise ValueError("invalid OCC option contract symbol")
+        return self.get("/v1/options/quotes?" + urlencode({"contracts": ",".join(contracts)}))
+
+    def flow_trades(self, params: dict | None = None) -> dict:
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        if "limit" in clean:
+            limit = int(clean["limit"])
+            if not 1 <= limit <= 25:
+                raise ValueError("flow_trades limit must be 1..25")
+        return self.get("/v1/flow/trades" + self._query_suffix(clean))
