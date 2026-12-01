@@ -1,5 +1,6 @@
 import unittest
 import io
+import json
 import tempfile
 import urllib.error
 from datetime import datetime, timedelta
@@ -7,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from discord_notifier import DeliveryError, build_message, deliver
+from discord_notifier import DeliveryError, build_message, build_payload, deliver
 from spx_vertical import evaluate
 from spread_exit import SpreadPosition, evaluate_exit
 
@@ -175,6 +176,65 @@ class StrategyTests(unittest.TestCase):
                  "session_date_et": "2026-11-11"}
         with self.assertRaises(ValueError):
             build_message(event)
+        with self.assertRaises(ValueError):
+            build_payload(event)
+
+    def test_discord_build_payload_rich_embeds(self):
+        open_ev = {
+            "event_type": "shadow_open",
+            "title_prefix": "GEX 方向买方",
+            "signal_id": "PLTR:2026-12-01T15:40:00+00:00",
+            "session_date_et": "2026-12-01",
+            "ticker": "PLTR",
+            "contract": "PLTR261204C00177500 × 1",
+            "entry_price": "$4.75",
+        }
+        p_open = build_payload(open_ev)
+        self.assertEqual(p_open["allowed_mentions"], {"parse": []})
+        self.assertEqual(p_open["embeds"][0]["color"], 0x22C55E)
+        self.assertIn("🟢", p_open["embeds"][0]["title"])
+        self.assertIn("非券商订单", p_open["embeds"][0]["footer"]["text"])
+        self.assertGreaterEqual(len(p_open["embeds"][0]["fields"]), 2)
+
+        close_win = {
+            "event_type": "shadow_close",
+            "title_prefix": "GEX 方向买方",
+            "signal_id": "win-close",
+            "session_date_et": "2026-12-01",
+            "ticker": "PLTR",
+            "roi_pct": "+21.6%",
+            "realized_pnl_usd": 95.0,
+        }
+        p_win = build_payload(close_win)
+        self.assertEqual(p_win["embeds"][0]["color"], 0x22C55E)
+        self.assertIn("✅", p_win["embeds"][0]["title"])
+
+        close_loss = {
+            "event_type": "shadow_close",
+            "title_prefix": "Flow 异动归因",
+            "signal_id": "loss-close",
+            "session_date_et": "2026-12-01",
+            "ticker": "NVDA",
+            "roi_pct": "-21.9%",
+            "realized_pnl_usd": -250.16,
+        }
+        p_loss = build_payload(close_loss)
+        self.assertEqual(p_loss["embeds"][0]["color"], 0xEF4444)
+        self.assertIn("❌", p_loss["embeds"][0]["title"])
+
+        captured_bodies = []
+
+        def opener(request, timeout):
+            captured_bodies.append(json.loads(request.data.decode("utf-8")))
+            return io.BytesIO(b'{"id":"embed-msg-1"}')
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict("os.environ", {"DISCORD_SPX_WEBHOOK_URL":
+                                            f"https://discord.com/api/webhooks/{123}/test-token"}):
+                status = deliver(open_ev, db_path=directory + "/events.sqlite3", opener=opener)
+                self.assertEqual(status, "sent")
+        self.assertIn("embeds", captured_bodies[0])
+        self.assertEqual(captured_bodies[0]["embeds"][0]["color"], 0x22C55E)
 
     def test_discord_event_is_sent_at_most_once(self):
         event = {"event_type": "signal", "signal_id": "s1",

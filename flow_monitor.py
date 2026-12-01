@@ -563,52 +563,130 @@ def _safe_deliver(event: dict[str, Any], *, channel: str | None = None) -> None:
         )
 
 
+def _flow_exit_reason_cn(reason: str | None) -> str:
+    mapping = {
+        "HARD_STOP_20PCT": "双 Tick 触及 -20% 硬止损",
+        "TRAILING_STOP_20PP": "回吐 20pp 移动止盈（保底 +30%）",
+        "EOD_FLATTEN": "尾盘统一清仓",
+        "DTE_EXIT": "临近到期平仓（DTE ≤ 1）",
+        "TIME_EXIT": "达到最大持有天数（14 天）",
+    }
+    raw = str(reason or "平仓")
+    return mapping.get(raw, raw)
+
+
+def _flow_short_c(ev: dict[str, Any]) -> str:
+    strike = ev.get("strike_usd")
+    right = ev.get("right", "")
+    if strike is not None and right:
+        return f"{float(strike):g}{right}"
+    return str(ev.get("contract_symbol", ""))
+
+
+def _flow_held_label(ev: dict[str, Any], now_et: datetime) -> str:
+    closed_dt = parse_ts_tz(ev.get("closed_at")) or now_et.astimezone(ET)
+    closed_et = closed_dt.astimezone(ET)
+    opened_dt = parse_ts_tz(ev.get("opened_at"))
+    if opened_dt is not None:
+        mins = max(0, int(round((closed_et - opened_dt.astimezone(ET)).total_seconds() / 60.0)))
+        if mins >= 1440:
+            return f"{closed_et.strftime('%H:%M')}（持仓 {mins // 1440} 天）"
+        return f"{closed_et.strftime('%H:%M')}（持仓 {mins} 分钟）"
+    return closed_et.strftime("%H:%M")
+
+
 def publish_shadow_events(events: list[dict[str, Any]], now_et: datetime) -> None:
     session = now_et.astimezone(ET).date().isoformat()
+    now_hm = now_et.astimezone(ET).strftime("%H:%M")
     for ev in events:
         status = ev.get("status")
         if status == "SHADOW_OPEN":
-            f1_text = None
+            f1_text = "N/A"
             if ev.get("f1_below_avg") is not None and ev.get("f1_gap_pct") is not None:
                 tag = "ask < avg" if ev["f1_below_avg"] else "ask >= avg"
                 f1_text = f"{tag} ({float(ev['f1_gap_pct']):+.1f}%)"
+            short_c = _flow_short_c(ev)
+            dir_text = "CALL（看涨）" if ev["right"] == "C" else "PUT（看跌）"
+            ledger = ev.get("ledger", "MAIN")
+            entry_px = float(ev["entry_ask_usd"])
+            qty = int(ev.get("quantity") or 1)
+            total_cost = entry_px * 100.0 * qty
+            opened_dt = parse_ts_tz(ev.get("opened_at"))
+            open_hm = opened_dt.astimezone(ET).strftime("%H:%M") if opened_dt else now_hm
+            prem_text = f"${float(ev['flow_premium_usd']):,.0f}（{ev['flow_side']} · 均价 ${float(ev['flow_avg_price_usd']):.2f}）"
             _safe_deliver({
                 "event_type": "shadow_open",
                 "title_prefix": "Flow 异动归因",
                 "strategy_version": STRATEGY_VERSION,
                 "signal_id": ev["position_id"],
                 "session_date_et": session,
-                "ledger": ev.get("ledger", "MAIN"),
+                "ledger": ledger,
                 "ticker": ev["ticker"],
                 "direction": "CALL" if ev["right"] == "C" else "PUT",
                 "expiration": ev["expiration"],
-                "contract": f"{ev['contract_symbol']} × {ev['quantity']}",
-                "notional_usd": f"${float(ev['flow_premium_usd']):,.0f} ({ev['flow_side']}, 均价 ${float(ev['flow_avg_price_usd']):.2f})",
+                "contract": f"{ev['contract_symbol']} × {qty}",
+                "notional_usd": prem_text,
                 "gex_label": ev.get("gex_label"),
                 "anchor_state": ev.get("anchor_permission"),
                 "f1_tag": f1_text,
-                "entry_price": f"${float(ev['entry_ask_usd']):.2f}",
+                "entry_price": f"${entry_px:.2f}",
                 "reason": "本地模拟开仓（实盘 Ask 成交；非券商订单）",
+                "embed_title": f"🟢 开仓 {ev['ticker']} {short_c}｜Flow 异动归因",
+                "embed_fields": [
+                    {"name": "方向 / 账本", "value": f"{dir_text} / {ledger}", "inline": True},
+                    {"name": "开仓时间 (美东)", "value": open_hm, "inline": True},
+                    {"name": "大单权利金", "value": prem_text, "inline": True},
+                    {"name": "期权买入价", "value": f"${entry_px:.2f}（按 ask）", "inline": True},
+                    {"name": "张数 / 总成本", "value": f"{qty} 张 / ${total_cost:,.0f}", "inline": True},
+                    {"name": "合约", "value": f"`{ev['contract_symbol']}`\n(到期 {ev['expiration']})", "inline": True},
+                    {"name": "GEX 三维归因", "value": str(ev.get("gex_label") or "N/A"), "inline": True},
+                    {"name": "ANCHOR 空间", "value": str(ev.get("anchor_permission") or "N/A"), "inline": True},
+                    {"name": "F1 价差标签", "value": f1_text, "inline": True},
+                    {"name": "开仓说明", "value": "按实时 Ask 模拟成交，持续追踪 GEX 归因与 F1 表现", "inline": False},
+                ],
+                "embed_footer": f"{ev['position_id']} · 本地模拟盘（假设成交，非券商订单）",
             }, channel="flow")
         elif status == "SHADOW_CLOSE":
             total_fee = round(float(ev.get("entry_fee_usd", 0.0)) + float(ev.get("exit_fee_usd", 0.0)), 2)
+            short_c = _flow_short_c(ev)
+            dir_text = "CALL（看涨）" if ev["right"] == "C" else "PUT（看跌）"
+            ledger = ev.get("ledger", "MAIN")
+            entry_px = float(ev["entry_ask_usd"])
+            exit_px = float(ev["exit_bid_usd"])
+            roi = float(ev["roi_pct"])
+            pnl = float(ev["net_pnl_usd"])
+            pnl_s = f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"
+            icon = "✅" if pnl >= 0 else "❌"
+            qty = int(ev.get("quantity") or 1)
+            reason_full = f"{_flow_exit_reason_cn(ev.get('exit_reason'))}（含估算手续费 ${total_fee:.2f}）"
             _safe_deliver({
                 "event_type": "shadow_close",
                 "title_prefix": "Flow 异动归因",
                 "strategy_version": STRATEGY_VERSION,
                 "signal_id": f"{ev['position_id']}-close",
                 "session_date_et": session,
-                "ledger": ev.get("ledger", "MAIN"),
+                "ledger": ledger,
                 "ticker": ev["ticker"],
                 "direction": "CALL" if ev["right"] == "C" else "PUT",
                 "expiration": ev["expiration"],
-                "contract": f"{ev['contract_symbol']} × {ev['quantity']}",
+                "contract": f"{ev['contract_symbol']} × {qty}",
                 "gex_label": ev.get("gex_label"),
-                "entry_price": f"${float(ev['entry_ask_usd']):.2f}",
-                "exit_price": f"${float(ev['exit_bid_usd']):.2f}",
-                "roi_pct": f"{float(ev['roi_pct']):+.1f}%",
+                "entry_price": f"${entry_px:.2f}",
+                "exit_price": f"${exit_px:.2f}",
+                "roi_pct": f"{roi:+.1f}%",
                 "realized_pnl_usd": ev["net_pnl_usd"],
-                "reason": f"{ev.get('exit_reason')}（含估算手续费 ${total_fee:.2f}）",
+                "reason": reason_full,
+                "embed_title": f"{icon} 平仓 {ev['ticker']} {short_c}｜{pnl_s} ({roi:+.1f}%)",
+                "embed_fields": [
+                    {"name": "方向 / 账本", "value": f"{dir_text} / {ledger}", "inline": True},
+                    {"name": "平仓时间 (美东)", "value": _flow_held_label(ev, now_et), "inline": True},
+                    {"name": "平仓价格", "value": f"${exit_px:.2f}（买入 ${entry_px:.2f}）", "inline": True},
+                    {"name": "净盈亏", "value": f"{pnl_s}（{roi:+.1f}%，{qty} 张）", "inline": True},
+                    {"name": "GEX 三维归因", "value": str(ev.get("gex_label") or "N/A"), "inline": True},
+                    {"name": "合约", "value": f"`{ev['contract_symbol']}`\n(到期 {ev['expiration']})", "inline": True},
+                    {"name": "平仓原因", "value": reason_full, "inline": False},
+                ],
+                "embed_footer": f"{ev['position_id']} · 本地模拟盘（假设成交，非券商订单）",
             }, channel="flow")
         elif status == "SHADOW_URGENT_REVIEW":
             et = now_et.astimezone(ET)

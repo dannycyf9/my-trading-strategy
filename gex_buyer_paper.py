@@ -176,10 +176,18 @@ class GexBuyerBook:
             "right": candidate.right,
             "quantity": qty,
             "entry_price": ask,
+            "bid_price": float(clean_q["bid_usd"]),
+            "ask_price": ask,
             "entry_spot": candidate.spot_usd,
             "stop_loss_spot": candidate.stop_loss_spot,
             "target_spot": candidate.target_spot,
             "open_fee_usd": open_fee,
+            "opened_at_et": now.astimezone(ET).strftime("%H:%M"),
+            "regime": candidate.regime,
+            "node_growth": candidate.node_growth,
+            "wall_migration": candidate.wall_migration,
+            "is_0dte": candidate.is_0dte,
+            "notes": candidate.notes,
             "note": "local hypothetical buy at real ask; no broker order",
         }
 
@@ -325,6 +333,8 @@ class GexBuyerBook:
                 except Exception:
                     self.db.rollback()
                     raise
+                opened_et = parse_ts(row["opened_at"]).astimezone(ET).strftime("%H:%M")
+                closed_et = now.astimezone(ET).strftime("%H:%M")
                 results.append({
                     "status": "SHADOW_SCALE_OUT",
                     "simulation_id": row["id"],
@@ -333,10 +343,20 @@ class GexBuyerBook:
                     "structure_type": row["structure_type"],
                     "expiration": row["expiration"],
                     "contract_symbol": sym,
+                    "strike_usd": float(row["strike_usd"]),
+                    "right": row["right"],
                     "sold_qty": sold_qty,
                     "remaining_qty": new_rem,
                     "entry_price": pos.entry_option_price,
                     "exit_price": exit_px,
+                    "entry_spot": pos.entry_spot,
+                    "exit_spot": spot,
+                    "target_spot": pos.target_spot,
+                    "peak_roi_pct": pos.peak_roi_pct,
+                    "trailing_stop_level_pct": pos.trailing_stop_level_pct,
+                    "held_minutes": round(held_min),
+                    "opened_at_et": opened_et,
+                    "closed_at_et": closed_et,
                     "roi_pct": roi_pct,
                     "realized_pnl_usd": part_pnl,
                     "reason": reason or "SCALE_OUT_50",
@@ -375,6 +395,8 @@ class GexBuyerBook:
             except Exception:
                 self.db.rollback()
                 raise
+            opened_et = parse_ts(row["opened_at"]).astimezone(ET).strftime("%H:%M")
+            closed_et = now.astimezone(ET).strftime("%H:%M")
             results.append({
                 "status": "SHADOW_CLOSE",
                 "simulation_id": row["id"],
@@ -383,9 +405,19 @@ class GexBuyerBook:
                 "structure_type": row["structure_type"],
                 "expiration": row["expiration"],
                 "contract_symbol": sym,
+                "strike_usd": float(row["strike_usd"]),
+                "right": row["right"],
                 "quantity": int(row["initial_qty"]),
                 "entry_price": pos.entry_option_price,
                 "exit_price": exit_px,
+                "entry_spot": pos.entry_spot,
+                "exit_spot": spot,
+                "target_spot": pos.target_spot,
+                "peak_roi_pct": pos.peak_roi_pct,
+                "trailing_stop_level_pct": pos.trailing_stop_level_pct,
+                "held_minutes": round(held_min),
+                "opened_at_et": opened_et,
+                "closed_at_et": closed_et,
                 "roi_pct": roi_pct,
                 "realized_pnl_usd": total_net_pnl,
                 "fees_usd": total_fees,

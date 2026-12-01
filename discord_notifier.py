@@ -129,6 +129,200 @@ def build_message(event: dict) -> str:
     return message
 
 
+def _parse_number(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    cleaned = str(val).strip().replace(",", "").replace("$", "").replace("USD", "").strip()
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _fmt_signed_usd(val: object) -> str | None:
+    num = _parse_number(val)
+    if num is None:
+        return None
+    sign = "+" if num >= 0 else "-"
+    return f"{sign}${abs(num):,.2f}"
+
+
+def _sanitize_embed_fields(raw_fields: list[dict]) -> list[dict]:
+    clean: list[dict] = []
+    for item in raw_fields:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()
+        value = str(item.get("value", "")).strip()
+        if not name or not value:
+            continue
+        clean.append({
+            "name": name[:256],
+            "value": value[:1024],
+            "inline": bool(item.get("inline", True)),
+        })
+        if len(clean) >= 25:
+            break
+    return clean
+
+
+def _default_embed_color(kind: str, event: dict) -> int:
+    pnl = _parse_number(event.get("realized_pnl_usd"))
+    if kind in ("shadow_close", "exit_fill"):
+        return 0xEF4444 if (pnl is not None and pnl < 0) else 0x22C55E
+    if kind in ("shadow_open", "filled", "signal"):
+        return 0x22C55E
+    if kind == "exit_signal":
+        return 0xF59E0B
+    if kind == "fault":
+        return 0xEF4444
+    if kind == "report":
+        return 0x3B82F6
+    return 0x6366F1
+
+
+def _default_username(kind: str, title_prefix: str, event: dict) -> str:
+    explicit = event.get("embed_username")
+    if explicit:
+        candidate = str(explicit).strip()
+    elif kind in ("ops", "fault"):
+        candidate = f"{title_prefix} · 系统监控"
+    elif "GEX" in title_prefix:
+        candidate = "GEX 方向买方模拟盘"
+    elif "Flow" in title_prefix:
+        candidate = "Flow 异动归因模拟盘"
+    elif "SPX" in title_prefix:
+        candidate = "SPX 0DTE 垂直研究模拟盘"
+    else:
+        candidate = f"{title_prefix} 模拟盘"
+    # Discord webhook API forbids "discord" or "clyde" anywhere in username.
+    cleaned = re.sub(r"(?i)(discord|clyde)", "策略", candidate).strip()
+    return (cleaned or "交易信号助手")[:80]
+
+
+def _default_embed_title(kind: str, title_prefix: str, session_date: str, event: dict) -> str:
+    explicit = event.get("embed_title")
+    if explicit:
+        return str(explicit).strip()[:256]
+    ticker = str(event.get("ticker") or "").strip()
+    pnl = _parse_number(event.get("realized_pnl_usd"))
+    pnl_str = _fmt_signed_usd(pnl) if pnl is not None else None
+    roi = event.get("roi_pct")
+    head_ticker = f"{ticker} " if ticker else ""
+
+    if kind == "shadow_open":
+        return f"🟢 开仓 {head_ticker}｜{title_prefix}".strip()[:256]
+    if kind == "shadow_close":
+        icon = "❌" if (pnl is not None and pnl < 0) else "✅"
+        tail = ""
+        if pnl_str is not None and roi is not None:
+            tail = f"｜{pnl_str} ({roi})"
+        elif pnl_str is not None:
+            tail = f"｜{pnl_str}"
+        elif roi is not None:
+            tail = f"｜{roi}"
+        return f"{icon} 平仓 {head_ticker}{title_prefix}{tail}".strip()[:256]
+    if kind == "exit_signal":
+        return f"🟡 减半止盈 {head_ticker}｜{title_prefix}".strip()[:256]
+    if kind == "signal":
+        return f"📣 研究候选｜{title_prefix}"[:256]
+    if kind == "fault":
+        suffix = f" · {ticker}" if ticker else ""
+        return f"⚠️ 故障告警｜{title_prefix}{suffix}"[:256]
+    if kind == "report":
+        return f"📊 收盘复盘｜{title_prefix}（{session_date}）"[:256]
+    if kind == "ops":
+        return f"⚙️ 系统状态｜{title_prefix}"[:256]
+    if kind == "plan":
+        return f"🗓️ 盘前计划｜{title_prefix}（{session_date}）"[:256]
+    if kind == "connection_test":
+        return f"🔔 连通测试｜{title_prefix}"[:256]
+    if kind == "filled":
+        return f"✅ 券商确认成交｜{head_ticker}{title_prefix}".strip()[:256]
+    if kind == "exit_fill":
+        icon = "❌" if (pnl is not None and pnl < 0) else "✅"
+        return f"{icon} 券商确认平仓｜{head_ticker}{title_prefix}".strip()[:256]
+    return f"【{title_prefix}｜{ALLOWED_EVENTS[kind]}】"[:256]
+
+
+def build_payload(event: dict) -> dict:
+    """Validate event via build_message() and build a Discord Rich Embed webhook payload."""
+    build_message(event)
+    kind = str(event["event_type"])
+    signal_id = str(event["signal_id"])
+    session_date = str(event["session_date_et"])
+    title_prefix = str(event.get("title_prefix") or "SPX 研究策略")
+
+    raw_fields = event.get("embed_fields")
+    if isinstance(raw_fields, list):
+        fields = _sanitize_embed_fields(raw_fields)
+    else:
+        auto_fields: list[dict] = []
+        inline_specs = (
+            ("ticker", "标的"), ("structure", "结构原型"), ("score", "综合评分"),
+            ("direction", "方向"), ("ledger", "账本"), ("expiration", "到期日"),
+            ("contract", "合约"), ("short_leg", "短腿"), ("long_leg", "长腿"),
+            ("quantity", "组数"), ("entry_price", "模拟入场价"), ("exit_price", "模拟出场价"),
+            ("roi_pct", "收益率"), ("realized_pnl_usd", "本地净盈亏"),
+            ("target_spot", "目标现货价"), ("stop_spot", "现货止损价"),
+            ("credit_usd", "净权利金/股"), ("debit_usd", "回购价/股"),
+            ("max_loss_usd", "最大理论亏损"), ("invalidation_spot", "现货失效价"),
+            ("notional_usd", "大单金额"), ("gex_label", "GEX 三维归因"),
+            ("anchor_state", "ANCHOR 空间"), ("f1_tag", "F1 价差标签"),
+            ("quota_remaining", "剩余配额"), ("broker_order_id", "券商订单 ID"),
+            ("data_at", "数据时间"),
+        )
+        for key, label in inline_specs:
+            val = event.get(key)
+            if val is None or str(val).strip() == "":
+                continue
+            if key == "contract":
+                text_val = f"`{val}`"
+            elif key == "realized_pnl_usd":
+                text_val = _fmt_signed_usd(val) or str(val)
+            else:
+                text_val = str(val)
+            auto_fields.append({"name": label, "value": text_val, "inline": True})
+
+        for key, label in (
+            ("session_summary", "当日汇总"),
+            ("cumulative_summary", "累计汇总"),
+            ("reason", "说明 / 原因"),
+        ):
+            val = event.get(key)
+            if val is not None and str(val).strip() != "":
+                auto_fields.append({"name": label, "value": str(val), "inline": False})
+        fields = _sanitize_embed_fields(auto_fields)
+
+    explicit_footer = event.get("embed_footer")
+    if explicit_footer:
+        footer_text = str(explicit_footer).strip()[:2048]
+    else:
+        if kind in ("shadow_open", "shadow_close"):
+            badge = "本地模拟盘（假设成交，非券商订单）"
+        elif kind == "signal":
+            badge = "研究候选（未下单）"
+        elif kind in ("filled", "exit_fill"):
+            badge = f"券商订单 #{event['broker_order_id']}"
+        else:
+            badge = ALLOWED_EVENTS[kind]
+        footer_text = f"{signal_id} · 交易日 {session_date} · {badge}"[:2048]
+
+    embed: dict = {
+        "title": _default_embed_title(kind, title_prefix, session_date, event),
+        "color": _default_embed_color(kind, event),
+        "fields": fields,
+        "footer": {"text": footer_text},
+    }
+    return {
+        "username": _default_username(kind, title_prefix, event),
+        "allowed_mentions": {"parse": []},
+        "embeds": [embed],
+    }
+
+
 def _webhook_url(channel: str = "spx") -> str:
     env_vars = CHANNEL_ENV_VARS.get(channel)
     if not env_vars:
@@ -147,7 +341,7 @@ def _webhook_url(channel: str = "spx") -> str:
 
 def deliver(event: dict, *, db_path: str = "state/discord_events.sqlite3",
             opener=_open_no_redirect, channel: str | None = None) -> str:
-    message = build_message(event)
+    payload = build_payload(event)
     resolved_channel = channel or default_channel_for_event(event["event_type"])
     url = _webhook_url(resolved_channel)
     key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
@@ -167,8 +361,7 @@ def deliver(event: dict, *, db_path: str = "state/discord_events.sqlite3",
             conn.execute("INSERT INTO deliveries VALUES (?, 'sending', ?)",
                          (key, datetime.now(timezone.utc).isoformat()))
         conn.commit()
-        body = json.dumps({"content": message, "allowed_mentions": {"parse": []}},
-                          ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(url + "?wait=true", data=body,
                                          headers={"Content-Type": "application/json",
                                                   "User-Agent": "DiscordBot (https://github.com/dannycyf9/my-trading-strategy, 0.3)"},

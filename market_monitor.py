@@ -556,15 +556,35 @@ def publish_observation(output: dict, now: datetime) -> str | None:
     q = output["quote"]
     side = output.get("side", "PUT_CREDIT")
     leg_type = "Put" if side == "PUT_CREDIT" else "Call"
-    event = {"event_type": "signal", "signal_id": output["bucket_at"],
-             "session_date_et": now.astimezone(ET).date().isoformat(),
-             "data_at": output["bucket_at"], "direction": f"{side}_RESEARCH_ONLY",
-             "expiration": now.astimezone(ET).date().isoformat(),
-             "short_leg": f"SPXW {q['short_strike']} {leg_type}",
-             "long_leg": f"SPXW {q['long_strike']} {leg_type}",
-             "quantity": 1, "credit_usd": q["indicative_credit_usd"],
-             "max_loss_usd": q["indicative_max_loss_usd"],
-             "reason": "研究候选；模拟账户持仓和日盈亏未核对；未下单"}
+    side_cn = "Put 贷方价差" if side == "PUT_CREDIT" else "Call 贷方价差"
+    short_k = f"{float(q['short_strike']):g}"
+    long_k = f"{float(q['long_strike']):g}"
+    session = now.astimezone(ET).date().isoformat()
+    inv = output.get("invalidation_spot")
+    event = {
+        "event_type": "signal",
+        "signal_id": output["bucket_at"],
+        "session_date_et": session,
+        "data_at": output["bucket_at"],
+        "direction": f"{side}_RESEARCH_ONLY",
+        "expiration": session,
+        "short_leg": f"SPXW {q['short_strike']} {leg_type}",
+        "long_leg": f"SPXW {q['long_strike']} {leg_type}",
+        "quantity": 1,
+        "credit_usd": q["indicative_credit_usd"],
+        "max_loss_usd": q["indicative_max_loss_usd"],
+        "reason": "研究候选；模拟账户持仓和日盈亏未核对；未下单",
+        "embed_title": f"📣 研究候选 SPXW｜{side_cn} {short_k}/{long_k}{leg_type}",
+        "embed_fields": [
+            {"name": "策略方向", "value": side_cn, "inline": True},
+            {"name": "短腿卖出", "value": f"`SPXW {short_k} {leg_type}`", "inline": True},
+            {"name": "长腿保护", "value": f"`SPXW {long_k} {leg_type}`", "inline": True},
+            {"name": "净权利金", "value": f"${float(q['indicative_credit_usd']):.2f} / 组", "inline": True},
+            {"name": "最大理论亏损", "value": f"${float(q['indicative_max_loss_usd']):.2f} / 组", "inline": True},
+            {"name": "现货失效价", "value": f"{float(inv):.2f}" if inv is not None else "N/A", "inline": True},
+            {"name": "说明", "value": "研究候选；模拟账户持仓和日盈亏未核对；未下单", "inline": False},
+        ],
+    }
     return deliver(event)
 
 
@@ -812,23 +832,68 @@ def main() -> int:
                             if delivery:
                                 print(json.dumps({"discord": delivery}), flush=True)
                             if shadow_result and shadow_result["status"] in ("SHADOW_OPEN", "SHADOW_CLOSE", "SHADOW_URGENT_REVIEW"):
+                                st = shadow_result["status"]
                                 shadow_side = shadow_result.get("side", "PUT_CREDIT")
                                 leg_type = "Put" if shadow_side == "PUT_CREDIT" else "Call"
+                                side_cn = "Put 贷方价差" if shadow_side == "PUT_CREDIT" else "Call 贷方价差"
                                 default_fault_id = f"shadow-data-failure-{_five_min_bucket_iso(now)}"
-                                event = {"event_type": "shadow_open" if shadow_result["status"] == "SHADOW_OPEN" else
-                                         "shadow_close" if shadow_result["status"] == "SHADOW_CLOSE" else "fault",
-                                         "signal_id": shadow_result.get("simulation_id") or default_fault_id,
-                                         "session_date_et": now.astimezone(ET).date().isoformat(),
-                                         "direction": f"{shadow_side}_SHADOW_ONLY",
-                                         "expiration": shadow_result.get("expiration"),
-                                         "short_leg": f"SPXW {shadow_result['short_strike']} {leg_type}" if "short_strike" in shadow_result else None,
-                                         "long_leg": f"SPXW {shadow_result['long_strike']} {leg_type}" if "long_strike" in shadow_result else None,
-                                         "invalidation_spot": shadow_result.get("invalidation_spot"),
-                                         "reason": shadow_result.get("reason", shadow_result.get("note", "local hypothetical fill")),
-                                         "credit_usd": shadow_result.get("credit_points"),
-                                         "debit_usd": shadow_result.get("debit_points"),
-                                         "max_loss_usd": shadow_result.get("max_loss_usd"),
-                                         "realized_pnl_usd": shadow_result.get("realized_pnl_usd")}
+                                sig_id = shadow_result.get("simulation_id") or default_fault_id
+                                ev_reason = shadow_result.get("reason", shadow_result.get("note", "local hypothetical fill"))
+                                event = {
+                                    "event_type": "shadow_open" if st == "SHADOW_OPEN" else
+                                    "shadow_close" if st == "SHADOW_CLOSE" else "fault",
+                                    "signal_id": sig_id,
+                                    "session_date_et": now.astimezone(ET).date().isoformat(),
+                                    "direction": f"{shadow_side}_SHADOW_ONLY",
+                                    "expiration": shadow_result.get("expiration"),
+                                    "short_leg": f"SPXW {shadow_result['short_strike']} {leg_type}" if "short_strike" in shadow_result else None,
+                                    "long_leg": f"SPXW {shadow_result['long_strike']} {leg_type}" if "long_strike" in shadow_result else None,
+                                    "invalidation_spot": shadow_result.get("invalidation_spot"),
+                                    "reason": ev_reason,
+                                    "credit_usd": shadow_result.get("credit_points"),
+                                    "debit_usd": shadow_result.get("debit_points"),
+                                    "max_loss_usd": shadow_result.get("max_loss_usd"),
+                                    "realized_pnl_usd": shadow_result.get("realized_pnl_usd"),
+                                }
+                                if st in ("SHADOW_OPEN", "SHADOW_CLOSE") and "short_strike" in shadow_result and "long_strike" in shadow_result:
+                                    sk = f"{float(shadow_result['short_strike']):g}"
+                                    lk = f"{float(shadow_result['long_strike']):g}"
+                                    cr = shadow_result.get("credit_points")
+                                    cr_txt = f"${float(cr):.2f}" if cr is not None else "N/A"
+                                    ml = shadow_result.get("max_loss_usd")
+                                    ml_txt = f"${float(ml):.2f}" if ml is not None else "N/A"
+                                    if st == "SHADOW_OPEN":
+                                        inv = shadow_result.get("invalidation_spot")
+                                        event["embed_title"] = f"🟢 开仓 SPXW｜{side_cn} {sk}/{lk}{leg_type}"
+                                        event["embed_fields"] = [
+                                            {"name": "策略方向", "value": side_cn, "inline": True},
+                                            {"name": "短腿卖出", "value": f"`SPXW {sk} {leg_type}`", "inline": True},
+                                            {"name": "长腿保护", "value": f"`SPXW {lk} {leg_type}`", "inline": True},
+                                            {"name": "净权利金", "value": cr_txt, "inline": True},
+                                            {"name": "最大理论亏损", "value": ml_txt, "inline": True},
+                                            {"name": "现货失效价", "value": f"{float(inv):.2f}" if inv is not None else "N/A", "inline": True},
+                                            {"name": "到期日", "value": str(shadow_result.get("expiration") or "N/A"), "inline": True},
+                                            {"name": "张数", "value": "1 组", "inline": True},
+                                            {"name": "开仓说明", "value": str(ev_reason), "inline": False},
+                                        ]
+                                        event["embed_footer"] = f"{sig_id} · 本地模拟盘（假设成交，非券商订单）"
+                                    else:
+                                        pnl = float(shadow_result.get("realized_pnl_usd") or 0.0)
+                                        pnl_s = f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"
+                                        icon = "✅" if pnl >= 0 else "❌"
+                                        db = shadow_result.get("debit_points")
+                                        db_txt = f"${float(db):.2f}" if db is not None else "N/A"
+                                        event["embed_title"] = f"{icon} 平仓 SPXW {side_cn} {sk}/{lk}{leg_type}｜{pnl_s}"
+                                        event["embed_fields"] = [
+                                            {"name": "策略方向", "value": side_cn, "inline": True},
+                                            {"name": "短腿卖出", "value": f"`SPXW {sk} {leg_type}`", "inline": True},
+                                            {"name": "长腿保护", "value": f"`SPXW {lk} {leg_type}`", "inline": True},
+                                            {"name": "净盈亏", "value": pnl_s, "inline": True},
+                                            {"name": "入场净权利金", "value": cr_txt, "inline": True},
+                                            {"name": "平仓回购价", "value": db_txt, "inline": True},
+                                            {"name": "平仓原因", "value": str(ev_reason), "inline": False},
+                                        ]
+                                        event["embed_footer"] = f"{sig_id} · 本地模拟盘（假设成交，非券商订单）"
                                 print(json.dumps({"discord": deliver(event)}), flush=True)
                         except (DeliveryError, ValueError) as exc:
                             print(json.dumps({"discord": "FAILED", "reason": str(exc)}), file=sys.stderr)

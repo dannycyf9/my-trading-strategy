@@ -313,11 +313,75 @@ def _safe_deliver(event: dict, *, channel: str | None = None) -> None:
               file=sys.stderr)
 
 
+def _fmt_strike(strike: float | None) -> str:
+    if strike is None:
+        return ""
+    return f"{float(strike):g}"
+
+
+def _structure_label_cn(structure_type: str | None, direction: str | None) -> str:
+    dir_cn = "看涨" if direction == "BULLISH" else "看跌" if direction == "BEARISH" else (direction or "")
+    mapping = {
+        "SHORT_GAMMA_VACUUM_SQUEEZE": "逼空",
+        "SPRINGBOARD_STRUCTURE": "跳板",
+        "CLIFF_STRUCTURE": "悬崖",
+    }
+    base = mapping.get(str(structure_type or ""), str(structure_type or "结构"))
+    return f"{base}（{dir_cn}）" if dir_cn else base
+
+
+def _exit_reason_cn(reason: str | None) -> str:
+    mapping = {
+        "INITIAL_STOP_LOSS": "触及初始止损（-22% 硬止损）",
+        "DEAD_MOMENTUM_TRUNCATE_10M": "18 分钟动能衰减截断",
+        "TIME_DECAY_STAGNATION": "25 分钟横盘滞涨退出",
+        "TRAILING_STOP": "连续棘轮锁利回落触发",
+        "SPOT_STOP_LOSS": "触及现货止损 / 保本止损线",
+        "STRUCTURE_TARGET": "到达结构目标位",
+        "HARD_TAKE_PROFIT": "触及 +150% 硬止盈上限",
+        "SCALE_OUT_50": "触及 +80% 减半止盈",
+        "EOD_0DTE_CLOSE": "15:50 ET 0DTE 尾盘强平",
+    }
+    raw = str(reason or "平仓")
+    return mapping.get(raw, raw)
+
+
 def publish_shadow_events(events: list[dict], now: datetime) -> None:
     session = now.astimezone(ET).date().isoformat()
+    now_hm = now.astimezone(ET).strftime("%H:%M")
     for ev in events:
         status = ev.get("status")
         if status == "SHADOW_OPEN":
+            strike_txt = _fmt_strike(ev.get("strike_usd"))
+            right = ev.get("right", "")
+            short_c = f"{strike_txt}{right}" if strike_txt and right else ev.get("contract_symbol", "")
+            cat_cn = _structure_label_cn(ev.get("structure_type"), ev.get("direction"))
+            entry_px = float(ev["entry_price"])
+            qty = int(ev.get("quantity") or 1)
+            total_cost = entry_px * 100.0 * qty
+            single_cost = entry_px * 100.0
+            bid_px = ev.get("bid_price")
+            ask_px = ev.get("ask_price")
+            px_text = (
+                f"${entry_px:.2f}（按 ask；bid {float(bid_px):.2f} / ask {float(ask_px):.2f}）"
+                if bid_px is not None and ask_px is not None
+                else f"${entry_px:.2f}（按 ask）"
+            )
+            entry_spot = float(ev["entry_spot"])
+            target_spot = float(ev["target_spot"])
+            stop_spot = float(ev["stop_loss_spot"])
+            risk_pts = abs(entry_spot - stop_spot)
+            rr_text = f"{abs(target_spot - entry_spot) / risk_pts:.2f}" if risk_pts > 1e-6 else "N/A"
+            env_text = (
+                f"{ev.get('regime')} / {ev.get('node_growth')} / {ev.get('wall_migration')}"
+                if ev.get("regime")
+                else ("0DTE" if ev.get("is_0dte") else "近月")
+            )
+            notes_val = ev.get("notes")
+            if isinstance(notes_val, (list, tuple)):
+                basis_text = "；".join(str(x) for x in notes_val if x) or str(ev.get("note", "local hypothetical buy"))
+            else:
+                basis_text = str(notes_val or ev.get("note", "local hypothetical buy"))
             _safe_deliver({
                 "event_type": "shadow_open",
                 "title_prefix": "GEX 方向买方",
@@ -326,15 +390,45 @@ def publish_shadow_events(events: list[dict], now: datetime) -> None:
                 "ticker": ev["ticker"],
                 "structure": ev["structure_type"],
                 "score": f"{ev['score']:.1f}/100",
-                "direction": f"{ev['direction']} ({ev['right']})",
+                "direction": f"{ev['direction']} ({right})",
                 "expiration": ev["expiration"],
-                "contract": f"{ev['contract_symbol']} × {ev['quantity']}",
-                "entry_price": f"${ev['entry_price']:.2f}",
-                "target_spot": f"{ev['target_spot']:.2f}",
-                "stop_spot": f"{ev['stop_loss_spot']:.2f}",
-                "reason": ev.get("note", "local hypothetical buy"),
+                "contract": f"{ev['contract_symbol']} × {qty}",
+                "entry_price": f"${entry_px:.2f}",
+                "target_spot": f"{target_spot:.2f}",
+                "stop_spot": f"{stop_spot:.2f}",
+                "reason": basis_text,
+                "embed_title": f"🟢 开仓 {ev['ticker']} {short_c}｜{cat_cn}",
+                "embed_fields": [
+                    {"name": "类别", "value": cat_cn, "inline": True},
+                    {"name": "开仓时间 (美东)", "value": ev.get("opened_at_et") or now_hm, "inline": True},
+                    {"name": "评分", "value": f"{ev['score']:.0f}（≥55 放行）", "inline": True},
+                    {"name": "期权买入价", "value": px_text, "inline": True},
+                    {"name": "张数 / 总成本", "value": f"{qty} 张 / ${total_cost:,.0f}（单张 ${single_cost:,.0f}）", "inline": True},
+                    {"name": "合约", "value": f"`{ev['contract_symbol']}`\n(到期 {ev['expiration']})", "inline": True},
+                    {"name": "开仓现价", "value": f"{entry_spot:.2f}", "inline": True},
+                    {"name": "目标价", "value": f"{target_spot:.2f}", "inline": True},
+                    {"name": "现货止损", "value": f"{stop_spot:.2f}", "inline": True},
+                    {"name": "结构盈亏比", "value": rr_text, "inline": True},
+                    {"name": "环境 / 演化 / 迁移", "value": env_text, "inline": True},
+                    {"name": "周期", "value": "0DTE 当日到期" if ev.get("is_0dte") else "1DTE+ 短波段", "inline": True},
+                    {"name": "开仓依据", "value": basis_text, "inline": False},
+                ],
+                "embed_footer": f"{ev['simulation_id']} · 本地模拟盘（假设成交，非券商订单）",
             }, channel="gex_buyer")
         elif status == "SHADOW_SCALE_OUT":
+            strike_txt = _fmt_strike(ev.get("strike_usd"))
+            right = ev.get("right", "")
+            short_c = f"{strike_txt}{right}" if strike_txt and right else ev.get("contract_symbol", "")
+            cat_cn = _structure_label_cn(ev.get("structure_type"), ev.get("direction"))
+            pnl = float(ev["realized_pnl_usd"])
+            pnl_s = f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"
+            held = ev.get("held_minutes")
+            time_txt = f"{ev.get('closed_at_et') or now_hm}（持仓 {held} 分钟）" if held is not None else (ev.get("closed_at_et") or now_hm)
+            spot_txt = (
+                f"{float(ev['entry_spot']):.2f} → {float(ev['exit_spot']):.2f}"
+                if ev.get("entry_spot") is not None and ev.get("exit_spot") is not None
+                else "N/A"
+            )
             _safe_deliver({
                 "event_type": "exit_signal",
                 "title_prefix": "GEX 方向买方",
@@ -350,8 +444,42 @@ def publish_shadow_events(events: list[dict], now: datetime) -> None:
                 "roi_pct": f"{ev['roi_pct']:+.1f}%",
                 "realized_pnl_usd": ev["realized_pnl_usd"],
                 "reason": ev.get("reason", "SCALE_OUT_50"),
+                "embed_title": f"🟡 减半止盈 {ev['ticker']} {short_c}｜{pnl_s} ({ev['roi_pct']:+.1f}%)",
+                "embed_fields": [
+                    {"name": "类别", "value": cat_cn, "inline": True},
+                    {"name": "触发时间 (美东)", "value": time_txt, "inline": True},
+                    {"name": "卖出价格", "value": f"${ev['exit_price']:.2f}（买入 ${ev['entry_price']:.2f}）", "inline": True},
+                    {"name": "落袋盈亏", "value": f"{pnl_s}（平半 {ev['sold_qty']} 张）", "inline": True},
+                    {"name": "现价变化", "value": spot_txt, "inline": True},
+                    {"name": "剩余持仓", "value": f"留 {ev['remaining_qty']} 张\n`{ev['contract_symbol']}`", "inline": True},
+                    {"name": "触发原因", "value": _exit_reason_cn(ev.get("reason")), "inline": False},
+                ],
+                "embed_footer": f"{ev['simulation_id']} · 本地模拟盘（假设成交，非券商订单）",
             }, channel="gex_buyer")
         elif status == "SHADOW_CLOSE":
+            strike_txt = _fmt_strike(ev.get("strike_usd"))
+            right = ev.get("right", "")
+            short_c = f"{strike_txt}{right}" if strike_txt and right else ev.get("contract_symbol", "")
+            cat_cn = _structure_label_cn(ev.get("structure_type"), ev.get("direction"))
+            pnl = float(ev["realized_pnl_usd"])
+            pnl_s = f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"
+            icon = "✅" if pnl >= 0 else "❌"
+            held = ev.get("held_minutes")
+            time_txt = f"{ev.get('closed_at_et') or now_hm}（持仓 {held} 分钟）" if held is not None else (ev.get("closed_at_et") or now_hm)
+            if ev.get("entry_spot") is not None and ev.get("exit_spot") is not None:
+                tgt = ev.get("target_spot")
+                tgt_txt = f"（目标 {_fmt_strike(tgt)}）" if tgt is not None else ""
+                spot_txt = f"{float(ev['entry_spot']):.2f} → {float(ev['exit_spot']):.2f}{tgt_txt}"
+            else:
+                spot_txt = "N/A"
+            peak = ev.get("peak_roi_pct")
+            peak_txt = f"{float(peak):+.1f}%\n`{ev['contract_symbol']}`" if peak is not None else f"`{ev['contract_symbol']}`"
+            reason_cn = _exit_reason_cn(ev.get("reason"))
+            trail_lvl = ev.get("trailing_stop_level_pct")
+            if ev.get("reason") == "TRAILING_STOP" and peak is not None and trail_lvl is not None:
+                reason_cn = f"{reason_cn}：期间最高 {float(peak):+.1f}%，锁利线 {float(trail_lvl):+.1f}%，回落到 {ev['roi_pct']:+.1f}% 触发"
+            reason_full = f"{reason_cn}（含估算手续费 ${ev.get('fees_usd', 0.0):.2f}）"
+            opened_tag = f"开仓 {ev['opened_at_et']} · " if ev.get("opened_at_et") else ""
             _safe_deliver({
                 "event_type": "shadow_close",
                 "title_prefix": "GEX 方向买方",
@@ -366,7 +494,18 @@ def publish_shadow_events(events: list[dict], now: datetime) -> None:
                 "exit_price": f"${ev['exit_price']:.2f}",
                 "roi_pct": f"{ev['roi_pct']:+.1f}%",
                 "realized_pnl_usd": ev["realized_pnl_usd"],
-                "reason": f"{ev.get('reason')}（含估算手续费 ${ev.get('fees_usd', 0.0):.2f}）",
+                "reason": reason_full,
+                "embed_title": f"{icon} 平仓 {ev['ticker']} {short_c}｜{pnl_s} ({ev['roi_pct']:+.1f}%)",
+                "embed_fields": [
+                    {"name": "类别", "value": cat_cn, "inline": True},
+                    {"name": "平仓时间 (美东)", "value": time_txt, "inline": True},
+                    {"name": "平仓价格", "value": f"${ev['exit_price']:.2f}（买入 ${ev['entry_price']:.2f}）", "inline": True},
+                    {"name": "净盈亏", "value": f"{pnl_s}（{ev['roi_pct']:+.1f}%，{ev['quantity']} 张）", "inline": True},
+                    {"name": "现价", "value": spot_txt, "inline": True},
+                    {"name": "峰值 / 合约", "value": peak_txt, "inline": True},
+                    {"name": "平仓原因", "value": reason_full, "inline": False},
+                ],
+                "embed_footer": f"{ev['simulation_id']} · {opened_tag}本地模拟盘（假设成交，非券商订单）",
             }, channel="gex_buyer")
         elif status == "SHADOW_URGENT_REVIEW":
             _safe_deliver({
