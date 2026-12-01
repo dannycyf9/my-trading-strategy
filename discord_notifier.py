@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from secrets_loader import SecretError, get_secret
+
 
 ALLOWED_EVENTS = {
     "connection_test": "连接测试｜无交易",
@@ -32,9 +34,28 @@ ALLOWED_EVENTS = {
     "exit_signal": "退出信号｜待执行",
     "exit_fill": "券商确认平仓",
     "fault": "数据或执行故障",
+    "ops": "系统运维｜状态通知",
     "report": "盘后报告",
 }
+CHANNEL_ENV_VARS = {
+    "spx": ("DISCORD_SPX_WEBHOOK_URL",),
+    "ops": ("DISCORD_OPS_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
+    "report": ("DISCORD_REPORT_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
+    "premarket": ("DISCORD_PREMARKET_WEBHOOK_URL", "DISCORD_REPORT_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
+    "gex_buyer": ("DISCORD_GEX_BUYER_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
+    "flow": ("DISCORD_FLOW_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
+}
 WEBHOOK_RE = re.compile(r"https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+\Z")
+
+
+def default_channel_for_event(event_type: str) -> str:
+    if event_type in ("fault", "ops"):
+        return "ops"
+    if event_type == "report":
+        return "report"
+    if event_type == "plan":
+        return "premarket"
+    return "spx"
 
 
 class DeliveryError(RuntimeError):
@@ -81,6 +102,9 @@ def build_message(event: dict) -> str:
         ("debit_usd", "回购价/股"), ("max_loss_usd", "最大理论亏损"),
         ("realized_pnl_usd", "本地模拟盈亏/美元"),
         ("invalidation_spot", "现货失效价"), ("reason", "原因"),
+        ("quota_remaining", "剩余配额"),
+        ("session_summary", "当日汇总"),
+        ("cumulative_summary", "累计汇总"),
         ("broker_order_id", "券商订单 ID"),
     ):
         value = event.get(key)
@@ -92,17 +116,27 @@ def build_message(event: dict) -> str:
     return message
 
 
-def _webhook_url() -> str:
-    url = os.environ.get("DISCORD_SPX_WEBHOOK_URL", "")
-    if not WEBHOOK_RE.fullmatch(url):
-        raise DeliveryError("DISCORD_SPX_WEBHOOK_URL is missing or invalid")
-    return url
+def _webhook_url(channel: str = "spx") -> str:
+    env_vars = CHANNEL_ENV_VARS.get(channel)
+    if not env_vars:
+        raise DeliveryError("unknown Discord channel")
+    for var_name in env_vars:
+        try:
+            url = get_secret(var_name) or ""
+        except SecretError as exc:
+            raise DeliveryError(str(exc)) from None
+        if url:
+            if not WEBHOOK_RE.fullmatch(url):
+                raise DeliveryError(f"{var_name} is invalid")
+            return url
+    raise DeliveryError(f"{env_vars[0]} is missing or invalid")
 
 
 def deliver(event: dict, *, db_path: str = "state/discord_events.sqlite3",
-            opener=_open_no_redirect) -> str:
+            opener=_open_no_redirect, channel: str | None = None) -> str:
     message = build_message(event)
-    url = _webhook_url()
+    resolved_channel = channel or default_channel_for_event(event["event_type"])
+    url = _webhook_url(resolved_channel)
     key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -160,12 +194,34 @@ def main() -> int:
     parser.add_argument("--send", action="store_true", help="actually send to Discord")
     parser.add_argument("--test-connection", action="store_true",
                         help="prompt for webhook invisibly and send one no-trade test")
+    parser.add_argument("--test-all-channels", action="store_true",
+                        help="test every configured Discord channel webhook")
     args = parser.parse_args()
     try:
+        if args.test_all_channels:
+            if args.event_json:
+                raise ValueError("event_json is not used with --test-all-channels")
+            today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+            results: dict[str, str] = {}
+            any_failed = False
+            for ch in ("spx", "ops", "report", "premarket", "gex_buyer", "flow"):
+                primary_var = CHANNEL_ENV_VARS[ch][0]
+                if not get_secret(primary_var):
+                    results[ch] = "SKIPPED (not configured)"
+                    continue
+                event = {"event_type": "connection_test", "signal_id": f"connection-test-{ch}",
+                         "session_date_et": today, "reason": f"频道连通测试（{ch}）；无交易、无订单"}
+                try:
+                    results[ch] = deliver(event, channel=ch)
+                except (DeliveryError, ValueError) as exc:
+                    results[ch] = f"FAILED ({exc})"
+                    any_failed = True
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+            return 1 if any_failed else 0
         if args.test_connection:
             if args.event_json:
                 raise ValueError("event_json is not used with --test-connection")
-            if not os.environ.get("DISCORD_SPX_WEBHOOK_URL"):
+            if not get_secret("DISCORD_SPX_WEBHOOK_URL"):
                 os.environ["DISCORD_SPX_WEBHOOK_URL"] = getpass.getpass("Discord Webhook URL (hidden): ")
             today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
             event = {"event_type": "connection_test", "signal_id": "connection-test",

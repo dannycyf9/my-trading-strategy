@@ -22,11 +22,14 @@ from zoneinfo import ZoneInfo
 
 from discord_notifier import DeliveryError, deliver
 from local_paper import ShadowBook, ShadowError
+from market_calendar import is_nyse_trading_day
 from nightwatch_client import NightwatchClient, NightwatchError
 from spx_vertical import evaluate, ts
 
 ET = ZoneInfo("America/New_York")
 STATE = Path("state/market_monitor.sqlite3")
+QUOTA_WARN_THRESHOLD = 15000
+QUOTA_PAUSE_ENTRIES_THRESHOLD = 3000
 
 
 class DataUnavailable(ValueError):
@@ -52,45 +55,101 @@ def _market_data(response: dict) -> object:
     return response["data"]
 
 
-def normalize_bars(response: dict, now: datetime) -> list[dict]:
-    """Accept only bars with explicit start_at/end_at; an ambiguous timestamp fails.
+def _parse_ohlc_row(item: dict) -> dict[str, float]:
+    usd_keys = ("open_usd", "high_usd", "low_usd", "close_usd")
+    plain_keys = ("open", "high", "low", "close")
+    keys = usd_keys if all(k in item for k in usd_keys) else plain_keys
+    try:
+        bar = {
+            "open": float(item[keys[0]]),
+            "high": float(item[keys[1]]),
+            "low": float(item[keys[2]]),
+            "close": float(item[keys[3]]),
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise DataUnavailable("bad OHLC values") from exc
+    if not all(math.isfinite(v) and v > 0 for v in bar.values()):
+        raise DataUnavailable("nonpositive OHLC values")
+    if not bar["low"] <= min(bar["open"], bar["close"]) <= max(bar["open"], bar["close"]) <= bar["high"]:
+        raise DataUnavailable("inconsistent OHLC row")
+    return bar
 
-    Nightwatch's generic OHLC endpoint has no public response schema. When the
-    actual feed uses a different timestamp field, adapt this after inspecting
-    a real authenticated response; never guess whether a time marks bar start.
-    """
+
+def _aggregate_1m_to_5m(raw: list[dict], session_date, now: datetime) -> list[dict]:
+    buckets: dict[datetime, dict[datetime, dict[str, float]]] = {}
+    seen_minutes: set[datetime] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise DataUnavailable("bad OHLC row")
+        if "bar_at" not in item:
+            raise DataUnavailable("1m OHLC bar lacks explicit bar_at")
+        start_at = ts(item["bar_at"])
+        start_et = start_at.astimezone(ET)
+        if start_et.date() != session_date or not time(9, 30) <= start_et.time() < time(16, 0):
+            continue
+        if start_at + timedelta(minutes=1) > now:
+            continue
+        if start_et in seen_minutes:
+            raise DataUnavailable("duplicate SPX 1m bar")
+        seen_minutes.add(start_et)
+        ohlc = _parse_ohlc_row(item)
+        bucket_start = start_et.replace(minute=start_et.minute - (start_et.minute % 5), second=0, microsecond=0)
+        buckets.setdefault(bucket_start, {})[start_et] = ohlc
+
+    bars: list[dict] = []
+    for bucket_start in sorted(buckets):
+        bucket_end = bucket_start + timedelta(minutes=5)
+        if bucket_end > now:
+            continue
+        minute_map = buckets[bucket_start]
+        expected = [bucket_start + timedelta(minutes=offset) for offset in range(5)]
+        if any(m not in minute_map for m in expected):
+            raise DataUnavailable("incomplete SPX 5m bucket from 1m bars")
+        ordered = [minute_map[m] for m in expected]
+        bars.append({
+            "open": ordered[0]["open"],
+            "high": max(b["high"] for b in ordered),
+            "low": min(b["low"] for b in ordered),
+            "close": ordered[-1]["close"],
+            "end_at": bucket_end.isoformat(),
+        })
+    return bars
+
+
+def normalize_bars(response: dict, now: datetime) -> list[dict]:
+    """Normalize SPX 5m bars from explicit 5m candles or Nightwatch 1m SPX bars."""
     data = _market_data(response)
     raw = data if isinstance(data, list) else next(
         (data[k] for k in ("bars", "candles") if isinstance(data, dict) and isinstance(data.get(k), list)), None)
     if not isinstance(raw, list):
         raise DataUnavailable("SPX OHLC bar shape is unverified")
     session = now.astimezone(ET).date()
-    bars = []
-    for item in raw:
-        if not isinstance(item, dict):
-            raise DataUnavailable("bad OHLC row")
-        if "end_at" in item:
-            end_at = ts(item["end_at"])
-        elif "start_at" in item:
-            end_at = ts(item["start_at"]) + timedelta(minutes=5)
-        else:
-            raise DataUnavailable("OHLC bar lacks explicit start_at/end_at")
-        et_end = end_at.astimezone(ET)
-        if (et_end.date() != session or end_at > now or
-                not time(9, 35) <= et_end.time() <= time(16, 0)):
-            continue
-        try:
-            bar = {k: float(item[k]) for k in ("open", "high", "low", "close")}
-        except (KeyError, TypeError, ValueError) as exc:
-            raise DataUnavailable("bad OHLC values") from exc
-        if not all(math.isfinite(v) and v > 0 for v in bar.values()):
-            raise DataUnavailable("nonpositive OHLC values")
-        if not bar["low"] <= min(bar["open"], bar["close"]) <= max(bar["open"], bar["close"]) <= bar["high"]:
-            raise DataUnavailable("inconsistent OHLC row")
-        bar["end_at"] = end_at.isoformat()
-        bars.append(bar)
+    is_one_minute = (
+        (isinstance(data, dict) and data.get("interval") == "1m")
+        or (len(raw) > 0 and isinstance(raw[0], dict) and "bar_at" in raw[0] and "open_usd" in raw[0])
+    )
+    if is_one_minute:
+        bars = _aggregate_1m_to_5m(raw, session, now)
+    else:
+        bars = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise DataUnavailable("bad OHLC row")
+            if "end_at" in item:
+                end_at = ts(item["end_at"])
+            elif "start_at" in item:
+                end_at = ts(item["start_at"]) + timedelta(minutes=5)
+            else:
+                raise DataUnavailable("OHLC bar lacks explicit start_at/end_at")
+            et_end = end_at.astimezone(ET)
+            if (et_end.date() != session or end_at > now or
+                    not time(9, 35) <= et_end.time() <= time(16, 0)):
+                continue
+            bar = _parse_ohlc_row(item)
+            bar["end_at"] = end_at.isoformat()
+            bars.append(bar)
     bars.sort(key=lambda b: b["end_at"])
-    if len(bars) < 15 or len({b["end_at"] for b in bars}) != len(bars):
+    if len(bars) < 6 or len({b["end_at"] for b in bars}) != len(bars):
         raise DataUnavailable("missing or duplicate SPX 5m bars")
     if ts(bars[0]["end_at"]).astimezone(ET).time() != time(9, 35):
         raise DataUnavailable("SPX bars do not cover session open")
@@ -146,19 +205,89 @@ class Store:
         return cursor.rowcount == 1
 
 
-def osi_put(expiration: str, strike: float) -> str:
+def osi_option(expiration: str, right: str, strike: float) -> str:
+    if right not in ("P", "C"):
+        raise DataUnavailable("option right must be P or C")
     if strike <= 0 or strike * 1000 != round(strike * 1000):
         raise DataUnavailable("invalid option strike")
-    return f"SPXW{expiration[2:4]}{expiration[5:7]}{expiration[8:10]}P{round(strike * 1000):08d}"
+    return f"SPXW{expiration[2:4]}{expiration[5:7]}{expiration[8:10]}{right}{round(strike * 1000):08d}"
+
+
+def osi_put(expiration: str, strike: float) -> str:
+    return osi_option(expiration, "P", strike)
+
+
+def _zero_dte_cells(heatmap_now: dict | None, session: str) -> dict[float, float]:
+    if not isinstance(heatmap_now, dict):
+        return {}
+    data = heatmap_now.get("data", heatmap_now)
+    if not isinstance(data, dict) or not isinstance(data.get("cells"), list):
+        return {}
+    cells: dict[float, float] = {}
+    for cell in data["cells"]:
+        if not isinstance(cell, dict) or cell.get("expiration") != session:
+            continue
+        try:
+            strike = float(cell["strike_usd"])
+            gex = float(cell["net_dealer_gex_usd"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(strike) and strike > 0 and math.isfinite(gex):
+            cells[strike] = gex
+    return cells
+
+
+def select_strikes(
+    bars: list[dict],
+    spot: float,
+    atr: float,
+    side: str,
+    heatmap_now: dict | None = None,
+    session: str | None = None,
+) -> tuple[float, float, float | None]:
+    if side == "PUT_CREDIT":
+        safe_upper = min(bars[-1]["low"], spot - atr)
+        short = float(math.floor((safe_upper - 0.001) / 5) * 5)
+        step = -5.0
+    elif side == "CALL_CREDIT":
+        safe_lower = max(bars[-1]["high"], spot + atr)
+        short = float(math.ceil((safe_lower + 0.001) / 5) * 5)
+        step = 5.0
+    else:
+        raise DataUnavailable("unsupported spread side")
+
+    long = short + step
+    defense_wall: float | None = None
+    day = session
+    if day is None and isinstance(heatmap_now, dict):
+        data = heatmap_now.get("data", heatmap_now)
+        if isinstance(data, dict) and isinstance(data.get("session_date_et"), str):
+            day = data["session_date_et"]
+    cells = _zero_dte_cells(heatmap_now, day) if day else {}
+    total = sum(abs(v) for v in cells.values())
+    if total > 0:
+        short_gex = cells.get(short, 0.0)
+        if short_gex < 0 and (100.0 * abs(short_gex) / total) >= 15.0:
+            short = short + step
+            long = short + step
+        if side == "PUT_CREDIT":
+            walls = [k for k, v in cells.items() if v > 0 and (100.0 * v / total) >= 15.0 and short <= k < spot]
+            if walls:
+                defense_wall = max(walls)
+        else:
+            walls = [k for k, v in cells.items() if v > 0 and (100.0 * v / total) >= 15.0 and spot < k <= short]
+            if walls:
+                defense_wall = min(walls)
+    return short, long, defense_wall
 
 
 def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
-                     atr: float, session: str, now: datetime) -> dict:
+                     atr: float, session: str, now: datetime, *,
+                     side: str = "PUT_CREDIT", heatmap_now: dict | None = None) -> dict:
     """Read two exact contracts; never interpret a quote as a fill or order."""
-    safe_upper = min(bars[-1]["low"], spot - atr)
-    short = math.floor((safe_upper - 0.001) / 5) * 5
-    long = short - 5
-    symbols = [osi_put(session, short), osi_put(session, long)]
+    short, long, defense_wall = select_strikes(bars, spot, atr, side, heatmap_now=heatmap_now, session=session)
+    right = "P" if side == "PUT_CREDIT" else "C"
+    symbols = [osi_option(session, right, short), osi_option(session, right, long)]
     data = _market_data(client.option_quotes(symbols))
     if not isinstance(data, dict) or not isinstance(data.get("quotes"), list):
         raise DataUnavailable("option quote response shape unverified")
@@ -179,11 +308,23 @@ def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
     credit = short_bid - long_ask
     if not 0 < credit < 5:
         raise DataUnavailable("no positive executable spread credit")
-    return {"root": "SPXW", "right": "P", "short_strike": short,
-            "long_strike": long, "short_bid": short_bid, "long_ask": long_ask,
-            "quoted_at": min(ts(qshort["quoted_at"]), ts(qlong["quoted_at"])).isoformat(),
-            "indicative_credit_usd": round(credit * 100, 2),
-            "indicative_max_loss_usd": round((5 - credit) * 100, 2)}
+    out = {"root": "SPXW", "right": right, "short_strike": short,
+           "long_strike": long, "short_bid": short_bid, "long_ask": long_ask,
+           "quoted_at": min(ts(qshort["quoted_at"]), ts(qlong["quoted_at"])).isoformat(),
+           "indicative_credit_usd": round(credit * 100, 2),
+           "indicative_max_loss_usd": round((5 - credit) * 100, 2)}
+    if defense_wall is not None:
+        out["defense_wall"] = defense_wall
+    if qshort.get("ask_usd") is not None and qlong.get("bid_usd") is not None:
+        try:
+            short_ask = float(qshort["ask_usd"])
+            long_bid = float(qlong["bid_usd"])
+            if math.isfinite(short_ask) and short_ask > 0 and math.isfinite(long_bid) and long_bid >= 0:
+                out["short_ask"] = short_ask
+                out["long_bid"] = long_bid
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def run_once(client: NightwatchClient, store: Store, now: datetime,
@@ -196,34 +337,56 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
         return {"status": "WAITING", "bucket_at": bucket,
                 "spot_usd": float(raw["data"]["spot_usd"]),
                 "reason": "need an observed snapshot from 30 minutes earlier"}
-    bars = normalize_bars(client.spx_five_minute_bars(), now)
+    try:
+        raw_bars = client.spx_five_minute_bars(session)
+    except TypeError:
+        raw_bars = client.spx_five_minute_bars()
+    bars = normalize_bars(raw_bars, now)
     spot = float(raw["data"]["spot_usd"])
     if ts(bars[-1]["end_at"]) != ts(bucket) + timedelta(minutes=5):
         raise DataUnavailable("SPX bars and Heatmap bucket are not aligned")
-    atr = median(b["high"] - b["low"] for b in bars[-14:])
-    payload = {"bars": bars, "heatmap_30m_ago": old, "heatmap_now": raw,
-               "session_high_usd": max(b["high"] for b in bars),
-               "side": "PUT_CREDIT", "sleeve_equity_usd": 5000,
-               "day_pnl_usd": 0}
-    first = evaluate(payload, now)
+    atr = median(b["high"] - b["low"] for b in bars[-min(14, len(bars)):])
+    base_payload = {"bars": bars, "heatmap_30m_ago": old, "heatmap_now": raw,
+                    "session_high_usd": max(b["high"] for b in bars),
+                    "session_low_usd": min(b["low"] for b in bars),
+                    "sleeve_equity_usd": 5000, "day_pnl_usd": 0}
+    first_put = evaluate({**base_payload, "side": "PUT_CREDIT"}, now)
+    first_call = evaluate({**base_payload, "side": "CALL_CREDIT"}, now)
+
+    merged_structures = list(dict.fromkeys(first_put.structures + first_call.structures))
+    chosen_side: str | None = None
+    if first_put.structures and first_put.reasons == ("'quote'",):
+        chosen_side = "PUT_CREDIT"
+    elif first_call.structures and first_call.reasons == ("'quote'",):
+        chosen_side = "CALL_CREDIT"
+
     output = {"status": "NO_TRADE", "bucket_at": bucket,
               "spot_usd": spot,
-              "structures": list(first.structures), "reasons": list(first.reasons),
+              "structures": merged_structures,
+              "reasons": list(first_put.reasons if chosen_side != "CALL_CREDIT" else first_call.reasons),
               "execution": "DISABLED_ACCOUNT_AND_ORDER_STATE_UNVERIFIED"}
     # The first pass lacks a quote by design. Spend quote units only when that
     # is the sole remaining gate after structure, timing and pullback checks.
-    if allow_candidate_quotes and first.structures and first.reasons == ("'quote'",):
-        q = indicative_quote(client, bars, spot, atr, session, now)
-        payload["quote"] = {k: v for k, v in q.items() if not k.startswith("indicative_")}
-        result = evaluate(payload, now)
-        output["status"] = "RESEARCH_CANDIDATE" if result.status == "CANDIDATE_PUT_CREDIT" else "NO_TRADE"
+    if allow_candidate_quotes and chosen_side is not None:
+        q = indicative_quote(client, bars, spot, atr, session, now, side=chosen_side, heatmap_now=raw)
+        eval_payload = {**base_payload, "side": chosen_side,
+                        "quote": {k: v for k, v in q.items() if not k.startswith("indicative_")}}
+        result = evaluate(eval_payload, now)
+        output["status"] = (
+            "RESEARCH_CANDIDATE"
+            if result.status in ("CANDIDATE_PUT_CREDIT", "CANDIDATE_CALL_CREDIT")
+            else "NO_TRADE"
+        )
+        output["side"] = chosen_side
         output["reasons"] = list(result.reasons)
         output["quote"] = {"short_strike": q["short_strike"], "long_strike": q["long_strike"],
                            "short_bid": q["short_bid"], "long_ask": q["long_ask"],
                            "quoted_at": q["quoted_at"],
                            "indicative_credit_usd": q["indicative_credit_usd"],
                            "indicative_max_loss_usd": q["indicative_max_loss_usd"]}
-        output["invalidation_spot"] = bars[-1]["low"]
+        if q.get("defense_wall") is not None:
+            output["quote"]["defense_wall"] = q["defense_wall"]
+        output["invalidation_spot"] = bars[-1]["low"] if chosen_side == "PUT_CREDIT" else bars[-1]["high"]
     output["new_observation"] = store.record(bucket, output)
     return output
 
@@ -232,25 +395,112 @@ def publish_observation(output: dict, now: datetime) -> str | None:
     if output.get("status") != "RESEARCH_CANDIDATE" or not output.get("new_observation"):
         return None
     q = output["quote"]
+    side = output.get("side", "PUT_CREDIT")
+    leg_type = "Put" if side == "PUT_CREDIT" else "Call"
     event = {"event_type": "signal", "signal_id": output["bucket_at"],
              "session_date_et": now.astimezone(ET).date().isoformat(),
-             "data_at": output["bucket_at"], "direction": "PUT_CREDIT_RESEARCH_ONLY",
+             "data_at": output["bucket_at"], "direction": f"{side}_RESEARCH_ONLY",
              "expiration": now.astimezone(ET).date().isoformat(),
-             "short_leg": f"SPXW {q['short_strike']} Put",
-             "long_leg": f"SPXW {q['long_strike']} Put",
+             "short_leg": f"SPXW {q['short_strike']} {leg_type}",
+             "long_leg": f"SPXW {q['long_strike']} {leg_type}",
              "quantity": 1, "credit_usd": q["indicative_credit_usd"],
              "max_loss_usd": q["indicative_max_loss_usd"],
              "reason": "研究候选；模拟账户持仓和日盈亏未核对；未下单"}
     return deliver(event)
 
 
+def _format_summary(summary: dict) -> str:
+    win_rate = f"{summary['win_rate_pct']}%" if summary.get("win_rate_pct") is not None else "N/A"
+    has_open = "有" if summary.get("open_position") else "无"
+    return (
+        f"已平仓 {summary['closed_trades']} 笔｜胜率 {win_rate}｜"
+        f"净盈亏 ${summary['total_realized_pnl_usd']}（含费 ${summary.get('total_fees_usd', 0.0)}）｜"
+        f"最大回撤 ${summary['max_drawdown_usd']}｜持仓 {has_open}"
+    )
+
+
+def publish_daily_report(book: ShadowBook, session_date: str, quota_remaining: int | None, *, deliver_fn=deliver) -> str:
+    event = {
+        "event_type": "report",
+        "signal_id": "daily-close-13et",
+        "session_date_et": session_date,
+        "session_summary": _format_summary(book.summary(session=session_date)),
+        "cumulative_summary": _format_summary(book.summary()),
+        "quota_remaining": quota_remaining,
+        "reason": "SPX 0DTE 垂直价差 13:00 ET 收盘自动复盘（本地影子账本）",
+    }
+    return deliver_fn(event)
+
+
+def _safe_deliver(event: dict) -> None:
+    try:
+        status = deliver(event)
+        print(json.dumps({"discord": status}, ensure_ascii=False), flush=True)
+    except (DeliveryError, ValueError) as exc:
+        print(json.dumps({"discord": "FAILED", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
+
+
 def next_tick(now: datetime) -> datetime:
     et = now.astimezone(ET)
-    start = et.replace(hour=9, minute=35, second=10, microsecond=0)
+    start = et.replace(hour=9, minute=35, second=25, microsecond=0)
     if et < start:
         return start
     elapsed = (et - start).total_seconds()
     return start + timedelta(minutes=5 * (math.floor(elapsed / 300) + 1))
+
+
+def next_mark_tick(now: datetime) -> datetime:
+    et = now.astimezone(ET)
+    start = et.replace(hour=9, minute=35, second=25, microsecond=0)
+    if et < start:
+        return start
+    elapsed = (et - start).total_seconds()
+    return start + timedelta(minutes=math.floor(elapsed / 60) + 1)
+
+
+def fetch_spx_spot_now(client: NightwatchClient, now: datetime) -> float:
+    data = _market_data(client.index_price_now("SPX"))
+    if not isinstance(data, dict) or data.get("ticker") != "SPX":
+        raise DataUnavailable("SPX spot response is not SPX")
+    if "as_of" not in data or "index_points" not in data:
+        raise DataUnavailable("SPX spot response missing as_of or index_points")
+    stamp = ts(str(data["as_of"]))
+    if not now - timedelta(seconds=120) <= stamp <= now + timedelta(seconds=15):
+        raise DataUnavailable("SPX spot price unavailable or stale")
+    raw_spot = data["index_points"]
+    if isinstance(raw_spot, bool) or raw_spot is None:
+        raise DataUnavailable("invalid SPX index_points")
+    try:
+        spot = float(raw_spot)
+    except (TypeError, ValueError) as exc:
+        raise DataUnavailable("invalid SPX index_points") from exc
+    if not math.isfinite(spot) or spot <= 0:
+        raise DataUnavailable("invalid SPX index_points")
+    return spot
+
+
+def mark_open_position_1m(client: NightwatchClient, book: ShadowBook, now: datetime) -> tuple[dict, dict]:
+    spot_error: str | None = None
+    try:
+        spot: float | None = fetch_spx_spot_now(client, now)
+    except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError) as exc:
+        spot = None
+        spot_error = str(exc)
+    shadow_result = book.evaluate_open(client, spot, now)
+    mark_output: dict = {
+        "status": "MARK_1M" if spot is not None else "MARK_1M_SPOT_DEGRADED",
+        "checked_at": now.isoformat(),
+        "spot_usd": spot,
+    }
+    if spot_error is not None:
+        mark_output["spot_error"] = spot_error
+    return mark_output, shadow_result
+
+
+def _five_min_bucket_iso(now: datetime) -> str:
+    et = now.astimezone(ET)
+    floored = et.replace(minute=et.minute - (et.minute % 5), second=0, microsecond=0)
+    return floored.isoformat()
 
 
 def main() -> int:
@@ -269,58 +519,151 @@ def main() -> int:
         except BlockingIOError:
             print("another market monitor is already running", file=sys.stderr)
             return 1
+        if args.watch and not is_nyse_trading_day(datetime.now(ET).date()):
+            print(json.dumps({"status": "MARKET_CLOSED", "reason": "weekend or NYSE holiday"}), flush=True)
+            if args.discord:
+                _safe_deliver({
+                    "event_type": "ops",
+                    "signal_id": "market-closed",
+                    "session_date_et": datetime.now(ET).date().isoformat(),
+                    "reason": "周末或 NYSE 法定假日，今日休市跳过监控",
+                })
+            return 0
         try:
             client = NightwatchClient()
             remaining = assert_discover(client.discover())
             print(json.dumps({"status": "READY_LOCAL_SHADOW" if args.shadow else "READY_READ_ONLY",
-                              "quota_monthly_remaining": remaining}))
+                              "quota_monthly_remaining": remaining}), flush=True)
+            if args.watch and args.discord:
+                _safe_deliver({
+                    "event_type": "ops",
+                    "signal_id": "startup",
+                    "session_date_et": datetime.now(ET).date().isoformat(),
+                    "quota_remaining": remaining,
+                    "reason": "Mac mini 自动监控已就绪（SPX 垂直价差 2.3｜节点收回+正Gamma防守｜最小权利金$0.50｜+50%锁利→+75%止盈｜含$4手续费）",
+                })
             store = Store()
             book = ShadowBook() if args.shadow else None
+            quota_warned = False
+            quota_paused = False
+
+            def _check_quota(rem: int | None) -> None:
+                nonlocal quota_warned, quota_paused
+                if rem is None:
+                    return
+                session_et = datetime.now(ET).date().isoformat()
+                if rem < QUOTA_PAUSE_ENTRIES_THRESHOLD and not quota_paused:
+                    quota_paused = True
+                    quota_warned = True
+                    if args.watch and args.discord:
+                        _safe_deliver({
+                            "event_type": "ops",
+                            "signal_id": "quota-pause-entries",
+                            "session_date_et": session_et,
+                            "quota_remaining": rem,
+                            "reason": (
+                                f"Nightwatch 月剩余额度仅 {rem} (< {QUOTA_PAUSE_ENTRIES_THRESHOLD})，"
+                                "已暂停开新仓，仅保留持仓止损监控"
+                            ),
+                        })
+                elif rem < QUOTA_WARN_THRESHOLD and not quota_warned:
+                    quota_warned = True
+                    if args.watch and args.discord:
+                        _safe_deliver({
+                            "event_type": "ops",
+                            "signal_id": "quota-warning",
+                            "session_date_et": session_et,
+                            "quota_remaining": rem,
+                            "reason": f"Nightwatch 月剩余额度低于预警线：{rem} (< {QUOTA_WARN_THRESHOLD})",
+                        })
+
+            _check_quota(remaining)
             try:
                 while True:
                     now = datetime.now(timezone.utc)
                     et = now.astimezone(ET)
-                    if args.watch and et.time() >= time(13, 0, 10):
+                    if args.watch and et.time() >= time(13, 0, 25):
                         break
+                    had_open = bool(book and book.open_position())
+                    due = None
                     if args.watch:
-                        due = next_tick(now)
-                        if due.time() > time(13, 0, 10):
+                        due = next_mark_tick(now) if had_open else next_tick(now)
+                        if due.time() > time(13, 0, 25):
                             break
                         wall_time.sleep(max(0, (due - et).total_seconds()))
                         now = datetime.now(timezone.utc)
-                    try:
-                        had_open = bool(book and book.open_position())
-                        result = run_once(client, store, now, allow_candidate_quotes=not had_open)
-                    except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError) as exc:
-                        result = {"status": "DATA_FAILURE", "reason": str(exc),
-                                  "action": "NO_NEW_TRADE; URGENT_REVIEW_ANY_OPEN_SHADOW_POSITION"}
-                    print(json.dumps(result, ensure_ascii=False), flush=True)
+                    _check_quota(client.monthly_remaining)
+                    allow_new_entries = (
+                        client.monthly_remaining is None
+                        or client.monthly_remaining >= QUOTA_PAUSE_ENTRIES_THRESHOLD
+                    )
+                    is_1m_mark_only = args.watch and had_open and due is not None and (due.minute % 5 != 0)
                     shadow_result = None
-                    if book:
+                    if is_1m_mark_only and book is not None:
                         try:
-                            if result["status"] == "DATA_FAILURE":
-                                if book.open_position():
-                                    shadow_result = {"status": "SHADOW_URGENT_REVIEW",
-                                                     "reason": "market data unavailable; local position remains open"}
-                            elif had_open:
-                                shadow_result = book.evaluate_open(client, float(result["spot_usd"]), now)
-                            elif result["status"] == "RESEARCH_CANDIDATE":
-                                shadow_result = book.open_from_candidate(result, now)
-                        except (NightwatchError, ShadowError, KeyError, TypeError, ValueError) as exc:
-                            shadow_result = {"status": "SHADOW_URGENT_REVIEW" if book.open_position() else "SHADOW_REJECTED",
-                                             "reason": str(exc)}
+                            result, shadow_result = mark_open_position_1m(client, book, now)
+                        except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
+                            result = {"status": "DATA_FAILURE", "reason": str(exc),
+                                      "action": "NO_NEW_TRADE; URGENT_REVIEW_ANY_OPEN_SHADOW_POSITION"}
+                            shadow_result = {"status": "SHADOW_URGENT_REVIEW", "reason": str(exc)}
+                        print(json.dumps(result, ensure_ascii=False), flush=True)
                         if shadow_result:
                             print(json.dumps(shadow_result, ensure_ascii=False), flush=True)
+                    else:
+                        try:
+                            result = run_once(
+                                client,
+                                store,
+                                now,
+                                allow_candidate_quotes=(not had_open and allow_new_entries),
+                            )
+                        except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError) as exc:
+                            result = {"status": "DATA_FAILURE", "reason": str(exc),
+                                      "action": "NO_NEW_TRADE; URGENT_REVIEW_ANY_OPEN_SHADOW_POSITION"}
+                        print(json.dumps(result, ensure_ascii=False), flush=True)
+                        if book:
+                            try:
+                                if result["status"] == "DATA_FAILURE":
+                                    if book.open_position():
+                                        try:
+                                            try:
+                                                spot_now: float | None = fetch_spx_spot_now(client, now)
+                                            except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
+                                                spot_now = None
+                                            shadow_result = book.evaluate_open(client, spot_now, now)
+                                        except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc2:
+                                            shadow_result = {
+                                                "status": "SHADOW_URGENT_REVIEW",
+                                                "reason": f"market data unavailable ({exc2}); local position remains open",
+                                            }
+                                elif had_open:
+                                    shadow_result = book.evaluate_open(client, float(result["spot_usd"]), now)
+                                elif result["status"] == "RESEARCH_CANDIDATE" and allow_new_entries:
+                                    shadow_result = book.open_from_candidate(result, now)
+                            except (NightwatchError, ShadowError, KeyError, TypeError, ValueError) as exc:
+                                shadow_result = {"status": "SHADOW_URGENT_REVIEW" if book.open_position() else "SHADOW_REJECTED",
+                                                 "reason": str(exc)}
+                            if shadow_result:
+                                print(json.dumps(shadow_result, ensure_ascii=False), flush=True)
+                    _check_quota(client.monthly_remaining)
                     if args.discord:
                         try:
                             delivery = publish_observation(result, now)
                             if delivery:
                                 print(json.dumps({"discord": delivery}), flush=True)
                             if shadow_result and shadow_result["status"] in ("SHADOW_OPEN", "SHADOW_CLOSE", "SHADOW_URGENT_REVIEW"):
+                                shadow_side = shadow_result.get("side", "PUT_CREDIT")
+                                leg_type = "Put" if shadow_side == "PUT_CREDIT" else "Call"
+                                default_fault_id = f"shadow-data-failure-{_five_min_bucket_iso(now)}"
                                 event = {"event_type": "shadow_open" if shadow_result["status"] == "SHADOW_OPEN" else
                                          "shadow_close" if shadow_result["status"] == "SHADOW_CLOSE" else "fault",
-                                         "signal_id": shadow_result.get("simulation_id", "shadow-data-failure-" + str(result.get("bucket_at", now.isoformat()))),
+                                         "signal_id": shadow_result.get("simulation_id") or default_fault_id,
                                          "session_date_et": now.astimezone(ET).date().isoformat(),
+                                         "direction": f"{shadow_side}_SHADOW_ONLY",
+                                         "expiration": shadow_result.get("expiration"),
+                                         "short_leg": f"SPXW {shadow_result['short_strike']} {leg_type}" if "short_strike" in shadow_result else None,
+                                         "long_leg": f"SPXW {shadow_result['long_strike']} {leg_type}" if "long_strike" in shadow_result else None,
+                                         "invalidation_spot": shadow_result.get("invalidation_spot"),
                                          "reason": shadow_result.get("reason", shadow_result.get("note", "local hypothetical fill")),
                                          "credit_usd": shadow_result.get("credit_points"),
                                          "debit_usd": shadow_result.get("debit_points"),
@@ -331,12 +674,27 @@ def main() -> int:
                             print(json.dumps({"discord": "FAILED", "reason": str(exc)}), file=sys.stderr)
                     if args.once:
                         return 0 if result["status"] != "DATA_FAILURE" else 2
+                if args.watch and args.discord and book is not None:
+                    try:
+                        status = publish_daily_report(
+                            book, datetime.now(ET).date().isoformat(), client.monthly_remaining
+                        )
+                        print(json.dumps({"discord": status}, ensure_ascii=False), flush=True)
+                    except (DeliveryError, ValueError) as exc:
+                        print(json.dumps({"discord": "FAILED", "reason": str(exc)}), file=sys.stderr)
             finally:
                 store.close()
                 if book:
                     book.close()
         except (NightwatchError, DataUnavailable) as exc:
             print(json.dumps({"status": "STARTUP_FAILURE", "reason": str(exc)}), file=sys.stderr)
+            if args.discord:
+                _safe_deliver({
+                    "event_type": "fault",
+                    "signal_id": "startup-failure",
+                    "session_date_et": datetime.now(ET).date().isoformat(),
+                    "reason": str(exc),
+                })
             return 2
     return 0
 

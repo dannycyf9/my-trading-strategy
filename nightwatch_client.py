@@ -1,11 +1,15 @@
 """Read-only Nightwatch REST client; environment-based credentials only."""
 
 import json
-import os
+import re
 import time
+from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+from secrets_loader import SecretError, get_secret
 
 
 class NightwatchError(RuntimeError):
@@ -14,14 +18,20 @@ class NightwatchError(RuntimeError):
 
 class NightwatchClient:
     def __init__(self, key: str | None = None, opener=urlopen):
-        self._key = key or os.environ.get("YEHANGSHE_API_KEY")
+        if key:
+            self._key = key
+        else:
+            try:
+                self._key = get_secret("YEHANGSHE_API_KEY")
+            except SecretError as exc:
+                raise NightwatchError(str(exc)) from None
         if not self._key:
             raise NightwatchError("YEHANGSHE_API_KEY is not set")
         self._opener = opener
         self._last_request = 0.0
         self.monthly_remaining = None
 
-    def get(self, path: str, max_attempts: int = 2) -> dict:
+    def get(self, path: str, max_attempts: int = 4) -> dict:
         if not path.startswith("/v1/"):
             raise ValueError("unexpected API path")
         for attempt in range(max_attempts):
@@ -49,42 +59,125 @@ class NightwatchClient:
                         self.monthly_remaining = body.get("data", {}).get("quota", {}).get("monthly_remaining")
                     return body
             except HTTPError as exc:
-                if exc.code == 503:
-                    try:
-                        body = json.load(exc)
-                        wait = body.get("error", {}).get("retry_after_seconds", 5)
-                    except (ValueError, AttributeError):
-                        wait = 5
-                    if attempt + 1 < max_attempts:
-                        time.sleep(max(1.0, min(30.0, float(wait))))
-                        continue
-                    raise NightwatchError("Nightwatch read model unavailable") from None
-                if exc.code == 429:
-                    try:
-                        body = json.load(exc)
-                        exhausted = body.get("error", {}).get("code") == "QUOTA_EXHAUSTED"
-                    except (ValueError, AttributeError):
-                        exhausted = False
-                    if exhausted:
-                        raise NightwatchError("monthly quota exhausted") from None
-                    if attempt + 1 < max_attempts:
-                        time.sleep(max(1.0, min(60.0, float(exc.headers.get("Retry-After", "5")))))
-                        continue
-                raise NightwatchError(f"Nightwatch HTTP {exc.code}") from None
+                try:
+                    body = None
+                    if exc.code == 503:
+                        try:
+                            body = json.load(exc)
+                            wait = body.get("error", {}).get("retry_after_seconds", 5)
+                        except (ValueError, AttributeError):
+                            wait = 5
+                        if attempt + 1 < max_attempts:
+                            time.sleep(max(1.0, min(30.0, float(wait))))
+                            continue
+                        raise NightwatchError("Nightwatch read model unavailable") from None
+                    if exc.code == 429:
+                        try:
+                            body = json.load(exc)
+                            exhausted = body.get("error", {}).get("code") == "QUOTA_EXHAUSTED"
+                        except (ValueError, AttributeError):
+                            exhausted = False
+                        if exhausted:
+                            raise NightwatchError("monthly quota exhausted") from None
+                        if attempt + 1 < max_attempts:
+                            time.sleep(max(1.0, min(60.0, float(exc.headers.get("Retry-After", "5")))))
+                            continue
+                    if body is None and exc.code not in (503, 429):
+                        try:
+                            body = json.load(exc)
+                        except (ValueError, AttributeError):
+                            body = None
+                    err = body.get("error") if isinstance(body, dict) else None
+                    code = str(err.get("code", "")).strip() if isinstance(err, dict) else ""
+                    msg = str(err.get("message", "")).strip()[:120] if isinstance(err, dict) else ""
+                    if code or msg:
+                        detail = f" ({code})" if code else ""
+                        suffix = f": {msg}" if msg else ""
+                        raise NightwatchError(f"Nightwatch HTTP {exc.code}{detail}{suffix}") from None
+                    raise NightwatchError(f"Nightwatch HTTP {exc.code}") from None
+                finally:
+                    exc.close()
             except (URLError, TimeoutError):
                 raise NightwatchError("Nightwatch network error") from None
         raise NightwatchError("Nightwatch retry limit reached")
 
+    @staticmethod
+    def _validate_ticker(ticker: str) -> str:
+        if not isinstance(ticker, str) or not ticker.isalnum() or not (1 <= len(ticker) <= 12):
+            raise ValueError("ticker must be 1-12 alphanumeric characters")
+        return ticker
+
+    @staticmethod
+    def _query_suffix(params: dict | None) -> str:
+        if not params:
+            return ""
+        clean = {k: v for k, v in params.items() if v is not None}
+        return ("?" + urlencode(clean)) if clean else ""
+
     def discover(self) -> dict:
         return self.get("/v1/discover")
+
+    def openapi(self) -> dict:
+        return self.get("/v1/openapi.json")
 
     def heatmap_snapshot(self, ticker: str = "SPX") -> dict:
         if ticker != "SPX":
             raise ValueError("this strategy requires SPX")
         return self.get("/v1/derived/heatmap/" + quote(ticker) + "/snapshot")
 
-    def spx_five_minute_bars(self) -> dict:
-        return self.get("/v1/stocks/ohlc/SPX?candle_size=5m")
+    def heatmap_live(self, ticker: str = "SPX", metric: str = "gex") -> dict:
+        self._validate_ticker(ticker)
+        if metric not in ("gex", "vex"):
+            raise ValueError("metric must be 'gex' or 'vex'")
+        return self.get("/v1/derived/heatmap/" + quote(ticker) + "/live?" + urlencode({"metric": metric}))
+
+    def spx_five_minute_bars(self, session_date_et: str | None = None) -> dict:
+        day = session_date_et or datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+        if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", day):
+            raise ValueError("session_date_et must be YYYY-MM-DD")
+        params: dict[str, str] = {"interval": "1m", "from": day, "to": day, "limit": "500"}
+        first = self.stock_bars("SPX", params)
+        data = first.get("data") if isinstance(first, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("bars"), list):
+            return first
+        bars = list(data["bars"])
+        total_raw = data.get("total_bars")
+        total = int(total_raw) if isinstance(total_raw, (int, float)) and not isinstance(total_raw, bool) else None
+        cursor = data.get("next_cursor") or (
+            first.get("_meta", {}).get("next_cursor") if isinstance(first.get("_meta"), dict) else None
+        )
+        pages = 1
+        while cursor and pages < 3 and (total is None or len(bars) < total):
+            page = self.stock_bars("SPX", {**params, "cursor": str(cursor)})
+            pdata = page.get("data") if isinstance(page, dict) else None
+            if not isinstance(pdata, dict) or not isinstance(pdata.get("bars"), list) or not pdata["bars"]:
+                break
+            bars.extend(pdata["bars"])
+            pages += 1
+            cursor = pdata.get("next_cursor") or (
+                page.get("_meta", {}).get("next_cursor") if isinstance(page.get("_meta"), dict) else None
+            )
+        merged_data = dict(data)
+        merged_data["bars"] = bars
+        merged = dict(first)
+        merged["data"] = merged_data
+        return merged
+
+    def index_ohlc(self, ticker: str = "SPX") -> dict:
+        self._validate_ticker(ticker)
+        return self.get("/v1/stocks/index-ohlc/" + quote(ticker))
+
+    def index_price_now(self, ticker: str = "SPX") -> dict:
+        self._validate_ticker(ticker)
+        return self.get("/v1/stocks/index-price-now/" + quote(ticker))
+
+    def index_price_ticks(self, ticker: str = "SPX", params: dict | None = None) -> dict:
+        self._validate_ticker(ticker)
+        return self.get("/v1/stocks/index-price-ticks/" + quote(ticker) + self._query_suffix(params))
+
+    def stock_bars(self, ticker: str, params: dict | None = None) -> dict:
+        self._validate_ticker(ticker)
+        return self.get("/v1/stocks/bars/" + quote(ticker) + self._query_suffix(params))
 
     def option_quotes(self, contracts: list[str]) -> dict:
         if not contracts or len(contracts) > 50:

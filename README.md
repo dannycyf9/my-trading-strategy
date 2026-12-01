@@ -2,15 +2,17 @@
 
 当前代码**只输出候选信号和退出判断，不会连接 Robinhood 下单**。尚未完成真实行情与订单接口验收，也没有可证明的胜率或日收益。`$100–200/天`不是系统保证或仓位目标。
 
-## 策略版本 0.2
+## 策略版本 2.3（SPX 0DTE 双向垂直价差）
 
-- 只研究 `SPX` 的当日到期 `SPXW`，美东 10:00–11:30 ET 入场，13:00 ET 退出。
-- 用户提供的 A–E 是看涨突破结构；F 仅适用于个股，SPX 禁用。A–E 通过时否决 Call Credit。Put Credit 还需两个已完成 5 分钟 K 线形成向上确认及回踩，且卖出腿在回踩低点和现价一倍 5 分钟波幅以下。
-- 5 分钟波幅按参考图定义为最近 14 根 5 分钟 K 线高低差的**中位数**，不是 Wilder ATR。
+- 只研究 `SPX` 的当日到期 `SPXW`，美东 `10:00–12:00 ET` 入场（至少需要 6 根已完成 5 分钟 K 线），`13:00 ET` 强制平仓；内置 NYSE 交易日与美国法定假日日历（休市日自动退出）。
+- **双向对称结构（A–G）+ 环境门禁**：
+  - 看涨结构（`PUT_CREDIT`）：`A–E` 顺势/重心结构、`F` 正 GEX 节点刺破收回或 `G` 正 Gamma 钉盘支撑防守通过，且现价站在开盘价与日内均价代理（VWAP proxy）上方、无负 Gamma 急跌加速、5 分钟回踩/支撑或节点收回确认，短腿在回踩低点与 1×5 分钟波幅以下；选腿若命中强负 GEX 节点（占比 ≥ 15%）自动外移 5 点避让，并记录正 GEX 防守墙。
+  - 看跌结构（`CALL_CREDIT`）：对称看跌 `A–G` 通过，且现价位于开盘价与日内均价代理下方、无负 Gamma 逼空加速、5 分钟反抽受阻或节点跌破收回确认，短腿在反抽高点与 1×5 分钟波幅以上；同理避让强负 GEX 节点。
+- 5 分钟波幅按参考图定义为最近最多 14 根 5 分钟 K 线高低差的**中位数**，不是 Wilder ATR。
 - Heatmap 的占比按当前可见的 0DTE Top 节点绝对 GEX 作分母，30 分钟变化只对两次快照共有节点计算。共同节点覆盖任何一次快照绝对 GEX 不到 80% 时不交易。这个测量仍受 Top 截断偏差影响，不能当作全市场占比。
-- 正负 GEX 是对冲方式估计，不单独决定价格方向。A–E 是未验证的研究假设。
-- 初始实盘设计上限：每次一组 5/10 点价差，整个策略同时只允许一组；单组最大理论亏损不超过 $500，账户内至少保留 $1,000 的策略专用现金。日内亏损达到 $250 停止新仓；不补仓、不滚仓、不反手追损。
-- 卖方价差使用实际可执行报价计算：开仓净 credit = 短腿 bid − 长腿 ask；平仓净 debit = 短腿 ask − 长腿 bid。价差浮亏达每组 $125、现货失效、回购价格降至开仓 credit 的 50%，或 13:00 ET 时触发退出判断。滑点与跳价可能使实际亏损超过预设线。
+- 正负 GEX 是对冲方式估计，不单独决定价格方向。`A–G` 是未验证的研究假设。
+- 初始实盘设计上限：每次一组 5/10 点价差，整个策略同时只允许一组；净 credit 须 ≥ `$0.50` 且买卖摩擦可控，单组最大理论亏损不超过 `$500`，账户内至少保留 `$1,000` 的策略专用现金。日内亏损达到 `$250` 停止新仓；**同日止损或亏损后硬锁定禁止反手开反向 Spread 与同日再入场**（不补仓、不滚仓、不反手追损）。
+- 卖方价差使用实际可执行报价计算：开仓净 credit = 短腿 bid − 长腿 ask；平仓净 debit = 短腿 ask − 长腿 bid。退出规则含 **+50% 激活追踪棘轮 → 回撤至 +25% 锁利（`TRAILING_PROFIT_LOCK_25_PERCENT`）或 +75% 止盈（`TAKE_PROFIT_75_PERCENT_CREDIT`）**、价差浮亏达每组 `$125`、现货失效或 `13:00 ET` 强平。持仓期间自动切换 **1 分钟** 盯盘，且在现货端点短暂不可用时仍继续用新鲜双腿期权报价执行止盈/止损/时间平仓兜底。滑点与跳价可能使实际亏损超过预设线。
 
 ## 运行测试
 
@@ -19,13 +21,13 @@ python3 -m unittest -v test_strategy.py
 python3 spx_vertical.py /path/to/fixture.json
 ```
 
-`fixture.json` 包含 `bars`（至少 15 根、每根含 `end_at/open/high/low/close`）、`session_high_usd`（当日真实最高价）、`heatmap_30m_ago`、`heatmap_now`、`side`、`quote`、`sleeve_equity_usd`、`day_pnl_usd`。快照使用 Nightwatch `GET /v1/derived/heatmap/SPX/snapshot` 格式。测试文件 `fixture()` 是最小完整样例。所有时间必须有时区。
+`fixture.json` 包含 `bars`（至少 6 根、每根含 `end_at/open/high/low/close`）、`session_high_usd`（当日真实最高价）、`heatmap_30m_ago`、`heatmap_now`、`side`、`quote`、`sleeve_equity_usd`、`day_pnl_usd`。快照使用 Nightwatch `GET /v1/derived/heatmap/SPX/snapshot` 格式。测试文件 `fixture()` 是最小完整样例。所有时间必须有时区。
 
 `nightwatch_client.py` 是只读 REST 客户端，用 `YEHANGSHE_API_KEY` 环境变量鉴权，支持 `discover`、Heatmap snapshot、SPX 5 分钟 K 线和 SPXW 批量报价；处理 202、429、503 的有限退避。仓库不保存 Key。当前桌面运行环境没有该变量，尚未完成实测连通和配额读取。
 
 ## 定时取数与本地模拟
 
-`market_monitor.py` 在运行时先调用免费 `GET /v1/discover` 检查权限和当月剩余额度。`--watch` 从美东 9:35 起在每个已完成的五分钟桶后读取一次 **SPX** Heatmap；相隔 30 分钟的快照保存在被 Git 忽略的 `state/market_monitor.sqlite3`。然后读取 SPX 5 分钟价格 K 线；只有结构、时间和回踩条件都通过时，才查询 5 点宽价差的两腿报价。程序在美东 13:00 结束。当前规则至少需要 15 根已完成 K 线，因此最早约 10:45 才可能出现候选。
+`market_monitor.py` 在运行时先调用免费 `GET /v1/discover` 检查权限和当月剩余额度（`< 15,000` 发出预警，`< 3,000` 自动暂停开新仓并仅保留持仓止损监控）。`--watch` 从美东 `9:35` 起在每个已完成的五分钟桶后读取一次 **SPX** Heatmap；相隔 30 分钟的快照保存在被 Git 忽略的 `state/market_monitor.sqlite3`。空仓时每 5 分钟评估一次，持有影子仓位时自动切至每 1 分钟 `:25` 秒盯盘退出；只有结构、时间和回踩条件都通过时，才查询 5 点宽价差的两腿报价。程序在美东 `13:00` 结束并自动发送收盘汇总。当前规则至少需要 6 根已完成 5 分钟 K 线（`10:00 ET` 即可开始评估，入场窗为 `10:00–12:00 ET`）。
 
 ```bash
 # 在同一终端安全设置 YEHANGSHE_API_KEY 环境变量后：
@@ -37,7 +39,7 @@ python3 market_monitor.py --watch --discord
 
 输出 `WAITING` 表示尚无 30 分钟前的本次会话快照；`NO_TRADE` 表示规则不满足；`RESEARCH_CANDIDATE` 只表示研究候选，含两腿指示性报价和理论最大亏损，**不代表账户状态已核对、订单已提交或已成交**。`DATA_FAILURE` 时不能开新仓，任何已持仓必须立即人工核查。程序需要在交易日由操作者启动并保持运行；目前没有安装每天自动启动的系统任务。
 
-Nightwatch 公共 REST/OpenAPI 当前没有模拟账户下单、订单状态或持仓查询接口。因此本程序**不会提交 Nightwatch 模拟单**，也无法自动管理网页里已有的仓位。不能用网页账户的现金余额代替策略专用 $5,000 风险额度。公共 `stocks.ohlc` 的正式文档未给出响应字段示例，适配器只接受明确标注 `start_at` 或 `end_at` 的完整日内 K 线；真实响应格式尚需用已授权 Key 验收，若不同会安全返回 `DATA_FAILURE`。不能从缺席的 Top 节点或模糊时间戳推断数据。
+Nightwatch 公共 REST/OpenAPI 当前没有模拟账户下单、订单状态或持仓查询接口。因此本程序**不会提交 Nightwatch 模拟单**，也无法自动管理网页里已有的仓位。不能用网页账户的现金余额代替策略专用 $5,000 风险额度。SPX 日内价格 K 线已切换并验收为 `GET /v1/stocks/bars/SPX?interval=1m&from=YYYY-MM-DD&to=YYYY-MM-DD&limit=500`：按 `bar_at`（1 分钟 UTC 开始时间）与 `open_usd/high_usd/low_usd/close_usd` 严格因果聚合为完整 5 分钟 K 线（任一分钟缺失或未完成均安全返回 `DATA_FAILURE`）。不能从缺席的 Top 节点或模糊时间戳推断数据。
 
 ### 本地影子模拟（需显式开启）
 
@@ -46,23 +48,83 @@ python3 market_monitor.py --watch --shadow
 # 已在进程环境安全设置 Webhook 时，另加 --discord 发送研究信号和本地模拟记录
 ```
 
-`--shadow` 用 Nightwatch 已完成的 SPX Heatmap、5 分钟价格和 SPXW 两腿报价，在被 Git 忽略的 `state/shadow_book.sqlite3` 中记录**本地假设成交**。它不连接 Nightwatch 网页模拟账户、Robinhood 或其他券商；网页里不会出现订单。开仓按短腿 bid 减长腿 ask，再扣 0.10 点模拟滑点；平仓按短腿 ask 减长腿 bid，再加 0.10 点模拟滑点。这些是研究用的假设价格，不是实际成交证明，也不计佣金、费用、订单拒绝和流动性不足。每次只开一组 5 点宽价差，最大理论亏损不超过 $500，并保留 $1,000 的 $5,000 策略额度；日内**已实现**亏损达到 $250 停止新仓。已开仓每个已完成的 5 分钟桶重读两腿报价，按 `spread_exit.py` 的失效价、亏损、止盈和 13:00 ET 时间规则记录模拟退出。数据缺失或报价过期时，仓位留在账本并输出 `SHADOW_URGENT_REVIEW`，需要人工核查。程序退出、断电或未运行期间无法监控价格；本版本没有每日自动启动任务。
+`--shadow` 用 Nightwatch 已完成的 SPX Heatmap、5 分钟价格和 SPXW 两腿报价，在被 Git 忽略的 `state/shadow_book.sqlite3` 中记录**本地假设成交**。它不连接 Nightwatch 网页模拟账户、Robinhood 或其他券商；网页里不会出现订单。开仓按短腿 bid 减长腿 ask，再扣 0.10 点模拟滑点并记 `$2` 开仓手续费；平仓按短腿 ask 减长腿 bid，再加 0.10 点模拟滑点并按来回 `$4`（`$2` 开 + `$2` 平）计入 Robinhood SPXW 估算手续费。这些是研究用的假设价格，不是实际成交证明，也不代表真实订单拒绝或极端流动性风险。每次只开一组 5 点宽价差，最大理论亏损不超过 `$500`，并保留 `$1,000` 的 `$5,000` 策略额度；日内**已实现**净亏损达到 `$250` 停止新仓。已开仓按每 1 分钟盯盘两腿报价，按 `spread_exit.py` 的失效价、`$125` 止损、+50% 激活/+25% 锁利/+75% 止盈棘轮与 `13:00 ET` 时间规则记录模拟退出（`trailing_armed` 状态持久化）。数据缺失或报价过期时，仓位留在账本并输出 `SHADOW_URGENT_REVIEW`，需要人工核查。
 
 Discord 消息中的 `shadow_open`、`shadow_close` 明确标记为“本地模拟、假设成交”，不使用券商成交事件类型。模拟账本只供分析，不能用来衡量真实执行质量。运行前仍需用真实授权数据验证 Nightwatch 返回字段；没有设置 `YEHANGSHE_API_KEY` 时，程序在启动校验处停止。
 
 ## Discord 通知
 
-`discord_notifier.py` 从进程环境读取 `DISCORD_SPX_WEBHOOK_URL`，只接受 Discord 官方 Webhook URL。输入 JSON 事件的 `event_type` 支持 `plan`、`signal`、`submitted`、`filled`、`exit_signal`、`exit_fill`、`fault`、`report`；每条需要 `session_date_et` 和 `signal_id`。`filled` 与 `exit_fill` 还必须提供 `broker_order_id`，以免把信号写成成交。
+`discord_notifier.py` 支持多频道路由（未单独配置时自动回退到 `DISCORD_SPX_WEBHOOK_URL`）：
+
+- `DISCORD_SPX_WEBHOOK_URL`：`#spx日内垂直交易`（`signal` / `shadow_open` / `shadow_close`）
+- `DISCORD_OPS_WEBHOOK_URL`：`#系统监控与报错`（`ops` 启动/休市通知、`fault` 报错告警）
+- `DISCORD_REPORT_WEBHOOK_URL`：`#每日复盘与样本外`（`report` 13:00 ET 收盘汇总）
+- `DISCORD_PREMARKET_WEBHOOK_URL`：`#盘前计划与经济日历`（`plan`）
+- `DISCORD_GEX_BUYER_WEBHOOK_URL`：`#gex-0dte方向买方`
+- `DISCORD_FLOW_WEBHOOK_URL`：`#flow异常大单归因`
+
+输入 JSON 事件的 `event_type` 支持 `plan`、`signal`、`submitted`、`filled`、`exit_signal`、`exit_fill`、`fault`、`ops`、`report`；每条需要 `session_date_et` 和 `signal_id`。`filled` 与 `exit_fill` 还必须提供 `broker_order_id`，以免把信号写成成交。
 
 ```bash
 python3 discord_notifier.py /path/to/event.json            # 只预览消息
 python3 discord_notifier.py /path/to/event.json --send     # 实际发送
 python3 discord_notifier.py --test-connection              # 在本机终端隐藏粘贴 Webhook，发送一条无交易测试
+python3 discord_notifier.py --test-all-channels            # 逐一测试已配置的所有频道 Webhook
 ```
 
 实际发送前，在运行该命令的进程环境中安全设置 `DISCORD_SPX_WEBHOOK_URL`；不要把完整 URL 放入命令历史、仓库或日志。通知状态保存在被 Git 忽略的 `state/discord_events.sqlite3`，同一交易日、信号 ID、事件类型最多自动发送一次。超时会标记为“发送结果不确定”，需要先检查 Discord 频道，再人工决定是否重发。Discord 429 按返回的 `Retry-After` 等待后，由上层调度器重试。当前没有后台调度器，因此不会自动监控或自动发布交易信号。
 
 若 Discord 明确返回 4xx，状态会记录为 `rejected_状态码`，再次手动运行测试可重试；网络超时或 5xx 仍视为结果不确定。错误输出只显示 HTTP 状态与 Discord 数字错误码，不显示 Webhook 或原始响应。Discord `40333` 通常指 Cloudflare 拒绝请求；`50001` 为缺少访问权限；`50027` 为无效 Webhook token。先依据错误码处理，再重试，避免反复触发无效请求限制。
+
+### Mac mini 无人值守自动盯盘（`launchd` + `caffeinate`）
+
+在美西时区睡觉期间，可安装系统级 `LaunchAgent`，每个工作日自动按美东 `09:20 ET`（美西 `06:20 AM`）唤醒运行 `market_monitor.py --watch --shadow --discord`（节假日自动退出，收盘 `13:00 ET` 自动结束），日志保存在被 Git 忽略的 `logs/` 目录：
+
+```bash
+python3 manage_schedule.py --preview     # 预览生成的 launchd XML plist（不含任何密钥）
+python3 manage_schedule.py --install     # 安装并启用工作日自动任务
+python3 manage_schedule.py --status      # 查看运行与加载状态
+python3 manage_schedule.py --uninstall   # 停用并移除自动任务
+```
+
+> 建议同时在 Mac mini 的「系统设置 → 能源」开启 **“显示器关闭时防止自动进入睡眠”**（并确保在 `.env` 已通过 `python3 secrets_loader.py --setup` 保存凭证）。
+
+## 启动前自检与影子账本汇总
+
+### 一次配置、自动读取凭证（免每次复制粘贴）
+
+程序按 `环境变量` → `macOS Keychain` → `被 Git 忽略且权限为 0600 的本地 .env` 顺序自动读取 `YEHANGSHE_API_KEY` 与 `DISCORD_SPX_WEBHOOK_URL`。在终端执行一次隐藏配置后，后续运行 `preflight_check.py` 或无人值守实时盯盘（`caffeinate -i python3 market_monitor.py --watch --shadow --discord` / `launchd`）都会自动读取，无需再手动粘贴密钥：
+
+```bash
+# 方式 A（推荐，适合常驻与 launchd 无人值守）：写入被 Git 忽略的 0600 本地 .env
+python3 secrets_loader.py --setup
+
+# 方式 B：写入 macOS 系统钥匙串（Keychain）
+python3 secrets_loader.py --setup --backend keychain
+
+# 检查凭证来源（只打印状态与来源，不打印密钥本身）
+python3 secrets_loader.py --check
+```
+
+`preflight_check.py` 用于在不运行策略循环的前提下，只读检查 Nightwatch 账户权限与月度配额、校验 SPX Heatmap/K 线/SPXW 报价响应字段，以及测试 Discord `My Trading Signal` 频道 Webhook 连通性。**请仅通过上述本地安全方式或环境变量提供凭证，切勿将密钥粘贴到聊天窗口、写入代码或提交到 Git。**
+
+```bash
+# 1) 仅检查 /v1/discover 订阅权限与配额（不消耗月度额度），隐藏输入 Key：
+python3 preflight_check.py --prompt
+
+# 2) 检查 discover + SPX Heatmap / 5m OHLC 字段结构 + 1 次 SPXW 报价 + Discord 连通测试：
+python3 preflight_check.py --prompt --probe-spx --probe-quote --test-discord
+
+# 3) 仅测试 Discord My Trading Signal Webhook：
+python3 preflight_check.py --prompt --discord-only
+```
+
+`local_paper.py --summary` 用于统计本地影子账本（`state/shadow_book.sqlite3`）中的胜率、已实现盈亏、最大回撤及平仓原因分布：
+
+```bash
+python3 local_paper.py --summary
+python3 local_paper.py --summary --session 2026-11-11
+```
 
 ## 实盘启动门槛
 

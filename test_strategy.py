@@ -3,6 +3,7 @@ import io
 import tempfile
 import urllib.error
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,32 @@ def fixture(now):
                       "quoted_at": now.isoformat()}}
 
 
+def bearish_fixture(now):
+    bars = []
+    for i in range(15):
+        end = now - timedelta(minutes=5 * (14 - i))
+        bars.append({"end_at": end.isoformat(), "open": 6000, "high": 6005,
+                     "low": 5995, "close": 5999})
+    bars[-2].update(open=6001, close=5996)
+    bars[-1].update(open=5998, close=5996, high=6000)
+
+    def snap(stamp, values):
+        return {"data": {"ticker": "SPX", "generated_at": stamp.isoformat(),
+                         "session_date_et": now.date().isoformat(), "spot_usd": 5996,
+                         "expirations": [now.date().isoformat()],
+                         "cells": [{"expiration": now.date().isoformat(), "strike_usd": k,
+                                    "net_dealer_gex_usd": v * 1000000} for k, v in values.items()]}}
+
+    return {"bars": bars,
+            "heatmap_30m_ago": snap(now - timedelta(minutes=35), {5985: 15, 6010: 45, 5975: -20, 6020: -20}),
+            "heatmap_now": snap(now - timedelta(minutes=5), {5985: 40, 6010: 20, 5975: -20, 6020: -20}),
+            "side": "CALL_CREDIT", "sleeve_equity_usd": 5000,
+            "session_high_usd": 6005, "session_low_usd": 5995,
+            "quote": {"root": "SPXW", "right": "C", "short_strike": 6010,
+                      "long_strike": 6015, "short_bid": 2.5, "long_ask": 1.5,
+                      "quoted_at": now.isoformat()}}
+
+
 class StrategyTests(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 11, 11, 10, 30, tzinfo=ET)
@@ -68,7 +95,43 @@ class StrategyTests(unittest.TestCase):
         p = fixture(self.now)
         out = evaluate(p, self.now)
         self.assertEqual(out.status, "CANDIDATE_PUT_CREDIT")
+        self.assertEqual(out.side, "PUT_CREDIT")
         self.assertEqual(out.max_contracts, 1)
+
+    def test_bearish_structure_authorizes_call_credit(self):
+        p = bearish_fixture(self.now)
+        out = evaluate(p, self.now)
+        self.assertEqual(out.status, "CANDIDATE_CALL_CREDIT")
+        self.assertEqual(out.side, "CALL_CREDIT")
+        self.assertEqual(out.max_contracts, 1)
+        self.assertIn("A_bear_gamma_downward_breakout", out.structures)
+
+    def test_put_credit_blocked_below_session_open_or_vwap(self):
+        p = fixture(self.now)
+        p["bars"][0]["open"] = 6004.5
+        out = evaluate(p, self.now)
+        self.assertEqual(out.status, "NO_TRADE")
+        self.assertIn("spot below session open or VWAP proxy", out.reasons)
+
+    def test_thin_credit_and_wide_spread_rejected(self):
+        p = fixture(self.now)
+        p["quote"]["short_bid"] = 1.90
+        p["quote"]["long_ask"] = 1.50
+        out = evaluate(p, self.now)
+        self.assertEqual(out.status, "NO_TRADE")
+        self.assertIn("no valid executable credit >= $0.50", out.reasons)
+
+        p_ok = fixture(self.now)
+        p_ok["quote"]["short_bid"] = 2.00
+        p_ok["quote"]["long_ask"] = 1.50
+        self.assertEqual(evaluate(p_ok, self.now).status, "CANDIDATE_PUT_CREDIT")
+
+        p2 = fixture(self.now)
+        p2["quote"]["short_ask"] = 3.2
+        p2["quote"]["long_bid"] = 1.0
+        out2 = evaluate(p2, self.now)
+        self.assertEqual(out2.status, "NO_TRADE")
+        self.assertIn("spread bid-ask friction too wide", out2.reasons)
 
     def test_exit_loss_and_time(self):
         pos = SpreadPosition(1, 5, 1, "PUT_CREDIT", 5980)
@@ -78,6 +141,34 @@ class StrategyTests(unittest.TestCase):
         x = evaluate_exit(pos, short_ask=0.7, long_bid=0.3, spot=6000,
                           quote_age_seconds=2, now=self.now.replace(hour=13))
         self.assertEqual(x.reason, "TIME_EXIT_13_ET")
+
+    def test_exit_trailing_ratchet_and_fee_deduction(self):
+        pos = SpreadPosition(1.0, 5.0, 1, "PUT_CREDIT", 5980)
+        arm = evaluate_exit(pos, short_ask=0.50, long_bid=0.0, spot=6000,
+                            quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertFalse(arm.close)
+        self.assertTrue(arm.arm_trailing)
+        self.assertEqual(arm.reason, "HOLD_TRAILING_ARMED")
+        self.assertEqual(arm.estimated_pnl_usd, 46.0)
+
+        armed_pos = SpreadPosition(1.0, 5.0, 1, "PUT_CREDIT", 5980, trailing_armed=True)
+        mid = evaluate_exit(armed_pos, short_ask=0.60, long_bid=0.0, spot=6000,
+                            quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertFalse(mid.close)
+        self.assertFalse(mid.arm_trailing)
+        self.assertEqual(mid.reason, "HOLD")
+
+        locked = evaluate_exit(armed_pos, short_ask=0.75, long_bid=0.0, spot=6000,
+                               quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertTrue(locked.close)
+        self.assertEqual(locked.reason, "TRAILING_PROFIT_LOCK_25_PERCENT")
+        self.assertEqual(locked.estimated_pnl_usd, 21.0)
+
+        tp75 = evaluate_exit(armed_pos, short_ask=0.25, long_bid=0.0, spot=6000,
+                             quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertTrue(tp75.close)
+        self.assertEqual(tp75.reason, "TAKE_PROFIT_75_PERCENT_CREDIT")
+        self.assertEqual(tp75.estimated_pnl_usd, 71.0)
 
     def test_discord_fill_requires_broker_order_id(self):
         event = {"event_type": "filled", "signal_id": "s1",
@@ -121,6 +212,218 @@ class StrategyTests(unittest.TestCase):
                 with self.assertRaisesRegex(DeliveryError, "Discord code 50001"):
                     deliver(event, db_path=path, opener=forbidden)
                 self.assertEqual(deliver(event, db_path=path, opener=accepted), "sent")
+
+    def test_discord_multichannel_routing_and_fallback(self):
+        seen_urls = []
+
+        def opener(request, timeout):
+            seen_urls.append(request.full_url)
+            return io.BytesIO(b'{"id":"test-message"}')
+
+        spx_url = f"https://discord.com/api/webhooks/{101}/spx-token"
+        ops_url = f"https://discord.com/api/webhooks/{102}/ops-token"
+        rpt_url = f"https://discord.com/api/webhooks/{103}/rpt-token"
+
+        with tempfile.TemporaryDirectory() as directory:
+            missing_env = Path(directory) / "nonexistent.env"
+            with patch("secrets_loader.DEFAULT_ENV_PATH", missing_env), \
+                 patch("secrets_loader.read_keychain", return_value=None):
+                with patch.dict("os.environ", {
+                    "DISCORD_SPX_WEBHOOK_URL": spx_url,
+                    "DISCORD_OPS_WEBHOOK_URL": ops_url,
+                    "DISCORD_REPORT_WEBHOOK_URL": rpt_url,
+                }, clear=True):
+                    db1 = directory + "/events1.sqlite3"
+                    deliver({"event_type": "fault", "signal_id": "f1", "session_date_et": "2026-11-11"},
+                            db_path=db1, opener=opener)
+                    deliver({"event_type": "ops", "signal_id": "o1", "session_date_et": "2026-11-11"},
+                            db_path=db1, opener=opener)
+                    deliver({"event_type": "report", "signal_id": "r1", "session_date_et": "2026-11-11"},
+                            db_path=db1, opener=opener)
+                    deliver({"event_type": "signal", "signal_id": "s1", "session_date_et": "2026-11-11"},
+                            db_path=db1, opener=opener)
+
+                self.assertEqual(
+                    seen_urls,
+                    [ops_url + "?wait=true", ops_url + "?wait=true", rpt_url + "?wait=true", spx_url + "?wait=true"],
+                )
+
+                seen_urls.clear()
+                with patch.dict("os.environ", {"DISCORD_SPX_WEBHOOK_URL": spx_url}, clear=True):
+                    db2 = directory + "/events2.sqlite3"
+                    deliver({"event_type": "report", "signal_id": "r2", "session_date_et": "2026-11-11"},
+                            db_path=db2, opener=opener)
+                self.assertEqual(seen_urls, [spx_url + "?wait=true"])
+
+    def test_six_bar_opening_candidate_and_extended_window(self):
+        early_now = datetime(2026, 11, 11, 10, 0, tzinfo=ET)
+        p = fixture(early_now)
+        p["bars"] = p["bars"][-6:]
+        # Force D_negative_gamma_momentum path to check len(bars) == 6 safety as well.
+        p["heatmap_30m_ago"]["data"]["cells"] = [
+            {"expiration": early_now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": -20e6},
+            {"expiration": early_now.date().isoformat(), "strike_usd": 5990, "net_dealer_gex_usd": 20e6},
+            {"expiration": early_now.date().isoformat(), "strike_usd": 6005, "net_dealer_gex_usd": 20e6},
+            {"expiration": early_now.date().isoformat(), "strike_usd": 5980, "net_dealer_gex_usd": -20e6},
+        ]
+        p["heatmap_now"]["data"]["cells"] = [
+            {"expiration": early_now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": -50e6},
+            {"expiration": early_now.date().isoformat(), "strike_usd": 5990, "net_dealer_gex_usd": 10e6},
+            {"expiration": early_now.date().isoformat(), "strike_usd": 6005, "net_dealer_gex_usd": -15e6},
+            {"expiration": early_now.date().isoformat(), "strike_usd": 5980, "net_dealer_gex_usd": -10e6},
+        ]
+        p["bars"][0].update(open=5985, low=5985)
+        out_early = evaluate(p, early_now)
+        self.assertEqual(out_early.status, "CANDIDATE_PUT_CREDIT")
+        self.assertIn("D_negative_gamma_momentum", out_early.structures)
+
+        late_ok = datetime(2026, 11, 11, 11, 45, tzinfo=ET)
+        self.assertEqual(evaluate(fixture(late_ok), late_ok).status, "CANDIDATE_PUT_CREDIT")
+
+        late_blocked = datetime(2026, 11, 11, 12, 5, tzinfo=ET)
+        out_late = evaluate(fixture(late_blocked), late_blocked)
+        self.assertEqual(out_late.status, "NO_TRADE")
+        self.assertIn("entry window is 10:00-12:00 ET", out_late.reasons)
+
+    def test_near_high_and_near_low_distance_boundary(self):
+        # atr = 10; 1.0 * atr (session_high=6014, spot=6004) passes, 1.5 * atr (6019) fails
+        p_ok = fixture(self.now)
+        p_ok["session_high_usd"] = 6014
+        self.assertEqual(evaluate(p_ok, self.now).status, "CANDIDATE_PUT_CREDIT")
+
+        p_far = fixture(self.now)
+        p_far["session_high_usd"] = 6019
+        self.assertEqual(evaluate(p_far, self.now).status, "NO_TRADE")
+
+        b_ok = bearish_fixture(self.now)
+        b_ok["session_low_usd"] = 5986
+        self.assertEqual(evaluate(b_ok, self.now).status, "CANDIDATE_CALL_CREDIT")
+
+        b_far = bearish_fixture(self.now)
+        b_far["session_low_usd"] = 5981
+        self.assertEqual(evaluate(b_far, self.now).status, "NO_TRADE")
+
+    def test_support_and_resistance_hold_pullbacks(self):
+        # Bullish support-hold: b2 red, b1 green closing in upper half above min(b3,b2) low
+        p = fixture(self.now)
+        p["bars"][-2].update(open=6004, close=6001, high=6005, low=5998)
+        p["bars"][-1].update(open=6000, close=6004, high=6005, low=5999)
+        self.assertEqual(evaluate(p, self.now).status, "CANDIDATE_PUT_CREDIT")
+
+        # Red bar on PUT_CREDIT still rejected
+        p_red = fixture(self.now)
+        p_red["bars"][-2].update(open=6004, close=6001, high=6005, low=5998)
+        p_red["bars"][-1].update(open=6004, close=6002, high=6005, low=5999)
+        out_red = evaluate(p_red, self.now)
+        self.assertEqual(out_red.status, "NO_TRADE")
+        self.assertIn("no completed pullback confirmation", out_red.reasons)
+
+        # Bearish resistance-hold: b2 green, b1 red closing in lower half below max(b3,b2) high
+        b = bearish_fixture(self.now)
+        b["bars"][-2].update(open=5996, close=5999, high=6002, low=5995)
+        b["bars"][-1].update(open=6000, close=5996, high=6001, low=5995)
+        self.assertEqual(evaluate(b, self.now).status, "CANDIDATE_CALL_CREDIT")
+
+    def test_session_open_preserved_beyond_fifteen_bars(self):
+        now_1145 = datetime(2026, 11, 11, 11, 45, tzinfo=ET)
+        bars = []
+        # 27 bars from 09:35 .. 11:45 ET; bar[0] has open=6004.5 (> spot 6004)
+        for i in range(27):
+            end = now_1145 - timedelta(minutes=5 * (26 - i))
+            bars.append({"end_at": end.isoformat(), "open": 6000, "high": 6005, "low": 5995, "close": 6001})
+        bars[0]["open"] = 6004.5
+        bars[-2].update(open=5999, close=6004)
+        bars[-1].update(open=6002, close=6004, low=6000)
+        p = fixture(now_1145)
+        p["bars"] = bars
+        out = evaluate(p, now_1145)
+        self.assertEqual(out.status, "NO_TRADE")
+        self.assertIn("spot below session open or VWAP proxy", out.reasons)
+
+    def test_structure_f_positive_node_reclaim(self):
+        p = fixture(self.now)
+        p["session_high_usd"] = 6035
+        cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5995, "net_dealer_gex_usd": 30e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": 15e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 10e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5980, "net_dealer_gex_usd": 10e6},
+        ]
+        p["heatmap_30m_ago"]["data"]["cells"] = cells
+        p["heatmap_now"]["data"]["cells"] = list(cells)
+        p["bars"][-2].update(open=6002, high=6004, low=5994, close=5996)
+        p["bars"][-1].update(open=5998, high=6005, low=5994, close=6004)
+        out = evaluate(p, self.now)
+        self.assertEqual(out.status, "CANDIDATE_PUT_CREDIT")
+        self.assertIn("F_positive_node_reclaim", out.structures)
+
+        b = bearish_fixture(self.now)
+        b["session_high_usd"] = 6006
+        b["session_low_usd"] = 5965
+        bear_cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6005, "net_dealer_gex_usd": 30e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5985, "net_dealer_gex_usd": 15e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 10e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6020, "net_dealer_gex_usd": 10e6},
+        ]
+        b["heatmap_30m_ago"]["data"]["cells"] = bear_cells
+        b["heatmap_now"]["data"]["cells"] = list(bear_cells)
+        b["bars"][-2].update(open=5998, high=6006, low=5996, close=6004)
+        b["bars"][-1].update(open=6002, high=6006, low=5995, close=5996)
+        out_bear = evaluate(b, self.now)
+        self.assertEqual(out_bear.status, "CANDIDATE_CALL_CREDIT")
+        self.assertIn("F_bear_positive_node_reclaim", out_bear.structures)
+
+    def test_structure_g_positive_gamma_pin_defense(self):
+        p = fixture(self.now)
+        p["session_high_usd"] = 6025
+        cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6000, "net_dealer_gex_usd": 45e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5985, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 15e6},
+        ]
+        p["heatmap_30m_ago"]["data"]["cells"] = cells
+        p["heatmap_now"]["data"]["cells"] = list(cells)
+        out = evaluate(p, self.now)
+        self.assertEqual(out.status, "CANDIDATE_PUT_CREDIT")
+        self.assertIn("G_positive_gamma_support_defense", out.structures)
+
+        b = bearish_fixture(self.now)
+        b["session_low_usd"] = 5975
+        bear_cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6000, "net_dealer_gex_usd": 45e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 15e6},
+        ]
+        b["heatmap_30m_ago"]["data"]["cells"] = bear_cells
+        b["heatmap_now"]["data"]["cells"] = list(bear_cells)
+        out_bear = evaluate(b, self.now)
+        self.assertEqual(out_bear.status, "CANDIDATE_CALL_CREDIT")
+        self.assertIn("G_bear_positive_gamma_resistance_defense", out_bear.structures)
+
+    def test_exit_decoupled_when_spot_unavailable(self):
+        pos = SpreadPosition(1.0, 5.0, 1, "PUT_CREDIT", 5980)
+        hold = evaluate_exit(pos, short_ask=0.80, long_bid=0.0, spot=None,
+                             quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertFalse(hold.close)
+        self.assertEqual(hold.reason, "HOLD_SPOT_UNAVAILABLE")
+
+        loss = evaluate_exit(pos, short_ask=2.30, long_bid=0.0, spot=None,
+                             quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertTrue(loss.close)
+        self.assertEqual(loss.reason, "LOSS_LIMIT_125_PER_CONTRACT")
+
+        tp75 = evaluate_exit(pos, short_ask=0.25, long_bid=0.0, spot=None,
+                             quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertTrue(tp75.close)
+        self.assertEqual(tp75.reason, "TAKE_PROFIT_75_PERCENT_CREDIT")
+
+        time_exit = evaluate_exit(pos, short_ask=0.80, long_bid=0.0, spot=None,
+                                  quote_age_seconds=2, now=self.now.replace(hour=13))
+        self.assertTrue(time_exit.close)
+        self.assertEqual(time_exit.reason, "TIME_EXIT_13_ET")
 
 
 if __name__ == "__main__":

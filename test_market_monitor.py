@@ -1,11 +1,15 @@
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from local_paper import ShadowBook
 from market_monitor import (DataUnavailable, Store, assert_discover,
-                            normalize_bars, osi_put, run_once)
-from test_strategy import ET, fixture
+                            fetch_spx_spot_now, mark_open_position_1m,
+                            next_mark_tick, next_tick, normalize_bars, osi_put,
+                            publish_daily_report, run_once, select_strikes)
+from nightwatch_client import NightwatchError
+from test_strategy import ET, bearish_fixture, fixture
 
 
 class FakeClient:
@@ -50,6 +54,45 @@ class MonitorTests(unittest.TestCase):
         with self.assertRaisesRegex(DataUnavailable, "explicit start_at/end_at"):
             normalize_bars({"data": {"bars": bad}}, self.now)
 
+    @staticmethod
+    def _build_1m_bars(start_utc: datetime, count: int) -> list[dict]:
+        rows = []
+        for i in range(count):
+            t = start_utc + timedelta(minutes=i)
+            o = 6000.0 + (i % 5)
+            c = o + 0.5
+            rows.append({
+                "bar_at": t.isoformat().replace("+00:00", "Z"),
+                "open_usd": o,
+                "high_usd": o + 2.0,
+                "low_usd": o - 1.0,
+                "close_usd": c,
+                "volume_shares": None,
+            })
+        return rows
+
+    def test_spx_1m_bars_aggregate_causally_to_5m(self):
+        start_utc = datetime(2026, 11, 11, 14, 30, tzinfo=timezone.utc)
+        raw_1m = self._build_1m_bars(start_utc, 76)  # 75 bars (09:30..10:44 ET) + 1 in-progress (10:45 ET)
+        payload = {"data": {"ticker": "SPX", "interval": "1m", "bars": raw_1m}, "_meta": {"stale": False}}
+        eval_now = self.now + timedelta(seconds=70)
+        bars_5m = normalize_bars(payload, eval_now)
+        self.assertEqual(len(bars_5m), 15)
+        self.assertEqual(bars_5m[0]["end_at"], "2026-11-11T09:35:00-05:00")
+        self.assertEqual(bars_5m[-1]["end_at"], "2026-11-11T10:45:00-05:00")
+        self.assertEqual(bars_5m[0]["open"], 6000.0)
+        self.assertEqual(bars_5m[0]["high"], 6006.0)
+        self.assertEqual(bars_5m[0]["low"], 5999.0)
+        self.assertEqual(bars_5m[0]["close"], 6004.5)
+
+    def test_spx_1m_bars_missing_minute_fails_closed(self):
+        start_utc = datetime(2026, 11, 11, 14, 30, tzinfo=timezone.utc)
+        raw_1m = self._build_1m_bars(start_utc, 75)
+        del raw_1m[7]  # drop 09:37 ET inside completed 09:35-09:40 bucket
+        payload = {"data": {"ticker": "SPX", "interval": "1m", "bars": raw_1m}, "_meta": {"stale": False}}
+        with self.assertRaisesRegex(DataUnavailable, "incomplete SPX 5m bucket"):
+            normalize_bars(payload, self.now)
+
     def test_osi_spxw_put(self):
         self.assertEqual(osi_put("2026-11-11", 5990), "SPXW261111P05990000")
 
@@ -84,6 +127,218 @@ class MonitorTests(unittest.TestCase):
                 store.close()
         self.assertEqual(result["status"], "NO_TRADE")
         self.assertEqual(client.quote_calls, 0)
+
+    def test_monitor_emits_call_credit_candidate(self):
+        ex = bearish_fixture(self.now)
+        client = FakeClient([ex["heatmap_30m_ago"], ex["heatmap_now"]], ex["bars"])
+        client.now = self.now
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "monitor.sqlite3")
+            try:
+                self.assertEqual(run_once(client, store, self.now - timedelta(minutes=30))["status"], "WAITING")
+                result = run_once(client, store, self.now)
+            finally:
+                store.close()
+        self.assertEqual(result["status"], "RESEARCH_CANDIDATE")
+        self.assertEqual(result["side"], "CALL_CREDIT")
+        self.assertEqual(result["quote"]["short_strike"], 6010)
+        self.assertEqual(result["quote"]["long_strike"], 6015)
+        self.assertEqual(client.quote_calls, 1)
+
+    def test_publish_daily_report_formats_summary_and_routes_report(self):
+        sent_events = []
+
+        def fake_deliver(event):
+            sent_events.append(event)
+            return "sent"
+
+        with tempfile.TemporaryDirectory() as directory:
+            book = ShadowBook(Path(directory) / "shadow.sqlite3")
+            try:
+                status = publish_daily_report(book, "2026-11-11", 99950, deliver_fn=fake_deliver)
+            finally:
+                book.close()
+        self.assertEqual(status, "sent")
+        self.assertEqual(len(sent_events), 1)
+        ev = sent_events[0]
+        self.assertEqual(ev["event_type"], "report")
+        self.assertEqual(ev["signal_id"], "daily-close-13et")
+        self.assertEqual(ev["session_date_et"], "2026-11-11")
+        self.assertEqual(ev["quota_remaining"], 99950)
+        self.assertIn("已平仓 0 笔", ev["session_summary"])
+        self.assertIn("已平仓 0 笔", ev["cumulative_summary"])
+
+    def test_fetch_spx_spot_now_parses_and_validates(self):
+        class SpotClient:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def index_price_now(self, ticker):
+                assert ticker == "SPX"
+                return self.payload
+
+        ok = {"_meta": {"stale": False}, "data": {
+            "ticker": "SPX", "index_points": 7325.5, "as_of": (self.now - timedelta(seconds=30)).isoformat()
+        }}
+        self.assertEqual(fetch_spx_spot_now(SpotClient(ok), self.now), 7325.5)
+
+        stale = {"_meta": {"stale": False}, "data": {
+            "ticker": "SPX", "index_points": 7325.5, "as_of": (self.now - timedelta(seconds=180)).isoformat()
+        }}
+        with self.assertRaisesRegex(DataUnavailable, "stale"):
+            fetch_spx_spot_now(SpotClient(stale), self.now)
+
+        wrong_ticker = {"_meta": {"stale": False}, "data": {
+            "ticker": "SPY", "index_points": 600.0, "as_of": self.now.isoformat()
+        }}
+        with self.assertRaisesRegex(DataUnavailable, "not SPX"):
+            fetch_spx_spot_now(SpotClient(wrong_ticker), self.now)
+
+    def test_next_mark_tick_cadence(self):
+        t = datetime(2026, 11, 11, 10, 45, 25, tzinfo=ET)
+        self.assertEqual(next_mark_tick(t), datetime(2026, 11, 11, 10, 46, 25, tzinfo=ET))
+        self.assertEqual(next_tick(t), datetime(2026, 11, 11, 10, 50, 25, tzinfo=ET))
+        before_open = datetime(2026, 11, 11, 9, 25, 0, tzinfo=ET)
+        self.assertEqual(next_mark_tick(before_open), datetime(2026, 11, 11, 9, 35, 25, tzinfo=ET))
+
+    def test_mark_open_position_1m_closes_without_heatmap_or_bars(self):
+        class OneMinClient:
+            def __init__(self, now, spot, short_ask, long_bid):
+                self.now = now
+                self.spot = spot
+                self.short_ask = short_ask
+                self.long_bid = long_bid
+                self.heatmap_calls = 0
+                self.bars_calls = 0
+
+            def heatmap_snapshot(self, ticker):
+                self.heatmap_calls += 1
+                raise AssertionError("1m mark must not call heatmap_snapshot")
+
+            def spx_five_minute_bars(self, *args):
+                self.bars_calls += 1
+                raise AssertionError("1m mark must not call spx_five_minute_bars")
+
+            def index_price_now(self, ticker):
+                return {"_meta": {"stale": False}, "data": {
+                    "ticker": ticker, "index_points": self.spot, "as_of": self.now.isoformat()
+                }}
+
+            def option_quotes(self, symbols):
+                return {"_meta": {"stale": False}, "data": {"quotes": [
+                    {"contract_symbol": symbols[0], "bid_usd": self.short_ask - 0.1,
+                     "ask_usd": self.short_ask, "quoted_at": self.now.isoformat()},
+                    {"contract_symbol": symbols[1], "bid_usd": self.long_bid,
+                     "ask_usd": self.long_bid + 0.1, "quoted_at": self.now.isoformat()},
+                ], "unavailable": []}}
+
+        candidate = {
+            "status": "RESEARCH_CANDIDATE",
+            "new_observation": True,
+            "bucket_at": (self.now - timedelta(minutes=5)).isoformat(),
+            "side": "PUT_CREDIT",
+            "invalidation_spot": 6000.0,
+            "quote": {
+                "short_strike": 5980.0, "long_strike": 5975.0,
+                "short_bid": 2.5, "long_ask": 1.4,
+                "quoted_at": self.now.isoformat(),
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            book = ShadowBook(Path(directory) / "shadow.sqlite3")
+            try:
+                opened = book.open_from_candidate(candidate, self.now)
+                self.assertEqual(opened["status"], "SHADOW_OPEN")
+                mark_time = self.now + timedelta(minutes=1)
+                client = OneMinClient(mark_time, spot=5999.0, short_ask=2.2, long_bid=0.9)
+                mark_out, shadow_out = mark_open_position_1m(client, book, mark_time)
+                self.assertEqual(mark_out["status"], "MARK_1M")
+                self.assertEqual(shadow_out["status"], "SHADOW_CLOSE")
+                self.assertEqual(shadow_out["reason"], "SPOT_INVALIDATION")
+                self.assertIsNone(book.open_position())
+                self.assertEqual(client.heatmap_calls, 0)
+                self.assertEqual(client.bars_calls, 0)
+            finally:
+                book.close()
+
+    def test_normalize_bars_accepts_six_and_rejects_five(self):
+        ten_am = datetime(2026, 11, 11, 10, 0, 25, tzinfo=ET)
+        start_utc = datetime(2026, 11, 11, 14, 30, tzinfo=timezone.utc)
+        raw_six = self._build_1m_bars(start_utc, 30)  # 09:35..10:00 ET = 6 completed 5m bars
+        bars = normalize_bars({"data": {"ticker": "SPX", "interval": "1m", "bars": raw_six}, "_meta": {"stale": False}}, ten_am)
+        self.assertEqual(len(bars), 6)
+        raw_five = self._build_1m_bars(start_utc, 25)
+        with self.assertRaisesRegex(DataUnavailable, "missing or duplicate"):
+            normalize_bars({"data": {"ticker": "SPX", "interval": "1m", "bars": raw_five}, "_meta": {"stale": False}}, ten_am)
+
+    def test_select_strikes_avoids_negative_gex_and_records_defense_wall(self):
+        session = self.now.date().isoformat()
+        bars = self.example["bars"]
+        # Base short put strike = floor((min(6000, 6004-10)-0.001)/5)*5 = 5990.
+        # Put a dominant negative node at 5990 (-30%) and a positive defense wall at 5995 (+25%).
+        heatmap = {"data": {
+            "session_date_et": session,
+            "cells": [
+                {"expiration": session, "strike_usd": 5990, "net_dealer_gex_usd": -30e6},
+                {"expiration": session, "strike_usd": 5995, "net_dealer_gex_usd": 25e6},
+                {"expiration": session, "strike_usd": 6010, "net_dealer_gex_usd": 25e6},
+                {"expiration": session, "strike_usd": 5980, "net_dealer_gex_usd": 20e6},
+            ],
+        }}
+        short, long, wall = select_strikes(bars, spot=6004.0, atr=10.0, side="PUT_CREDIT",
+                                           heatmap_now=heatmap, session=session)
+        self.assertEqual((short, long, wall), (5985.0, 5980.0, 5995.0))
+
+    def test_mark_open_position_1m_degraded_spot_still_executes_quote_exits(self):
+        class DegradedSpotClient:
+            def __init__(self, now, short_ask, long_bid):
+                self.now = now
+                self.short_ask = short_ask
+                self.long_bid = long_bid
+
+            def index_price_now(self, ticker):
+                raise NightwatchError("Nightwatch read model unavailable")
+
+            def option_quotes(self, symbols):
+                return {"_meta": {"stale": False}, "data": {"quotes": [
+                    {"contract_symbol": symbols[0], "bid_usd": max(0.0, self.short_ask - 0.1),
+                     "ask_usd": self.short_ask, "quoted_at": self.now.isoformat()},
+                    {"contract_symbol": symbols[1], "bid_usd": self.long_bid,
+                     "ask_usd": self.long_bid + 0.1, "quoted_at": self.now.isoformat()},
+                ], "unavailable": []}}
+
+        candidate = {
+            "status": "RESEARCH_CANDIDATE",
+            "new_observation": True,
+            "bucket_at": (self.now - timedelta(minutes=5)).isoformat(),
+            "side": "PUT_CREDIT",
+            "invalidation_spot": 6000.0,
+            "quote": {
+                "short_strike": 5980.0, "long_strike": 5975.0,
+                "short_bid": 2.5, "long_ask": 1.4,
+                "quoted_at": self.now.isoformat(),
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            book = ShadowBook(Path(directory) / "shadow.sqlite3")
+            try:
+                book.open_from_candidate(candidate, self.now)
+                t1 = self.now + timedelta(minutes=1)
+                hold_out, hold_shadow = mark_open_position_1m(DegradedSpotClient(t1, short_ask=0.90, long_bid=0.0), book, t1)
+                self.assertEqual(hold_out["status"], "MARK_1M_SPOT_DEGRADED")
+                self.assertIsNone(hold_out["spot_usd"])
+                self.assertEqual(hold_shadow["status"], "SHADOW_HOLD")
+                self.assertFalse(hold_shadow["spot_verified"])
+
+                t2 = self.now + timedelta(minutes=2)
+                close_out, close_shadow = mark_open_position_1m(DegradedSpotClient(t2, short_ask=2.30, long_bid=0.0), book, t2)
+                self.assertEqual(close_out["status"], "MARK_1M_SPOT_DEGRADED")
+                self.assertEqual(close_shadow["status"], "SHADOW_CLOSE")
+                self.assertEqual(close_shadow["reason"], "LOSS_LIMIT_125_PER_CONTRACT")
+                self.assertFalse(close_shadow["spot_verified"])
+                self.assertIsNone(book.open_position())
+            finally:
+                book.close()
 
 
 if __name__ == "__main__":

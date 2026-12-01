@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
 import sqlite3
 from datetime import datetime, timedelta
@@ -13,6 +15,9 @@ from spx_vertical import ts
 
 STATE = Path("state/shadow_book.sqlite3")
 SLIPPAGE_POINTS = 0.10  # conservative net spread price adjustment on each side
+OPEN_FEE_USD = 2.0
+CLOSE_FEE_USD = 2.0
+ROUND_TRIP_FEE_USD = OPEN_FEE_USD + CLOSE_FEE_USD
 
 
 class ShadowError(ValueError):
@@ -27,12 +32,21 @@ class ShadowBook:
         self.db.execute("PRAGMA busy_timeout = 5000")
         self.db.execute("""CREATE TABLE IF NOT EXISTS positions (
             id TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, status TEXT NOT NULL,
+            side TEXT NOT NULL DEFAULT 'PUT_CREDIT',
             short_symbol TEXT NOT NULL, long_symbol TEXT NOT NULL,
             short_strike REAL NOT NULL, long_strike REAL NOT NULL,
             credit_points REAL NOT NULL, width_points REAL NOT NULL,
             invalidation_spot REAL NOT NULL, opened_at TEXT NOT NULL,
             open_quote_at TEXT NOT NULL, closed_at TEXT, close_quote_at TEXT,
-            debit_points REAL, realized_pnl_usd REAL, close_reason TEXT)""")
+            debit_points REAL, realized_pnl_usd REAL, close_reason TEXT,
+            trailing_armed INTEGER NOT NULL DEFAULT 0, fees_usd REAL NOT NULL DEFAULT 0.0)""")
+        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
+        if "side" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
+        if "trailing_armed" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN trailing_armed INTEGER NOT NULL DEFAULT 0")
+        if "fees_usd" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN fees_usd REAL NOT NULL DEFAULT 0.0")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_open_shadow ON positions(status) WHERE status = 'OPEN'")
         self.db.commit()
 
@@ -51,21 +65,29 @@ class ShadowBook:
     def open_from_candidate(self, observation: dict, now: datetime) -> dict:
         if observation.get("status") != "RESEARCH_CANDIDATE" or not observation.get("new_observation"):
             raise ShadowError("fresh research candidate required")
+        side = str(observation.get("side", "PUT_CREDIT"))
+        if side not in ("PUT_CREDIT", "CALL_CREDIT"):
+            raise ShadowError("invalid spread side")
         q = observation["quote"]
         session = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
         stamp = ts(q["quoted_at"])
         if not now - timedelta(seconds=15) <= stamp <= now:
             raise ShadowError("opening quote stale")
-        width = float(q["short_strike"]) - float(q["long_strike"])
+        if side == "PUT_CREDIT":
+            width = float(q["short_strike"]) - float(q["long_strike"])
+            right = "P"
+        else:
+            width = float(q["long_strike"]) - float(q["short_strike"])
+            right = "C"
         credit = round(float(q["short_bid"]) - float(q["long_ask"]) - SLIPPAGE_POINTS, 4)
-        if width != 5 or not (0 < credit < width) or not math.isfinite(credit):
+        if width not in (5.0, 10.0) or not (0 < credit < width) or not math.isfinite(credit):
             raise ShadowError("shadow spread price invalid")
         max_loss = round((width - credit) * 100, 2)
         if max_loss > 500 or max_loss > 5000 - 1000:
             raise ShadowError("shadow risk sleeve exceeded")
         signal_id = str(observation["bucket_at"])
-        short_symbol = _osi_put(session, float(q["short_strike"]))
-        long_symbol = _osi_put(session, float(q["long_strike"]))
+        short_symbol = _osi_option(session, right, float(q["short_strike"]))
+        long_symbol = _osi_option(session, right, float(q["long_strike"]))
         try:
             self.db.execute("BEGIN IMMEDIATE")
             if self.db.execute("SELECT 1 FROM positions WHERE status = 'OPEN'").fetchone():
@@ -74,26 +96,42 @@ class ShadowBook:
                 raise ShadowError("signal already simulated")
             if self.day_pnl(session) <= -250:
                 raise ShadowError("daily realized loss gate reached")
+            closed_today = self.db.execute(
+                "SELECT side, realized_pnl_usd, close_reason FROM positions WHERE session_date_et = ? AND status = 'CLOSED'",
+                (session,),
+            ).fetchall()
+            if any(float(r["realized_pnl_usd"] or 0.0) < 0 and r["side"] != side for r in closed_today):
+                raise ShadowError("same-day revenge reversal blocked after loss")
+            if any(r["close_reason"] in ("SPOT_INVALIDATION", "LOSS_LIMIT_125_PER_CONTRACT") for r in closed_today):
+                raise ShadowError("same-day re-entry blocked after stop-out")
             self.db.execute("""INSERT INTO positions
-                (id,session_date_et,status,short_symbol,long_symbol,short_strike,long_strike,
-                 credit_points,width_points,invalidation_spot,opened_at,open_quote_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (signal_id, session, "OPEN", short_symbol, long_symbol,
+                (id,session_date_et,status,side,short_symbol,long_symbol,short_strike,long_strike,
+                 credit_points,width_points,invalidation_spot,opened_at,open_quote_at,trailing_armed,fees_usd)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (signal_id, session, "OPEN", side, short_symbol, long_symbol,
                  float(q["short_strike"]), float(q["long_strike"]), credit, width,
-                 float(observation["invalidation_spot"]), now.isoformat(), stamp.isoformat()))
+                 float(observation["invalidation_spot"]), now.isoformat(), stamp.isoformat(), 0, OPEN_FEE_USD))
             self.db.commit()
         except Exception:
             self.db.rollback()
             raise
         return {"status": "SHADOW_OPEN", "simulation_id": signal_id,
+                "side": side,
                 "credit_points": credit, "max_loss_usd": max_loss,
+                "open_fee_usd": OPEN_FEE_USD,
                 "short_symbol": short_symbol, "long_symbol": long_symbol,
+                "short_strike": float(q["short_strike"]),
+                "long_strike": float(q["long_strike"]),
+                "invalidation_spot": float(observation["invalidation_spot"]),
+                "expiration": session,
                 "note": "local hypothetical fill; no Nightwatch or broker order"}
 
-    def evaluate_open(self, client, spot: float, now: datetime) -> dict:
+    def evaluate_open(self, client, spot: float | None, now: datetime) -> dict:
         position = self.open_position()
         if position is None:
             return {"status": "NO_SHADOW_POSITION"}
+        if spot is not None and (isinstance(spot, bool) or not math.isfinite(spot) or spot < 0):
+            raise ShadowError("closing spot invalid")
         symbols = [position["short_symbol"], position["long_symbol"]]
         response = client.option_quotes(symbols)
         if not isinstance(response, dict) or response.get("_meta", {}).get("stale"):
@@ -112,26 +150,36 @@ class ShadowBook:
             long_bid = float(quotes[symbols[1]]["bid_usd"])
         except (KeyError, ValueError, TypeError) as exc:
             raise ShadowError("closing bid/ask invalid") from exc
-        if not all(math.isfinite(v) and v >= 0 for v in (short_ask, long_bid, spot)):
-            raise ShadowError("closing bid/ask or spot invalid")
+        if not all(math.isfinite(v) and v >= 0 for v in (short_ask, long_bid)):
+            raise ShadowError("closing bid/ask invalid")
         debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
+        trailing_armed = bool(position["trailing_armed"])
         spread = SpreadPosition(credit_usd=position["credit_points"],
                                 width_points=position["width_points"], quantity=1,
-                                side="PUT_CREDIT", invalidation_spot=position["invalidation_spot"])
+                                side=position["side"], invalidation_spot=position["invalidation_spot"],
+                                trailing_armed=trailing_armed)
         decision = evaluate_exit(spread, short_ask=debit, long_bid=0, spot=spot,
-                                 quote_age_seconds=(now - min(stamps)).total_seconds(), now=now)
+                                 quote_age_seconds=(now - min(stamps)).total_seconds(), now=now,
+                                 round_trip_fee_usd=ROUND_TRIP_FEE_USD)
         if not decision.close:
+            if decision.arm_trailing and not trailing_armed:
+                self.db.execute("UPDATE positions SET trailing_armed=1 WHERE id=? AND status='OPEN'",
+                                (position["id"],))
+                self.db.commit()
+                trailing_armed = True
             return {"status": "SHADOW_HOLD", "simulation_id": position["id"],
-                    "estimated_pnl_usd": decision.estimated_pnl_usd}
+                    "estimated_pnl_usd": decision.estimated_pnl_usd,
+                    "trailing_armed": trailing_armed,
+                    "spot_verified": spot is not None}
         if decision.estimated_pnl_usd is None:
             raise ShadowError(decision.reason)
         try:
             self.db.execute("BEGIN IMMEDIATE")
             updated = self.db.execute("""UPDATE positions SET status='CLOSED', closed_at=?,
-                close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?
+                close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?, fees_usd=?
                 WHERE id=? AND status='OPEN'""",
                 (now.isoformat(), min(stamps).isoformat(), debit,
-                 decision.estimated_pnl_usd, decision.reason, position["id"]))
+                 decision.estimated_pnl_usd, decision.reason, ROUND_TRIP_FEE_USD, position["id"]))
             if updated.rowcount != 1:
                 raise ShadowError("shadow position changed during close")
             self.db.commit()
@@ -139,12 +187,98 @@ class ShadowBook:
             self.db.rollback()
             raise
         return {"status": "SHADOW_CLOSE", "simulation_id": position["id"],
+                "side": position["side"],
                 "debit_points": debit, "realized_pnl_usd": decision.estimated_pnl_usd,
+                "fees_usd": ROUND_TRIP_FEE_USD,
+                "spot_verified": spot is not None,
+                "short_strike": position["short_strike"],
+                "long_strike": position["long_strike"],
+                "short_symbol": position["short_symbol"],
+                "long_symbol": position["long_symbol"],
                 "reason": decision.reason,
                 "note": "local hypothetical fill; no Nightwatch or broker order"}
 
+    def summary(self, session: str | None = None) -> dict:
+        if session is not None:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT * FROM positions WHERE session_date_et = ? ORDER BY opened_at ASC",
+                (session,),
+            ).fetchall()]
+        else:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT * FROM positions ORDER BY opened_at ASC"
+            ).fetchall()]
+
+        open_rows = [r for r in rows if r["status"] == "OPEN"]
+        open_position = open_rows[0] if open_rows else None
+
+        closed = [r for r in rows if r["status"] == "CLOSED"]
+        closed.sort(key=lambda r: (r["closed_at"] or "", r["opened_at"] or ""))
+
+        wins = sum(1 for r in closed if float(r["realized_pnl_usd"] or 0.0) > 0)
+        losses = sum(1 for r in closed if float(r["realized_pnl_usd"] or 0.0) < 0)
+        breakeven = sum(1 for r in closed if float(r["realized_pnl_usd"] or 0.0) == 0)
+        closed_trades = len(closed)
+        win_rate_pct = round(100 * wins / closed_trades, 2) if closed_trades > 0 else None
+
+        cumulative = 0.0
+        peak = 0.0
+        max_drawdown = 0.0
+        by_close_reason: dict[str, int] = {}
+        for row in closed:
+            pnl = float(row["realized_pnl_usd"] or 0.0)
+            cumulative += pnl
+            if cumulative > peak:
+                peak = cumulative
+            drawdown = peak - cumulative
+            if drawdown > max_drawdown:
+                max_drawdown = drawdown
+            reason = str(row["close_reason"] or "UNKNOWN")
+            by_close_reason[reason] = by_close_reason.get(reason, 0) + 1
+
+        total_fees_usd = round(sum(float(r["fees_usd"] or 0.0) for r in closed), 2)
+        return {
+            "session_filter": session,
+            "open_position": open_position,
+            "closed_trades": closed_trades,
+            "wins": wins,
+            "losses": losses,
+            "breakeven": breakeven,
+            "win_rate_pct": win_rate_pct,
+            "total_realized_pnl_usd": round(cumulative, 2),
+            "total_fees_usd": total_fees_usd,
+            "max_drawdown_usd": round(max_drawdown, 2),
+            "by_close_reason": by_close_reason,
+        }
+
+
+def _osi_option(session: str, right: str, strike: float) -> str:
+    if right not in ("P", "C"):
+        raise ShadowError("option right must be P or C")
+    if strike <= 0 or strike * 1000 != round(strike * 1000):
+        raise ShadowError("invalid strike")
+    return f"SPXW{session[2:4]}{session[5:7]}{session[8:10]}{right}{round(strike * 1000):08d}"
+
 
 def _osi_put(session: str, strike: float) -> str:
-    if strike * 1000 != round(strike * 1000):
-        raise ShadowError("invalid strike")
-    return f"SPXW{session[2:4]}{session[5:7]}{session[8:10]}P{round(strike * 1000):08d}"
+    return _osi_option(session, "P", strike)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect local shadow simulation ledger")
+    parser.add_argument("--summary", action="store_true", help="print JSON performance summary")
+    parser.add_argument("--session", help="filter by ET session date YYYY-MM-DD")
+    parser.add_argument("--db", default=str(STATE), help="path to shadow SQLite database")
+    args = parser.parse_args()
+    if not args.summary:
+        parser.error("--summary is required")
+    book = ShadowBook(Path(args.db))
+    try:
+        print(json.dumps(book.summary(session=args.session), ensure_ascii=False, indent=2))
+    finally:
+        book.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,4 +1,4 @@
-"""SPX 0DTE vertical research engine. No broker orders are sent by this module.
+"""SPX 0DTE vertical research engine (v2.3). No broker orders are sent by this module.
 
 Input is a JSON object containing completed five-minute bars, two Nightwatch
 Heatmap snapshots, and optionally a two-leg executable quote. All timestamps
@@ -50,6 +50,7 @@ class Verdict:
     near_net_change_pp: float | None = None
     max_contracts: int = 0
     max_loss_usd: float | None = None
+    side: str | None = None
 
 
 def _snapshot(obj: dict, now: datetime, max_age_minutes: int = 11) -> tuple[datetime, dict[float, float], float, str]:
@@ -80,9 +81,9 @@ def _snapshot(obj: dict, now: datetime, max_age_minutes: int = 11) -> tuple[date
 
 
 def _bars(raw: list[dict], now: datetime) -> tuple[list[dict], float]:
-    if len(raw) < 15:
-        raise InvalidData("need 15 completed five-minute bars")
-    bars = raw[-15:]
+    if len(raw) < 6:
+        raise InvalidData("need at least 6 completed five-minute bars")
+    bars = list(raw)
     stamps = [ts(b["end_at"]) for b in bars]
     for i in range(1, len(stamps)):
         if stamps[i] - stamps[i - 1] != timedelta(minutes=5):
@@ -94,7 +95,7 @@ def _bars(raw: list[dict], now: datetime) -> tuple[list[dict], float]:
         if not low <= close <= high or not low <= opening <= high:
             raise InvalidData("bad OHLC")
     # User's source defines ATR as median 5m candle range, not Wilder ATR.
-    atr = median(f(b["high"]) - f(b["low"]) for b in bars[-14:])
+    atr = median(f(b["high"]) - f(b["low"]) for b in bars[-min(14, len(bars)):])
     if atr <= 0:
         raise InvalidData("zero 5m range")
     return bars, atr
@@ -108,19 +109,39 @@ def _shares(cells: dict[float, float], spot: float, atr: float) -> dict[str, flo
         "up_pos": 100 * sum(v for k, v in cells.items() if k > spot and v > 0) / total,
         "down_pos": 100 * sum(v for k, v in cells.items() if k < spot and v > 0) / total,
         "up_neg": 100 * sum(-v for k, v in cells.items() if k > spot and v < 0) / total,
+        "down_neg": 100 * sum(-v for k, v in cells.items() if k < spot and v < 0) / total,
         "near_net": 100 * sum(v for k, v in cells.items() if abs(k - spot) <= 3 * atr) / total,
     }
 
 
-def _quote_plan(q: dict, equity: float, day_pnl: float, now: datetime) -> tuple[int, float]:
-    if q.get("right") != "P" or q.get("root") != "SPXW":
-        raise InvalidData("only SPXW put credit spreads are eligible")
-    width = f(q["short_strike"]) - f(q["long_strike"])
+def _quote_plan(q: dict, equity: float, day_pnl: float, now: datetime, side: str = "PUT_CREDIT") -> tuple[int, float]:
+    if q.get("root") != "SPXW":
+        raise InvalidData("only SPXW credit spreads are eligible")
+    if side == "PUT_CREDIT":
+        if q.get("right") != "P":
+            raise InvalidData("PUT_CREDIT requires right='P'")
+        width = f(q["short_strike"]) - f(q["long_strike"])
+    elif side == "CALL_CREDIT":
+        if q.get("right") != "C":
+            raise InvalidData("CALL_CREDIT requires right='C'")
+        width = f(q["long_strike"]) - f(q["short_strike"])
+    else:
+        raise InvalidData("unsupported spread side")
     if width not in (5.0, 10.0):
         raise InvalidData("spread width must be 5 or 10")
-    credit = f(q["short_bid"]) - f(q["long_ask"])
-    if credit <= 0 or credit >= width:
-        raise InvalidData("no valid executable credit")
+    short_bid = f(q["short_bid"])
+    long_ask = f(q["long_ask"])
+    credit = short_bid - long_ask
+    if credit < 0.50 or credit >= width:
+        raise InvalidData("no valid executable credit >= $0.50")
+    if q.get("short_ask") is not None and q.get("long_bid") is not None:
+        short_ask = f(q["short_ask"])
+        long_bid = float(q["long_bid"])
+        if not isfinite(long_bid) or long_bid < 0:
+            raise InvalidData("invalid long bid")
+        friction = max(0.0, short_ask - short_bid) + max(0.0, long_ask - long_bid)
+        if friction > max(0.60, 0.50 * credit):
+            raise InvalidData("spread bid-ask friction too wide")
     if not now - timedelta(seconds=15) <= ts(q["quoted_at"]) <= now:
         raise InvalidData("spread quote older than 15 seconds")
     if day_pnl <= -250:
@@ -168,59 +189,196 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
     up_pos = n["up_pos"] - o["up_pos"]
     down_pos = n["down_pos"] - o["down_pos"]
     up_neg = n["up_neg"] - o["up_neg"]
+    down_neg = n["down_neg"] - o["down_neg"]
     near_net = n["near_net"] - o["near_net"]
+
+    session_open = f(bars[0]["open"])
+    session_vwap_proxy = sum((f(b["high"]) + f(b["low"]) + f(b["close"])) / 3.0 for b in bars) / len(bars)
+
     high = f(payload["session_high_usd"])
     if high < max(f(b["high"]) for b in bars):
         return Verdict("NO_TRADE", (), ("session high below observed bar high",), atr)
-    near_high = 0 <= high - spot < 0.5 * atr
+    raw_low = payload.get("session_low_usd")
+    session_low = f(raw_low) if raw_low is not None else min(f(b["low"]) for b in bars)
+    if session_low > min(f(b["low"]) for b in bars):
+        return Verdict("NO_TRADE", (), ("session low above observed bar low",), atr)
+
+    total_new = sum(abs(x) for x in new.values())
     king = max(new, key=lambda k: abs(new[k]))
-    strong_target = any(2 * atr <= k - spot <= 10 * atr and v > 0 and
-                        100 * v / sum(abs(x) for x in new.values()) >= 20
-                        for k, v in new.items())
-    neg_accel = any(0 < k - spot <= 4 * atr and v < 0 and
-                    100 * v / sum(abs(x) for x in new.values()) <= -10
-                    for k, v in new.items())
-    structures: list[str] = []
-    if near_high and up_pos > 5 and down_pos < -5:
-        structures.append("A_gamma_forward_breakout")
-    if near_high and strong_target and neg_accel:
-        structures.append("B_target_and_negative_acceleration")
-    if near_high and new[king] > 0 and king - spot > atr and up_neg > 5:
-        structures.append("C_positive_king_negative_expansion")
-    if spot - f(bars[-7]["close"]) > 1.5 * atr and new[king] < 0 and king - spot > atr and near_net < -10:
-        structures.append("D_negative_gamma_momentum")
     clock = now.astimezone(ET).time()
     positive = [(k, v) for k, v in new.items() if v > 0]
     old_positive = [(k, v) for k, v in old.items() if v > 0]
-    if positive and old_positive:
-        centroid = sum(k * v for k, v in positive) / sum(v for _, v in positive)
-        old_centroid = sum(k * v for k, v in old_positive) / sum(v for _, v in old_positive)
-        if time(9, 35) <= clock <= time(10, 30) and centroid - spot > 2 * atr and centroid - old_centroid > 0.5 * atr:
-            structures.append("E_opening_centroid_forward")
-    if not structures:
-        reasons.append("none of SPX structures A-E passed")
-    if clock < time(10, 0) or clock > time(11, 30):
-        reasons.append("entry window is 10:00-11:30 ET")
-    if payload.get("side") != "PUT_CREDIT":
-        reasons.append("bullish A-E permits only evaluated put credit candidates")
-    # A-E describe bullish movement, not a standalone permission to sell puts.
-    # Require an observed reclaim and a completed pullback above that reclaim.
-    b2, b1 = bars[-2], bars[-1]
-    pullback = f(b2["close"]) > f(b2["open"]) and f(b1["low"]) <= f(b2["high"]) and f(b1["close"]) >= f(b2["close"])
-    if not pullback:
-        reasons.append("no completed pullback confirmation")
+    centroid = sum(k * v for k, v in positive) / sum(v for _, v in positive) if positive else None
+    old_centroid = sum(k * v for k, v in old_positive) / sum(v for _, v in old_positive) if old_positive else None
+
+    ref_30m = f(bars[-7]["close"]) if len(bars) >= 7 else session_open
+    b3, b2, b1 = bars[-3], bars[-2], bars[-1]
+    b1_mid = f(b1["low"]) + 0.5 * (f(b1["high"]) - f(b1["low"]))
+
+    pos_walls = [(k, v) for k, v in new.items() if v > 0 and 100 * v / total_new >= 15]
+    reclaim_bull = any(
+        0 < spot - k <= 2.0 * atr
+        and min(f(b["low"]) for b in (b3, b2, b1)) <= k
+        and f(b1["close"]) > k
+        and f(b1["close"]) > f(b1["open"])
+        for k, _ in pos_walls
+    )
+    reclaim_bear = any(
+        0 < k - spot <= 2.0 * atr
+        and max(f(b["high"]) for b in (b3, b2, b1)) >= k
+        and f(b1["close"]) < k
+        and f(b1["close"]) < f(b1["open"])
+        for k, _ in pos_walls
+    )
+
+    near_high = 0 <= high - spot <= 1.2 * atr
+    strong_target = any(2 * atr <= k - spot <= 10 * atr and v > 0 and
+                        100 * v / total_new >= 20
+                        for k, v in new.items())
+    neg_accel = any(0 < k - spot <= 4 * atr and v < 0 and
+                    100 * v / total_new <= -10
+                    for k, v in new.items())
+    bull_structures: list[str] = []
+    if near_high and up_pos > 5 and down_pos < -5:
+        bull_structures.append("A_gamma_forward_breakout")
+    if near_high and strong_target and neg_accel:
+        bull_structures.append("B_target_and_negative_acceleration")
+    if near_high and new[king] > 0 and king - spot > atr and up_neg > 5:
+        bull_structures.append("C_positive_king_negative_expansion")
+    if spot - ref_30m > 1.5 * atr and new[king] < 0 and king - spot > atr and near_net < -10:
+        bull_structures.append("D_negative_gamma_momentum")
+    if (centroid is not None and old_centroid is not None
+            and time(9, 35) <= clock <= time(10, 30)
+            and centroid - spot > 2 * atr and centroid - old_centroid > 0.5 * atr):
+        bull_structures.append("E_opening_centroid_forward")
+    if reclaim_bull:
+        bull_structures.append("F_positive_node_reclaim")
+
+    near_low = 0 <= spot - session_low <= 1.2 * atr
+    strong_down_target = any(2 * atr <= spot - k <= 10 * atr and v > 0 and
+                             100 * v / total_new >= 20
+                             for k, v in new.items())
+    neg_down_accel = any(0 < spot - k <= 4 * atr and v < 0 and
+                         100 * v / total_new <= -10
+                         for k, v in new.items())
+    bear_structures: list[str] = []
+    if near_low and down_pos > 5 and up_pos < -5:
+        bear_structures.append("A_bear_gamma_downward_breakout")
+    if near_low and strong_down_target and neg_down_accel:
+        bear_structures.append("B_bear_target_and_negative_acceleration")
+    if near_low and new[king] > 0 and spot - king > atr and down_neg > 5:
+        bear_structures.append("C_bear_positive_king_negative_expansion")
+    if ref_30m - spot > 1.5 * atr and new[king] < 0 and spot - king > atr and near_net < -10:
+        bear_structures.append("D_bear_negative_gamma_momentum")
+    if (centroid is not None and old_centroid is not None
+            and time(9, 35) <= clock <= time(10, 30)
+            and spot - centroid > 2 * atr and old_centroid - centroid > 0.5 * atr):
+        bear_structures.append("E_bear_opening_centroid_downward")
+    if reclaim_bear:
+        bear_structures.append("F_bear_positive_node_reclaim")
+
+    net_gex_ratio = sum(new.values()) / total_new
+    last4 = bars[-4:]
+    calm_4bar = (max(f(b["high"]) for b in last4) - min(f(b["low"]) for b in last4)) <= 2.5 * atr
+    major_pos_walls = [(k, v) for k, v in new.items() if v > 0 and 100 * v / total_new >= 20]
+    sup_walls = [k for k, _ in major_pos_walls if 0 <= spot - k <= 2.0 * atr]
+    res_walls = [k for k, _ in major_pos_walls if 0 <= k - spot <= 2.0 * atr]
+    bull_pin = (
+        not bear_structures
+        and net_gex_ratio >= 0.20
+        and calm_4bar
+        and spot >= session_open
+        and spot >= session_vwap_proxy
+        and bool(sup_walls)
+        and min(f(b["close"]) for b in last4) >= max(sup_walls)
+        and (not res_walls or spot - max(sup_walls) <= min(res_walls) - spot)
+    )
+    bear_pin = (
+        not bull_structures
+        and net_gex_ratio >= 0.20
+        and calm_4bar
+        and spot <= session_open
+        and spot <= session_vwap_proxy
+        and bool(res_walls)
+        and max(f(b["close"]) for b in last4) <= min(res_walls)
+        and (not sup_walls or min(res_walls) - spot <= spot - max(sup_walls))
+    )
+    if bull_pin:
+        bull_structures.append("G_positive_gamma_support_defense")
+    if bear_pin:
+        bear_structures.append("G_bear_positive_gamma_resistance_defense")
+
+    structures = bull_structures + bear_structures
+    side = payload.get("side")
+
+    if side == "PUT_CREDIT":
+        if not bull_structures:
+            reasons.append("none of SPX structures A-G passed")
+        if bear_structures:
+            reasons.append("conflicting bearish structures present")
+        if spot < session_open or spot < session_vwap_proxy:
+            reasons.append("spot below session open or VWAP proxy")
+        down_neg_now = 100 * sum(-v for k, v in new.items() if k < spot and v < 0) / total_new
+        if down_neg_now >= 30 and f(bars[-1]["close"]) < f(bars[-4]["close"]) - atr:
+            reasons.append("negative gamma downside momentum risk")
+        strong_pullback = f(b2["close"]) > f(b2["open"]) and f(b1["low"]) <= f(b2["high"]) and f(b1["close"]) >= f(b2["close"])
+        support_hold = (
+            f(b1["close"]) > f(b1["open"])
+            and f(b1["close"]) >= b1_mid
+            and f(b1["low"]) >= min(f(b3["low"]), f(b2["low"]))
+            and f(b1["low"]) <= f(b2["high"])
+        )
+        pullback = strong_pullback or support_hold or reclaim_bull
+        if not pullback:
+            reasons.append("no completed pullback confirmation")
+    elif side == "CALL_CREDIT":
+        if bull_structures:
+            reasons.append("bullish A-G permits only evaluated put credit candidates")
+        elif not bear_structures:
+            reasons.append("none of bearish SPX structures A-G passed")
+        if spot > session_open or spot > session_vwap_proxy:
+            reasons.append("spot above session open or VWAP proxy")
+        up_neg_now = 100 * sum(-v for k, v in new.items() if k > spot and v < 0) / total_new
+        if up_neg_now >= 30 and f(bars[-1]["close"]) > f(bars[-4]["close"]) + atr:
+            reasons.append("negative gamma upside squeeze risk")
+        strong_rejection = f(b2["close"]) < f(b2["open"]) and f(b1["high"]) >= f(b2["low"]) and f(b1["close"]) <= f(b2["close"])
+        resistance_hold = (
+            f(b1["close"]) < f(b1["open"])
+            and f(b1["close"]) <= b1_mid
+            and f(b1["high"]) <= max(f(b3["high"]), f(b2["high"]))
+            and f(b1["high"]) >= f(b2["low"])
+        )
+        rejection = strong_rejection or resistance_hold or reclaim_bear
+        if not rejection:
+            reasons.append("no completed bearish retest confirmation")
+    else:
+        reasons.append("side must be PUT_CREDIT or CALL_CREDIT")
+
+    if clock < time(10, 0) or clock > time(12, 0):
+        reasons.append("entry window is 10:00-12:00 ET")
+
     plan = None
     if not reasons:
         try:
             q = payload["quote"]
-            if f(q["short_strike"]) >= min(f(b1["low"]), spot - atr):
-                raise InvalidData("short put is not below pullback low and one ATR")
-            plan = _quote_plan(q, f(payload["sleeve_equity_usd"]), float(payload.get("day_pnl_usd", 0)), now)
+            if side == "PUT_CREDIT":
+                if f(q["short_strike"]) >= min(f(b1["low"]), spot - atr):
+                    raise InvalidData("short put is not below pullback low and one ATR")
+            else:
+                if f(q["short_strike"]) <= max(f(b1["high"]), spot + atr):
+                    raise InvalidData("short call is not above rejection high and one ATR")
+            plan = _quote_plan(q, f(payload["sleeve_equity_usd"]), float(payload.get("day_pnl_usd", 0)), now, side=side)
         except (KeyError, TypeError, ValueError) as exc:
             reasons.append(str(exc))
-    status = "CANDIDATE_PUT_CREDIT" if plan and structures else "NO_TRADE"
+
+    if plan and not reasons:
+        status = "CANDIDATE_PUT_CREDIT" if side == "PUT_CREDIT" else "CANDIDATE_CALL_CREDIT"
+        chosen_side = side
+    else:
+        status = "NO_TRADE"
+        chosen_side = None
     return Verdict(status, tuple(structures), tuple(reasons), atr, up_pos, down_pos, up_neg,
-                   near_net, plan[0] if plan else 0, plan[1] if plan else None)
+                   near_net, plan[0] if plan else 0, plan[1] if plan else None, chosen_side)
 
 
 def main() -> None:

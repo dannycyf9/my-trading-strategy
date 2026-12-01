@@ -60,7 +60,8 @@ class ShadowTests(unittest.TestCase):
         later = self.now + timedelta(minutes=5)
         result = self.book.evaluate_open(Quotes(later, short_ask=4.9, long_bid=0), 5980, later)
         self.assertEqual(result["status"], "SHADOW_CLOSE")
-        self.assertEqual(result["realized_pnl_usd"], -410)
+        self.assertEqual(result["realized_pnl_usd"], -414.0)
+        self.assertEqual(result["fees_usd"], 4.0)
         self.assertEqual(self.book.evaluate_open(Quotes(later), 5980, later)["status"], "NO_SHADOW_POSITION")
         newer = dict(self.obs, bucket_at="2026-11-11T10:45:00-05:00")
         newer["quote"] = dict(self.obs["quote"], quoted_at=later.isoformat())
@@ -74,6 +75,120 @@ class ShadowTests(unittest.TestCase):
         msg = build_message({"event_type": "shadow_open", "signal_id": "x",
                              "session_date_et": "2026-11-11"})
         self.assertIn("假设成交", msg)
+
+    def test_summary_tracks_win_rate_drawdown_and_reasons(self):
+        opened1 = self.book.open_from_candidate(self.obs, self.now)
+        self.assertEqual(opened1["short_strike"], 5990.0)
+        self.assertEqual(opened1["long_strike"], 5985.0)
+        self.assertEqual(opened1["open_fee_usd"], 2.0)
+        self.assertEqual(opened1["expiration"], "2026-11-11")
+        t1 = self.now + timedelta(minutes=5)
+        res1 = self.book.evaluate_open(Quotes(t1, short_ask=0.10, long_bid=0.0), 6000, t1)
+        self.assertEqual(res1["status"], "SHADOW_CLOSE")
+        self.assertEqual(res1["realized_pnl_usd"], 66.0)
+        self.assertEqual(res1["fees_usd"], 4.0)
+        self.assertEqual(res1["short_strike"], 5990.0)
+
+        obs2 = dict(self.obs, bucket_at="2026-11-11T10:50:00-05:00")
+        t2 = self.now + timedelta(minutes=10)
+        obs2["quote"] = dict(self.obs["quote"], quoted_at=t2.isoformat())
+        self.book.open_from_candidate(obs2, t2)
+        t3 = self.now + timedelta(minutes=15)
+        res2 = self.book.evaluate_open(Quotes(t3, short_ask=2.3, long_bid=0.0), 6000, t3)
+        self.assertEqual(res2["status"], "SHADOW_CLOSE")
+        self.assertEqual(res2["realized_pnl_usd"], -154.0)
+
+        summary = self.book.summary(session="2026-11-11")
+        self.assertEqual(summary["session_filter"], "2026-11-11")
+        self.assertIsNone(summary["open_position"])
+        self.assertEqual(summary["closed_trades"], 2)
+        self.assertEqual(summary["wins"], 1)
+        self.assertEqual(summary["losses"], 1)
+        self.assertEqual(summary["breakeven"], 0)
+        self.assertEqual(summary["win_rate_pct"], 50.0)
+        self.assertEqual(summary["total_realized_pnl_usd"], -88.0)
+        self.assertEqual(summary["total_fees_usd"], 8.0)
+        self.assertEqual(summary["max_drawdown_usd"], 154.0)
+        self.assertEqual(
+            summary["by_close_reason"],
+            {"TAKE_PROFIT_75_PERCENT_CREDIT": 1, "LOSS_LIMIT_125_PER_CONTRACT": 1},
+        )
+
+    def test_call_credit_open_and_spot_invalidation_exit(self):
+        call_obs = {
+            "status": "RESEARCH_CANDIDATE",
+            "new_observation": True,
+            "side": "CALL_CREDIT",
+            "bucket_at": "2026-11-11T10:40:00-05:00",
+            "invalidation_spot": 6000.0,
+            "quote": {
+                "short_strike": 6010.0,
+                "long_strike": 6015.0,
+                "short_bid": 2.0,
+                "long_ask": 1.0,
+                "quoted_at": self.now.isoformat(),
+            },
+        }
+        opened = self.book.open_from_candidate(call_obs, self.now)
+        self.assertEqual(opened["side"], "CALL_CREDIT")
+        self.assertEqual(opened["short_symbol"], "SPXW261111C06010000")
+        self.assertEqual(opened["long_symbol"], "SPXW261111C06015000")
+        t1 = self.now + timedelta(minutes=5)
+        closed = self.book.evaluate_open(Quotes(t1, short_ask=1.5, long_bid=0.6), 6002.0, t1)
+        self.assertEqual(closed["status"], "SHADOW_CLOSE")
+        self.assertEqual(closed["side"], "CALL_CREDIT")
+        self.assertEqual(closed["reason"], "SPOT_INVALIDATION")
+
+    def test_same_day_revenge_reversal_and_post_stopout_blocked(self):
+        self.book.open_from_candidate(self.obs, self.now)
+        t1 = self.now + timedelta(minutes=5)
+        # Debit 2.3 + 0.1 slippage = 2.4 -> pnl -$154 after $4 round-trip fee (above -$250 daily limit)
+        res = self.book.evaluate_open(Quotes(t1, short_ask=2.3, long_bid=0.0), 6000, t1)
+        self.assertEqual(res["reason"], "LOSS_LIMIT_125_PER_CONTRACT")
+        self.assertEqual(res["realized_pnl_usd"], -154.0)
+
+        t2 = self.now + timedelta(minutes=10)
+        revenge_call = {
+            "status": "RESEARCH_CANDIDATE",
+            "new_observation": True,
+            "side": "CALL_CREDIT",
+            "bucket_at": "2026-11-11T10:50:00-05:00",
+            "invalidation_spot": 6000.0,
+            "quote": {
+                "short_strike": 6010.0,
+                "long_strike": 6015.0,
+                "short_bid": 2.0,
+                "long_ask": 1.0,
+                "quoted_at": t2.isoformat(),
+            },
+        }
+        with self.assertRaisesRegex(ShadowError, "same-day revenge reversal blocked"):
+            self.book.open_from_candidate(revenge_call, t2)
+
+        reopen_put = dict(self.obs, bucket_at="2026-11-11T10:55:00-05:00")
+        reopen_put["quote"] = dict(self.obs["quote"], quoted_at=t2.isoformat())
+        with self.assertRaisesRegex(ShadowError, "same-day re-entry blocked after stop-out"):
+            self.book.open_from_candidate(reopen_put, t2)
+
+    def test_trailing_ratchet_persists_across_reopen_and_locks_profit(self):
+        opened = self.book.open_from_candidate(self.obs, self.now)
+        self.assertEqual(opened["open_fee_usd"], 2.0)
+        t1 = self.now + timedelta(minutes=5)
+        hold = self.book.evaluate_open(Quotes(t1, short_ask=0.35, long_bid=0.0), 6000, t1)
+        self.assertEqual(hold["status"], "SHADOW_HOLD")
+        self.assertTrue(hold["trailing_armed"])
+
+        # Reopen SQLite DB to confirm trailing_armed survives restart.
+        self.book.close()
+        self.book = ShadowBook(Path(self.temp.name) / "shadow.sqlite3")
+        self.assertEqual(self.book.open_position()["trailing_armed"], 1)
+
+        t2 = self.now + timedelta(minutes=6)
+        closed = self.book.evaluate_open(Quotes(t2, short_ask=0.60, long_bid=0.0), 6000, t2)
+        self.assertEqual(closed["status"], "SHADOW_CLOSE")
+        self.assertEqual(closed["reason"], "TRAILING_PROFIT_LOCK_25_PERCENT")
+        self.assertEqual(closed["fees_usd"], 4.0)
+        self.assertEqual(closed["realized_pnl_usd"], 16.0)
 
 
 if __name__ == "__main__":
