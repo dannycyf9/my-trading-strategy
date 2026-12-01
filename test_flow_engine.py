@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import discord_notifier
 import flow_monitor
-from flow_paper import FlowBook
+from flow_paper import FlowBook, FlowBookError, MAX_OPEN_F1_SHADOW
 from flow_strategy import (
     FlowAlert,
     FlowConfig,
@@ -508,6 +508,81 @@ class FlowEngineTests(unittest.TestCase):
                     # Next 30m bucket (11:01) sends again
                     flow_monitor.publish_shadow_events(m_stale["shadow_events"], self.now_et + timedelta(minutes=31))
                     self.assertEqual(len(sent_urls), 2)
+            finally:
+                book.close()
+
+    def test_f1_shadow_cap_15_and_selective_ledger_marking(self):
+        self.assertEqual(MAX_OPEN_F1_SHADOW, 15)
+        with tempfile.TemporaryDirectory() as tmp:
+            flow_db = Path(tmp) / "flow_book.sqlite3"
+            book = FlowBook(flow_db)
+            try:
+                gex = classify_gex_3d(
+                    _sample_heatmap(self.now_et),
+                    right="C", strike=105.0, expiration="2026-12-18",
+                    dte=17, now_et=self.now_et, cfg=self.cfg,
+                )
+                base_alert = normalize_flow_trade(_sample_flow_row(self.now_et), self.now_et)
+                assert base_alert is not None
+                quote = {"bid_usd": 4.90, "ask_usd": 5.00, "quoted_at": self.now_et.isoformat()}
+                gate = execution_gate(base_alert, quote, self.now_et, self.cfg)
+
+                # Open 1 MAIN position
+                main_sym = "NVDA261218C00105000"
+                book.open_position(
+                    ledger="MAIN", alert=base_alert, gate=gate, gex=gex, quantity=1, now_et=self.now_et
+                )
+
+                # Open 15 distinct F1_SHADOW positions -> succeeds; 16th -> rejected
+                f1_syms: list[str] = []
+                for idx in range(MAX_OPEN_F1_SHADOW):
+                    strike_k = 110 + idx * 5
+                    sym = f"NVDA261218C{strike_k * 1000:08d}"
+                    f1_syms.append(sym)
+                    a = FlowAlert(**{
+                        **base_alert.__dict__,
+                        "aggregate_id": f"agg-f1-{idx}",
+                        "contract_symbol": sym,
+                        "strike_usd": float(strike_k),
+                    })
+                    book.open_position(
+                        ledger="F1_SHADOW", alert=a, gate=gate, gex=gex,
+                        quantity=1, now_et=self.now_et, reject_reason="同标的同方向已有仓",
+                    )
+
+                extra_a = FlowAlert(**{
+                    **base_alert.__dict__,
+                    "aggregate_id": "agg-f1-16",
+                    "contract_symbol": "NVDA261218C00999000",
+                    "strike_usd": 999.0,
+                })
+                with self.assertRaisesRegex(FlowBookError, "capacity limit"):
+                    book.open_position(
+                        ledger="F1_SHADOW", alert=extra_a, gate=gate, gex=gex,
+                        quantity=1, now_et=self.now_et, reject_reason="同标的同方向已有仓",
+                    )
+
+                # Selective mark ledgers=("MAIN",) only quotes MAIN contract
+                t_mark = self.now_et + timedelta(minutes=1)
+                quotes_map = {
+                    s: {"contract_symbol": s, "bid_usd": 4.85, "ask_usd": 5.00, "quoted_at": t_mark.isoformat()}
+                    for s in [main_sym, *f1_syms]
+                }
+                client = FakeFlowClient([], quotes_map)
+
+                m_main = flow_monitor.run_flow_mark_cycle(
+                    client, book, self.cfg, t_mark, ledgers=("MAIN",)
+                )
+                self.assertEqual(m_main["open_count"], 16)
+                self.assertEqual(m_main["marked_count"], 1)
+                self.assertEqual(client.calls[-1], ("quotes", (main_sym,)))
+
+                # ledgers=("MAIN", "F1_SHADOW") marks all 16 open contracts
+                m_all = flow_monitor.run_flow_mark_cycle(
+                    client, book, self.cfg, t_mark, ledgers=("MAIN", "F1_SHADOW")
+                )
+                self.assertEqual(m_all["marked_count"], 16)
+                self.assertEqual(len(client.calls[-1][1]), 16)
             finally:
                 book.close()
 

@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from gex_buyer_monitor import (
     SnapshotStore,
+    _fetch_quotes_map,
+    next_mark_tick,
     publish_daily_report,
     publish_shadow_events,
     run_mark_cycle,
@@ -448,6 +450,47 @@ class GexBuyerTests(unittest.TestCase):
             finally:
                 store.close()
                 book.close()
+
+    def test_fetch_quotes_map_normalizes_and_retries_missing_once(self):
+        calls: list[list[str]] = []
+        now_iso = self.now.isoformat()
+
+        class PartialQuoteClient:
+            def option_quotes_batch(self, symbols):
+                calls.append(list(symbols))
+                if len(calls) == 1:
+                    return {
+                        "_meta": {"stale": False},
+                        "data": {"quotes": [
+                            {"contract_symbol": "O:PLTR261204P00177500", "bid_usd": 2.77, "ask_usd": 2.85,
+                             "quoted_at": now_iso},
+                        ]},
+                    }
+                return {
+                    "_meta": {"stale": False},
+                    "data": {"quotes": [
+                        {"contract_symbol": "PLTR261204C00177500", "bid_usd": 5.55, "ask_usd": 5.70,
+                         "quoted_at": now_iso},
+                    ]},
+                }
+
+        res = _fetch_quotes_map(PartialQuoteClient(), ["O:PLTR261204C00177500", "PLTR261204P00177500"])
+        self.assertEqual(calls, [
+            ["PLTR261204C00177500", "PLTR261204P00177500"],
+            ["PLTR261204C00177500"],
+        ])
+        self.assertIn("PLTR261204C00177500", res)
+        self.assertIn("PLTR261204P00177500", res)
+
+    def test_next_mark_tick_staggers_intermediate_minutes(self):
+        t_46 = datetime(2026, 12, 1, 10, 46, 10, tzinfo=ET)
+        self.assertEqual(next_mark_tick(t_46), datetime(2026, 12, 1, 10, 46, 35, tzinfo=ET))
+
+        t_49 = datetime(2026, 12, 1, 10, 49, 40, tzinfo=ET)
+        self.assertEqual(next_mark_tick(t_49), datetime(2026, 12, 1, 10, 50, 25, tzinfo=ET))
+
+        t_eod = datetime(2026, 12, 1, 15, 50, 10, tzinfo=ET)
+        self.assertEqual(next_mark_tick(t_eod), datetime(2026, 12, 1, 15, 50, 25, tzinfo=ET))
 
 
 if __name__ == "__main__":

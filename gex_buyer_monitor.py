@@ -122,12 +122,17 @@ def next_mark_tick(now: datetime) -> datetime:
     start = et.replace(hour=9, minute=35, second=25, microsecond=0)
     if et < start:
         return start
-    elapsed = (et - start).total_seconds()
-    return start + timedelta(minutes=math.floor(elapsed / 60) + 1)
+    cand_min = et.replace(second=0, microsecond=0)
+    while True:
+        sec = 25 if (cand_min.minute % 5 == 0) else 35
+        cand = cand_min.replace(second=sec)
+        if cand > et:
+            return cand
+        cand_min = cand_min + timedelta(minutes=1)
 
 
 def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str, dict]:
-    unique = list(dict.fromkeys(s for s in symbols if s))
+    unique = list(dict.fromkeys(str(s).strip().upper().split(":")[-1] for s in symbols if s))
     out: dict[str, dict] = {}
     for i in range(0, len(unique), 50):
         chunk = unique[i : i + 50]
@@ -139,7 +144,18 @@ def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str,
             raise NightwatchError("option quotes response shape unverified")
         for q in data["quotes"]:
             if isinstance(q, dict) and q.get("contract_symbol"):
-                out[str(q["contract_symbol"])] = q
+                sym = str(q["contract_symbol"]).strip().upper().split(":")[-1]
+                out[sym] = q
+        missing = [s for s in chunk if s not in out]
+        if missing:
+            retry_resp = client.option_quotes_batch(missing)
+            if isinstance(retry_resp, dict) and not retry_resp.get("_meta", {}).get("stale"):
+                retry_data = retry_resp.get("data")
+                if isinstance(retry_data, dict) and isinstance(retry_data.get("quotes"), list):
+                    for q in retry_data["quotes"]:
+                        if isinstance(q, dict) and q.get("contract_symbol"):
+                            sym = str(q["contract_symbol"]).strip().upper().split(":")[-1]
+                            out[sym] = q
     return out
 
 
@@ -282,9 +298,9 @@ def run_mark_cycle(
     }
 
 
-def _five_min_bucket_id(prefix: str, now: datetime) -> str:
+def _fault_bucket_id(prefix: str, now: datetime, bucket_minutes: int = 15) -> str:
     et = now.astimezone(ET)
-    floored = et.replace(minute=et.minute - (et.minute % 5), second=0, microsecond=0)
+    floored = et.replace(minute=et.minute - (et.minute % bucket_minutes), second=0, microsecond=0)
     return f"{prefix}-{floored.isoformat()}"
 
 
@@ -356,7 +372,7 @@ def publish_shadow_events(events: list[dict], now: datetime) -> None:
             _safe_deliver({
                 "event_type": "fault",
                 "title_prefix": "GEX 方向买方",
-                "signal_id": _five_min_bucket_id(f"gex-buyer-fault-{ev.get('ticker', 'unknown')}", now),
+                "signal_id": _fault_bucket_id(f"gex-buyer-fault-{ev.get('ticker', 'unknown')}", now, 15),
                 "session_date_et": session,
                 "ticker": ev.get("ticker"),
                 "contract": ev.get("contract_symbol"),
@@ -489,6 +505,7 @@ def main() -> int:
                         }, channel="ops")
 
             _check_quota(remaining)
+            miss_streaks: dict[str, int] = {}
             try:
                 while True:
                     now = datetime.now(timezone.utc)
@@ -528,8 +545,25 @@ def main() -> int:
                         )
                     _check_quota(client.monthly_remaining)
                     print(json.dumps(out, ensure_ascii=False), flush=True)
-                    if args.discord and out.get("shadow_events"):
-                        publish_shadow_events(out["shadow_events"], now)
+                    events_to_publish: list[dict] = []
+                    for ev in out.get("shadow_events", []):
+                        st = ev.get("status")
+                        key = str(
+                            ev.get("simulation_id")
+                            or ev.get("contract_symbol")
+                            or ev.get("ticker")
+                            or "unknown"
+                        )
+                        if st == "SHADOW_URGENT_REVIEW":
+                            miss_streaks[key] = miss_streaks.get(key, 0) + 1
+                            if miss_streaks[key] >= 2:
+                                events_to_publish.append(ev)
+                        else:
+                            if st in ("SHADOW_HOLD", "SHADOW_SCALE_OUT", "SHADOW_CLOSE", "SHADOW_OPEN"):
+                                miss_streaks.pop(key, None)
+                            events_to_publish.append(ev)
+                    if args.discord and events_to_publish:
+                        publish_shadow_events(events_to_publish, now)
                     if args.once:
                         return 0
 

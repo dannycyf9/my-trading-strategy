@@ -468,12 +468,24 @@ def run_flow_mark_cycle(
     cfg: FlowConfig,
     now_et: datetime,
     *,
+    ledgers: tuple[str, ...] | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     et = now_et.astimezone(ET)
-    open_rows = book.open_positions()
+    all_open = book.open_positions()
+    if ledgers is None:
+        open_rows = all_open
+    else:
+        allowed = set(ledgers)
+        open_rows = [r for r in all_open if r["ledger"] in allowed]
     if not open_rows:
-        return {"status": "FLOW_MARK", "checked_at": et.isoformat(), "open_count": 0, "shadow_events": []}
+        return {
+            "status": "FLOW_MARK",
+            "checked_at": et.isoformat(),
+            "open_count": len(all_open),
+            "marked_count": 0,
+            "shadow_events": [],
+        }
 
     symbols = [str(r["contract_symbol"]) for r in open_rows]
     try:
@@ -490,7 +502,13 @@ def run_flow_mark_cycle(
             for r in open_rows
             if r["ledger"] == "MAIN"
         ]
-        return {"status": "FLOW_MARK", "checked_at": et.isoformat(), "open_count": len(open_rows), "shadow_events": urgent}
+        return {
+            "status": "FLOW_MARK",
+            "checked_at": et.isoformat(),
+            "open_count": len(all_open),
+            "marked_count": len(open_rows),
+            "shadow_events": urgent,
+        }
 
     quote_now = now_fn().astimezone(ET) if now_fn is not None else et
     shadow_events: list[dict[str, Any]] = []
@@ -529,6 +547,7 @@ def run_flow_mark_cycle(
         "status": "FLOW_MARK",
         "checked_at": quote_now.isoformat(),
         "open_count": len(book.open_positions()),
+        "marked_count": len(open_rows),
         "shadow_events": shadow_events,
     }
 
@@ -741,24 +760,33 @@ def main() -> int:
                         }, channel="ops")
 
             _check_quota(remaining)
+            last_f1_mark_at: datetime | None = None
             try:
                 while True:
                     et = datetime.now(ET)
                     flat_h, flat_m = nyse_flat_by_hm(et.date(), cfg.flat_by_hm, lead_minutes=10)
                     flat_cutoff = time(flat_h, flat_m, 25)
-                    open_count = len(book.open_positions())
+                    open_all = book.open_positions()
+                    main_open = sum(1 for r in open_all if r["ledger"] == "MAIN")
+                    f1_open = sum(1 for r in open_all if r["ledger"] == "F1_SHADOW")
+                    open_count = len(open_all)
 
                     if args.watch:
                         if et.time() >= flat_cutoff:
                             if open_count > 0:
                                 final_mark = run_flow_mark_cycle(
-                                    client, book, cfg, et, now_fn=lambda: datetime.now(ET)
+                                    client,
+                                    book,
+                                    cfg,
+                                    et,
+                                    ledgers=None,
+                                    now_fn=lambda: datetime.now(ET),
                                 )
                                 print(json.dumps(final_mark, ensure_ascii=False), flush=True)
                                 if args.discord and final_mark.get("shadow_events"):
                                     publish_shadow_events(final_mark["shadow_events"], et)
                             break
-                        due = _next_tick(et, interval_minutes=1 if open_count > 0 else 2)
+                        due = _next_tick(et, interval_minutes=1 if main_open > 0 else 2)
                         if due.time() > flat_cutoff:
                             due = et.replace(hour=flat_h, minute=flat_m, second=25, microsecond=0)
                         wall_time.sleep(max(0.0, (due - et).total_seconds()))
@@ -770,15 +798,33 @@ def main() -> int:
                         or client.monthly_remaining >= QUOTA_PAUSE_ENTRIES_THRESHOLD
                     )
 
-                    if open_count > 0:
+                    mark_f1_now = f1_open > 0 and (
+                        (not args.watch)
+                        or last_f1_mark_at is None
+                        or (et - last_f1_mark_at).total_seconds() >= 295.0
+                    )
+                    ledgers_to_mark: list[str] = []
+                    if main_open > 0:
+                        ledgers_to_mark.append("MAIN")
+                    if mark_f1_now:
+                        ledgers_to_mark.append("F1_SHADOW")
+
+                    if ledgers_to_mark:
                         mark_out = run_flow_mark_cycle(
-                            client, book, cfg, et, now_fn=lambda: datetime.now(ET)
+                            client,
+                            book,
+                            cfg,
+                            et,
+                            ledgers=tuple(ledgers_to_mark),
+                            now_fn=lambda: datetime.now(ET),
                         )
+                        if "F1_SHADOW" in ledgers_to_mark:
+                            last_f1_mark_at = et
                         print(json.dumps(mark_out, ensure_ascii=False), flush=True)
                         if args.discord and mark_out.get("shadow_events"):
                             publish_shadow_events(mark_out["shadow_events"], et)
 
-                    should_poll_flow = (not args.watch) or (et.minute % 2 == 1) or (open_count == 0)
+                    should_poll_flow = (not args.watch) or (et.minute % 2 == 1) or (main_open == 0)
                     if should_poll_flow and et.time() < flat_cutoff:
                         scan_out = run_flow_scan_cycle(
                             client,
