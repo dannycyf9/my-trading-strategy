@@ -330,6 +330,34 @@ def run_flow_scan_cycle(
             )
             continue
 
+        if alert.avg_price_usd * 100.0 > cfg.max_contract_cost_usd * 1.25:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "sizing", "reason": "均价远超单张预算(免查报价)"},
+                decision_log_path,
+            )
+            continue
+
+        pre_cap_why = book.check_main_capacity(
+            session, alert.ticker, alert.right, alert.contract_symbol
+        )
+        if pre_cap_why is not None:
+            if pre_cap_why not in F1_CAPACITY_REASONS:
+                counts["rejected"] += 1
+                append_decision_log(
+                    {**base_log, "stage": "portfolio_rejected", "reason": pre_cap_why},
+                    decision_log_path,
+                )
+                continue
+            f1_why = book.check_f1_capacity(session, alert.contract_symbol)
+            if f1_why is not None:
+                counts["rejected"] += 1
+                append_decision_log(
+                    {**base_log, "stage": "portfolio_rejected", "reason": f"{pre_cap_why} ({f1_why})"},
+                    decision_log_path,
+                )
+                continue
+
         hm_payload = hm_cache.get(client, alert.ticker, session, et)
         gex = classify_gex_3d(
             hm_payload,
@@ -929,7 +957,14 @@ def main() -> int:
                             publish_shadow_events(mark_out["shadow_events"], et)
 
                     should_poll_flow = (not args.watch) or (et.minute % 2 == 1) or (main_open == 0)
-                    if should_poll_flow and et.time() < flat_cutoff:
+                    cutoff_h, cutoff_m = entry_cutoff_hm(et.date())
+                    before_entry_cutoff = (et.hour, et.minute) < (cutoff_h, cutoff_m)
+                    can_poll_entries = (not args.watch) or (
+                        allow_new
+                        and before_entry_cutoff
+                        and book.can_accept_any_new_position(et.date().isoformat())
+                    )
+                    if should_poll_flow and et.time() < flat_cutoff and can_poll_entries:
                         scan_out = run_flow_scan_cycle(
                             client,
                             book,

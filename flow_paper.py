@@ -168,6 +168,36 @@ class FlowBook:
             return "同标的同方向已有仓"
         return None
 
+    def check_f1_capacity(self, session_date_et: str, contract_symbol: str) -> str | None:
+        open_f1 = self.db.execute(
+            "SELECT COUNT(*) FROM positions WHERE status = 'OPEN' AND ledger = 'F1_SHADOW'"
+        ).fetchone()[0]
+        if int(open_f1) >= MAX_OPEN_F1_SHADOW:
+            return "F1_SHADOW capacity limit reached"
+        dup_f1 = self.db.execute(
+            "SELECT 1 FROM positions WHERE ledger = 'F1_SHADOW' AND contract_symbol = ? "
+            "AND (status = 'OPEN' OR session_date_et = ?)",
+            (contract_symbol, session_date_et),
+        ).fetchone()
+        if dup_f1 is not None:
+            return "duplicate F1_SHADOW contract"
+        return None
+
+    def can_accept_any_new_position(self, session_date_et: str) -> bool:
+        if self.daily_realized_pnl(session_date_et, "MAIN") <= DAILY_LOSS_LIMIT_USD:
+            return False
+        open_main = self.open_positions("MAIN")
+        opened_today = self.db.execute(
+            "SELECT COUNT(*) FROM positions WHERE session_date_et = ? AND ledger = 'MAIN'",
+            (session_date_et,),
+        ).fetchone()[0]
+        if len(open_main) < MAX_OPEN_MAIN and int(opened_today) < MAX_NEW_PER_DAY_MAIN:
+            return True
+        open_f1 = self.db.execute(
+            "SELECT COUNT(*) FROM positions WHERE status = 'OPEN' AND ledger = 'F1_SHADOW'"
+        ).fetchone()[0]
+        return int(open_f1) < MAX_OPEN_F1_SHADOW
+
     def open_position(
         self,
         *,

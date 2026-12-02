@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import discord_notifier
 import flow_monitor
-from flow_paper import FlowBook, FlowBookError, MAX_OPEN_F1_SHADOW
+from flow_paper import FlowBook, FlowBookError, MAX_NEW_PER_DAY_MAIN, MAX_OPEN_F1_SHADOW
 from flow_strategy import (
     FlowAlert,
     FlowConfig,
@@ -592,6 +592,84 @@ class FlowEngineTests(unittest.TestCase):
                 self.assertEqual(summary["f1_shadow"]["open_count"], 0)
                 self.assertEqual(summary["f1_shadow"]["closed_count"], 0)
                 self.assertEqual(summary["f1_shadow"]["net_pnl_usd"], 0)
+            finally:
+                book.close()
+
+    def test_scan_short_circuits_over_budget_and_full_capacity_with_zero_extra_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            shared_db = tmp_dir / "gex_buyer_snapshots.sqlite3"
+            flow_db = tmp_dir / "flow_book.sqlite3"
+            decision_log = tmp_dir / "flow_decisions.jsonl"
+            book = FlowBook(flow_db)
+            hm_cache = flow_monitor.HeatmapCache(shared_db=shared_db)
+            session = self.now_et.date().isoformat()
+            try:
+                gex = classify_gex_3d(
+                    _sample_heatmap(self.now_et),
+                    right="C", strike=105.0, expiration="2026-12-18",
+                    dte=17, now_et=self.now_et, cfg=self.cfg,
+                )
+                base_alert = normalize_flow_trade(_sample_flow_row(self.now_et), self.now_et)
+                assert base_alert is not None
+                quote = {"bid_usd": 4.90, "ask_usd": 5.00, "quoted_at": self.now_et.isoformat()}
+                gate = execution_gate(base_alert, quote, self.now_et, self.cfg)
+
+                # 1) Over-budget avg_price = 45.75 (> $25.00) rejects at sizing with 0 heatmap / 0 quote calls
+                expensive_row = _sample_flow_row(
+                    self.now_et,
+                    aggregate_id="agg-expensive",
+                    contract_symbol="AVGO261218P00380000",
+                    avg_price_usd=45.75,
+                    contracts=200,
+                    premium_usd=915_000.0,
+                )
+                client_exp = FakeFlowClient([{"data": [expensive_row]}], {}, heatmaps={"AVGO": _sample_heatmap(self.now_et)})
+                scan_exp = flow_monitor.run_flow_scan_cycle(
+                    client_exp, book, hm_cache, self.cfg, self.now_et, decision_log_path=decision_log
+                )
+                self.assertEqual(scan_exp["rejected"], 1)
+                self.assertEqual([c[0] for c in client_exp.calls], ["flow_trades"])
+                last_log = json.loads(decision_log.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(last_log["stage"], "sizing")
+
+                # 2) Fill MAIN daily limit (5) and F1_SHADOW open cap (15)
+                for idx in range(MAX_NEW_PER_DAY_MAIN):
+                    sym = f"AAPL261218C{(200 + idx * 5) * 1000:08d}"
+                    a = FlowAlert(**{**base_alert.__dict__, "ticker": "AAPL", "aggregate_id": f"m-{idx}", "contract_symbol": sym})
+                    book.open_position(ledger="MAIN", alert=a, gate=gate, gex=gex, quantity=1, now_et=self.now_et)
+
+                last_f1_id = ""
+                for idx in range(MAX_OPEN_F1_SHADOW):
+                    sym = f"MSFT261218C{(400 + idx * 5) * 1000:08d}"
+                    a = FlowAlert(**{**base_alert.__dict__, "ticker": "MSFT", "aggregate_id": f"f-{idx}", "contract_symbol": sym})
+                    pos = book.open_position(
+                        ledger="F1_SHADOW", alert=a, gate=gate, gex=gex,
+                        quantity=1, now_et=self.now_et, reject_reason="今日开仓数已满",
+                    )
+                    last_f1_id = pos["position_id"]
+
+                self.assertFalse(book.can_accept_any_new_position(session))
+
+                # Full capacity -> scan rejects new alert BEFORE heatmap/quote calls
+                new_row = _sample_flow_row(
+                    self.now_et,
+                    aggregate_id="agg-full-skip",
+                    contract_symbol="CRM261218C00300000",
+                    avg_price_usd=5.00,
+                )
+                client_full = FakeFlowClient([{"data": [new_row]}], {}, heatmaps={"CRM": _sample_heatmap(self.now_et)})
+                scan_full = flow_monitor.run_flow_scan_cycle(
+                    client_full, book, hm_cache, self.cfg, self.now_et, decision_log_path=decision_log
+                )
+                self.assertEqual(scan_full["rejected"], 1)
+                self.assertEqual([c[0] for c in client_full.calls], ["flow_trades"])
+                last_log2 = json.loads(decision_log.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(last_log2["stage"], "portfolio_rejected")
+
+                # 3) Closing 1 F1_SHADOW position re-enables accepting new capacity-rejected trades
+                book.close_position(last_f1_id, exit_bid_usd=5.10, exit_reason="EOD_FLATTEN", now_et=self.now_et)
+                self.assertTrue(book.can_accept_any_new_position(session))
             finally:
                 book.close()
 
