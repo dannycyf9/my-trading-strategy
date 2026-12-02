@@ -145,7 +145,7 @@ class HeatmapCache:
 
 
 def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str, dict[str, Any]]:
-    unique = list(dict.fromkeys(s for s in symbols if s))
+    unique = list(dict.fromkeys(str(s).strip().upper().split(":")[-1] for s in symbols if s))
     out: dict[str, dict[str, Any]] = {}
     for idx in range(0, len(unique), 50):
         chunk = unique[idx : idx + 50]
@@ -159,6 +159,16 @@ def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str,
             if isinstance(quote, dict) and quote.get("contract_symbol"):
                 sym = str(quote["contract_symbol"]).strip().upper().split(":")[-1]
                 out[sym] = quote
+        missing = [s for s in chunk if s not in out]
+        if missing:
+            retry_resp = client.option_quotes_batch(missing)
+            if isinstance(retry_resp, dict) and not retry_resp.get("_meta", {}).get("stale"):
+                retry_data = retry_resp.get("data")
+                if isinstance(retry_data, dict) and isinstance(retry_data.get("quotes"), list):
+                    for quote in retry_data["quotes"]:
+                        if isinstance(quote, dict) and quote.get("contract_symbol"):
+                            sym = str(quote["contract_symbol"]).strip().upper().split(":")[-1]
+                            out[sym] = quote
     return out
 
 
@@ -863,6 +873,22 @@ def main() -> int:
                                 print(json.dumps(final_mark, ensure_ascii=False), flush=True)
                                 if args.discord and final_mark.get("shadow_events"):
                                     publish_shadow_events(final_mark["shadow_events"], et)
+                            expired_f1 = book.expire_unquoted_f1_shadow(
+                                now_et=et,
+                                reason="EOD_NO_QUOTE_CLEANUP",
+                            )
+                            if expired_f1 > 0:
+                                print(
+                                    json.dumps(
+                                        {
+                                            "status": "F1_SHADOW_EOD_CLEANUP",
+                                            "expired_count": expired_f1,
+                                            "checked_at": et.isoformat(),
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    flush=True,
+                                )
                             break
                         due = _next_tick(et, interval_minutes=1 if main_open > 0 else 2)
                         if due.time() > flat_cutoff:

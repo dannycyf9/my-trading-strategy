@@ -317,6 +317,25 @@ class FlowBook:
         ).fetchone()
         return dict(closed)
 
+    def expire_unquoted_f1_shadow(
+        self,
+        *,
+        now_et: datetime,
+        reason: str = "EOD_NO_QUOTE_CLEANUP",
+    ) -> int:
+        """Close remaining unquoted F1_SHADOW rows without fabricating fill prices."""
+        et = now_et.astimezone(ET)
+        with self.db:
+            cur = self.db.execute(
+                """UPDATE positions
+                   SET status = 'EXPIRED_NO_QUOTE',
+                       closed_at = ?,
+                       exit_reason = ?
+                   WHERE ledger = 'F1_SHADOW' AND status = 'OPEN'""",
+                (et.isoformat(), reason),
+            )
+        return int(cur.rowcount)
+
     def _ledger_summary(self, ledger: str, session_date_et: str | None) -> dict[str, Any]:
         params: list[Any] = [ledger]
         where_session = ""
@@ -393,13 +412,17 @@ def append_decision_log(record: dict[str, Any], path: Path = DEFAULT_DECISION_LO
 def main() -> int:
     parser = argparse.ArgumentParser(description="Flow x GEX shadow ledger summary")
     parser.add_argument("--summary", action="store_true", help="print JSON ledger summary")
+    parser.add_argument("--cleanup-f1", action="store_true", help="expire lingering open F1_SHADOW rows without fabricating fills")
     parser.add_argument("--session", help="filter by ET session YYYY-MM-DD")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite ledger path")
     args = parser.parse_args()
 
     book = FlowBook(Path(args.db))
     try:
-        if args.summary or True:
+        if args.cleanup_f1:
+            cleaned = book.expire_unquoted_f1_shadow(now_et=datetime.now(ET))
+            print(json.dumps({"expired_f1_shadow": cleaned, **book.summary(session_date_et=args.session)}, ensure_ascii=False, indent=2))
+        elif args.summary or True:
             print(json.dumps(book.summary(session_date_et=args.session), ensure_ascii=False, indent=2))
     finally:
         book.close()

@@ -583,6 +583,15 @@ class FlowEngineTests(unittest.TestCase):
                 )
                 self.assertEqual(m_all["marked_count"], 16)
                 self.assertEqual(len(client.calls[-1][1]), 16)
+
+                # Expire lingering F1_SHADOW rows without touching MAIN or polluting CLOSED P&L
+                expired = book.expire_unquoted_f1_shadow(now_et=t_mark + timedelta(hours=5))
+                self.assertEqual(expired, 15)
+                summary = book.summary("2026-12-01")
+                self.assertEqual(summary["main"]["open_count"], 1)
+                self.assertEqual(summary["f1_shadow"]["open_count"], 0)
+                self.assertEqual(summary["f1_shadow"]["closed_count"], 0)
+                self.assertEqual(summary["f1_shadow"]["net_pnl_usd"], 0)
             finally:
                 book.close()
 
