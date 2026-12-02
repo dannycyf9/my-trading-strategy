@@ -9,10 +9,12 @@ from urllib.error import HTTPError
 
 from local_paper import ShadowBook
 from market_monitor import (DataUnavailable, Store, _aggregate_ticks_to_5m_bar,
-                            assert_discover, fetch_spx_spot_now,
+                            assert_discover, extract_spx_gex_king,
+                            fetch_spx_spot_now, flush_king_followups,
                             mark_open_position_1m, next_mark_tick, next_tick,
                             normalize_bars, osi_put, publish_daily_report,
-                            run_once, select_strikes)
+                            record_king_close, record_king_open, run_once,
+                            select_strikes)
 from nightwatch_client import NightwatchClient, NightwatchError
 from test_strategy import ET, bearish_fixture, fixture
 
@@ -439,6 +441,109 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(len(client.tick_windows), 8)
                 self.assertEqual(client.tick_windows[-1], ("10:05:00", "10:10:00"))
                 self.assertEqual(len(store.load_bars_5m(t_cur.date().isoformat())), 8)
+            finally:
+                store.close()
+
+    def test_gex_king_open_close_and_30m_followup_observations(self):
+        session = "2026-12-01"
+        t_open = datetime(2026, 12, 1, 10, 15, 25, tzinfo=ET)
+        t_close = t_open + timedelta(minutes=7)
+        t_30m = t_close + timedelta(minutes=30)
+
+        def _snap(bucket_dt: datetime, spot: float, cells: list[dict]) -> dict:
+            return {
+                "data": {
+                    "ticker": "SPX",
+                    "session_date_et": session,
+                    "generated_at": bucket_dt.isoformat(),
+                    "spot_usd": spot,
+                    "cells": cells,
+                }
+            }
+
+        # Ignore negative nodes and non-0DTE expirations
+        snap_open = _snap(
+            datetime(2026, 12, 1, 10, 10, 0, tzinfo=ET),
+            6005.0,
+            [
+                {"expiration": session, "strike_usd": 6010.0, "net_dealer_gex_usd": 40_000_000.0},
+                {"expiration": session, "strike_usd": 5995.0, "net_dealer_gex_usd": 20_000_000.0},
+                {"expiration": session, "strike_usd": 5980.0, "net_dealer_gex_usd": -60_000_000.0},
+                {"expiration": "2026-12-04", "strike_usd": 6050.0, "net_dealer_gex_usd": 99_000_000.0},
+            ],
+        )
+        king = extract_spx_gex_king(snap_open, session)
+        assert king is not None
+        self.assertEqual(king["king_strike"], 6010.0)
+        self.assertEqual(king["king_share_pct"], 33.33)  # 40M / (40M+20M+60M)
+
+        snap_close = _snap(
+            datetime(2026, 12, 1, 10, 15, 0, tzinfo=ET),
+            5994.0,
+            [
+                {"expiration": session, "strike_usd": 6010.0, "net_dealer_gex_usd": 42_000_000.0},
+                {"expiration": session, "strike_usd": 5995.0, "net_dealer_gex_usd": 18_000_000.0},
+                {"expiration": session, "strike_usd": 5980.0, "net_dealer_gex_usd": -60_000_000.0},
+            ],
+        )
+        snap_30m = _snap(
+            datetime(2026, 12, 1, 10, 45, 0, tzinfo=ET),
+            6008.0,
+            [
+                {"expiration": session, "strike_usd": 6010.0, "net_dealer_gex_usd": 45_000_000.0},
+                {"expiration": session, "strike_usd": 5995.0, "net_dealer_gex_usd": 15_000_000.0},
+                {"expiration": session, "strike_usd": 5980.0, "net_dealer_gex_usd": -40_000_000.0},
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "monitor.sqlite3")
+            obs_path = Path(directory) / "spx_king_observations.jsonl"
+            try:
+                store.save_snapshot(snap_open, t_open)
+                open_ev = {
+                    "status": "SHADOW_OPEN",
+                    "simulation_id": "2026-12-01T10:10:00-05:00",
+                    "side": "PUT_CREDIT",
+                    "short_strike": 5985.0,
+                    "long_strike": 5980.0,
+                    "invalidation_spot": 5995.0,
+                    "expiration": session,
+                }
+                rec_open = record_king_open(store, open_ev, t_open, log_path=obs_path)
+                self.assertEqual(rec_open["open_king"]["king_strike"], 6010.0)
+                self.assertTrue(rec_open["king_favorable"])
+
+                store.save_snapshot(snap_close, t_close)
+                close_ev = {
+                    "status": "SHADOW_CLOSE",
+                    "simulation_id": "2026-12-01T10:10:00-05:00",
+                    "side": "PUT_CREDIT",
+                    "short_strike": 5985.0,
+                    "long_strike": 5980.0,
+                    "expiration": session,
+                    "reason": "SPOT_INVALIDATION",
+                    "realized_pnl_usd": -65.0,
+                }
+                rec_close = record_king_close(store, close_ev, 5994.0, t_close, log_path=obs_path)
+                self.assertTrue(rec_close["king_unchanged"])
+                self.assertTrue(rec_close["king_still_favorable"])
+
+                # Before 30m elapses -> not flushed yet
+                self.assertEqual(
+                    flush_king_followups(store, 5998.0, t_close + timedelta(minutes=15), log_path=obs_path),
+                    [],
+                )
+
+                # At +30m -> price magnetized back to 6008 (> 5985 short strike)
+                store.save_snapshot(snap_30m, t_30m)
+                flushed = flush_king_followups(store, 6008.0, t_30m, log_path=obs_path)
+                self.assertEqual(len(flushed), 1)
+                self.assertTrue(flushed[0]["would_have_stayed_otm"])
+                self.assertTrue(flushed[0]["magnetized_back_to_king"])
+
+                rows = [json.loads(line) for line in obs_path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual([r["event"] for r in rows], ["OPEN", "CLOSE", "POST_STOP_30M"])
             finally:
                 store.close()
 

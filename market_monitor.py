@@ -29,6 +29,7 @@ from spx_vertical import evaluate, ts
 
 ET = ZoneInfo("America/New_York")
 STATE = Path("state/market_monitor.sqlite3")
+KING_OBS_LOG = Path("logs/spx_king_observations.jsonl")
 QUOTA_WARN_THRESHOLD = 15000
 QUOTA_PAUSE_ENTRIES_THRESHOLD = 3000
 
@@ -305,6 +306,24 @@ class Store:
         )
         self.db.commit()
 
+    def delete_meta(self, key: str) -> None:
+        self.db.execute("DELETE FROM runtime_meta WHERE key = ?", (key,))
+        self.db.commit()
+
+    def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
+        rows = self.db.execute(
+            "SELECT key, value FROM runtime_meta WHERE key LIKE ? ORDER BY key ASC",
+            (f"{prefix}%",),
+        ).fetchall()
+        return [(str(k), str(v)) for k, v in rows]
+
+    def latest_snapshot(self, session_date_et: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT payload FROM snapshots WHERE session_date_et = ? ORDER BY bucket_at DESC LIMIT 1",
+            (session_date_et,),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
 
 def osi_option(expiration: str, right: str, strike: float) -> str:
     if right not in ("P", "C"):
@@ -336,6 +355,223 @@ def _zero_dte_cells(heatmap_now: dict | None, session: str) -> dict[float, float
         if math.isfinite(strike) and strike > 0 and math.isfinite(gex):
             cells[strike] = gex
     return cells
+
+
+def extract_spx_gex_king(heatmap_now: dict | None, session: str) -> dict | None:
+    """Return dominant positive 0DTE GEX node ('King') from an already-fetched SPX Heatmap."""
+    cells = _zero_dte_cells(heatmap_now, session)
+    if not cells:
+        return None
+    total_abs = sum(abs(v) for v in cells.values())
+    pos_nodes = [(k, v) for k, v in cells.items() if v > 0]
+    if total_abs <= 0 or not pos_nodes:
+        return None
+    king_strike, king_gex_usd = max(pos_nodes, key=lambda kv: kv[1])
+    data = heatmap_now.get("data", heatmap_now) if isinstance(heatmap_now, dict) else {}
+    spot_raw = data.get("spot_usd") if isinstance(data, dict) else None
+    try:
+        spot_val = round(float(spot_raw), 2) if spot_raw is not None else None
+    except (TypeError, ValueError):
+        spot_val = None
+    return {
+        "king_strike": float(king_strike),
+        "king_gex_usd": round(float(king_gex_usd), 2),
+        "king_share_pct": round(100.0 * float(king_gex_usd) / total_abs, 2),
+        "spot_usd": spot_val,
+        "bucket_at": data.get("generated_at") if isinstance(data, dict) else None,
+    }
+
+
+def append_king_observation(record: dict, path: Path = KING_OBS_LOG) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _king_is_favorable(side: str, short_strike: float, king: dict | None) -> bool | None:
+    if not king:
+        return None
+    ks = float(king["king_strike"])
+    return ks >= short_strike if side == "PUT_CREDIT" else ks <= short_strike
+
+
+def record_king_open(
+    store: Store,
+    shadow_result: dict,
+    now: datetime,
+    *,
+    log_path: Path = KING_OBS_LOG,
+) -> dict:
+    """Log 0DTE GEX King state at SPX shadow entry (zero API cost)."""
+    et = now.astimezone(ET)
+    session = str(shadow_result.get("expiration") or et.date().isoformat())
+    sim_id = str(shadow_result.get("simulation_id") or "")
+    side = str(shadow_result.get("side") or "PUT_CREDIT")
+    short_strike = float(shadow_result["short_strike"])
+    open_king = extract_spx_gex_king(store.latest_snapshot(session), session)
+    fav = _king_is_favorable(side, short_strike, open_king)
+    payload = {
+        "event": "OPEN",
+        "logged_at": et.isoformat(),
+        "session_date_et": session,
+        "simulation_id": sim_id,
+        "side": side,
+        "short_strike": short_strike,
+        "long_strike": float(shadow_result["long_strike"]),
+        "invalidation_spot": float(shadow_result["invalidation_spot"]),
+        "open_king": open_king,
+        "king_favorable": fav,
+    }
+    if sim_id:
+        store.set_meta(f"king_open:{sim_id}", json.dumps({
+            "open_king": open_king,
+            "side": side,
+            "short_strike": short_strike,
+            "invalidation_spot": float(shadow_result["invalidation_spot"]),
+        }))
+    append_king_observation(payload, log_path)
+    return payload
+
+
+def record_king_close(
+    store: Store,
+    shadow_result: dict,
+    spot_at_close: float | None,
+    now: datetime,
+    *,
+    log_path: Path = KING_OBS_LOG,
+) -> dict:
+    """Log GEX King comparison at close and queue 30m post-stop followup if stopped out."""
+    et = now.astimezone(ET)
+    sim_id = str(shadow_result.get("simulation_id") or "")
+    session = str(shadow_result.get("expiration") or et.date().isoformat())
+    side = str(shadow_result.get("side") or "PUT_CREDIT")
+    short_strike = float(shadow_result["short_strike"])
+    reason = str(shadow_result.get("reason") or "")
+
+    open_raw = store.get_meta(f"king_open:{sim_id}") if sim_id else None
+    if sim_id and open_raw is not None:
+        store.delete_meta(f"king_open:{sim_id}")
+    open_info = json.loads(open_raw) if open_raw else {}
+    open_king = open_info.get("open_king")
+    inv_spot = open_info.get("invalidation_spot")
+
+    close_king = extract_spx_gex_king(store.latest_snapshot(session), session)
+    unchanged = (
+        isinstance(open_king, dict)
+        and isinstance(close_king, dict)
+        and float(open_king["king_strike"]) == float(close_king["king_strike"])
+    )
+    share_delta = (
+        round(float(close_king["king_share_pct"]) - float(open_king["king_share_pct"]), 2)
+        if isinstance(open_king, dict) and isinstance(close_king, dict)
+        else None
+    )
+    still_fav = _king_is_favorable(side, short_strike, close_king)
+    resolved_spot = spot_at_close if spot_at_close is not None else (close_king.get("spot_usd") if close_king else None)
+
+    record = {
+        "event": "CLOSE",
+        "logged_at": et.isoformat(),
+        "session_date_et": session,
+        "simulation_id": sim_id,
+        "side": side,
+        "short_strike": short_strike,
+        "invalidation_spot": inv_spot,
+        "close_reason": reason,
+        "realized_pnl_usd": shadow_result.get("realized_pnl_usd"),
+        "close_spot_usd": resolved_spot,
+        "open_king": open_king,
+        "close_king": close_king,
+        "king_unchanged": unchanged,
+        "king_share_delta_pct": share_delta,
+        "king_still_favorable": still_fav,
+    }
+    append_king_observation(record, log_path)
+
+    if sim_id and reason in ("SPOT_INVALIDATION", "LOSS_LIMIT_125_PER_CONTRACT"):
+        store.set_meta(
+            f"king_followup:{sim_id}",
+            json.dumps({
+                "simulation_id": sim_id,
+                "session_date_et": session,
+                "side": side,
+                "short_strike": short_strike,
+                "invalidation_spot": inv_spot,
+                "close_reason": reason,
+                "close_spot_usd": resolved_spot,
+                "open_king": open_king,
+                "close_king": close_king,
+                "check_after_iso": (now + timedelta(minutes=30)).isoformat(),
+            }),
+        )
+    return record
+
+
+def flush_king_followups(
+    store: Store,
+    current_spot: float | None,
+    now: datetime,
+    *,
+    force_session_end: bool = False,
+    log_path: Path = KING_OBS_LOG,
+) -> list[dict]:
+    """Emit 30m post-stop observations to test whether price magnetized back toward King."""
+    et = now.astimezone(ET)
+    emitted: list[dict] = []
+    for key, raw in store.list_meta_prefix("king_followup:"):
+        try:
+            item = json.loads(raw)
+            due = ts(item["check_after_iso"])
+        except (ValueError, KeyError, TypeError):
+            store.delete_meta(key)
+            continue
+        session = str(item.get("session_date_et") or et.date().isoformat())
+        same_session = et.date().isoformat() == session
+        if not force_session_end and same_session and now < due:
+            continue
+
+        snap = store.latest_snapshot(session)
+        king_30m = extract_spx_gex_king(snap, session)
+        spot_30m = current_spot if (current_spot is not None and same_session) else (
+            king_30m.get("spot_usd") if king_30m else None
+        )
+        short_strike = float(item["short_strike"])
+        side = str(item.get("side") or "PUT_CREDIT")
+
+        would_stay_otm: bool | None = None
+        if spot_30m is not None:
+            would_stay_otm = (
+                float(spot_30m) > short_strike if side == "PUT_CREDIT" else float(spot_30m) < short_strike
+            )
+
+        open_king = item.get("open_king")
+        close_spot = item.get("close_spot_usd")
+        magnetized: bool | None = None
+        if isinstance(open_king, dict) and close_spot is not None and spot_30m is not None:
+            k_strike = float(open_king["king_strike"])
+            magnetized = abs(float(spot_30m) - k_strike) < abs(float(close_spot) - k_strike)
+
+        rec = {
+            "event": "POST_STOP_30M",
+            "logged_at": et.isoformat(),
+            "session_date_et": session,
+            "simulation_id": item.get("simulation_id"),
+            "side": side,
+            "short_strike": short_strike,
+            "close_reason": item.get("close_reason"),
+            "close_spot_usd": close_spot,
+            "spot_30m_usd": spot_30m,
+            "open_king": open_king,
+            "close_king": item.get("close_king"),
+            "king_30m": king_30m,
+            "would_have_stayed_otm": would_stay_otm,
+            "magnetized_back_to_king": magnetized,
+        }
+        append_king_observation(rec, log_path)
+        store.delete_meta(key)
+        emitted.append(rec)
+    return emitted
 
 
 def select_strikes(
@@ -757,6 +993,7 @@ def main() -> int:
                         })
 
             _check_quota(remaining)
+            last_spot_usd: float | None = None
             try:
                 while True:
                     now = datetime.now(timezone.utc)
@@ -778,9 +1015,13 @@ def main() -> int:
                     )
                     is_1m_mark_only = args.watch and had_open and due is not None and (due.minute % 5 != 0)
                     shadow_result = None
+                    spot_for_obs: float | None = None
                     if is_1m_mark_only and book is not None:
                         try:
                             result, shadow_result = mark_open_position_1m(client, book, now)
+                            if result.get("spot_usd") is not None:
+                                spot_for_obs = float(result["spot_usd"])
+                                last_spot_usd = spot_for_obs
                         except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
                             result = {"status": "DATA_FAILURE", "reason": str(exc),
                                       "action": "NO_NEW_TRADE; URGENT_REVIEW_ANY_OPEN_SHADOW_POSITION"}
@@ -797,6 +1038,9 @@ def main() -> int:
                                 allow_candidate_quotes=(not had_open and allow_new_entries),
                                 now_fn=lambda: datetime.now(timezone.utc),
                             )
+                            if result.get("spot_usd") is not None:
+                                spot_for_obs = float(result["spot_usd"])
+                                last_spot_usd = spot_for_obs
                         except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError) as exc:
                             result = {"status": "DATA_FAILURE", "reason": str(exc),
                                       "action": "NO_NEW_TRADE; URGENT_REVIEW_ANY_OPEN_SHADOW_POSITION"}
@@ -808,6 +1052,8 @@ def main() -> int:
                                         try:
                                             try:
                                                 spot_now: float | None = fetch_spx_spot_now(client, now)
+                                                spot_for_obs = spot_now
+                                                last_spot_usd = spot_now
                                             except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
                                                 spot_now = None
                                             shadow_result = book.evaluate_open(client, spot_now, now)
@@ -825,6 +1071,15 @@ def main() -> int:
                                                  "reason": str(exc)}
                             if shadow_result:
                                 print(json.dumps(shadow_result, ensure_ascii=False), flush=True)
+                    try:
+                        if shadow_result and shadow_result.get("status") == "SHADOW_OPEN":
+                            record_king_open(store, shadow_result, now)
+                        elif shadow_result and shadow_result.get("status") == "SHADOW_CLOSE":
+                            record_king_close(store, shadow_result, spot_for_obs, now)
+                        if not is_1m_mark_only:
+                            flush_king_followups(store, spot_for_obs, now)
+                    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as obs_exc:
+                        print(json.dumps({"king_obs": "ERROR", "reason": str(obs_exc)}), file=sys.stderr)
                     _check_quota(client.monthly_remaining)
                     if args.discord:
                         try:
@@ -899,6 +1154,10 @@ def main() -> int:
                             print(json.dumps({"discord": "FAILED", "reason": str(exc)}), file=sys.stderr)
                     if args.once:
                         return 0 if result["status"] != "DATA_FAILURE" else 2
+                try:
+                    flush_king_followups(store, last_spot_usd, datetime.now(timezone.utc), force_session_end=True)
+                except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as obs_exc:
+                    print(json.dumps({"king_obs": "ERROR", "reason": str(obs_exc)}), file=sys.stderr)
                 if args.watch and args.discord and book is not None:
                     try:
                         status = publish_daily_report(
