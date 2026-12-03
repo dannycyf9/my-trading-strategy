@@ -1,0 +1,1693 @@
+"""SPX 0DTE Pulse & Microstructure Desk — backend engine, WS bridge, & SSE server.
+
+Read-only Nightwatch Pro+ observation desk running on `127.0.0.1:8765`.
+Combines causal 4-gate Flow Pulse (`spx_flow_pulse.py`) with 0DTE Liq/Flex
+Microstructure (`spx_microstructure.py`), ETag-conditional live Dealer GEX,
+and TradingView `lightweight-charts` UI (`spx_pulse_ui.html`).
+
+Safety: OBSERVATION_ONLY — never connects to broker/execution APIs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import queue
+import re
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, quote, urlparse
+from zoneinfo import ZoneInfo
+
+from desk_overlays import (
+    aggregate_candles,
+    compute_cumulative_flow,
+    compute_gex_diagnostics,
+    compute_ict_overlays,
+    compute_vwap_bands,
+    format_heatmap_grid,
+)
+from discord_notifier import deliver as deliver_event
+from flow_strategy import parse_occ_symbol
+from market_calendar import is_nyse_trading_day, nyse_close_hm
+from nightwatch_client import NightwatchClient, NightwatchError
+from nightwatch_stream import (
+    NightwatchStreamManager,
+    dealer_gex_live,
+    flow_ticker_bars,
+    nearest_option_expiration,
+    volatility_bundle,
+)
+from spx_flow_pulse import FlowEventTracker, calculate_flow_pulse
+from spx_microstructure import (
+    SAFETY_CODE as OBSERVATION_SAFETY,
+    SAFETY_TEXT,
+    MicrostructureEngine,
+)
+
+ET = ZoneInfo("America/New_York")
+ROOT_DIR = Path(__file__).resolve().parent
+DEFAULT_DB_PATH = ROOT_DIR / "state" / "spx_pulse_desk.sqlite3"
+UI_HTML_PATH = ROOT_DIR / "spx_pulse_ui.html"
+WATCHLIST = ("SPX", "SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL", "MSFT", "META", "AMD")
+
+
+def _latest_trading_date_et(now_utc: datetime | None = None) -> str:
+    now_et = (now_utc or datetime.now(timezone.utc)).astimezone(ET)
+    d = now_et.date()
+    if (now_et.hour, now_et.minute) < (9, 30):
+        d = d - timedelta(days=1)
+    while not is_nyse_trading_day(d):
+        d = d - timedelta(days=1)
+    return d.isoformat()
+
+
+def _parse_ts(raw: Any) -> datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if v > 1e12:
+            v /= 1000.0
+        return datetime.fromtimestamp(v, tz=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def aggregate_5m_candles(bars_1m: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate ascending 1m bars into 5m OHLC candles."""
+    buckets: dict[int, dict[str, Any]] = {}
+    for b in sorted(bars_1m, key=lambda x: x["time"]):
+        t5 = int(b["time"]) - (int(b["time"]) % 300)
+        cur = buckets.get(t5)
+        if cur is None:
+            buckets[t5] = {
+                "time": t5,
+                "open": float(b["open"]),
+                "high": float(b["high"]),
+                "low": float(b["low"]),
+                "close": float(b["close"]),
+            }
+        else:
+            cur["high"] = max(cur["high"], float(b["high"]))
+            cur["low"] = min(cur["low"], float(b["low"]))
+            cur["close"] = float(b["close"])
+    return [buckets[k] for k in sorted(buckets)]
+
+
+class DeskStore:
+    """SQLite persistence for session bars and confirmed pulse/micro events."""
+
+    def __init__(self, path: Path = DEFAULT_DB_PATH) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self.conn = sqlite3.connect(str(path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS bars_1m ("
+            "session_date_et TEXT NOT NULL, time_sec INTEGER NOT NULL, "
+            "open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, "
+            "PRIMARY KEY (session_date_et, time_sec))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS events ("
+            "event_id TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, "
+            "kind TEXT NOT NULL, ts_ms INTEGER NOT NULL, payload TEXT NOT NULL)"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS hist_gex_1m ("
+            "session_date_et TEXT NOT NULL, minute_at TEXT NOT NULL, "
+            "payload TEXT NOT NULL, PRIMARY KEY (session_date_et, minute_at))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS hist_flow_orders ("
+            "session_date_et TEXT NOT NULL, aggregate_id TEXT NOT NULL, "
+            "occurred_at TEXT NOT NULL, payload TEXT NOT NULL, "
+            "PRIMARY KEY (session_date_et, aggregate_id))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS bars_1m_v2 ("
+            "ticker TEXT NOT NULL, session_date_et TEXT NOT NULL, time_sec INTEGER NOT NULL, "
+            "open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL DEFAULT 0, "
+            "PRIMARY KEY (ticker, session_date_et, time_sec))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS bars_1d_v2 ("
+            "ticker TEXT NOT NULL, bar_date TEXT NOT NULL, "
+            "open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL DEFAULT 0, "
+            "PRIMARY KEY (ticker, bar_date))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS hist_gex_1m_v2 ("
+            "ticker TEXT NOT NULL, session_date_et TEXT NOT NULL, minute_at TEXT NOT NULL, "
+            "payload TEXT NOT NULL, PRIMARY KEY (ticker, session_date_et, minute_at))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS hist_flow_orders_v2 ("
+            "ticker TEXT NOT NULL, session_date_et TEXT NOT NULL, aggregate_id TEXT NOT NULL, "
+            "occurred_at TEXT NOT NULL, payload TEXT NOT NULL, "
+            "PRIMARY KEY (ticker, session_date_et, aggregate_id))"
+        )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS vol_cache ("
+            "ticker TEXT NOT NULL, session_date_et TEXT NOT NULL, payload TEXT NOT NULL, "
+            "PRIMARY KEY (ticker, session_date_et))"
+        )
+        self.conn.commit()
+
+    def save_bars_1m(self, session_date_et: str, bars: list[dict[str, Any]], *, ticker: str = "SPX") -> None:
+        if not bars:
+            return
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO bars_1m_v2(ticker, session_date_et, time_sec, open, high, low, close, volume) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (tk, session_date_et, int(b["time"]), float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]), float(b.get("volume") or 0.0))
+                    for b in bars
+                ],
+            )
+            if tk == "SPX":
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO bars_1m(session_date_et, time_sec, open, high, low, close) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(session_date_et, int(b["time"]), float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])) for b in bars],
+                )
+            self.conn.commit()
+
+    def load_bars_1m(self, session_date_et: str, *, ticker: str = "SPX") -> list[dict[str, Any]]:
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT time_sec, open, high, low, close, volume FROM bars_1m_v2 WHERE ticker = ? AND session_date_et = ? ORDER BY time_sec ASC",
+                (tk, session_date_et),
+            ).fetchall()
+            if not rows and tk == "SPX":
+                rows = self.conn.execute(
+                    "SELECT time_sec, open, high, low, close, 0 AS volume FROM bars_1m WHERE session_date_et = ? ORDER BY time_sec ASC",
+                    (session_date_et,),
+                ).fetchall()
+        return [
+            {"time": int(r["time_sec"]), "open": float(r["open"]), "high": float(r["high"]), "low": float(r["low"]), "close": float(r["close"]), "volume": float(r["volume"] or 0.0)}
+            for r in rows
+        ]
+
+    def save_bars_1d(self, ticker: str, bars: list[dict[str, Any]]) -> None:
+        if not bars:
+            return
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO bars_1d_v2(ticker, bar_date, open, high, low, close, volume) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(tk, str(b["time"]), float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"]), float(b.get("volume") or 0.0)) for b in bars],
+            )
+            self.conn.commit()
+
+    def load_bars_1d(self, ticker: str) -> list[dict[str, Any]]:
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT bar_date, open, high, low, close, volume FROM bars_1d_v2 WHERE ticker = ? ORDER BY bar_date ASC",
+                (tk,),
+            ).fetchall()
+        return [
+            {"time": str(r["bar_date"]), "open": float(r["open"]), "high": float(r["high"]), "low": float(r["low"]), "close": float(r["close"]), "volume": float(r["volume"] or 0.0)}
+            for r in rows
+        ]
+
+    def save_hist_gex_1m(self, session_date_et: str, rows: list[dict[str, Any]], *, ticker: str = "SPX") -> None:
+        if not rows:
+            return
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO hist_gex_1m_v2(ticker, session_date_et, minute_at, payload) VALUES (?, ?, ?, ?)",
+                [(tk, session_date_et, str(r["minute_at"]), json.dumps(r, ensure_ascii=False)) for r in rows if r.get("minute_at")],
+            )
+            if tk == "SPX":
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO hist_gex_1m(session_date_et, minute_at, payload) VALUES (?, ?, ?)",
+                    [(session_date_et, str(r["minute_at"]), json.dumps(r, ensure_ascii=False)) for r in rows if r.get("minute_at")],
+                )
+            self.conn.commit()
+
+    def load_hist_gex_1m(self, session_date_et: str, *, ticker: str = "SPX") -> list[dict[str, Any]]:
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT payload FROM hist_gex_1m_v2 WHERE ticker = ? AND session_date_et = ? ORDER BY minute_at ASC",
+                (tk, session_date_et),
+            ).fetchall()
+            if not rows and tk == "SPX":
+                rows = self.conn.execute(
+                    "SELECT payload FROM hist_gex_1m WHERE session_date_et = ? ORDER BY minute_at ASC",
+                    (session_date_et,),
+                ).fetchall()
+        return [json.loads(r["payload"]) for r in rows]
+
+    def save_hist_flow_orders(self, session_date_et: str, rows: list[dict[str, Any]], *, ticker: str = "SPX") -> None:
+        if not rows:
+            return
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO hist_flow_orders_v2(ticker, session_date_et, aggregate_id, occurred_at, payload) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        tk,
+                        session_date_et,
+                        str(r.get("aggregate_id") or f"{r.get('occurred_at')}|{r.get('contract_symbol')}|{r.get('premium_usd')}"),
+                        str(r.get("occurred_at") or ""),
+                        json.dumps(r, ensure_ascii=False),
+                    )
+                    for r in rows
+                ],
+            )
+            if tk == "SPX":
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO hist_flow_orders(session_date_et, aggregate_id, occurred_at, payload) VALUES (?, ?, ?, ?)",
+                    [
+                        (
+                            session_date_et,
+                            str(r.get("aggregate_id") or f"{r.get('occurred_at')}|{r.get('contract_symbol')}|{r.get('premium_usd')}"),
+                            str(r.get("occurred_at") or ""),
+                            json.dumps(r, ensure_ascii=False),
+                        )
+                        for r in rows
+                    ],
+                )
+            self.conn.commit()
+
+    def load_hist_flow_orders(self, session_date_et: str, *, ticker: str = "SPX") -> list[dict[str, Any]]:
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT payload FROM hist_flow_orders_v2 WHERE ticker = ? AND session_date_et = ? ORDER BY occurred_at ASC",
+                (tk, session_date_et),
+            ).fetchall()
+            if not rows and tk == "SPX":
+                rows = self.conn.execute(
+                    "SELECT payload FROM hist_flow_orders WHERE session_date_et = ? ORDER BY occurred_at ASC",
+                    (session_date_et,),
+                ).fetchall()
+        return [json.loads(r["payload"]) for r in rows]
+
+    def save_vol_cache(self, ticker: str, session_date_et: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO vol_cache(ticker, session_date_et, payload) VALUES (?, ?, ?)",
+                (str(ticker).upper(), session_date_et, json.dumps(payload, ensure_ascii=False)),
+            )
+            self.conn.commit()
+
+    def load_vol_cache(self, ticker: str, session_date_et: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT payload FROM vol_cache WHERE ticker = ? AND session_date_et = ?",
+                (str(ticker).upper(), session_date_et),
+            ).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def save_event(self, event_id: str, session_date_et: str, kind: str, ts_ms: int, payload: dict[str, Any]) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO events(event_id, session_date_et, kind, ts_ms, payload) VALUES (?, ?, ?, ?, ?)",
+                (event_id, session_date_et, kind, int(ts_ms), json.dumps(payload, ensure_ascii=False)),
+            )
+            self.conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+
+class PulseDeskService:
+    """Core orchestrator holding market state, engines, SSE subscribers, & demo replay."""
+
+    def __init__(
+        self,
+        *,
+        db_path: Path = DEFAULT_DB_PATH,
+        enable_discord: bool = False,
+    ) -> None:
+        self.store = DeskStore(db_path)
+        self.enable_discord = enable_discord
+        self.client: NightwatchClient | None = None
+        self._lock = threading.RLock()
+        self._sse_clients: list[queue.Queue[str]] = []
+
+        self.mode: str = "LIVE"  # "LIVE" or "DEMO"
+        self.ticker: str = "SPX"
+        self.watchlist: list[str] = list(WATCHLIST)
+        self.session_date_et: str = _latest_trading_date_et()
+        self.spot: float | None = None
+        self.prev_spot: float | None = None
+        self.prev_close: float | None = None
+        self.vix: float | None = None
+        self.quota_remaining: int | None = None
+        self.ws_manager: NightwatchStreamManager | None = None
+        self.ws_status: dict[str, Any] = {
+            "market_ws": "STANDBY",
+            "flow_ws": "STANDBY",
+            "active_ticker": "SPX",
+            "contracts_count": 0,
+            "last_index_at": None,
+            "last_quote_at": None,
+            "last_flow_at": None,
+            "last_error": None,
+        }
+
+        self.bars_1m: list[dict[str, Any]] = []
+        self.bars_1d: list[dict[str, Any]] = []
+        self.flow_bars_1m: list[dict[str, Any]] = []
+        self.gex_live: dict[str, Any] = {}
+        self.gex_etag: str | None = None
+
+        self.quotes_by_symbol: dict[str, dict[str, Any]] = {}
+        self.pending_trades: list[dict[str, Any]] = []
+        self.recent_tape: deque[dict[str, Any]] = deque(maxlen=80)
+        self.generations: deque[dict[str, Any]] = deque(maxlen=420)  # ~35m of 5s frames
+        self._heatmap_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+        self.micro = MicrostructureEngine(is_index=True)
+        self.tracker = FlowEventTracker()
+        self.latest_pulse: dict[str, Any] = {
+            "state": "WARMING",
+            "reason": "awaiting_live_frames",
+            "safety": SAFETY_TEXT,
+            "safety_code": OBSERVATION_SAFETY,
+        }
+        self.latest_micro_frame: dict[str, Any] = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
+        self._live_backup: dict[str, Any] | None = None
+
+    # ---------- Backfill & Context Switching ----------
+
+    def backfill_session(
+        self,
+        client: NightwatchClient,
+        session_date_et: str | None = None,
+        ticker: str | None = None,
+    ) -> dict[str, Any]:
+        """Startup/context low-quota backfill (discover + GEX + 1m/1D bars + flow bars)."""
+        tk = str(ticker or self.ticker or "SPX").strip().upper()
+        sess = session_date_et or _latest_trading_date_et()
+        latest_sess = _latest_trading_date_et()
+        info: dict[str, Any] = {"ticker": tk, "session_date_et": sess, "bars_loaded": 0, "bars_1d_loaded": 0, "flow_bars_loaded": 0, "gex_loaded": False}
+
+        with self._lock:
+            self.ticker = tk
+            self.session_date_et = sess
+            self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
+
+        try:
+            disc = client.discover()
+            rem = (disc.get("data") or {}).get("quota", {}).get("monthly_remaining")
+            if isinstance(rem, int):
+                with self._lock:
+                    self.quota_remaining = rem
+        except Exception as exc:
+            info["discover_error"] = str(exc)
+
+        # 1) Dealer GEX live (ETag conditional) or cached 1m GEX close if historical
+        try:
+            if sess == latest_sess:
+                gex_body, new_etag, rem = dealer_gex_live(client._key, ticker=tk, etag=self.gex_etag)
+                with self._lock:
+                    self.gex_etag = new_etag
+                    if rem is not None:
+                        self.quota_remaining = rem
+                    if isinstance(gex_body, dict) and isinstance(gex_body.get("data"), dict):
+                        self.gex_live = gex_body["data"]
+                        sp = self.gex_live.get("spot_usd")
+                        if isinstance(sp, (int, float)) and sp > 0 and self.spot is None:
+                            self.spot = float(sp)
+                        info["gex_loaded"] = True
+            else:
+                cached_gex = self.store.load_hist_gex_1m(sess, ticker=tk)
+                if cached_gex:
+                    with self._lock:
+                        self.gex_live = cached_gex[-1]
+                        info["gex_loaded"] = True
+        except Exception as exc:
+            info["gex_error"] = str(exc)
+
+        # 2) Cached 1m DB bars first; else fetch 1m bars
+        cached = self.store.load_bars_1m(sess, ticker=tk)
+        if cached and (tk != "SPX" or any(b.get("volume", 0.0) >= 0 for b in cached)):
+            with self._lock:
+                self.bars_1m = cached
+                self.spot = cached[-1]["close"]
+                info["bars_loaded"] = len(cached)
+        else:
+            bars_out = self._fetch_1m_bars_resilient(client, sess, tk)
+            if bars_out:
+                self.store.save_bars_1m(sess, bars_out, ticker=tk)
+                with self._lock:
+                    self.bars_1m = bars_out
+                    self.spot = bars_out[-1]["close"]
+                    info["bars_loaded"] = len(bars_out)
+
+        # 3) 1D bars (~90 days cached in SQLite) & prev_close for gap_mid
+        bars_1d = self.store.load_bars_1d(tk)
+        if not bars_1d or bars_1d[-1]["time"] < latest_sess:
+            fetched_1d = self._fetch_1d_bars(client, tk, latest_sess)
+            if fetched_1d:
+                self.store.save_bars_1d(tk, fetched_1d)
+                bars_1d = self.store.load_bars_1d(tk)
+        with self._lock:
+            self.bars_1d = bars_1d
+            prior_days = [b for b in bars_1d if b["time"] < sess]
+            self.prev_close = prior_days[-1]["close"] if prior_days else None
+            info["bars_1d_loaded"] = len(bars_1d)
+
+        # 4) Current price if viewing today's session
+        if sess == latest_sess:
+            try:
+                if tk == "SPX":
+                    pnow = client.index_price_now("SPX")
+                else:
+                    pnow = client.get(f"/v1/stocks/last-trade/{quote(tk)}")
+                pdata = pnow.get("data") if isinstance(pnow, dict) else None
+                if isinstance(pdata, dict):
+                    px = pdata.get("price_usd") or pdata.get("price") or pdata.get("last_usd")
+                    if isinstance(px, (int, float)) and px > 0:
+                        with self._lock:
+                            self.spot = float(px)
+            except Exception:
+                pass
+
+        # 5) Flow 1m bars
+        try:
+            fb = flow_ticker_bars(client, ticker=tk, session_date=sess)
+            rows = fb.get("data") if isinstance(fb, dict) else None
+            if isinstance(rows, dict):
+                rows = rows.get("bars") or rows.get("rows")
+            if isinstance(rows, list):
+                cleaned_fb: list[dict[str, Any]] = []
+                for r in rows:
+                    dt = _parse_ts(r.get("bucket_start_at") or r.get("time"))
+                    if dt is None:
+                        continue
+                    cleaned_fb.append({
+                        "time": int(dt.timestamp()),
+                        "call_premium_usd": float(r.get("call_premium_usd") or 0.0),
+                        "put_premium_usd": float(r.get("put_premium_usd") or 0.0),
+                    })
+                cleaned_fb.sort(key=lambda x: x["time"])
+                with self._lock:
+                    self.flow_bars_1m = cleaned_fb
+                    info["flow_bars_loaded"] = len(cleaned_fb)
+        except Exception as exc:
+            info["flow_bars_error"] = str(exc)
+
+        # 6) Auto-replay cached historical Pulse markers if saved in SQLite (0 API calls)
+        if self.store.load_hist_flow_orders(sess, ticker=tk):
+            try:
+                replay_info = self._replay_cached_session(sess, ticker=tk)
+                info["cached_pulse_markers"] = replay_info.get("markers_count", 0)
+            except Exception:
+                pass
+
+        return info
+
+    def switch_context(
+        self,
+        client: NightwatchClient,
+        ticker: str,
+        session_date_et: str | None = None,
+    ) -> dict[str, Any]:
+        """Switch active symbol and/or session date dynamically."""
+        tk = str(ticker or "SPX").strip().upper()
+        if not re.fullmatch(r"[A-Z]{1,6}", tk):
+            raise ValueError("ticker must be 1-6 uppercase letters")
+        sess = str(session_date_et or self.session_date_et or _latest_trading_date_et()).strip()
+        if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", sess):
+            raise ValueError("session_date_et must be YYYY-MM-DD")
+
+        with self._lock:
+            self.mode = "LIVE"
+            self.ticker = tk
+            self.session_date_et = sess
+            self.spot = None
+            self.prev_spot = None
+            self.prev_close = None
+            self.bars_1m = []
+            self.flow_bars_1m = []
+            self.gex_live = {}
+            self.gex_etag = None
+            self.quotes_by_symbol.clear()
+            self.pending_trades.clear()
+            self.recent_tape.clear()
+            self.generations.clear()
+            self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
+            self.tracker = FlowEventTracker()
+            self.tracker.reset(sess)
+            self.latest_pulse = {
+                "state": "WARMING",
+                "reason": "awaiting_live_frames",
+                "safety": SAFETY_TEXT,
+                "safety_code": OBSERVATION_SAFETY,
+            }
+            self.latest_micro_frame = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
+
+        self.backfill_session(client, session_date_et=sess, ticker=tk)
+        if self.ws_manager is not None and sess == _latest_trading_date_et():
+            self.ws_manager.switch_ticker(tk, sess, self.spot or (7400.0 if tk == "SPX" else 100.0))
+
+        state = self.get_state()
+        self._broadcast("state_full", state)
+        return state
+
+    def get_heatmap(
+        self,
+        client: NightwatchClient,
+        *,
+        ticker: str | None = None,
+        metric: str = "gex",
+    ) -> dict[str, Any]:
+        tk = str(ticker or self.ticker or "SPX").strip().upper()
+        m = metric if metric in ("gex", "vex") else "gex"
+        now_m = time.monotonic()
+        cached = self._heatmap_cache.get((tk, m))
+        if cached and (now_m - cached[0]) < 60.0:
+            return cached[1]
+        raw = client.heatmap_live(tk, m)
+        data = raw.get("data") if isinstance(raw, dict) else None
+        if isinstance(client.monthly_remaining, int):
+            with self._lock:
+                self.quota_remaining = client.monthly_remaining
+        spot_ref = self.spot if tk == self.ticker else None
+        grid = format_heatmap_grid(data, spot_ref)
+        grid["safety"] = SAFETY_TEXT
+        grid["safety_code"] = OBSERVATION_SAFETY
+        self._heatmap_cache[(tk, m)] = (now_m, grid)
+        return grid
+
+    def get_volatility(
+        self,
+        client: NightwatchClient,
+        *,
+        ticker: str | None = None,
+        session_date_et: str | None = None,
+    ) -> dict[str, Any]:
+        tk = str(ticker or self.ticker or "SPX").strip().upper()
+        sess = session_date_et or self.session_date_et or _latest_trading_date_et()
+        cached = self.store.load_vol_cache(tk, sess)
+        if cached is not None:
+            return cached
+        bundle = volatility_bundle(client, tk)
+        bundle["safety"] = SAFETY_TEXT
+        bundle["safety_code"] = OBSERVATION_SAFETY
+        self.store.save_vol_cache(tk, sess, bundle)
+        return bundle
+
+    # ---------- Historical Real 0DTE Ignition Reconstruction ----------
+
+    def _replay_cached_session(
+        self,
+        sess: str,
+        *,
+        ticker: str | None = None,
+        stop_at_last_order: bool = False,
+    ) -> dict[str, Any]:
+        """Causally replay cached 1m bars + 1m GEX + flow orders into `self.tracker`."""
+        tk = str(ticker or self.ticker or "SPX").strip().upper()
+        with self._lock:
+            bars = list(self.bars_1m)
+            gex_rows = self.store.load_hist_gex_1m(sess, ticker=tk)
+            flow_rows = self.store.load_hist_flow_orders(sess, ticker=tk)
+
+        if not bars or not flow_rows:
+            return {
+                "ticker": tk,
+                "session_date_et": sess,
+                "gex_minutes": len(gex_rows),
+                "orders_loaded": len(flow_rows),
+                "markers_count": 0,
+                "markers": [],
+                "span_et": None,
+            }
+
+        # Index GEX frames by timestamp ascending
+        gex_timeline: list[tuple[float, dict[str, Any]]] = []
+        for gr in gex_rows:
+            dt = _parse_ts(gr.get("minute_at"))
+            if dt is not None:
+                gex_timeline.append((dt.timestamp(), gr))
+        gex_timeline.sort(key=lambda x: x[0])
+
+        # Normalize real flow orders ascending by occurred_at
+        norm_orders: list[tuple[float, dict[str, Any]]] = []
+        want_tickers = ("SPX", "SPXW") if tk == "SPX" else (tk,)
+        for row in flow_rows:
+            if row.get("kind") not in (None, "order"):
+                continue
+            sym = str(row.get("contract_symbol") or row.get("option_symbol") or "").strip().upper().split(":")[-1]
+            if not sym:
+                continue
+            try:
+                occ_tk, exp, right, strike = parse_occ_symbol(sym)
+            except ValueError:
+                continue
+            if occ_tk not in want_tickers:
+                continue
+            if tk == "SPX" and exp != sess:
+                continue
+            dt = _parse_ts(row.get("occurred_at") or row.get("timestamp"))
+            if dt is None:
+                continue
+            prem = float(row.get("premium_usd") or 0.0)
+            cts = float(row.get("contracts") or row.get("size") or 0.0)
+            if prem <= 0 or cts <= 0:
+                continue
+            norm_orders.append((
+                dt.timestamp(),
+                {
+                    "ts_utc": dt.isoformat(),
+                    "et_time": dt.astimezone(ET).strftime("%H:%M:%S"),
+                    "contract_symbol": sym,
+                    "expiration": exp,
+                    "right": right,
+                    "strike": strike,
+                    "side": str(row.get("side") or "").strip().upper(),
+                    "premium_usd": prem,
+                    "contracts": cts,
+                    "has_sweep": bool(row.get("has_sweep")),
+                    "near_wall": False,
+                    "is_0dte": exp == sess,
+                },
+            ))
+        norm_orders.sort(key=lambda x: x[0])
+
+        max_order_ts = (
+            norm_orders[-1][0]
+            if norm_orders and (stop_at_last_order or norm_orders[-1][0] < int(bars[-1]["time"]) - 300)
+            else None
+        )
+
+        # Causal 15-second stepping across session bars
+        generations: deque[dict[str, Any]] = deque(maxlen=160)
+        tracker = FlowEventTracker()
+        tracker.reset(sess)
+
+        gex_idx = 0
+        cur_gex: dict[str, Any] = {}
+        order_idx = 0
+        latest_pulse: dict[str, Any] = {
+            "state": "WARMING",
+            "reason": "insufficient_frames",
+            "safety": SAFETY_TEXT,
+            "safety_code": OBSERVATION_SAFETY,
+        }
+        first_et: str | None = None
+        last_et: str | None = None
+
+        prev_close: float | None = None
+        for bar in bars:
+            b_time = int(bar["time"])
+            b_open = float(bar["open"])
+            b_close = float(bar["close"])
+            if max_order_ts is not None and b_time > max_order_ts + 15.0:
+                break
+            for sub in (0, 15, 30, 45):
+                t_sec = float(b_time + sub)
+                if max_order_ts is not None and t_sec > max_order_ts:
+                    break
+                # Strict causal spot: bar open for 0..45s (or prev close at 0s if available)
+                spot = b_open if sub > 0 else (prev_close if prev_close is not None else b_open)
+                t_utc = datetime.fromtimestamp(t_sec, tz=timezone.utc)
+                et_s = t_utc.astimezone(ET).strftime("%H:%M:%S")
+                if first_et is None:
+                    first_et = et_s
+                last_et = et_s
+
+                while gex_idx < len(gex_timeline) and gex_timeline[gex_idx][0] <= t_sec:
+                    cur_gex = gex_timeline[gex_idx][1]
+                    gex_idx += 1
+
+                summary = cur_gex.get("summary") or {}
+                strikes = cur_gex.get("strikes") or []
+                top3 = [float(s["strike_usd"]) for s in strikes[:3] if s.get("strike_usd") is not None]
+                net_gex = float(summary.get("total_gex_usd") or 0.0)
+
+                step_trades: list[dict[str, Any]] = []
+                wall_tol = 5.0 if tk == "SPX" else max(0.5, spot * 0.004)
+                while order_idx < len(norm_orders) and norm_orders[order_idx][0] <= t_sec:
+                    tr = dict(norm_orders[order_idx][1])
+                    tr["near_wall"] = any(abs(tk_node - tr["strike"]) <= wall_tol for tk_node in top3)
+                    step_trades.append(tr)
+                    order_idx += 1
+
+                generations.append({
+                    "ts_utc": t_utc.isoformat(),
+                    "ts_sec": t_sec,
+                    "spot": spot,
+                    "full_tape_active": True,
+                    "trades": step_trades,
+                })
+                gen_list = list(generations)
+                anchor_idx = max(0, len(gen_list) - 60)  # sliding 15m causal anchor
+                analytics = {
+                    "ticker": tk,
+                    "full_tape_active": True,
+                    "net_gex": net_gex,
+                    "short_gamma": net_gex < 0.0,
+                    "top3_nodes": top3,
+                    "anchor_spot": gen_list[anchor_idx]["spot"],
+                }
+                pulse = calculate_flow_pulse(gen_list, analytics, micro_state=None)
+                latest_pulse = pulse
+                tracker.record(pulse)
+            prev_close = b_close
+
+        with self._lock:
+            self.mode = "LIVE"
+            self.ticker = tk
+            self.session_date_et = sess
+            self.tracker = tracker
+            self.latest_pulse = latest_pulse
+            self.generations = generations
+            for _, tr in norm_orders[-40:]:
+                self.recent_tape.appendleft(tr)
+            if cur_gex:
+                self.gex_live = cur_gex
+
+        for ev in tracker.markers:
+            self.store.save_event(f"{tk}-{ev['event_id']}", sess, "PULSE", ev["ts_ms"], ev)
+
+        self._broadcast("state_full", self.get_state())
+        return {
+            "ticker": tk,
+            "session_date_et": sess,
+            "gex_minutes": len(gex_timeline),
+            "orders_loaded": len(norm_orders),
+            "markers_count": len(tracker.markers),
+            "markers": list(tracker.markers),
+            "span_et": f"{first_et} - {last_et}" if first_et and last_et else None,
+        }
+
+    def reconstruct_real_session_pulse(
+        self,
+        client: NightwatchClient,
+        session_date_et: str | None = None,
+        *,
+        ticker: str | None = None,
+        min_premium_usd: int | None = None,
+        max_flow_pages: int = 80,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch & SQLite-cache historical 1m GEX + flow orders, then causally reconstruct Pulse."""
+        tk = str(ticker or self.ticker or "SPX").strip().upper()
+        sess = session_date_et or self.session_date_et or _latest_trading_date_et()
+        if min_premium_usd is None:
+            min_prem = 50_000 if tk == "SPX" else (25_000 if tk in ("SPY", "QQQ", "IWM", "NVDA", "TSLA") else 15_000)
+        else:
+            min_prem = int(min_premium_usd)
+
+        if not self.bars_1m or self.session_date_et != sess or self.ticker != tk:
+            self.backfill_session(client, sess, ticker=tk)
+
+        pages_fetched = 0
+
+        # 1) Historical 1m GEX (tolerate tickers without 1m GEX archive)
+        gex_rows = [] if force_refresh else self.store.load_hist_gex_1m(sess, ticker=tk)
+        if not gex_rows:
+            cursor: str | None = None
+            fetched_gex: list[dict[str, Any]] = []
+            try:
+                for _ in range(12):
+                    suffix = f"?session_date={sess}" + (f"&cursor={cursor}" if cursor else "")
+                    resp = client.get(f"/v1/derived/dealer-gex/{quote(tk)}/history-1m{suffix}")
+                    pages_fetched += 1
+                    if isinstance(client.monthly_remaining, int):
+                        with self._lock:
+                            self.quota_remaining = client.monthly_remaining
+                    batch = resp.get("data") if isinstance(resp, dict) else None
+                    if isinstance(batch, list):
+                        fetched_gex.extend(x for x in batch if isinstance(x, dict))
+                    meta = resp.get("_meta") if isinstance(resp, dict) else None
+                    cursor = (meta or {}).get("next_cursor") if isinstance(meta, dict) else None
+                    if not cursor or not batch:
+                        break
+            except Exception:
+                pass
+            if fetched_gex:
+                self.store.save_hist_gex_1m(sess, fetched_gex, ticker=tk)
+
+        # 2) Historical single-leg flow orders
+        flow_rows = [] if force_refresh else self.store.load_hist_flow_orders(sess, ticker=tk)
+        hit_page_limit = False
+        if not flow_rows:
+            cursor_f: str | None = None
+            fetched_flow: list[dict[str, Any]] = []
+            for pg in range(max_flow_pages):
+                params: dict[str, Any] = {
+                    "session_date": sess,
+                    "tickers": "SPXW" if tk == "SPX" else tk,
+                    "kind": "order",
+                    "min_premium_usd": min_prem,
+                    "sort_by": "occurredAt",
+                    "direction": "asc",
+                    "limit": 25,
+                }
+                if tk == "SPX":
+                    params["expirations"] = sess
+                if cursor_f:
+                    params["cursor"] = cursor_f
+                resp = client.flow_trades(params)
+                pages_fetched += 1
+                if isinstance(client.monthly_remaining, int):
+                    with self._lock:
+                        self.quota_remaining = client.monthly_remaining
+                batch = resp.get("data") if isinstance(resp, dict) else None
+                if isinstance(batch, list):
+                    fetched_flow.extend(x for x in batch if isinstance(x, dict))
+                meta = resp.get("_meta") if isinstance(resp, dict) else None
+                cursor_f = (meta or {}).get("next_cursor") if isinstance(meta, dict) else None
+                if not cursor_f or not batch:
+                    break
+                if pg + 1 >= max_flow_pages:
+                    hit_page_limit = True
+            if fetched_flow:
+                self.store.save_hist_flow_orders(sess, fetched_flow, ticker=tk)
+
+        summary = self._replay_cached_session(sess, ticker=tk, stop_at_last_order=hit_page_limit)
+        summary["pages_fetched"] = pages_fetched
+        summary["min_premium_usd"] = min_prem
+        summary["hit_page_limit"] = hit_page_limit
+        summary["quota_remaining"] = self.quota_remaining
+        return summary
+
+    def _fetch_1m_bars_resilient(self, client: NightwatchClient, sess: str, ticker: str = "SPX") -> list[dict[str, Any]]:
+        tk = str(ticker or "SPX").strip().upper()
+        try:
+            bars: list[dict[str, Any]] = []
+            cursor: str | None = None
+            for _ in range(3):
+                params: dict[str, str] = {"interval": "1m", "from": sess, "to": sess, "limit": "500"}
+                if cursor:
+                    params["cursor"] = cursor
+                raw = client.stock_bars(tk, params)
+                data = raw.get("data") if isinstance(raw, dict) else None
+                batch = data.get("bars") if isinstance(data, dict) else None
+                if not isinstance(batch, list) or not batch:
+                    break
+                bars.extend(batch)
+                cursor = (data.get("next_cursor") if isinstance(data, dict) else None) or (
+                    raw.get("_meta", {}).get("next_cursor") if isinstance(raw.get("_meta"), dict) else None
+                )
+                if not cursor:
+                    break
+            if bars:
+                out: list[dict[str, Any]] = []
+                for b in bars:
+                    dt = _parse_ts(b.get("bar_at") or b.get("start_at"))
+                    if dt is None:
+                        continue
+                    out.append({
+                        "time": int(dt.timestamp()),
+                        "open": float(b["open_usd"]),
+                        "high": float(b["high_usd"]),
+                        "low": float(b["low_usd"]),
+                        "close": float(b["close_usd"]),
+                        "volume": float(b.get("volume_shares") or b.get("volume") or 0.0),
+                    })
+                out.sort(key=lambda x: x["time"])
+                return out
+        except Exception:
+            pass
+
+        if tk == "SPX":
+            try:
+                ohlc = client.index_ohlc("SPX")
+                d = ohlc.get("data") if isinstance(ohlc, dict) else None
+                if isinstance(d, dict) and d.get("open_usd") and d.get("close_usd"):
+                    et_open = datetime.fromisoformat(f"{sess}T09:30:00").replace(tzinfo=ET).astimezone(timezone.utc)
+                    return [{
+                        "time": int(et_open.timestamp()),
+                        "open": float(d["open_usd"]),
+                        "high": float(d.get("high_usd") or d["open_usd"]),
+                        "low": float(d.get("low_usd") or d["close_usd"]),
+                        "close": float(d["close_usd"]),
+                        "volume": 0.0,
+                    }]
+            except Exception:
+                pass
+        return []
+
+    def _fetch_1d_bars(self, client: NightwatchClient, ticker: str, end_date_et: str) -> list[dict[str, Any]]:
+        tk = str(ticker or "SPX").strip().upper()
+        start_d = (date.fromisoformat(end_date_et) - timedelta(days=120)).isoformat()
+        try:
+            raw = client.stock_bars(tk, {"interval": "1d", "from": start_d, "to": end_date_et, "limit": "500"})
+            data = raw.get("data") if isinstance(raw, dict) else None
+            bars = data.get("bars") if isinstance(data, dict) else None
+            if isinstance(bars, list):
+                out: list[dict[str, Any]] = []
+                for b in bars:
+                    dt = _parse_ts(b.get("bar_at") or b.get("start_at"))
+                    if dt is None:
+                        continue
+                    out.append({
+                        "time": dt.astimezone(ET).date().isoformat(),
+                        "open": float(b["open_usd"]),
+                        "high": float(b["high_usd"]),
+                        "low": float(b["low_usd"]),
+                        "close": float(b["close_usd"]),
+                        "volume": float(b.get("volume_shares") or b.get("volume") or 0.0),
+                    })
+                out.sort(key=lambda x: x["time"])
+                return out
+        except Exception:
+            pass
+        return []
+
+    def poll_gex_once(self, api_key: str) -> bool:
+        """ETag-conditional poll; consumes 0 quota on 304."""
+        if self.session_date_et != _latest_trading_date_et():
+            return False
+        tk = self.ticker
+        try:
+            body, new_etag, rem = dealer_gex_live(api_key, ticker=tk, etag=self.gex_etag)
+            with self._lock:
+                if self.ticker != tk:
+                    return False
+                self.gex_etag = new_etag
+                if rem is not None:
+                    self.quota_remaining = rem
+                if isinstance(body, dict) and isinstance(body.get("data"), dict):
+                    self.gex_live = body["data"]
+                    if self.mode == "LIVE":
+                        self._broadcast("state_patch", {
+                            "gex_live": self.gex_live,
+                            "gex_diag": compute_gex_diagnostics(self.gex_live, self.spot),
+                            "quota_remaining": self.quota_remaining,
+                        })
+                    return True
+        except Exception as exc:
+            with self._lock:
+                self.ws_status["last_error"] = f"GEX poll: {str(exc)[:100]}"
+        return False
+
+    # ---------- Real-time stream ingestion ----------
+
+    def ingest_index_price(self, ticker: str, price: float, ts_raw: Any) -> None:
+        ts_dt = _parse_ts(ts_raw) or datetime.now(timezone.utc)
+        tk = str(ticker or "").strip().upper()
+        with self._lock:
+            if self.mode != "LIVE":
+                return
+            if tk == "VIX":
+                self.vix = round(price, 2)
+                return
+            if tk != self.ticker:
+                return
+            self.prev_spot = self.spot
+            self.spot = float(price)
+            t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
+            if not self.bars_1m or self.bars_1m[-1]["time"] < t1m:
+                self.bars_1m.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
+            else:
+                b = self.bars_1m[-1]
+                b["high"] = max(b["high"], price)
+                b["low"] = min(b["low"], price)
+                b["close"] = price
+
+    def ingest_option_quote(self, quote_row: dict[str, Any]) -> None:
+        sym = str(quote_row.get("contract_symbol") or quote_row.get("symbol") or "").strip().upper().split(":")[-1]
+        if not sym:
+            return
+        try:
+            occ_tk, exp, right, strike = parse_occ_symbol(sym)
+        except ValueError:
+            return
+        want_tks = ("SPX", "SPXW") if self.ticker == "SPX" else (self.ticker,)
+        if occ_tk not in want_tks:
+            return
+        want_exp = nearest_option_expiration(self.session_date_et, self.ticker)
+        if exp != want_exp:
+            return
+        bid = quote_row.get("bid_usd") if quote_row.get("bid_usd") is not None else quote_row.get("bid")
+        ask = quote_row.get("ask_usd") if quote_row.get("ask_usd") is not None else quote_row.get("ask")
+        try:
+            bid_f = float(bid) if bid is not None else 0.0
+            ask_f = float(ask) if ask is not None else 0.0
+        except (TypeError, ValueError):
+            return
+        bsz = quote_row.get("bid_size")
+        asz = quote_row.get("ask_size")
+        with self._lock:
+            self.quotes_by_symbol[sym] = {
+                "symbol": sym,
+                "right": right,
+                "strike": strike,
+                "bid": bid_f,
+                "ask": ask_f,
+                "bid_size": int(bsz) if isinstance(bsz, (int, float)) and not isinstance(bsz, bool) else None,
+                "ask_size": int(asz) if isinstance(asz, (int, float)) and not isinstance(asz, bool) else None,
+            }
+
+    def ingest_flow_trade(self, row: dict[str, Any]) -> None:
+        if not isinstance(row, dict):
+            return
+        if row.get("kind") not in (None, "order"):
+            return
+        sym = str(row.get("contract_symbol") or row.get("option_symbol") or "").strip().upper().split(":")[-1]
+        if not sym:
+            return
+        try:
+            occ_tk, exp, right, strike = parse_occ_symbol(sym)
+        except ValueError:
+            return
+        want_tks = ("SPX", "SPXW") if self.ticker == "SPX" else (self.ticker,)
+        if occ_tk not in want_tks:
+            return
+        ts_dt = _parse_ts(row.get("occurred_at") or row.get("timestamp")) or datetime.now(timezone.utc)
+        prem = float(row.get("premium_usd") or 0.0)
+        cts = float(row.get("contracts") or row.get("size") or 0.0)
+        if prem <= 0 or cts <= 0:
+            return
+        side = str(row.get("side") or "").strip().upper()
+        has_sweep = bool(row.get("has_sweep"))
+        iv = row.get("iv_pct") or row.get("iv")
+        iv_f = float(iv) if isinstance(iv, (int, float)) and iv > 0 else None
+        if iv_f is not None and iv_f > 5.0:
+            iv_f /= 100.0
+
+        # Identify whether strike is near GEX Top-3 wall
+        near_wall = False
+        want_exp = nearest_option_expiration(self.session_date_et, self.ticker)
+        with self._lock:
+            wall_tol = 5.0 if self.ticker == "SPX" else max(0.5, (self.spot or strike) * 0.004)
+            for st in (self.gex_live.get("strikes") or [])[:3]:
+                if abs(float(st.get("strike_usd") or 0.0) - strike) <= wall_tol:
+                    near_wall = True
+                    break
+
+            trade = {
+                "ts_utc": ts_dt.isoformat(),
+                "et_time": ts_dt.astimezone(ET).strftime("%H:%M:%S"),
+                "contract_symbol": sym,
+                "expiration": exp,
+                "right": right,
+                "strike": strike,
+                "side": side,
+                "premium_usd": prem,
+                "contracts": cts,
+                "has_sweep": has_sweep,
+                "iv": iv_f,
+                "near_wall": near_wall,
+                "is_0dte": exp == want_exp,
+            }
+            if trade["is_0dte"]:
+                self.pending_trades.append(trade)
+            self.recent_tape.appendleft(trade)
+
+            # Update live 1m Flow Call/Put bar
+            t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
+            if not self.flow_bars_1m or self.flow_bars_1m[-1]["time"] < t1m:
+                self.flow_bars_1m.append({"time": t1m, "call_premium_usd": 0.0, "put_premium_usd": 0.0})
+            fb = self.flow_bars_1m[-1]
+            if right == "C":
+                fb["call_premium_usd"] += prem
+            else:
+                fb["put_premium_usd"] += prem
+
+    def step_5s_frame(self, ts_utc: datetime | None = None) -> dict[str, Any]:
+        """Advance engines by one causal 5-second frame (LIVE mode)."""
+        now = ts_utc or datetime.now(timezone.utc)
+        with self._lock:
+            if self.mode != "LIVE" or self.spot is None or not self.quotes_by_symbol:
+                return {"skipped": True, "mode": self.mode}
+            spot = float(self.spot)
+            contracts = list(self.quotes_by_symbol.values())
+            trades_5s = list(self.pending_trades)
+            self.pending_trades.clear()
+
+            micro_snap = self.micro.update(spot, contracts, now, trades=trades_5s)
+            self.latest_micro_frame = micro_snap
+            gen = {
+                "ts_utc": now.isoformat(),
+                "ts_sec": now.timestamp(),
+                "spot": spot,
+                "full_tape_active": True,
+                "trades": trades_5s,
+            }
+            self.generations.append(gen)
+
+            analytics = self._build_analytics()
+            pulse = calculate_flow_pulse(list(self.generations), analytics, micro_state=self.micro)
+            self.latest_pulse = pulse
+            recorded = self.tracker.record(pulse)
+
+        if recorded is not None:
+            self.store.save_event(recorded["event_id"], recorded["session_date_et"], "PULSE", recorded["ts_ms"], recorded)
+            if self.enable_discord:
+                self._deliver_pulse_discord(recorded, pulse)
+        for sig in micro_snap.get("emitted_signals") or []:
+            self.store.save_event(f"micro-{sig['id']}-{sig['ts_ms']}", self.session_date_et, "MICRO", sig["ts_ms"], sig)
+
+        self._broadcast("tick", self.get_state())
+        return {"pulse": pulse, "recorded": recorded, "micro_signals": micro_snap.get("emitted_signals") or []}
+
+    def _build_analytics(self) -> dict[str, Any]:
+        gex = self.gex_live or {}
+        summary = gex.get("summary") or {}
+        net_gex = float(summary.get("total_gex_usd") or 0.0)
+        strikes = gex.get("strikes") or []
+        top3 = [float(s["strike_usd"]) for s in strikes[:3] if s.get("strike_usd") is not None]
+        return {
+            "ticker": self.ticker,
+            "full_tape_active": True,
+            "net_gex": net_gex,
+            "short_gamma": net_gex < 0.0,
+            "top3_nodes": top3,
+        }
+
+    def _deliver_pulse_discord(self, ev: dict[str, Any], pulse: dict[str, Any]) -> None:
+        gates = (pulse.get("gates") or {}).get("lead") or {}
+        payload = {
+            "event_type": "signal",
+            "title_prefix": f"{self.ticker} 点火脉冲",
+            "signal_id": ev["event_id"],
+            "session_date_et": ev["session_date_et"],
+            "data_at": ev["ts_utc"],
+            "ticker": self.ticker,
+            "direction": ev["direction"],
+            "score": f"{ev['lead_score']} 分（分差 {ev['margin']}｜G1:{gates.get('g1')} G2:{gates.get('g2')} G3:{gates.get('g3')} G4:{gates.get('g4')}）",
+            "reason": f"{ev['label']}｜{ev['resonance_tier']}｜现价 {ev['spot']:.2f}｜{SAFETY_TEXT}",
+            "embed_title": f"{ev['label']} ({self.ticker}) @ {ev['spot']:.2f}（{ev['lead_score']}分）",
+        }
+        try:
+            deliver_event(payload, channel="pulse")
+        except Exception:
+            pass
+
+    # ---------- Synthetic Causal Demo / Replay ----------
+
+    def run_demo_replay(self) -> dict[str, Any]:
+        """Generate a realistic causal SPX 0DTE replay covering Ignition, Reversal, & Micro signals."""
+        from spx_microstructure import _bsm_forward
+
+        with self._lock:
+            if self.mode == "LIVE":
+                self._live_backup = {
+                    "session_date_et": self.session_date_et,
+                    "spot": self.spot,
+                    "bars_1m": list(self.bars_1m),
+                    "flow_bars_1m": list(self.flow_bars_1m),
+                    "gex_live": dict(self.gex_live),
+                }
+            self.mode = "DEMO"
+            sess = _latest_trading_date_et()
+            self.session_date_et = sess
+            self.bars_1m = []
+            self.flow_bars_1m = []
+            self.recent_tape.clear()
+            self.generations.clear()
+            self.micro.reset(sess)
+            self.tracker.reset(sess)
+
+            # Build ~75 minutes of causal 5s frames from 14:40 ET -> 15:55 ET
+            start_et = datetime.fromisoformat(f"{sess}T14:40:00").replace(tzinfo=ET)
+            close_h, close_m = nyse_close_hm(date.fromisoformat(sess))
+            if close_h < 16:
+                start_et = datetime.fromisoformat(f"{sess}T11:40:00").replace(tzinfo=ET)
+            start_utc = start_et.astimezone(timezone.utc)
+
+            # Phase trajectory (15-min setup -> dip+VolCrush reversal -> rally ignition -> tail rich-calls top + put overtake bear)
+            steps = 75 * 12  # 900 5s steps
+            base_spot = 7406.0
+            self.gex_live = {
+                "ticker": "SPX",
+                "session_date_et": sess,
+                "spot_usd": 7416.0,
+                "strikes": [
+                    {"strike_usd": 7410, "net_gex_usd": -240_000_000, "node_type": "king", "rank": 1, "relative_strength": 1.0},
+                    {"strike_usd": 7420, "net_gex_usd": 180_000_000, "node_type": "gatekeeper", "rank": 2, "relative_strength": 0.75},
+                    {"strike_usd": 7400, "net_gex_usd": -120_000_000, "node_type": None, "rank": 3, "relative_strength": 0.50},
+                ],
+                "summary": {
+                    "total_gex_usd": -155_000_000,
+                    "king_strike_usd": 7410,
+                    "gamma_flip_usd": 7414.5,
+                    "call_wall_strike_usd": 7420,
+                    "put_wall_strike_usd": 7400,
+                    "major_positive_strike_usd": 7420,
+                    "major_negative_strike_usd": 7410,
+                },
+            }
+
+            bars_map: dict[int, dict[str, Any]] = {}
+            flow_map: dict[int, dict[str, Any]] = {}
+            pulse: dict[str, Any] = {"state": "WARMING"}
+
+            for idx in range(steps):
+                t_utc = start_utc + timedelta(seconds=5 * idx)
+                t_sec = t_utc.timestamp()
+                m_idx = idx / 12.0  # minutes elapsed (0..75)
+
+                # Deterministic price path with sharp dip, reversal, rally ignition, and tail top
+                if m_idx < 15.0:
+                    spot = base_spot - 0.55 * m_idx + 0.6 * math.sin(idx * 0.17)
+                elif m_idx < 25.0:
+                    # Drop down to ~7395 then VolCrush bounce
+                    if m_idx < 21.0:
+                        spot = 7398.0 - 1.2 * (m_idx - 15.0)
+                    else:
+                        spot = 7390.8 + 1.8 * (m_idx - 21.0)
+                elif m_idx < 50.0:
+                    # Rally ignition through 7410..7421
+                    spot = 7398.0 + 0.92 * (m_idx - 25.0) + 0.5 * math.sin(idx * 0.21)
+                elif m_idx < 60.0:
+                    # Extended high choppy top ~7421 -> 7423
+                    spot = 7421.0 + 0.22 * (m_idx - 50.0) + 0.4 * math.sin(idx * 0.25)
+                else:
+                    # Tail reversal down 7423 -> 7408
+                    spot = 7423.2 - 1.05 * (m_idx - 60.0) + 0.4 * math.cos(idx * 0.19)
+
+                spot = round(spot, 2)
+                t1m = int(t_sec) - (int(t_sec) % 60)
+                if t1m not in bars_map:
+                    bars_map[t1m] = {"time": t1m, "open": spot, "high": spot, "low": spot, "close": spot}
+                else:
+                    b = bars_map[t1m]
+                    b["high"] = max(b["high"], spot)
+                    b["low"] = min(b["low"], spot)
+                    b["close"] = spot
+
+                # Option chain synthesis with controlled VolCrush / Late Rich Calls / Put Overtake shapes
+                tau_yr = max(60.0, (steps - idx) * 5.0 + 300.0) / (365.0 * 86400.0)
+                base_atm = 0.145
+                if 18.0 <= m_idx < 21.0:
+                    base_atm = 0.165  # vol spike on drop
+                elif 21.0 <= m_idx < 26.0:
+                    base_atm = 0.140  # sharp vol crush on bounce
+
+                contracts: list[dict[str, Any]] = []
+                center_k = int(round(spot / 5.0) * 5)
+                for off in range(-40, 45, 5):
+                    k = float(center_k + off)
+                    for right in ("C", "P"):
+                        dist = (k - spot) / spot
+                        # Default balanced skew
+                        iv = base_atm + max(0.0, -dist * 2.2 if right == "P" else dist * 1.1)
+                        if m_idx >= 48.0 and m_idx < 56.0 and right == "C" and k > spot:
+                            iv += 0.045  # Rich calls into tail rally -> late_rich_calls_top
+                        if m_idx >= 56.0 and right == "P" and k < spot:
+                            iv += 0.055  # Put flex overtakes bear
+                        if 20.5 <= m_idx <= 25.0 and right == "C" and k > spot:
+                            iv += 0.015  # RR25 repair
+                        mid, _, _ = _bsm_forward(spot, k, tau_yr, iv, right)
+                        half_sp = 0.15 if abs(off) <= 15 else 0.30
+                        bid = max(0.05, round(mid - half_sp, 2))
+                        ask = round(mid + half_sp, 2)
+                        contracts.append({
+                            "right": right, "strike": k, "bid": bid, "ask": ask,
+                            "bid_size": 25 if abs(off) <= 15 else 12,
+                            "ask_size": 25 if abs(off) <= 15 else 12,
+                        })
+
+                trades_5s: list[dict[str, Any]] = []
+                if 21.0 <= m_idx <= 25.5:
+                    # Bull fast pivot reversal + sweeps
+                    for s_off in (0, 5, 10):
+                        trades_5s.append({"right": "C", "strike": float(center_k + s_off), "side": "AA", "premium_usd": 65_000.0, "contracts": 110, "has_sweep": True, "ts_utc": t_utc.isoformat(), "near_wall": True})
+                    trades_5s.append({"right": "P", "strike": float(center_k - 5), "side": "B", "premium_usd": 48_000.0, "contracts": 80, "has_sweep": True, "ts_utc": t_utc.isoformat(), "near_wall": True})
+                elif 30.0 <= m_idx <= 38.0:
+                    # Bull trend ignition sweeps
+                    for s_off in (0, 5, 10, 15):
+                        trades_5s.append({"right": "C", "strike": float(center_k + s_off), "side": "AA", "premium_usd": 58_000.0, "contracts": 95, "has_sweep": True, "ts_utc": t_utc.isoformat(), "near_wall": True})
+                elif 56.0 <= m_idx <= 67.0:
+                    # Bear reversal / ignition
+                    for s_off in (0, -5, -10):
+                        trades_5s.append({"right": "P", "strike": float(center_k + s_off), "side": "AA", "premium_usd": 70_000.0, "contracts": 120, "has_sweep": True, "ts_utc": t_utc.isoformat(), "near_wall": True})
+                    trades_5s.append({"right": "C", "strike": float(center_k + 5), "side": "BB", "premium_usd": 52_000.0, "contracts": 85, "has_sweep": True, "ts_utc": t_utc.isoformat(), "near_wall": True})
+                else:
+                    # Balanced ambient background flow
+                    trades_5s.append({"right": "C", "strike": float(center_k + 5), "side": "A", "premium_usd": 12_000.0, "contracts": 20, "has_sweep": False, "ts_utc": t_utc.isoformat()})
+                    trades_5s.append({"right": "P", "strike": float(center_k - 5), "side": "A", "premium_usd": 11_000.0, "contracts": 18, "has_sweep": False, "ts_utc": t_utc.isoformat()})
+
+                if t1m not in flow_map:
+                    flow_map[t1m] = {"time": t1m, "call_premium_usd": 0.0, "put_premium_usd": 0.0}
+                for tr in trades_5s:
+                    if tr["right"] == "C":
+                        flow_map[t1m]["call_premium_usd"] += tr["premium_usd"]
+                    else:
+                        flow_map[t1m]["put_premium_usd"] += tr["premium_usd"]
+
+                self.latest_micro_frame = self.micro.update(spot, contracts, t_utc, trades=trades_5s)
+                self.generations.append({
+                    "ts_utc": t_utc.isoformat(),
+                    "ts_sec": t_sec,
+                    "spot": spot,
+                    "full_tape_active": True,
+                    "trades": trades_5s,
+                })
+                an = self._build_analytics()
+                # Use sliding 15m anchor so reversal/ignition paths behave realistically
+                anchor_idx = max(0, len(self.generations) - 180)
+                an["anchor_spot"] = self.generations[anchor_idx]["spot"]
+                pulse = calculate_flow_pulse(list(self.generations), an, micro_state=self.micro)
+                self.latest_pulse = pulse
+                self.tracker.record(pulse)
+
+            self.bars_1m = [bars_map[k] for k in sorted(bars_map)]
+            self.flow_bars_1m = [flow_map[k] for k in sorted(flow_map)]
+            self.spot = self.bars_1m[-1]["close"] if self.bars_1m else None
+            self.gex_live["spot_usd"] = self.spot
+            for tr in reversed(trades_5s):
+                self.recent_tape.appendleft({**tr, "contract_symbol": f"SPXW{sess[2:].replace('-', '')}{tr['right']}{int(tr['strike']*1000):08d}", "et_time": datetime.fromisoformat(tr["ts_utc"]).astimezone(ET).strftime("%H:%M:%S"), "is_0dte": True})
+
+        state = self.get_state()
+        self._broadcast("state_full", state)
+        return state
+
+    def reset_to_live(self) -> dict[str, Any]:
+        with self._lock:
+            self.mode = "LIVE"
+            self.ticker = "SPX"
+            self.micro = MicrostructureEngine(is_index=True)
+            self.generations.clear()
+            self.tracker.reset(self.session_date_et)
+            self.latest_pulse = {"state": "WARMING", "reason": "awaiting_live_frames", "safety": SAFETY_TEXT, "safety_code": OBSERVATION_SAFETY}
+            self.latest_micro_frame = {"available": False, "status": "等待实时帧", "safety": SAFETY_TEXT}
+            if self._live_backup:
+                self.session_date_et = self._live_backup["session_date_et"]
+                self.spot = self._live_backup["spot"]
+                self.bars_1m = list(self._live_backup["bars_1m"])
+                self.flow_bars_1m = list(self._live_backup["flow_bars_1m"])
+                self.gex_live = dict(self._live_backup["gex_live"])
+                self._live_backup = None
+        state = self.get_state()
+        self._broadcast("state_full", state)
+        return state
+
+    # ---------- State snapshot & SSE broadcast ----------
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            tk = self.ticker
+            is_spx = tk == "SPX"
+            bars_1m = list(self.bars_1m[-390:])
+            bars_5m = aggregate_candles(bars_1m, 300)
+            bars_15m = aggregate_candles(bars_1m, 900)
+            bars_1d = list(self.bars_1d[-120:])
+            flow_1m = list(self.flow_bars_1m[-500:])
+            vwap = compute_vwap_bands(bars_1m, flow_1m, is_index=is_spx)
+            ict = compute_ict_overlays(bars_1m, prev_close=self.prev_close, session_date_et=self.session_date_et)
+            gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
+            flow_cum = compute_cumulative_flow(flow_1m, step_sec=60)
+            return {
+                "mode": self.mode,
+                "ticker": tk,
+                "watchlist": list(self.watchlist),
+                "is_spx": is_spx,
+                "is_historical": self.session_date_et != _latest_trading_date_et(),
+                "session_date_et": self.session_date_et,
+                "spot": self.spot,
+                "prev_close": self.prev_close,
+                "vix": self.vix,
+                "quota_remaining": self.quota_remaining,
+                "ws_status": dict(self.ws_status),
+                "bars_1m": bars_1m,
+                "bars_5m": bars_5m,
+                "bars_15m": bars_15m,
+                "bars_1d": bars_1d,
+                "flow_bars_1m": flow_1m,
+                "flow_summary": flow_cum["summary"],
+                "flow_cum_1m": flow_cum["bars"],
+                "gex_live": dict(self.gex_live),
+                "gex_diag": gex_diag,
+                "vwap": vwap,
+                "ict": ict,
+                "pulse": dict(self.latest_pulse),
+                "pulse_markers": list(self.tracker.markers),
+                "pulse_logs": list(self.tracker.logs),
+                "micro": self.micro.snapshot(),
+                "recent_tape": list(self.recent_tape)[:40],
+                "safety": SAFETY_TEXT,
+                "safety_code": OBSERVATION_SAFETY,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+    def subscribe_sse(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=32)
+        with self._lock:
+            self._sse_clients.append(q)
+        return q
+
+    def unsubscribe_sse(self, q: queue.Queue[str]) -> None:
+        with self._lock:
+            if q in self._sse_clients:
+                self._sse_clients.remove(q)
+
+    def _broadcast(self, event_name: str, payload: dict[str, Any]) -> None:
+        frame = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        with self._lock:
+            dead: list[queue.Queue[str]] = []
+            for q in self._sse_clients:
+                try:
+                    q.put_nowait(frame)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(frame)
+                    except Exception:
+                        dead.append(q)
+            for q in dead:
+                if q in self._sse_clients:
+                    self._sse_clients.remove(q)
+
+
+def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]:
+    class DeskHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return  # silence noisy HTTP access logs
+
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_html(self, html_bytes: bytes) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(html_bytes)))
+            self.end_headers()
+            self.wfile.write(html_bytes)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                if UI_HTML_PATH.exists():
+                    self._send_html(UI_HTML_PATH.read_bytes())
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "spx_pulse_ui.html missing"})
+                return
+            if parsed.path == "/api/state":
+                self._send_json(HTTPStatus.OK, service.get_state())
+                return
+            if parsed.path == "/api/health":
+                self._send_json(HTTPStatus.OK, {"status": "ok", "mode": service.mode, "ticker": service.ticker, "safety": SAFETY_TEXT})
+                return
+            if parsed.path == "/api/heatmap":
+                qs = parse_qs(parsed.query or "")
+                tk = (qs.get("ticker") or [service.ticker])[0]
+                metric = (qs.get("metric") or ["gex"])[0]
+                try:
+                    c = service.client or NightwatchClient()
+                    service.client = c
+                    self._send_json(HTTPStatus.OK, service.get_heatmap(c, ticker=tk, metric=metric))
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"available": False, "error": str(exc)})
+                return
+            if parsed.path == "/api/volatility":
+                qs = parse_qs(parsed.query or "")
+                tk = (qs.get("ticker") or [service.ticker])[0]
+                try:
+                    c = service.client or NightwatchClient()
+                    service.client = c
+                    self._send_json(HTTPStatus.OK, service.get_volatility(c, ticker=tk))
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ticker": tk, "error": str(exc)})
+                return
+            if parsed.path == "/api/stream":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                q = service.subscribe_sse()
+                try:
+                    init_payload = f"event: state_full\ndata: {json.dumps(service.get_state(), ensure_ascii=False)}\n\n"
+                    self.wfile.write(init_payload.encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            msg = q.get(timeout=15.0)
+                            self.wfile.write(msg.encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    service.unsubscribe_sse(q)
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/demo/replay":
+                state = service.run_demo_replay()
+                self._send_json(HTTPStatus.OK, {"ok": True, "mode": state["mode"], "markers": len(state["pulse_markers"]), "micro_signals": len(state["micro"]["signals"])})
+                return
+            if parsed.path == "/api/demo/reset":
+                state = service.reset_to_live()
+                self._send_json(HTTPStatus.OK, {"ok": True, "mode": state["mode"]})
+                return
+            if parsed.path == "/api/context":
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
+                    req_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    tk = req_obj.get("ticker") or service.ticker
+                    sess = req_obj.get("session_date_et") or service.session_date_et
+                    c = service.client or NightwatchClient()
+                    service.client = c
+                    st = service.switch_context(c, tk, sess)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "ticker": st["ticker"], "session_date_et": st["session_date_et"], "bars_1m": len(st["bars_1m"]), "markers": len(st["pulse_markers"])})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+            if parsed.path == "/api/history/reconstruct":
+                try:
+                    c = service.client or NightwatchClient()
+                    service.client = c
+                    refresh = "refresh=1" in (parsed.query or "")
+                    summary = service.reconstruct_real_session_pulse(c, force_refresh=refresh)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **summary})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    return DeskHandler
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="SPX 0DTE Pulse & Microstructure Read-Only Desk")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
+    parser.add_argument("--demo", action="store_true", help="Start directly in causal demo replay mode")
+    parser.add_argument("--reconstruct", action="store_true", help="Backfill 1m GEX + SPXW 0DTE flow to reconstruct today's real Pulse markers")
+    parser.add_argument("--min-premium", type=int, default=50000, help="Min option order notional USD for --reconstruct (default 50000)")
+    parser.add_argument("--max-flow-pages", type=int, default=80, help="Max flow pages for --reconstruct (default 80)")
+    parser.add_argument("--no-stream", action="store_true", help="Disable live Nightwatch WS streams")
+    parser.add_argument("--discord", action="store_true", help="Send confirmed pulse signals to Discord")
+    args = parser.parse_args()
+
+    service = PulseDeskService(enable_discord=args.discord)
+    ws_manager: NightwatchStreamManager | None = None
+    client: NightwatchClient | None = None
+    stop_ev = threading.Event()
+
+    if not args.no_stream:
+        try:
+            client = NightwatchClient()
+            service.client = client
+            bf = service.backfill_session(client)
+            print(json.dumps({"startup_backfill": bf}, ensure_ascii=False), flush=True)
+            if args.reconstruct:
+                rec = service.reconstruct_real_session_pulse(
+                    client,
+                    min_premium_usd=args.min_premium,
+                    max_flow_pages=args.max_flow_pages,
+                )
+                print(json.dumps({"historical_reconstruct": rec}, ensure_ascii=False), flush=True)
+            ws_manager = NightwatchStreamManager(
+                api_key=client._key,
+                session_date_et=service.session_date_et,
+                active_ticker=service.ticker,
+                initial_spot=service.spot or 7400.0,
+                on_index_price=service.ingest_index_price,
+                on_option_quote=service.ingest_option_quote,
+                on_flow_trade=service.ingest_flow_trade,
+                on_status=lambda st: setattr(service, "ws_status", st),
+            )
+            service.ws_manager = ws_manager
+            ws_manager.start()
+        except Exception as exc:
+            print(json.dumps({"stream_warning": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+
+    if args.demo:
+        service.run_demo_replay()
+
+    def _bg_5s_loop() -> None:
+        gex_tick = 0
+        while not stop_ev.is_set():
+            if stop_ev.wait(timeout=5.0):
+                break
+            try:
+                service.step_5s_frame()
+                gex_tick += 1
+                if gex_tick % 6 == 0 and client is not None and not args.no_stream:
+                    service.poll_gex_once(client._key)
+            except Exception:
+                pass
+
+    t_eval = threading.Thread(target=_bg_5s_loop, name="pulse-5s-eval", daemon=True)
+    t_eval.start()
+
+    server = ThreadingHTTPServer((args.host, args.port), make_http_handler(service))
+
+    def _shutdown(*_a: Any) -> None:
+        stop_ev.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    print(
+        json.dumps({"listening": f"http://{args.host}:{args.port}", "mode": service.mode, "safety": SAFETY_TEXT}, ensure_ascii=False),
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        stop_ev.set()
+        if ws_manager is not None:
+            ws_manager.stop()
+        service.store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

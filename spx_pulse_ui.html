@@ -1,0 +1,1061 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nightwatch · Multi-Ticker Pulse & Microstructure Desk</title>
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    :root {
+      --bg: #080d16;
+      --panel: #0d1422;
+      --panel2: #111b2d;
+      --border: #1d2a42;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --bull: #10b981;
+      --bear: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+      --cyan: #22d3ee;
+      --king: #facc15;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      font-size: 12px; overflow: hidden;
+    }
+    .app { display: flex; flex-direction: column; height: 100vh; }
+
+    /* Top Header */
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+      gap: 8px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .logo {
+      font-weight: 700; letter-spacing: 0.4px; color: #f8fafc;
+      background: linear-gradient(135deg, #1e293b, #0f172a);
+      border: 1px solid #334155; border-radius: 6px; padding: 3px 8px;
+    }
+    .ticker-bar { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
+    .tk-btn {
+      background: var(--panel2); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 4px; padding: 2px 6px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .tk-btn:hover { color: #fff; border-color: #475569; }
+    .tk-btn.active { color: #fff; border-color: var(--blue); background: rgba(59, 130, 246, 0.24); }
+    .tk-input {
+      width: 64px; background: #09101c; border: 1px solid var(--border); color: #fff;
+      border-radius: 4px; padding: 2px 6px; font-size: 11px; text-transform: uppercase;
+    }
+    .date-input {
+      background: #09101c; border: 1px solid var(--border); color: #cbd5e1;
+      border-radius: 4px; padding: 2px 6px; font-size: 11px;
+    }
+    .spot-box { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; color: #fff; margin-left: 4px; }
+    .pill {
+      padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
+    }
+    .pill.safe { border-color: rgba(245, 158, 11, 0.45); color: #fbbf24; background: rgba(245, 158, 11, 0.08); }
+    .pill.ok { border-color: rgba(16, 185, 129, 0.45); color: #34d399; background: rgba(16, 185, 129, 0.08); }
+    .pill.warn { border-color: rgba(239, 68, 68, 0.45); color: #f87171; background: rgba(239, 68, 68, 0.08); }
+    .pill.demo { border-color: rgba(99, 102, 241, 0.6); color: #a5b4fc; background: rgba(99, 102, 241, 0.14); }
+    .pill.hist { border-color: rgba(59, 130, 246, 0.6); color: #93c5fd; background: rgba(59, 130, 246, 0.14); }
+
+    /* Toolbar */
+    .toolbar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 5px 12px; background: #0b111d; border-bottom: 1px solid var(--border);
+      gap: 6px; flex-wrap: wrap;
+    }
+    .pulse-chip {
+      display: flex; align-items: center; gap: 8px;
+      padding: 3px 9px; border-radius: 6px; border: 1px solid var(--border);
+      background: var(--panel2); font-weight: 600;
+    }
+    .pulse-chip.bull { border-color: rgba(16, 185, 129, 0.7); background: rgba(16, 185, 129, 0.14); color: #34d399; }
+    .pulse-chip.bear { border-color: rgba(239, 68, 68, 0.7); background: rgba(239, 68, 68, 0.14); color: #f87171; }
+    .pulse-chip.watch { border-color: rgba(245, 158, 11, 0.6); background: rgba(245, 158, 11, 0.12); color: #fbbf24; }
+
+    .controls { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; position: relative; }
+    button.btn {
+      background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 5px; padding: 3px 8px; font-size: 11px; cursor: pointer;
+    }
+    button.btn:hover { border-color: #475569; background: #172338; }
+    button.btn.active { border-color: var(--blue); color: #93c5fd; background: rgba(59, 130, 246, 0.16); }
+    button.btn.accent { border-color: rgba(245, 158, 11, 0.6); color: #fcd34d; background: rgba(245, 158, 11, 0.12); }
+    button.btn:disabled { opacity: 0.55; cursor: wait; }
+
+    /* Popover */
+    .micro-wrap { position: relative; display: inline-block; }
+    .micro-popover {
+      display: none; position: absolute; right: 0; top: 28px; width: 290px; z-index: 40;
+      background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.6);
+    }
+    .micro-wrap:hover .micro-popover { display: block; }
+    .kv { display: flex; justify-content: space-between; margin: 3px 0; font-variant-numeric: tabular-nums; gap: 8px; }
+    .kv span:first-child { color: var(--muted); }
+
+    /* Main Workspace */
+    .main { display: grid; grid-template-columns: 1fr 340px; flex: 1; min-height: 0; }
+    .left-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); }
+    .chart-main { flex: 1; position: relative; min-height: 240px; }
+    .ict-canvas { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
+    .chart-label {
+      position: absolute; left: 10px; top: 5px; z-index: 10; font-size: 11px;
+      color: var(--muted); background: rgba(8, 13, 22, 0.82); padding: 2px 7px;
+      border-radius: 4px; pointer-events: none;
+    }
+
+    /* Bottom Tabbed Panel */
+    .bottom-tabs {
+      height: 175px; border-top: 1px solid var(--border); display: flex; flex-direction: column; background: #090f1a;
+    }
+    .tab-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 3px 10px; background: var(--panel); border-bottom: 1px solid var(--border);
+    }
+    .tab-group { display: flex; gap: 4px; }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: 1px solid transparent;
+      border-radius: 4px; padding: 2px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { color: #f8fafc; background: var(--panel2); border-color: var(--border); }
+    .tab-pane { flex: 1; position: relative; min-height: 0; display: none; overflow: auto; }
+    .tab-pane.active { display: block; }
+
+    /* Heatmap & Volatility Tabs */
+    .hm-table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
+    .hm-table th, .hm-table td { border: 1px solid #162235; padding: 2px 6px; text-align: right; }
+    .hm-table th { background: #0d1626; color: var(--muted); text-align: center; position: sticky; top: 0; }
+    .hm-spot-row td { border-top: 1px dashed var(--king); border-bottom: 1px dashed var(--king); }
+    .vol-grid { display: grid; grid-template-columns: 200px 1fr; gap: 12px; padding: 10px 14px; height: 100%; align-items: center; }
+    .vol-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+
+    /* Sidebar */
+    .sidebar { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; background: var(--panel); }
+    .card { padding: 9px 12px; border-bottom: 1px solid var(--border); }
+    .card-title { font-weight: 700; font-size: 12px; color: #f1f5f9; margin-bottom: 5px; display: flex; justify-content: space-between; align-items: center; }
+    .diag-banner {
+      background: #101b2e; border: 1px solid #1f3252; border-radius: 5px; padding: 5px 7px;
+      margin: 5px 0; font-size: 11px; color: #cbd5e1; line-height: 1.35;
+    }
+    .gate-row { display: grid; grid-template-columns: 82px 1fr 48px; align-items: center; gap: 6px; margin: 3px 0; font-size: 11px; }
+    .bar-bg { height: 6px; background: #1e293b; border-radius: 3px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--blue); transition: width 0.2s; }
+    .bar-fill.bull { background: var(--bull); }
+    .bar-fill.bear { background: var(--bear); }
+
+    .list-box { max-height: 195px; overflow-y: auto; }
+    .ev-row {
+      padding: 4px 6px; border-radius: 5px; margin-bottom: 4px; cursor: pointer;
+      background: var(--panel2); border: 1px solid transparent; display: flex; justify-content: space-between; align-items: center;
+    }
+    .ev-row:hover { border-color: #475569; }
+    .ev-row.bull { border-left: 3px solid var(--bull); }
+    .ev-row.bear { border-left: 3px solid var(--bear); }
+    .ev-row.watch { border-left: 3px solid var(--amber); }
+
+    .tape-row {
+      display: grid; grid-template-columns: 56px 1fr 56px 50px; gap: 4px;
+      padding: 2px 0; border-bottom: 1px dashed #172133; font-variant-numeric: tabular-nums; font-size: 11px;
+    }
+    .c-bull { color: #34d399; }
+    .c-bear { color: #f87171; }
+    .c-muted { color: var(--muted); }
+
+    /* Modal */
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
+      z-index: 100; align-items: center; justify-content: center;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(980px, 94vw); height: min(640px, 88vh); background: var(--panel);
+      border: 1px solid #334155; border-radius: 10px; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .modal-head {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 10px 14px; border-bottom: 1px solid var(--border); background: #0f172a;
+    }
+    .modal-body { flex: 1; display: grid; grid-template-rows: 1fr 1fr; gap: 6px; padding: 10px; min-height: 0; }
+    .modal-pane { border: 1px solid var(--border); border-radius: 6px; position: relative; min-height: 0; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">NIGHTWATCH DESK</div>
+      <div class="ticker-bar" id="watchlistBar"></div>
+      <input class="tk-input" id="customTicker" placeholder="代码" onkeydown="if(event.key==='Enter') switchContextFromInput()" />
+      <input type="date" class="date-input" id="datePicker" onchange="switchDate(this.value)" />
+      <div class="spot-box" id="spotDisplay">--</div>
+      <span class="pill" id="vixBadge">VIX --</span>
+      <span class="pill ok" id="modeBadge">LIVE</span>
+      <span class="pill demo" id="adaptBadge" style="display:none;">个股自适应</span>
+      <span class="pill safe">仅观察 · 非交易建议</span>
+    </div>
+    <div class="brand">
+      <span class="pill" id="wsMktBadge">行情WS: --</span>
+      <span class="pill" id="wsFlowBadge">FlowWS: --</span>
+      <span class="pill" id="quotaBadge">月配额: --</span>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <div class="pulse-chip" id="pulseChip">
+      <span id="pulseStateLabel">WARMING</span>
+      <span class="c-muted" id="pulseScoreBreakdown">G1:-- G2:-- G3:-- G4:--</span>
+      <span id="pulseResonanceIcon"></span>
+    </div>
+    <div class="controls">
+      <button class="btn active" id="tf1m" onclick="setTimeframe('1m')">1m</button>
+      <button class="btn" id="tf5m" onclick="setTimeframe('5m')">5m</button>
+      <button class="btn" id="tf15m" onclick="setTimeframe('15m')">15m</button>
+      <button class="btn" id="tf1d" onclick="setTimeframe('1d')">1D</button>
+      <button class="btn" onclick="resetViewport()">重置视图</button>
+
+      <button class="btn active" id="btnVwap" onclick="toggleOverlay('showVwap')">☑ VWAP</button>
+      <button class="btn active" id="btnMagnet" onclick="toggleOverlay('showMagnet')">☑ 磁吸/墙位</button>
+      <button class="btn active" id="btnIct" onclick="toggleOverlay('showIct')">☑ ICT结构</button>
+      <button class="btn active" id="btnLabels" onclick="toggleOverlay('showText')">☑ 信号标签</button>
+      <button class="btn active" id="btnFold" onclick="toggleOverlay('foldSame')">折叠(15m)</button>
+      <button class="btn active" id="btnSound" onclick="toggleOverlay('soundEnabled')">提示音</button>
+
+      <div class="micro-wrap">
+        <button class="btn" id="btnMicro" onclick="openMicroModal()">微结构 LIQ·FLEX</button>
+        <div class="micro-popover">
+          <div style="font-weight:700;margin-bottom:6px;">盘口微结构 (仅观察)</div>
+          <div class="kv"><span>状态</span><span id="popStatus">--</span></div>
+          <div class="kv"><span>L1深度支撑</span><span id="popSizeBacked">--</span></div>
+          <div class="kv"><span>bs_cp_z60</span><span id="popZ60">--</span></div>
+          <div class="kv"><span>Call / Put 15Δ Flex</span><span id="popFlex">--</span></div>
+          <div class="kv"><span>Call / Put Liq</span><span id="popLiq">--</span></div>
+          <div class="kv"><span>残差 atm / rr25</span><span id="popRes">--</span></div>
+        </div>
+      </div>
+
+      <button class="btn" id="btnReconstruct" onclick="reconstructHistory()">还原当日点火</button>
+      <button class="btn accent" onclick="triggerDemoReplay()">演示回放</button>
+      <button class="btn" onclick="resetToLive()">切回实时</button>
+    </div>
+  </div>
+
+  <div class="main">
+    <div class="left-col">
+      <div class="chart-main" id="mainChartBox">
+        <div class="chart-label" id="mainChartLabel">SPX · 1m K线 + VWAP + GEX磁吸 + ICT结构 + ⚡点火</div>
+        <canvas class="ict-canvas" id="ictCanvas"></canvas>
+      </div>
+
+      <div class="bottom-tabs">
+        <div class="tab-bar">
+          <div class="tab-group">
+            <button class="tab-btn active" id="tabBtnFlow" onclick="setBottomTab('flow')">资金流 1m + 累计净 C-P</button>
+            <button class="tab-btn" id="tabBtnHeatmap" onclick="setBottomTab('heatmap')">GEX 热力图</button>
+            <button class="tab-btn" id="tabBtnVol" onclick="setBottomTab('vol')">波动率 & IV Rank</button>
+            <button class="tab-btn" id="tabBtnMicro" onclick="setBottomTab('micro')">微结构同步条</button>
+          </div>
+          <div id="flowSummaryHeader" class="c-muted" style="font-variant-numeric:tabular-nums;">Call -- · Put -- · 净额 --</div>
+        </div>
+
+        <div class="tab-pane active" id="paneFlow">
+          <div id="flowChartBox" style="width:100%;height:100%;"></div>
+        </div>
+        <div class="tab-pane" id="paneHeatmap" style="padding:4px 8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <span class="c-muted">围绕当前现货 ±10 档行权价 · 最近 6 个到期日（👑 为最大节点）</span>
+            <div>
+              <button class="btn active" id="hmGexBtn" onclick="loadHeatmap('gex')">GEX</button>
+              <button class="btn" id="hmVexBtn" onclick="loadHeatmap('vex')">VEX</button>
+            </div>
+          </div>
+          <div id="heatmapContainer" class="c-muted">点击载入 GEX 热力图...</div>
+        </div>
+        <div class="tab-pane" id="paneVol">
+          <div id="volContainer" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);">点击载入波动率与 IV Rank...</div>
+        </div>
+        <div class="tab-pane" id="paneMicro">
+          <div id="miniStripBox" style="width:100%;height:100%;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sidebar">
+      <div class="card">
+        <div class="card-title"><span>GEX 磁吸结构与关键位</span><span class="c-muted" id="gexState">--</span></div>
+        <div class="kv"><span>现价 vs 多空分界 (Flip)</span><span id="gexFlipPct">--</span></div>
+        <div class="kv"><span>现价 vs 主磁吸 (King 👑)</span><span id="gexKingPct">--</span></div>
+        <div class="kv"><span>Call Wall / Put Wall</span><span id="gexWalls">--</span></div>
+        <div class="kv"><span>总净 GEX</span><span id="gexTotal">--</span></div>
+        <div class="diag-banner" id="gexDiagBanner">等待 GEX 结构诊断...</div>
+        <div id="gexTopStrikes" style="margin-top:4px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>四门 100 分实时拆解</span><span class="c-muted" id="leadSideLabel">--</span></div>
+        <div class="gate-row"><span>G1 快流30s(30)</span><div class="bar-bg"><div class="bar-fill" id="barG1"></div></div><span id="valG1">0/30</span></div>
+        <div class="gate-row"><span>G2 拐点5m(25)</span><div class="bar-bg"><div class="bar-fill" id="barG2"></div></div><span id="valG2">0/25</span></div>
+        <div class="gate-row"><span>G3 宽带10m(25)</span><div class="bar-bg"><div class="bar-fill" id="barG3"></div></div><span id="valG3">0/25</span></div>
+        <div class="gate-row"><span>G4 扫单/结构(20)</span><div class="bar-bg"><div class="bar-fill" id="barG4"></div></div><span id="valG4">0/20</span></div>
+        <div class="kv" style="margin-top:5px;"><span>60s快流净额 / 加速</span><span id="fastFlowMeta">--</span></div>
+        <div class="kv"><span>VWAP 口径 / ICT 区间</span><span id="overlayMeta">--</span></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>脉冲与拐点历史（点击定位）</span><span class="c-muted" id="evCount">0 条</span></div>
+        <div class="list-box" id="eventsList"></div>
+      </div>
+
+      <div class="card" style="flex:1;">
+        <div class="card-title"><span>期权异动流 Tape</span><span class="c-muted" id="tapeTickerTag">SPX</span></div>
+        <div class="list-box" id="tapeList" style="max-height:240px;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Dual-chart Microstructure Modal -->
+<div class="modal-backdrop" id="microModal" onclick="if(event.target===this) closeMicroModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <div><strong>盘口微结构双图诊断 (LIQ · FLEX)</strong> <span class="pill safe" style="margin-left:8px;">仅观察 · 非建议</span></div>
+      <button class="btn" onclick="closeMicroModal()">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-pane" id="modalLiqBox">
+        <div class="chart-label">上图：OTM Call Liq (绿) vs OTM Put Liq (红)</div>
+      </div>
+      <div class="modal-pane" id="modalFlexBox">
+        <div class="chart-label">下图：bs_cp_ema (金) vs 60m因果基准 (灰)</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const opts = {
+  tf: '1m',
+  foldSame: true,
+  showText: true,
+  showVwap: true,
+  showMagnet: true,
+  showIct: true,
+  soundEnabled: true,
+  bottomTab: 'flow',
+  hmMetric: 'gex',
+};
+
+let lastState = null;
+let lastContextKey = null;
+let lastPlayedEventId = null;
+let syncingRange = false;
+let needsViewportReset = true;
+
+let mainChart, candleSeries, vwapLine, vwapUpLine, vwapDnLine;
+let flowChart, flowCallSeries, flowPutSeries, flowCumSeries;
+let miniChart, miniZSeries;
+let priceLines = [];
+let modalLiqChart, modalCallLiq, modalPutLiq, modalFlexChart, modalFlexEma, modalFlexBase;
+
+const etFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false,
+});
+
+function formatChartTime(t, includeEt) {
+  if (typeof t === 'string') return t;
+  const s = etFmt.format(new Date(t * 1000));
+  return includeEt ? s + ' ET' : s;
+}
+
+function playBeep(kind) {
+  if (!opts.soundEnabled || kind === 'none') return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const tone = (freq, startOffset, dur) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine'; osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.08, ctx.currentTime + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + startOffset + dur);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + startOffset);
+      osc.stop(ctx.currentTime + startOffset + dur);
+    };
+    if (kind === 'double') { tone(880, 0, 0.14); tone(1174.66, 0.16, 0.18); }
+    else { tone(740, 0, 0.16); }
+  } catch (_) {}
+}
+
+function initCharts() {
+  if (!window.LightweightCharts) return;
+  const commonOpts = {
+    layout: { background: { color: '#080d16' }, textColor: '#94a3b8', attributionLogo: false },
+    grid: { vertLines: { color: '#111a2b' }, horzLines: { color: '#111a2b' } },
+    timeScale: {
+      timeVisible: true, secondsVisible: false, borderColor: '#1d2a42',
+      tickMarkFormatter: (t) => formatChartTime(t, false),
+    },
+    localization: { timeFormatter: (t) => formatChartTime(t, true) },
+    rightPriceScale: { borderColor: '#1d2a42', minimumWidth: 68 },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+  };
+
+  const mainBox = document.getElementById('mainChartBox');
+  mainChart = LightweightCharts.createChart(mainBox, { ...commonOpts, width: mainBox.clientWidth, height: mainBox.clientHeight });
+  candleSeries = mainChart.addCandlestickSeries({
+    upColor: '#10b981', downColor: '#ef4444', borderVisible: false,
+    wickUpColor: '#10b981', wickDownColor: '#ef4444',
+  });
+  vwapLine = mainChart.addLineSeries({ color: '#22d3ee', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
+  vwapUpLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+  vwapDnLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+
+  const flowBox = document.getElementById('flowChartBox');
+  flowChart = LightweightCharts.createChart(flowBox, {
+    ...commonOpts,
+    leftPriceScale: { visible: true, borderColor: '#1d2a42' },
+    width: flowBox.clientWidth,
+    height: flowBox.clientHeight,
+  });
+  flowCallSeries = flowChart.addHistogramSeries({ color: 'rgba(16,185,129,0.72)', priceFormat: { type: 'volume' } });
+  flowPutSeries = flowChart.addHistogramSeries({ color: 'rgba(239,68,68,0.72)', priceFormat: { type: 'volume' } });
+  flowCumSeries = flowChart.addLineSeries({ color: '#3b82f6', lineWidth: 2, priceScaleId: 'left', priceLineVisible: false });
+
+  const miniBox = document.getElementById('miniStripBox');
+  miniChart = LightweightCharts.createChart(miniBox, { ...commonOpts, width: miniBox.clientWidth, height: Math.max(110, miniBox.clientHeight) });
+  miniZSeries = miniChart.addLineSeries({ color: '#f59e0b', lineWidth: 2, title: 'z60' });
+
+  const syncLogical = (src, targets) => {
+    src.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (src === mainChart) requestAnimationFrame(drawIctCanvas);
+      if (syncingRange || !range || range.from == null || range.to == null || opts.tf === '1d') return;
+      syncingRange = true;
+      try {
+        targets.forEach((c) => {
+          if (!c) return;
+          try { c.timeScale().setVisibleLogicalRange(range); } catch (_) {}
+        });
+      } finally { syncingRange = false; }
+    });
+  };
+  syncLogical(mainChart, [flowChart, miniChart]);
+  syncLogical(flowChart, [mainChart, miniChart]);
+
+  new ResizeObserver(() => {
+    if (mainChart) mainChart.resize(mainBox.clientWidth, mainBox.clientHeight);
+    if (flowChart && opts.bottomTab === 'flow') flowChart.resize(flowBox.clientWidth, flowBox.clientHeight);
+    if (miniChart && opts.bottomTab === 'micro') miniChart.resize(miniBox.clientWidth, miniBox.clientHeight);
+    requestAnimationFrame(drawIctCanvas);
+  }).observe(document.querySelector('.left-col'));
+}
+
+function snapBarTime(tsSec) {
+  const step = opts.tf === '15m' ? 900 : (opts.tf === '5m' ? 300 : 60);
+  return tsSec - (tsSec % step);
+}
+
+function drawIctCanvas() {
+  const canvas = document.getElementById('ictCanvas');
+  const box = document.getElementById('mainChartBox');
+  if (!canvas || !box || !mainChart || !candleSeries) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = box.clientWidth;
+  const h = box.clientHeight;
+  if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  if (!lastState || !opts.showIct || opts.tf === '1d') return;
+  const ict = lastState.ict || {};
+  const ts = mainChart.timeScale();
+  const plotW = Math.max(0, w - 70);
+
+  // Macro / Silver Bullet shading
+  for (const s of (ict.sessions || [])) {
+    const x1 = ts.timeToCoordinate(snapBarTime(s.start));
+    const x2 = ts.timeToCoordinate(snapBarTime(s.end));
+    if (x1 === null && x2 === null) continue;
+    const lx = x1 === null ? 0 : Math.max(0, x1);
+    const rx = x2 === null ? plotW : Math.min(plotW, x2);
+    if (rx <= lx) continue;
+    ctx.fillStyle = s.color || 'rgba(59, 130, 246, 0.08)';
+    ctx.fillRect(lx, 0, rx - lx, h - 24);
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+    ctx.font = '10px sans-serif';
+    ctx.fillText(s.name, lx + 4, h - 30);
+  }
+
+  // FVG rectangles
+  for (const f of (ict.fvgs || [])) {
+    const x1 = ts.timeToCoordinate(snapBarTime(f.start_time));
+    const x2 = ts.timeToCoordinate(snapBarTime(f.end_time));
+    const y1 = candleSeries.priceToCoordinate(f.top);
+    const y2 = candleSeries.priceToCoordinate(f.bottom);
+    if (y1 === null || y2 === null || (x1 === null && x2 === null)) continue;
+    const lx = x1 === null ? 0 : Math.max(0, x1);
+    const rx = x2 === null ? plotW : Math.min(plotW, x2);
+    if (rx <= lx) continue;
+    const topY = Math.min(y1, y2);
+    const heightY = Math.max(2, Math.abs(y2 - y1));
+    const isBull = f.kind === 'BULL_FVG';
+    const alpha = f.mitigated ? 0.07 : 0.18;
+    ctx.fillStyle = isBull ? `rgba(16, 185, 129, ${alpha})` : `rgba(239, 68, 68, ${alpha})`;
+    ctx.fillRect(lx, topY, rx - lx, heightY);
+    ctx.strokeStyle = isBull ? 'rgba(16, 185, 129, 0.45)' : 'rgba(239, 68, 68, 0.45)';
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(lx, topY, rx - lx, heightY);
+  }
+}
+
+function buildMarkers(state) {
+  if (opts.tf === '1d') return [];
+  const pulseMarkers = [...(state.pulse_markers || [])];
+  const microSigs = [...((state.micro && state.micro.signals) || [])].filter((s) => s.verified);
+  const sweeps = opts.showIct ? [...((state.ict && state.ict.sweeps) || [])] : [];
+  const out = [];
+
+  for (const m of pulseMarkers) {
+    const barT = snapBarTime(Math.floor(m.ts_ms / 1000));
+    const isBull = m.direction === 'BULL';
+    let faded = false;
+    if (opts.foldSame) {
+      const newer = pulseMarkers.find((x) => x.direction === m.direction && x.ts_ms > m.ts_ms && (x.ts_ms - m.ts_ms) <= 900_000);
+      if (newer) faded = true;
+    }
+    const baseColor = isBull ? (faded ? 'rgba(16,185,129,0.35)' : '#10b981') : (faded ? 'rgba(239,68,68,0.35)' : '#ef4444');
+    out.push({
+      time: barT, position: isBull ? 'belowBar' : 'aboveBar', color: baseColor,
+      shape: isBull ? 'arrowUp' : 'arrowDown', text: opts.showText ? m.label : '', size: faded ? 1 : 2,
+    });
+  }
+  for (const s of microSigs) {
+    const isBull = s.direction === 'BULL';
+    out.push({
+      time: snapBarTime(Math.floor(s.ts_ms / 1000)), position: isBull ? 'belowBar' : 'aboveBar',
+      color: isBull ? '#38bdf8' : '#fbbf24', shape: 'circle',
+      text: opts.showText ? `◆ ${s.short || s.id}` : '◆', size: 1,
+    });
+  }
+  for (const sw of sweeps) {
+    const isBull = sw.kind === 'SSL_SWEEP';
+    out.push({
+      time: snapBarTime(sw.time), position: isBull ? 'belowBar' : 'aboveBar',
+      color: '#a78bfa', shape: 'circle', text: opts.showText ? sw.label : '', size: 1,
+    });
+  }
+  out.sort((a, b) => a.time - b.time);
+  return out;
+}
+
+function updatePriceLines(state) {
+  if (!candleSeries) return;
+  priceLines.forEach((l) => candleSeries.removePriceLine(l));
+  priceLines = [];
+  const addLine = (price, title, color, width = 1, style = 2) => {
+    if (typeof price !== 'number' || !isFinite(price)) return;
+    priceLines.push(candleSeries.createPriceLine({ price, color, lineWidth: width, lineStyle: style, axisLabelVisible: true, title }));
+  };
+
+  if (opts.showMagnet && opts.tf !== '1d') {
+    const s = (state.gex_live && state.gex_live.summary) || {};
+    addLine(s.king_strike_usd, '👑 磁吸 King', '#facc15', 2, 0);
+    addLine(s.gamma_flip_usd, '0-Gamma 分界', '#f59e0b', 1, 2);
+    addLine(s.call_wall_strike_usd, 'Call Wall', '#ef4444', 1, 2);
+    addLine(s.put_wall_strike_usd, 'Put Wall', '#10b981', 1, 2);
+  }
+  if (opts.showIct && opts.tf !== '1d') {
+    const ict = state.ict || {};
+    addLine(ict.ibh, 'IBH', '#60a5fa', 1, 1);
+    addLine(ict.ibl, 'IBL', '#60a5fa', 1, 1);
+    addLine(ict.gap_mid, '开盘缺口中轴', '#c084fc', 1, 2);
+  }
+}
+
+function applyDefaultViewport(n) {
+  if (!mainChart || !n) return;
+  syncingRange = true;
+  try {
+    if (opts.tf === '5m' || opts.tf === '15m' || opts.tf === '1d' || n <= 120) {
+      [mainChart, flowChart, miniChart].forEach((c) => {
+        if (!c) return;
+        try { c.timeScale().fitContent(); } catch (_) {}
+      });
+    } else {
+      const range = { from: Math.max(0, n - 120), to: n + 4 };
+      [mainChart, flowChart, miniChart].forEach((c) => {
+        if (!c) return;
+        try { c.timeScale().setVisibleLogicalRange(range); } catch (_) {}
+      });
+    }
+  } finally { syncingRange = false; }
+}
+
+function resetViewport() {
+  if (!lastState) return;
+  const candles = getActiveCandles(lastState);
+  applyDefaultViewport(candles.length);
+  requestAnimationFrame(drawIctCanvas);
+}
+
+function getActiveCandles(state) {
+  if (opts.tf === '1d') return state.bars_1d || [];
+  if (opts.tf === '15m') return state.bars_15m || [];
+  if (opts.tf === '5m') return state.bars_5m || [];
+  return state.bars_1m || [];
+}
+
+function fmtUsd(v) {
+  if (v === null || v === undefined || !isFinite(v)) return '--';
+  const abs = Math.abs(v);
+  const sign = v < 0 ? '-' : '+';
+  if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(1)}M`;
+  if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(0)}K`;
+  return `${sign}$${abs.toFixed(0)}`;
+}
+
+function renderWatchlist(state) {
+  const bar = document.getElementById('watchlistBar');
+  const list = state.watchlist || ['SPX', 'SPY', 'QQQ', 'IWM', 'NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD'];
+  bar.innerHTML = list.map((tk) =>
+    `<button class="tk-btn ${tk === (state.ticker || 'SPX') ? 'active' : ''}" onclick="switchTicker('${tk}')">${tk}</button>`
+  ).join('');
+}
+
+function renderState(state) {
+  const ctxKey = `${state.mode}|${state.ticker}|${state.session_date_et}`;
+  if (lastContextKey !== null && ctxKey !== lastContextKey) {
+    needsViewportReset = true;
+    document.getElementById('heatmapContainer').dataset.loaded = '';
+    document.getElementById('volContainer').dataset.loaded = '';
+    if (opts.bottomTab === 'heatmap') loadHeatmap(opts.hmMetric);
+    if (opts.bottomTab === 'vol') loadVolatility();
+  }
+  lastContextKey = ctxKey;
+  lastState = state;
+
+  const tk = state.ticker || 'SPX';
+  renderWatchlist(state);
+  document.getElementById('datePicker').value = state.session_date_et || '';
+  document.getElementById('spotDisplay').textContent = state.spot ? `${tk} ${state.spot.toFixed(2)}` : `${tk} --`;
+  document.getElementById('vixBadge').textContent = state.vix ? `VIX ${state.vix.toFixed(2)}` : 'VIX --';
+  document.getElementById('tapeTickerTag').textContent = tk;
+  document.getElementById('adaptBadge').style.display = state.is_spx === false ? 'inline-block' : 'none';
+
+  const modeBadge = document.getElementById('modeBadge');
+  if (state.mode === 'DEMO') { modeBadge.textContent = '演示回放'; modeBadge.className = 'pill demo'; }
+  else if (state.is_historical) { modeBadge.textContent = '历史复盘'; modeBadge.className = 'pill hist'; }
+  else { modeBadge.textContent = 'LIVE'; modeBadge.className = 'pill ok'; }
+
+  const ws = state.ws_status || {};
+  document.getElementById('wsMktBadge').textContent = `行情WS: ${ws.market_ws || '--'}`;
+  document.getElementById('wsMktBadge').className = 'pill ' + (ws.market_ws === 'CONNECTED' ? 'ok' : 'warn');
+  document.getElementById('wsFlowBadge').textContent = `FlowWS: ${ws.flow_ws || '--'}`;
+  document.getElementById('wsFlowBadge').className = 'pill ' + (ws.flow_ws === 'CONNECTED' ? 'ok' : 'warn');
+  document.getElementById('quotaBadge').textContent = `月配额: ${state.quota_remaining ?? '--'}`;
+
+  // Charts
+  const candles = getActiveCandles(state);
+  const step = opts.tf === '15m' ? 900 : (opts.tf === '5m' ? 300 : 60);
+  const vwapMap = new Map();
+  for (const v of ((state.vwap && state.vwap.series) || [])) {
+    vwapMap.set(v.time - (v.time % step), v);
+  }
+  const flowBucket = new Map();
+  let lastCum = 0;
+  for (const b of (state.flow_cum_1m || [])) {
+    const t = b.time - (b.time % step);
+    const prev = flowBucket.get(t) || { call: 0, put: 0, cum: lastCum };
+    prev.call += (b.call_premium_usd || 0);
+    prev.put += (b.put_premium_usd || 0);
+    prev.cum = b.cum_net_cp;
+    lastCum = b.cum_net_cp;
+    flowBucket.set(t, prev);
+  }
+  const zBucket = new Map();
+  for (const pt of ((state.micro && state.micro.series) || [])) {
+    if (pt.bs_cp_z60 == null) continue;
+    const t = Math.floor(pt.ts_ms / 1000);
+    zBucket.set(t - (t % step), pt.bs_cp_z60);
+  }
+
+  syncingRange = true;
+  try {
+    if (candleSeries && candles.length) {
+      candleSeries.setData(candles);
+      candleSeries.setMarkers(buildMarkers(state));
+      updatePriceLines(state);
+
+      if (opts.showVwap && opts.tf !== '1d' && vwapMap.size > 0) {
+        vwapLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).vwap } : { time: c.time }));
+        vwapUpLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).upper1 } : { time: c.time }));
+        vwapDnLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).lower1 } : { time: c.time }));
+      } else {
+        vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]);
+      }
+
+      if (opts.tf !== '1d' && flowCallSeries && flowPutSeries && flowCumSeries) {
+        let runCum = 0;
+        flowCallSeries.setData(candles.map((c) => ({ time: c.time, value: (flowBucket.get(c.time) || { call: 0 }).call })));
+        flowPutSeries.setData(candles.map((c) => ({ time: c.time, value: -(flowBucket.get(c.time) || { put: 0 }).put })));
+        flowCumSeries.setData(candles.map((c) => {
+          if (flowBucket.has(c.time)) runCum = flowBucket.get(c.time).cum;
+          return { time: c.time, value: runCum };
+        }));
+      }
+      if (opts.tf !== '1d' && miniZSeries) {
+        miniZSeries.setData(candles.map((c) => zBucket.has(c.time) ? { time: c.time, value: zBucket.get(c.time) } : { time: c.time }));
+      }
+    } else if (candleSeries) {
+      candleSeries.setData([]); vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]);
+      if (flowCallSeries) { flowCallSeries.setData([]); flowPutSeries.setData([]); flowCumSeries.setData([]); }
+      if (miniZSeries) miniZSeries.setData([]);
+    }
+  } finally { syncingRange = false; }
+
+  if (candles.length) {
+    if (needsViewportReset) { applyDefaultViewport(candles.length); needsViewportReset = false; }
+    else if (mainChart && opts.tf !== '1d') {
+      const lr = mainChart.timeScale().getVisibleLogicalRange();
+      if (lr && lr.from != null && lr.to != null) {
+        syncingRange = true;
+        try {
+          [flowChart, miniChart].forEach((c) => { if (c) try { c.timeScale().setVisibleLogicalRange(lr); } catch (_) {} });
+        } finally { syncingRange = false; }
+      }
+    }
+  }
+  requestAnimationFrame(drawIctCanvas);
+
+  // Flow summary header
+  const fs = state.flow_summary || {};
+  document.getElementById('flowSummaryHeader').textContent =
+    `Call ${fmtUsd(fs.total_call_usd)} · Put ${fmtUsd(fs.total_put_usd)} · 净额 ${fmtUsd(fs.total_net_usd)} · P/C ${fs.pc_ratio ?? '--'}`;
+
+  // Pulse chip & gates
+  const p = state.pulse || {};
+  const chip = document.getElementById('pulseChip');
+  const st = p.state || 'WARMING';
+  chip.className = 'pulse-chip ' + (st.includes('IGNITION') || st.includes('CONFIRMED') ? (p.direction === 'BULL' ? 'bull' : 'bear') : (st.includes('WATCH') ? 'watch' : ''));
+  document.getElementById('pulseStateLabel').textContent = `${st}${p.direction ? ' · ' + p.direction : ''}`;
+  const lg = (p.gates && p.gates.lead) || {};
+  document.getElementById('pulseScoreBreakdown').textContent = `总${p.lead_score ?? '--'} (G1:${lg.g1 ?? '--'} G2:${lg.g2 ?? '--'} G3:${lg.g3 ?? '--'} G4:${lg.g4 ?? '--'})`;
+  document.getElementById('pulseResonanceIcon').textContent = p.resonance_tier === 'REV_MICRO_CONFIRMED' ? '★ 微结构共振' : (p.resonance_tier === 'CAUTION_CONFLICT' ? '⚠ 冲突谨慎' : '');
+
+  const dirCls = p.direction === 'BULL' ? 'bull' : 'bear';
+  const setGate = (id, val, max) => {
+    const el = document.getElementById('bar' + id);
+    el.style.width = `${Math.min(100, Math.round(((val || 0) / max) * 100))}%`;
+    el.className = 'bar-fill ' + dirCls;
+    document.getElementById('val' + id).textContent = `${val || 0}/${max}`;
+  };
+  setGate('G1', lg.g1, 30); setGate('G2', lg.g2, 25); setGate('G3', lg.g3, 25); setGate('G4', lg.g4, 20);
+  document.getElementById('leadSideLabel').textContent = p.lead_side ? `领先: ${p.lead_side} (差${p.margin ?? 0})` : '--';
+  document.getElementById('fastFlowMeta').textContent = `${fmtUsd(p.fast_net_60s || 0)} / ${(p.vol_accel || 0).toFixed(2)}x`;
+  const vwLbl = (state.vwap && state.vwap.label) || '--';
+  const ibLbl = (state.ict && state.ict.ibh != null) ? `${state.ict.ibl.toFixed(1)}–${state.ict.ibh.toFixed(1)}` : '--';
+  document.getElementById('overlayMeta').textContent = `${vwLbl} | IB ${ibLbl}`;
+
+  // GEX Magnet Diagnostics Card
+  const gex = state.gex_live || {};
+  const diag = state.gex_diag || {};
+  const gs = gex.summary || {};
+  document.getElementById('gexState').textContent = diag.regime === 'NEGATIVE_GAMMA' ? '负Gamma区域' : (diag.regime === 'POSITIVE_GAMMA' ? '正Gamma区域' : (gex.state || '--'));
+  document.getElementById('gexFlipPct').textContent = diag.spot_vs_flip_pct != null ? `${diag.spot_vs_flip_pct >= 0 ? '高于 +' : '低于 '}${diag.spot_vs_flip_pct.toFixed(2)}% (${gs.gamma_flip_usd?.toFixed(1)})` : '--';
+  document.getElementById('gexKingPct').textContent = diag.spot_vs_king_pct != null ? `${diag.spot_vs_king_pct >= 0 ? '高于 +' : '低于 '}${diag.spot_vs_king_pct.toFixed(2)}% (${gs.king_strike_usd})` : '--';
+  document.getElementById('gexWalls').textContent = `${gs.call_wall_strike_usd ?? '--'} / ${gs.put_wall_strike_usd ?? '--'}`;
+  document.getElementById('gexTotal').textContent = fmtUsd(gs.total_gex_usd);
+  document.getElementById('gexDiagBanner').textContent = diag.summary_cn || '暂无 GEX 结构数据';
+  document.getElementById('gexTopStrikes').innerHTML = (diag.top_strikes || []).map((s) =>
+    `<div class="kv"><span>#${s.rank} ${s.strike_usd} ${s.node_type ? '['+s.node_type+']' : ''} (${s.dist_pct >= 0 ? '+' : ''}${s.dist_pct}%)</span><span class="${s.net_gex_usd>=0?'c-bull':'c-bear'}">${fmtUsd(s.net_gex_usd)}</span></div>`
+  ).join('');
+
+  // Microstructure Popover
+  const ml = (state.micro && state.micro.latest) || {};
+  document.getElementById('popStatus').textContent = ml.status || '--';
+  document.getElementById('popSizeBacked').textContent = ml.available ? (ml.size_backed ? '✅ 有L1深度' : '⚠ 无深度') : '--';
+  document.getElementById('popZ60').textContent = ml.bs_cp_z60 != null ? ml.bs_cp_z60.toFixed(2) : '预热中';
+  document.getElementById('popFlex').textContent = ml.call_flex_15d != null ? `${ml.call_flex_15d.toFixed(2)} / ${ml.put_flex_15d.toFixed(2)}` : '--';
+  document.getElementById('popLiq').textContent = ml.otm_call_liq != null ? `${ml.otm_call_liq.toFixed(2)} / ${ml.otm_put_liq.toFixed(2)}` : '--';
+  document.getElementById('popRes').textContent = (ml.res_atm_z != null || ml.res_rr25_z != null) ? `${(ml.res_atm_z??0).toFixed(2)} / ${(ml.res_rr25_z??0).toFixed(2)}` : '冷启动(<20桶)';
+
+  // Events List
+  const allEvents = [
+    ...(state.pulse_markers || []).map((x) => ({ ...x, kind: 'PULSE' })),
+    ...((state.micro && state.micro.signals) || []).map((x) => ({ ...x, kind: 'MICRO', label: `◆ ${x.short || x.label}`, direction: x.direction === 'BEAR' ? 'BEAR' : (x.direction === 'BULL' ? 'BULL' : 'WATCH') })),
+  ].sort((a, b) => b.ts_ms - a.ts_ms);
+  document.getElementById('evCount').textContent = `${allEvents.length} 条`;
+  document.getElementById('eventsList').innerHTML = allEvents.slice(0, 50).map((e) => {
+    const cls = e.direction === 'BULL' ? 'bull' : (e.direction === 'BEAR' ? 'bear' : 'watch');
+    return `<div class="ev-row ${cls}" onclick="jumpToTime(${Math.floor(e.ts_ms / 1000)})"><span>${e.label}</span><span class="c-muted">${e.et_time || '--'} · ${e.spot ?? ''}</span></div>`;
+  }).join('');
+
+  if (state.mode === 'LIVE' && !state.is_historical && state.pulse_logs && state.pulse_logs.length) {
+    const newest = state.pulse_logs[state.pulse_logs.length - 1];
+    if (newest.event_id !== lastPlayedEventId) { lastPlayedEventId = newest.event_id; playBeep(newest.sound); }
+  }
+
+  // Tape
+  document.getElementById('tapeList').innerHTML = (state.recent_tape || []).slice(0, 30).map((t) => {
+    const isAsk = ['A', 'AA', 'AT_ASK', 'ABOVE_ASK'].includes((t.side || '').toUpperCase());
+    const cls = (t.right === 'C' && isAsk) || (t.right === 'P' && !isAsk) ? 'c-bull' : 'c-bear';
+    return `<div class="tape-row"><span class="c-muted">${t.et_time}</span><span>${t.strike}${t.right} ${t.has_sweep ? '⚡' : ''}</span><span class="${cls}">${t.side || '--'}</span><span>${fmtUsd(t.premium_usd)}</span></div>`;
+  }).join('');
+
+  if (document.getElementById('microModal').classList.contains('open')) renderMicroModal(state);
+}
+
+function jumpToTime(sec) {
+  if (!mainChart || opts.tf === '1d') return;
+  mainChart.timeScale().setVisibleRange({ from: sec - 900, to: sec + 600 });
+}
+
+function setTimeframe(tf) {
+  opts.tf = tf;
+  needsViewportReset = true;
+  ['1m', '5m', '15m', '1d'].forEach((k) => document.getElementById('tf' + k).classList.toggle('active', tf === k));
+  const tk = (lastState && lastState.ticker) || 'SPX';
+  document.getElementById('mainChartLabel').textContent = `${tk} · ${tf.toUpperCase()} K线 + VWAP + GEX磁吸 + ICT结构 + ⚡点火`;
+  if (lastState) renderState(lastState);
+}
+
+function toggleOverlay(key) {
+  opts[key] = !opts[key];
+  const mapBtn = {
+    showVwap: ['btnVwap', 'VWAP'],
+    showMagnet: ['btnMagnet', '磁吸/墙位'],
+    showIct: ['btnIct', 'ICT结构'],
+    showText: ['btnLabels', '信号标签'],
+  };
+  if (mapBtn[key]) {
+    const [id, lbl] = mapBtn[key];
+    const el = document.getElementById(id);
+    el.textContent = `${opts[key] ? '☑' : '☐'} ${lbl}`;
+    el.classList.toggle('active', opts[key]);
+  }
+  document.getElementById('btnFold').classList.toggle('active', opts.foldSame);
+  document.getElementById('btnSound').classList.toggle('active', opts.soundEnabled);
+  if (lastState) renderState(lastState);
+}
+
+function setBottomTab(tab) {
+  opts.bottomTab = tab;
+  const tabs = [['flow', 'tabBtnFlow', 'paneFlow'], ['heatmap', 'tabBtnHeatmap', 'paneHeatmap'], ['vol', 'tabBtnVol', 'paneVol'], ['micro', 'tabBtnMicro', 'paneMicro']];
+  for (const [k, btnId, paneId] of tabs) {
+    document.getElementById(btnId).classList.toggle('active', tab === k);
+    document.getElementById(paneId).classList.toggle('active', tab === k);
+  }
+  if (tab === 'heatmap' && !document.getElementById('heatmapContainer').dataset.loaded) loadHeatmap(opts.hmMetric);
+  if (tab === 'vol' && !document.getElementById('volContainer').dataset.loaded) loadVolatility();
+  setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
+}
+
+async function loadHeatmap(metric) {
+  opts.hmMetric = metric;
+  document.getElementById('hmGexBtn').classList.toggle('active', metric === 'gex');
+  document.getElementById('hmVexBtn').classList.toggle('active', metric === 'vex');
+  const box = document.getElementById('heatmapContainer');
+  box.textContent = '加载热力图中...';
+  const tk = (lastState && lastState.ticker) || 'SPX';
+  try {
+    const r = await fetch(`/api/heatmap?ticker=${encodeURIComponent(tk)}&metric=${encodeURIComponent(metric)}`);
+    const g = await r.json();
+    box.dataset.loaded = '1';
+    if (!g.available) { box.textContent = g.error || '当前标的暂无热力图数据'; return; }
+    const spot = g.spot_usd || 0;
+    let closestStrike = null, bestDist = Infinity;
+    for (const row of g.rows) {
+      const d = Math.abs(row.strike - spot);
+      if (d < bestDist) { bestDist = d; closestStrike = row.strike; }
+    }
+    let html = `<table class="hm-table"><thead><tr><th>Strike</th>${g.expirations.map((e) => `<th>${e.slice(5)}</th>`).join('')}</tr></thead><tbody>`;
+    for (const row of g.rows) {
+      html += `<tr class="${row.strike === closestStrike ? 'hm-spot-row' : ''}"><th>${row.strike}${row.strike === closestStrike ? ' ◀' : ''}</th>`;
+      for (const c of row.cells) {
+        if (c.net_usd === null) { html += '<td style="color:#334155;">--</td>'; continue; }
+        const alpha = 0.08 + 0.52 * c.intensity;
+        const bg = c.net_usd >= 0 ? `rgba(16,185,129,${alpha})` : `rgba(239,68,68,${alpha})`;
+        html += `<td style="background:${bg};color:#f8fafc;">${c.is_king ? '👑 ' : ''}${fmtUsd(c.net_usd)}</td>`;
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table>';
+    box.innerHTML = html;
+  } catch (e) { box.textContent = '热力图加载失败: ' + e; }
+}
+
+async function loadVolatility() {
+  const box = document.getElementById('volContainer');
+  box.innerHTML = '<span class="c-muted">加载波动率与 IV Rank 中...</span>';
+  const tk = (lastState && lastState.ticker) || 'SPX';
+  try {
+    const r = await fetch(`/api/volatility?ticker=${encodeURIComponent(tk)}`);
+    const v = await r.json();
+    box.dataset.loaded = '1';
+    const ir = (v.iv_rank && v.iv_rank.iv_rank != null) ? Number(v.iv_rank.iv_rank) : null;
+    const stats = v.stats || {};
+    const ts = v.term_structure || [];
+    const notices = (v.notices || []).join('；');
+
+    // Simple inline SVG term-structure polyline
+    let svgHtml = '<span class="c-muted">暂无期限结构曲线</span>';
+    const pts = ts.map((n, i) => ({
+      lbl: (n.expiration || n.tenor || n.dte || i).toString().slice(0, 10),
+      val: Number(n.iv_pct ?? n.atm_iv_pct ?? n.iv ?? n.implied_vol_pct ?? 0)
+    })).filter((x) => isFinite(x.val) && x.val > 0);
+    if (pts.length >= 2) {
+      const vals = pts.map((p) => p.val);
+      const minV = Math.min(...vals), maxV = Math.max(...vals), span = Math.max(0.5, maxV - minV);
+      const W = 520, H = 96;
+      const poly = pts.map((p, idx) => {
+        const x = 16 + (idx / (pts.length - 1)) * (W - 32);
+        const y = H - 20 - ((p.val - minV) / span) * (H - 36);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      svgHtml = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:105px;">
+        <polyline fill="none" stroke="#22d3ee" stroke-width="2" points="${poly}" />
+        ${pts.map((p, idx) => {
+          const x = 16 + (idx / (pts.length - 1)) * (W - 32);
+          const y = H - 20 - ((p.val - minV) / span) * (H - 36);
+          return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3" fill="#3b82f6" />` +
+            (idx % Math.max(1, Math.floor(pts.length / 5)) === 0 ? `<text x="${x.toFixed(1)}" y="${H - 4}" fill="#8b9bb4" font-size="9" text-anchor="middle">${p.lbl}</text>` : '');
+        }).join('')}
+      </svg>`;
+    }
+
+    const irPct = ir != null ? Math.max(0, Math.min(100, ir)) : 0;
+    box.innerHTML = `<div class="vol-grid" style="width:100%;">
+      <div class="vol-card">
+        <div style="font-weight:700;margin-bottom:6px;">${v.ticker} IV Rank</div>
+        <div style="font-size:22px;font-weight:700;color:${ir != null && ir >= 50 ? '#f59e0b' : '#34d399'};">${ir != null ? ir.toFixed(1) : '--'} <span style="font-size:11px;color:var(--muted);">/ 100</span></div>
+        <div class="bar-bg" style="margin:6px 0;"><div class="bar-fill" style="width:${irPct}%;background:#f59e0b;"></div></div>
+        <div class="kv"><span>IV30 / RV</span><span>${stats.iv30_pct ?? stats.iv30 ?? '--'} / ${stats.rv_pct ?? stats.rv20 ?? '--'}</span></div>
+        ${notices ? `<div style="font-size:10px;color:#fbbf24;margin-top:4px;">${notices.slice(0, 70)}</div>` : ''}
+      </div>
+      <div class="vol-card" style="height:125px;">
+        <div style="font-weight:700;margin-bottom:2px;">波动率期限结构 (Term Structure)</div>
+        ${svgHtml}
+      </div>
+    </div>`;
+  } catch (e) { box.innerHTML = `<span class="c-muted">加载失败: ${e}</span>`; }
+}
+
+async function switchTicker(tk) {
+  const sess = document.getElementById('datePicker').value || (lastState && lastState.session_date_et);
+  await postContext(tk, sess);
+}
+
+function switchContextFromInput() {
+  const inp = document.getElementById('customTicker');
+  const tk = (inp.value || '').trim().toUpperCase();
+  if (!tk) return;
+  inp.value = '';
+  switchTicker(tk);
+}
+
+async function switchDate(sess) {
+  if (!sess) return;
+  const tk = (lastState && lastState.ticker) || 'SPX';
+  await postContext(tk, sess);
+}
+
+async function postContext(ticker, session_date_et) {
+  needsViewportReset = true;
+  await fetch('/api/context', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ticker, session_date_et }),
+  });
+  const r = await fetch('/api/state');
+  renderState(await r.json());
+}
+
+function openMicroModal() {
+  document.getElementById('microModal').classList.add('open');
+  if (!modalLiqChart && window.LightweightCharts) {
+    const base = {
+      layout: { background: { color: '#080d16' }, textColor: '#94a3b8', attributionLogo: false },
+      grid: { vertLines: { color: '#111a2b' }, horzLines: { color: '#111a2b' } },
+      timeScale: { timeVisible: true, tickMarkFormatter: (t) => formatChartTime(t, false) },
+      localization: { timeFormatter: (t) => formatChartTime(t, true) },
+    };
+    const b1 = document.getElementById('modalLiqBox');
+    modalLiqChart = LightweightCharts.createChart(b1, { ...base, width: b1.clientWidth, height: b1.clientHeight });
+    modalCallLiq = modalLiqChart.addLineSeries({ color: '#10b981', lineWidth: 2, title: 'Call Liq' });
+    modalPutLiq = modalLiqChart.addLineSeries({ color: '#ef4444', lineWidth: 2, title: 'Put Liq' });
+
+    const b2 = document.getElementById('modalFlexBox');
+    modalFlexChart = LightweightCharts.createChart(b2, { ...base, width: b2.clientWidth, height: b2.clientHeight });
+    modalFlexEma = modalFlexChart.addLineSeries({ color: '#facc15', lineWidth: 2, title: 'bs_cp_ema' });
+    modalFlexBase = modalFlexChart.addLineSeries({ color: '#64748b', lineWidth: 1, lineStyle: 2, title: '60m Base' });
+  }
+  if (lastState) renderMicroModal(lastState);
+}
+
+function renderMicroModal(state) {
+  if (!modalLiqChart) return;
+  const arr = (state.micro && state.micro.series) || [];
+  if (!arr.length) return;
+  modalCallLiq.setData(arr.map((p) => ({ time: Math.floor(p.ts_ms / 1000), value: p.otm_call_liq })));
+  modalPutLiq.setData(arr.map((p) => ({ time: Math.floor(p.ts_ms / 1000), value: p.otm_put_liq })));
+  modalFlexEma.setData(arr.map((p) => ({ time: Math.floor(p.ts_ms / 1000), value: p.bs_cp_ema })));
+  const basePts = arr.filter((p) => p.bs_cp_base60 !== null).map((p) => ({ time: Math.floor(p.ts_ms / 1000), value: p.bs_cp_base60 }));
+  if (basePts.length) modalFlexBase.setData(basePts);
+}
+
+function closeMicroModal() { document.getElementById('microModal').classList.remove('open'); }
+
+async function triggerDemoReplay() {
+  needsViewportReset = true;
+  await fetch('/api/demo/replay', { method: 'POST' });
+  const r = await fetch('/api/state');
+  renderState(await r.json());
+}
+
+async function resetToLive() {
+  needsViewportReset = true;
+  await fetch('/api/demo/reset', { method: 'POST' });
+  const r = await fetch('/api/state');
+  renderState(await r.json());
+}
+
+async function reconstructHistory() {
+  const btn = document.getElementById('btnReconstruct');
+  const prev = btn.textContent;
+  btn.disabled = true; btn.textContent = '还原中...';
+  try {
+    needsViewportReset = true;
+    await fetch('/api/history/reconstruct', { method: 'POST' });
+    const r = await fetch('/api/state');
+    renderState(await r.json());
+  } finally { btn.disabled = false; btn.textContent = prev; }
+}
+
+function boot() {
+  initCharts();
+  fetch('/api/state').then((r) => r.json()).then(renderState).catch(() => {});
+  const es = new EventSource('/api/stream');
+  es.addEventListener('state_full', (e) => renderState(JSON.parse(e.data)));
+  es.addEventListener('tick', (e) => renderState(JSON.parse(e.data)));
+  es.addEventListener('state_patch', (e) => {
+    if (!lastState) return;
+    renderState({ ...lastState, ...JSON.parse(e.data) });
+  });
+}
+window.addEventListener('DOMContentLoaded', boot);
+</script>
+</body>
+</html>

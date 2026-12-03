@@ -1,0 +1,310 @@
+"""Unit tests for nightwatch_stream.py and spx_pulse_desk.py."""
+
+from __future__ import annotations
+
+import io
+import json
+import struct
+import tempfile
+import unittest
+import zlib
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
+from zoneinfo import ZoneInfo
+
+from nightwatch_stream import (
+    build_0dte_spxw_contracts,
+    dealer_gex_live,
+    decode_ws_stream_buffer,
+)
+from spx_pulse_desk import PulseDeskService, aggregate_5m_candles, make_http_handler
+
+ET = ZoneInfo("America/New_York")
+
+
+def _pack_server_frame(opcode: int, payload: bytes, *, fin: bool = True, rsv1: bool = False) -> bytes:
+    b1 = (0x80 if fin else 0x00) | (0x40 if rsv1 else 0x00) | (opcode & 0x0F)
+    n = len(payload)
+    hdr = bytearray([b1])
+    if n < 126:
+        hdr.append(n)
+    elif n < 65536:
+        hdr.append(126)
+        hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(127)
+        hdr.extend(struct.pack("!Q", n))
+    return bytes(hdr) + payload
+
+
+class TestPulseDesk(unittest.TestCase):
+    def test_1_deterministic_spxw_occ_builder(self) -> None:
+        syms = build_0dte_spxw_contracts("2026-12-02", 7412.3, half_range_pts=10, step=5)
+        self.assertIn("SPXW261202C07410000", syms)
+        self.assertIn("SPXW261202P07410000", syms)
+        self.assertIn("SPXW261202C07400000", syms)
+        self.assertIn("SPXW261202P07420000", syms)
+        self.assertEqual(len(syms), 10)  # 5 strikes * 2
+
+    def test_2_ws_fragmented_permessage_deflate_decoder(self) -> None:
+        raw_json = json.dumps({"channel": "flow", "data": {"ticker": "SPX", "premium_usd": 250000}}).encode("utf-8")
+        comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
+        compressed = comp.compress(raw_json) + comp.flush(zlib.Z_SYNC_FLUSH)
+        if compressed.endswith(b"\x00\x00\xff\xff"):
+            compressed = compressed[:-4]
+        half = len(compressed) // 2
+        f1 = _pack_server_frame(0x1, compressed[:half], fin=False, rsv1=True)
+        ping = _pack_server_frame(0x9, b"hb", fin=True, rsv1=False)
+        f2 = _pack_server_frame(0x0, compressed[half:], fin=True, rsv1=False)
+
+        buf = bytearray(f1 + ping + f2)
+        state: dict = {}
+        msgs = decode_ws_stream_buffer(buf, state)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0], (0x9, b"hb"))
+        self.assertEqual(msgs[1][0], 0x1)
+        self.assertEqual(json.loads(msgs[1][1].decode("utf-8"))["data"]["premium_usd"], 250000)
+        self.assertEqual(len(buf), 0)
+
+    def test_3_dealer_gex_live_etag_304_returns_none(self) -> None:
+        def fake_opener(req, timeout=15):
+            raise HTTPError(req.full_url, 304, "Not Modified", {"ETag": '"etag-v1"'}, None)
+
+        body, etag, rem = dealer_gex_live("dummy-key", ticker="SPX", etag='"etag-v1"', opener=fake_opener)
+        self.assertIsNone(body)
+        self.assertEqual(etag, '"etag-v1"')
+        self.assertIsNone(rem)
+
+    def test_4_demo_replay_and_http_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            svc = PulseDeskService(db_path=Path(td) / "desk.sqlite3")
+            try:
+                demo = svc.run_demo_replay()
+                self.assertEqual(demo["mode"], "DEMO")
+                self.assertGreaterEqual(len(demo["bars_1m"]), 70)
+                self.assertGreaterEqual(len(demo["bars_5m"]), 14)
+                self.assertGreater(len(demo["pulse_markers"]), 0)
+                self.assertGreater(len(demo["micro"]["signals"]), 0)
+                self.assertEqual(len(aggregate_5m_candles(demo["bars_1m"])), len(demo["bars_5m"]))
+
+                def _invoke(method: str, path: str) -> tuple[int, bytes]:
+                    cls = make_http_handler(svc)
+                    h = object.__new__(cls)
+                    h.path = path
+                    h.request_version = "HTTP/1.1"
+                    h.command = method
+                    h.wfile = io.BytesIO()
+                    status_box = {"code": 0}
+                    h.send_response = lambda c, m=None: status_box.__setitem__("code", int(c))
+                    h.send_header = lambda k, v: None
+                    h.end_headers = lambda: None
+                    getattr(h, f"do_{method}")()
+                    return status_box["code"], h.wfile.getvalue()
+
+                code_ui, raw_ui = _invoke("GET", "/")
+                self.assertEqual(code_ui, 200)
+                self.assertIn("NIGHTWATCH DESK", raw_ui.decode("utf-8"))
+
+                code_st, raw_st = _invoke("GET", "/api/state")
+                self.assertEqual(code_st, 200)
+                self.assertEqual(json.loads(raw_st.decode("utf-8"))["mode"], "DEMO")
+
+                code_rs, raw_rs = _invoke("POST", "/api/demo/reset")
+                self.assertEqual(code_rs, 200)
+                rs = json.loads(raw_rs.decode("utf-8"))
+                self.assertTrue(rs["ok"])
+                self.assertEqual(rs["mode"], "LIVE")
+            finally:
+                svc.store.close()
+
+    def test_5_ingest_spxw_and_reconstruct_cached_session_pulse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            svc = PulseDeskService(db_path=Path(td) / "desk_rec.sqlite3")
+            try:
+                svc.session_date_et = "2026-12-02"
+                svc.ingest_flow_trade({
+                    "kind": "order",
+                    "contract_symbol": "O:SPXW261202C07410000",
+                    "side": "at_ask",
+                    "premium_usd": 120_000.0,
+                    "contracts": 40.0,
+                    "has_sweep": True,
+                    "occurred_at": "2026-12-02T15:00:00Z",
+                })
+                self.assertEqual(len(svc.recent_tape), 1)
+                self.assertEqual(len(svc.pending_trades), 1)
+
+                # Build 20 minutes of 1m bars + causal GEX + bull ignition sweeps at minutes 12..16
+                t0 = datetime(2026, 12, 2, 10, 0, 0, tzinfo=ET).astimezone(timezone.utc)
+                bars = []
+                gex_hist = []
+                flow_orders = []
+                for m in range(20):
+                    tm = t0 + timedelta(minutes=m)
+                    px = 7400.0 + max(0, m - 10) * 0.9
+                    bars.append({"time": int(tm.timestamp()), "open": px, "high": px + 0.5, "low": px - 0.3, "close": px + 0.4})
+                    gex_hist.append({
+                        "minute_at": tm.isoformat(),
+                        "strikes": [{"strike_usd": 7405.0, "net_gex_usd": -100_000_000}],
+                        "summary": {"total_gex_usd": -120_000_000, "king_strike_usd": 7405.0},
+                    })
+                    if 12 <= m <= 16:
+                        for k in (7405, 7410, 7415):
+                            flow_orders.append({
+                                "aggregate_id": f"agg-{m}-{k}",
+                                "kind": "order",
+                                "contract_symbol": f"O:SPXW261202C0{k}000",
+                                "side": "at_ask",
+                                "premium_usd": 80_000.0,
+                                "contracts": 110.0,
+                                "has_sweep": True,
+                                "occurred_at": (tm + timedelta(seconds=10)).isoformat(),
+                            })
+
+                svc.bars_1m = bars
+                fake_client = MagicMock()
+                fake_client.monthly_remaining = 90000
+                fake_client.get.return_value = {"data": gex_hist, "_meta": {"next_cursor": None}}
+                fake_client.flow_trades.return_value = {"data": flow_orders, "_meta": {"next_cursor": None}}
+
+                summary = svc.reconstruct_real_session_pulse(fake_client, "2026-12-02")
+                self.assertEqual(summary["pages_fetched"], 2)
+                self.assertGreater(summary["markers_count"], 0)
+                self.assertEqual(summary["markers"][0]["state"], "TREND_IGNITION")
+                self.assertEqual(summary["markers"][0]["direction"], "BULL")
+
+                # Second call uses SQLite cache -> 0 API calls!
+                fake_client.get.reset_mock()
+                fake_client.flow_trades.reset_mock()
+                summary_cached = svc.reconstruct_real_session_pulse(fake_client, "2026-12-02")
+                self.assertEqual(summary_cached["pages_fetched"], 0)
+                self.assertEqual(summary_cached["markers_count"], summary["markers_count"])
+                fake_client.get.assert_not_called()
+                fake_client.flow_trades.assert_not_called()
+            finally:
+                svc.store.close()
+
+    def test_6_multi_ticker_context_1d_heatmap_and_volatility_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "desk_multi.sqlite3"
+            svc = PulseDeskService(db_path=db_path)
+
+            fake_client = MagicMock()
+            fake_client._key = "test_key_never_used"
+            fake_client.monthly_remaining = 98000
+
+            def _fake_stock_bars(ticker: str, params: dict) -> dict:
+                interval = params.get("interval", "1m")
+                if interval == "1d":
+                    return {
+                        "data": {
+                            "bars": [
+                                {"bar_at": "2026-12-01T05:00:00Z", "open_usd": 144.0, "high_usd": 146.5, "low_usd": 143.5, "close_usd": 145.0, "volume_shares": 100000},
+                                {"bar_at": "2026-12-02T05:00:00Z", "open_usd": 146.0, "high_usd": 149.0, "low_usd": 145.8, "close_usd": 148.5, "volume_shares": 120000},
+                            ]
+                        }
+                    }
+                return {
+                    "data": {
+                        "bars": [
+                            {"bar_at": "2026-12-02T14:30:00Z", "open_usd": 146.0, "high_usd": 147.0, "low_usd": 145.8, "close_usd": 146.8, "volume_shares": 15000},
+                            {"bar_at": "2026-12-02T14:31:00Z", "open_usd": 146.8, "high_usd": 147.9, "low_usd": 146.7, "close_usd": 147.6, "volume_shares": 18000},
+                            {"bar_at": "2026-12-02T14:32:00Z", "open_usd": 147.6, "high_usd": 149.0, "low_usd": 147.5, "close_usd": 148.5, "volume_shares": 21000},
+                        ]
+                    }
+                }
+
+            fake_client.stock_bars.side_effect = _fake_stock_bars
+            fake_client.discover.return_value = {"data": {"quota": {"monthly_remaining": 98000}}}
+            fake_client.heatmap_live.return_value = {
+                "data": {
+                    "ticker": "NVDA",
+                    "metric": "gex",
+                    "expirations": ["2026-12-04", "2026-12-11"],
+                    "strikes_usd": [[145.0, 148.0, 150.0], [145.0, 150.0]],
+                    "net_usd": [[-1e6, 5e6, 8e6], [2e6, 3e6]],
+                    "spot_usd": 148.5,
+                }
+            }
+
+            def _fake_get(path: str) -> dict:
+                if "/v1/flow/tickers/NVDA/bars" in path:
+                    return {
+                        "data": {
+                            "bars": [
+                                {"bucket_start_at": "2026-12-02T14:30:00Z", "call_premium_usd": 300000.0, "put_premium_usd": 100000.0},
+                                {"bucket_start_at": "2026-12-02T14:31:00Z", "call_premium_usd": 450000.0, "put_premium_usd": 150000.0},
+                            ]
+                        }
+                    }
+                if "/v1/volatility/iv-rank/NVDA" in path:
+                    return {"data": {"ticker": "NVDA", "iv_rank": 38.4, "iv_current": 0.42}, "_meta": {"notice": "prior close"}}
+                if "/v1/volatility/term-structure/NVDA" in path:
+                    return {"data": {"nodes": [{"expiration": "2026-12-04", "dte": 2, "iv": 0.45}, {"expiration": "2026-12-11", "dte": 9, "iv": 0.41}]}}
+                if "/v1/volatility/stats/NVDA" in path:
+                    return {"data": {"ticker": "NVDA", "iv_percentile": 44.0, "hv_20d": 0.36}}
+                return {"data": {}}
+
+            fake_client.get.side_effect = _fake_get
+            svc.client = fake_client
+
+            def _invoke(method: str, path: str, body: bytes | None = None) -> tuple[int, dict]:
+                cls = make_http_handler(svc)
+                h = object.__new__(cls)
+                h.path = path
+                h.request_version = "HTTP/1.1"
+                h.command = method
+                h.wfile = io.BytesIO()
+                if body is not None:
+                    h.headers = {"Content-Length": str(len(body))}
+                    h.rfile = io.BytesIO(body)
+                else:
+                    h.headers = {}
+                status_box = {"code": 0}
+                h.send_response = lambda c, m=None: status_box.__setitem__("code", int(c))
+                h.send_header = lambda k, v: None
+                h.end_headers = lambda: None
+                getattr(h, f"do_{method}")()
+                raw = h.wfile.getvalue().split(b"\r\n\r\n", 1)[-1]
+                return status_box["code"], json.loads(raw.decode("utf-8"))
+
+            try:
+                with patch("spx_pulse_desk.dealer_gex_live", return_value=({"data": {"spot_usd": 148.5, "summary": {"total_gex_usd": 5e6, "king_strike_usd": 150.0, "gamma_flip_usd": 146.0}, "strikes": []}}, '"e1"', 98000)):
+                    ctx_payload = json.dumps({"ticker": "NVDA", "session_date_et": "2026-12-02"}).encode("utf-8")
+                    code, ctx_res = _invoke("POST", "/api/context", body=ctx_payload)
+                self.assertEqual(code, 200)
+                self.assertTrue(ctx_res["ok"])
+                self.assertEqual(ctx_res["ticker"], "NVDA")
+                self.assertEqual(ctx_res["bars_1m"], 3)
+
+                _, state = _invoke("GET", "/api/state")
+                self.assertEqual(state["ticker"], "NVDA")
+                self.assertEqual(state["vwap"]["basis"], "VOLUME_VWAP")
+                self.assertAlmostEqual(state["prev_close"], 145.0)
+                self.assertEqual(len(state["bars_1d"]), 2)
+                self.assertTrue(state["gex_diag"]["available"])
+                self.assertEqual(len(state["flow_cum_1m"]), 2)
+
+                code_hm, hm = _invoke("GET", "/api/heatmap?ticker=NVDA&metric=gex")
+                self.assertEqual(code_hm, 200)
+                self.assertTrue(hm["available"])
+                self.assertEqual(hm["ticker"], "NVDA")
+
+                code_vol, vol = _invoke("GET", "/api/volatility?ticker=NVDA")
+                self.assertEqual(code_vol, 200)
+                self.assertEqual(vol["iv_rank"]["iv_rank"], 38.4)
+                self.assertEqual(len(vol["term_structure"]), 2)
+
+                # Invalid ticker via /api/context -> 400 BAD_REQUEST
+                bad_code, bad_res = _invoke("POST", "/api/context", body=b'{"ticker":"BAD-123"}')
+                self.assertEqual(bad_code, 400)
+                self.assertFalse(bad_res["ok"])
+            finally:
+                svc.store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

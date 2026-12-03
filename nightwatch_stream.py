@@ -1,0 +1,712 @@
+"""Zero-dependency Nightwatch Pro+ WebSocket stream & ETag REST client.
+
+Connects to `wss://stream.yehangshe.com/v1/stream` and
+`wss://stream.yehangshe.com/v1/flow/stream` via `POST /v1/stream/token`
+(weight-0, zero monthly REST quota) using RFC 6455 with `dataplus-v1` and
+`permessage-deflate`. Also provides ETag-conditional GEX polling (`304` = 0 quota)
+and deterministic `SPXW` 0DTE OCC symbol construction.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+from market_calendar import is_nyse_trading_day
+from nightwatch_client import NightwatchClient, NightwatchError
+from secrets_loader import get_secret
+
+DAILY_EXPIRY_TICKERS = frozenset({"SPX", "SPY", "QQQ", "IWM"})
+
+API_BASE = "https://api.yehangshe.com"
+
+
+def build_0dte_spxw_contracts(
+    session_date_et: str,
+    center_spot: float,
+    *,
+    half_range_pts: int = 75,
+    step: int = 5,
+) -> list[str]:
+    """Deterministically build SPXW 0DTE OCC symbols around `center_spot`."""
+    d = date.fromisoformat(session_date_et)
+    yymmdd = d.strftime("%y%m%d")
+    if step <= 0:
+        raise ValueError("step must be positive")
+    anchor = int(round(float(center_spot) / step) * step)
+    lo = max(step, anchor - abs(int(half_range_pts)))
+    hi = anchor + abs(int(half_range_pts))
+    contracts: list[str] = []
+    for k in range(lo, hi + 1, step):
+        k_str = f"{k * 1000:08d}"
+        contracts.append(f"SPXW{yymmdd}C{k_str}")
+        contracts.append(f"SPXW{yymmdd}P{k_str}")
+    return contracts
+
+
+def nearest_option_expiration(session_date_et: str, ticker: str) -> str:
+    """Return nearest option expiration YYYY-MM-DD (0DTE for major indices/ETFs, nearest Friday for equities)."""
+    tk = str(ticker or "SPX").strip().upper()
+    d = date.fromisoformat(session_date_et)
+    if tk in DAILY_EXPIRY_TICKERS:
+        return d.isoformat()
+    # Weekly Friday expiry (or Thursday if Friday is a market holiday)
+    days_to_fri = (4 - d.weekday()) % 7
+    exp = d + timedelta(days=days_to_fri)
+    while not is_nyse_trading_day(exp) and exp > d:
+        exp = exp - timedelta(days=1)
+    return exp.isoformat()
+
+
+def build_nearest_contracts(
+    ticker: str,
+    session_date_et: str,
+    center_spot: float,
+) -> tuple[str, list[str]]:
+    """Build deterministic near-the-money OCC contracts for `ticker`."""
+    tk = str(ticker or "SPX").strip().upper()
+    exp = nearest_option_expiration(session_date_et, tk)
+    if tk == "SPX":
+        return exp, build_0dte_spxw_contracts(exp, center_spot, half_range_pts=75, step=5)
+    yymmdd = date.fromisoformat(exp).strftime("%y%m%d")
+    step = 1 if center_spot < 250 else (5 if center_spot >= 600 else 2)
+    half = max(6 * step, min(20 * step, int(round((center_spot * 0.04) / step) * step)))
+    anchor = max(step, int(round(float(center_spot) / step) * step))
+    lo = max(step, anchor - half)
+    hi = anchor + half
+    contracts: list[str] = []
+    for k in range(lo, hi + 1, step):
+        k_str = f"{k * 1000:08d}"
+        contracts.append(f"{tk}{yymmdd}C{k_str}")
+        contracts.append(f"{tk}{yymmdd}P{k_str}")
+    return exp, contracts[:50]
+
+
+def volatility_bundle(client: NightwatchClient, ticker: str = "SPX") -> dict[str, Any]:
+    """Fetch IV Rank, Term Structure, and Vol Stats for `ticker` with per-call fallback."""
+    tk = NightwatchClient._validate_ticker(str(ticker or "SPX").strip().upper())
+    out: dict[str, Any] = {"ticker": tk, "iv_rank": None, "term_structure": [], "stats": None, "notices": []}
+    for key_name, path in (
+        ("iv_rank", f"/v1/volatility/iv-rank/{quote(tk)}"),
+        ("term_structure", f"/v1/volatility/term-structure/{quote(tk)}"),
+        ("stats", f"/v1/volatility/stats/{quote(tk)}"),
+    ):
+        try:
+            resp = client.get(path)
+            if isinstance(resp, dict):
+                notice = (resp.get("_meta") or {}).get("notice") if isinstance(resp.get("_meta"), dict) else None
+                if notice:
+                    out["notices"].append(str(notice))
+                data = resp.get("data")
+                if key_name == "term_structure":
+                    if isinstance(data, dict):
+                        pts = data.get("nodes") or data.get("term_structure") or data.get("expirations") or []
+                        out["term_structure"] = pts if isinstance(pts, list) else []
+                    elif isinstance(data, list):
+                        out["term_structure"] = data
+                else:
+                    out[key_name] = data
+        except Exception as exc:
+            out["notices"].append(f"{key_name}: {str(exc)[:100]}")
+    return out
+
+
+def stream_token(api_key: str | None = None, *, opener=urlopen) -> dict[str, Any]:
+    """Exchange API key for a 10-minute Nightwatch WS token (weight-0, 0 quota)."""
+    key = api_key or get_secret("YEHANGSHE_API_KEY")
+    req = Request(
+        API_BASE + "/v1/stream/token",
+        method="POST",
+        data=b"",
+        headers={
+            "Authorization": "Bearer " + key,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with opener(req, timeout=15) as resp:
+            body = json.load(resp)
+    except HTTPError as exc:
+        code = exc.code
+        exc.close()
+        raise NightwatchError(f"Nightwatch stream token HTTP {code}") from None
+    except (URLError, TimeoutError, ValueError) as exc:
+        raise NightwatchError(f"Nightwatch stream token error: {exc}") from None
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict) or not data.get("token") or not data.get("url"):
+        raise NightwatchError("Nightwatch stream token response invalid")
+    return data
+
+
+def dealer_gex_live(
+    api_key: str | None = None,
+    *,
+    ticker: str = "SPX",
+    etag: str | None = None,
+    opener=urlopen,
+) -> tuple[dict[str, Any] | None, str | None, int | None]:
+    """Fetch `/v1/derived/dealer-gex/{ticker}/live` with ETag (`304` -> None, 0 quota)."""
+    if not re.fullmatch(r"[A-Z]{1,5}", ticker):
+        raise ValueError("invalid ticker")
+    key = api_key or get_secret("YEHANGSHE_API_KEY")
+    headers = {
+        "Authorization": "Bearer " + key,
+        "Accept": "application/json",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+    req = Request(API_BASE + f"/v1/derived/dealer-gex/{quote(ticker)}/live", headers=headers)
+    try:
+        with opener(req, timeout=15) as resp:
+            new_etag = resp.headers.get("ETag") or etag
+            rem_hdr = resp.headers.get("X-Quota-Remaining")
+            rem = int(rem_hdr) if rem_hdr is not None and rem_hdr.isdigit() else None
+            body = json.load(resp)
+            return body, new_etag, rem
+    except HTTPError as exc:
+        try:
+            if exc.code == 304:
+                new_etag = exc.headers.get("ETag") or etag
+                return None, new_etag, None
+            raise NightwatchError(f"Nightwatch GEX live HTTP {exc.code}") from None
+        finally:
+            exc.close()
+    except (URLError, TimeoutError, ValueError) as exc:
+        raise NightwatchError(f"Nightwatch GEX live error: {exc}") from None
+
+
+def flow_ticker_bars(
+    client: NightwatchClient,
+    *,
+    ticker: str = "SPX",
+    session_date: str | None = None,
+) -> dict[str, Any]:
+    """Fetch 1-minute Call/Put Flow premium bars for `ticker`."""
+    NightwatchClient._validate_ticker(ticker)
+    suffix = ("?" + urlencode({"session_date": session_date})) if session_date else ""
+    return client.get(f"/v1/flow/tickers/{quote(ticker)}/bars{suffix}")
+
+
+class WebSocketClosed(EOFError):
+    pass
+
+
+def _encode_client_frame(opcode: int, payload: bytes) -> bytes:
+    mask = os.urandom(4)
+    hdr = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        hdr.append(0x80 | n)
+    elif n < 65536:
+        hdr.append(0x80 | 126)
+        hdr.extend(struct.pack("!H", n))
+    else:
+        hdr.append(0x80 | 127)
+        hdr.extend(struct.pack("!Q", n))
+    hdr.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return bytes(hdr) + masked
+
+
+def decode_ws_stream_buffer(buf: bytearray, state: dict[str, Any]) -> list[tuple[int, bytes]]:
+    """Decode complete RFC 6455 messages from `buf`, handling fragmentation & RSV1 deflate.
+
+    `state` maintains across calls:
+      - `fragments`: list[bytes]
+      - `frag_opcode`: int | None
+      - `frag_compressed`: bool
+    """
+    out: list[tuple[int, bytes]] = []
+    fragments: list[bytes] = state.setdefault("fragments", [])
+
+    while len(buf) >= 2:
+        b1, b2 = buf[0], buf[1]
+        fin = bool(b1 & 0x80)
+        rsv1 = bool(b1 & 0x40)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        ln = b2 & 0x7F
+        pos = 2
+        if ln == 126:
+            if len(buf) < 4:
+                break
+            ln = struct.unpack("!H", buf[2:4])[0]
+            pos = 4
+        elif ln == 127:
+            if len(buf) < 10:
+                break
+            ln = struct.unpack("!Q", buf[2:10])[0]
+            pos = 10
+        mask_len = 4 if masked else 0
+        if len(buf) < pos + mask_len + ln:
+            break
+
+        if masked:
+            mask_key = bytes(buf[pos:pos + 4])
+            raw_pl = bytes(buf[pos + 4:pos + 4 + ln])
+            payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw_pl))
+        else:
+            payload = bytes(buf[pos + mask_len:pos + mask_len + ln])
+        del buf[:pos + mask_len + ln]
+
+        # Control frames (0x8..0xF) may interleave fragmented data frames per RFC 6455
+        if opcode >= 0x8:
+            if rsv1 and payload:
+                try:
+                    dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                    payload = dec.decompress(payload + b"\x00\x00\xff\xff") + dec.flush()
+                except zlib.error:
+                    pass
+            out.append((opcode, payload))
+            continue
+
+        if opcode != 0:
+            fragments.clear()
+            state["frag_opcode"] = opcode
+            state["frag_compressed"] = rsv1
+            fragments.append(payload)
+        else:
+            fragments.append(payload)
+
+        if fin and fragments:
+            msg_op = state.get("frag_opcode") or 0x1
+            msg_comp = bool(state.get("frag_compressed"))
+            assembled = b"".join(fragments)
+            fragments.clear()
+            state["frag_opcode"] = None
+            state["frag_compressed"] = False
+            if msg_comp and assembled:
+                dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                assembled = dec.decompress(assembled + b"\x00\x00\xff\xff") + dec.flush()
+            out.append((msg_op, assembled))
+
+    return out
+
+
+class SimpleWebSocketClient:
+    """Minimal stdlib RFC 6455 WebSocket client with `permessage-deflate`."""
+
+    def __init__(self, url: str, protocols: list[str], *, connect_timeout: float = 10.0) -> None:
+        self.url = url
+        self.protocols = protocols
+        self.connect_timeout = connect_timeout
+        self._sock: ssl.SSLSocket | socket.socket | None = None
+        self._send_lock = threading.Lock()
+        self._buf = bytearray()
+        self._dec_state: dict[str, Any] = {}
+        self.negotiated_protocol: str | None = None
+        self.deflate_enabled = False
+
+    def connect(self) -> None:
+        u = urlparse(self.url)
+        host = u.hostname or ""
+        port = u.port or (443 if u.scheme == "wss" else 80)
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+
+        raw_sock = socket.create_connection((host, port), timeout=self.connect_timeout)
+        if u.scheme == "wss":
+            ctx = ssl.create_default_context()
+            sock: ssl.SSLSocket | socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            sock = raw_sock
+        self._sock = sock
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        proto_hdr = ", ".join(self.protocols)
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"Sec-WebSocket-Protocol: {proto_hdr}\r\n"
+            f"Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n\r\n"
+        )
+        sock.sendall(req.encode("utf-8"))
+        sock.settimeout(self.connect_timeout)
+
+        raw = bytearray()
+        while b"\r\n\r\n" not in raw:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed prematurely")
+            raw.extend(chunk)
+        idx = raw.find(b"\r\n\r\n")
+        head = bytes(raw[:idx]).decode("utf-8", errors="replace")
+        self._buf = bytearray(raw[idx + 4:])
+        lines = head.splitlines()
+        if not lines or "101" not in lines[0]:
+            status = lines[0] if lines else "empty"
+            raise ConnectionError(f"WebSocket handshake rejected: {status}")
+        for ln in lines[1:]:
+            low = ln.lower()
+            if low.startswith("sec-websocket-protocol:"):
+                self.negotiated_protocol = ln.split(":", 1)[1].strip()
+            elif low.startswith("sec-websocket-extensions:") and "permessage-deflate" in low:
+                self.deflate_enabled = True
+
+    def send_json(self, obj: dict[str, Any]) -> None:
+        self._send_raw(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def send_ping(self, payload: bytes = b"ka") -> None:
+        self._send_raw(0x9, payload)
+
+    def send_pong(self, payload: bytes = b"") -> None:
+        self._send_raw(0xA, payload)
+
+    def _send_raw(self, opcode: int, payload: bytes) -> None:
+        sock = self._sock
+        if sock is None:
+            raise ConnectionError("WebSocket is not connected")
+        frame = _encode_client_frame(opcode, payload)
+        with self._send_lock:
+            sock.sendall(frame)
+
+    def recv_message(self, timeout: float = 30.0) -> dict[str, Any] | str | None:
+        """Read until one complete JSON/text message arrives, answering pings automatically."""
+        sock = self._sock
+        if sock is None:
+            raise ConnectionError("WebSocket is not connected")
+        sock.settimeout(timeout)
+        while True:
+            msgs = decode_ws_stream_buffer(self._buf, self._dec_state)
+            for op, pl in msgs:
+                if op == 0x8:
+                    try:
+                        self._send_raw(0x8, b"")
+                    except OSError:
+                        pass
+                    raise WebSocketClosed("server sent close frame")
+                if op == 0x9:
+                    self.send_pong(pl)
+                    continue
+                if op == 0xA:
+                    continue
+                if op == 0x1:
+                    txt = pl.decode("utf-8", errors="replace")
+                    if not txt:
+                        continue
+                    try:
+                        return json.loads(txt)
+                    except ValueError:
+                        return txt
+            chunk = sock.recv(16384)
+            if not chunk:
+                raise WebSocketClosed("socket EOF")
+            self._buf.extend(chunk)
+
+    def close(self) -> None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.sendall(_encode_client_frame(0x8, b""))
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+@dataclass
+class NightwatchStreamManager:
+    """Manages persistent `url` (index/quotes) and `flow_url` (SPX flow) WS streams."""
+
+    api_key: str
+    session_date_et: str
+    on_index_price: Callable[[str, float, str], None]
+    on_option_quote: Callable[[dict[str, Any]], None]
+    on_flow_trade: Callable[[dict[str, Any]], None]
+    on_status: Callable[[dict[str, Any]], None] | None = None
+    active_ticker: str = "SPX"
+    initial_spot: float = 7400.0
+    half_range_pts: int = 75
+
+    _stop: threading.Event = field(default_factory=threading.Event, init=False)
+    _token_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _token_cache: dict[str, Any] | None = field(default=None, init=False)
+    _token_exp_ts: float = field(default=0.0, init=False)
+    _market_ws: SimpleWebSocketClient | None = field(default=None, init=False)
+    _flow_ws: SimpleWebSocketClient | None = field(default=None, init=False)
+    _center_spot: float = field(default=7400.0, init=False)
+    _subscribed_contracts: list[str] = field(default_factory=list, init=False)
+    _subscribed_price_ticker: str = field(default="SPX", init=False)
+    _subscribed_flow_tickers: list[str] = field(default_factory=lambda: ["SPX", "SPXW"], init=False)
+    _threads: list[threading.Thread] = field(default_factory=list, init=False)
+    _status: dict[str, Any] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        self.active_ticker = str(self.active_ticker or "SPX").strip().upper()
+        self._center_spot = self.initial_spot
+        self._subscribed_price_ticker = self.active_ticker
+        self._subscribed_flow_tickers = ["SPX", "SPXW"] if self.active_ticker == "SPX" else [self.active_ticker]
+        self._status = {
+            "market_ws": "INIT",
+            "flow_ws": "INIT",
+            "active_ticker": self.active_ticker,
+            "contracts_count": 0,
+            "last_index_at": None,
+            "last_quote_at": None,
+            "last_flow_at": None,
+            "last_error": None,
+        }
+
+    def start(self) -> None:
+        self._stop.clear()
+        t_mkt = threading.Thread(target=self._run_loop, args=("market",), name="nw-ws-market", daemon=True)
+        t_flow = threading.Thread(target=self._run_loop, args=("flow",), name="nw-ws-flow", daemon=True)
+        self._threads = [t_mkt, t_flow]
+        t_mkt.start()
+        t_flow.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for ws in (self._market_ws, self._flow_ws):
+            if ws is not None:
+                ws.close()
+        for t in self._threads:
+            t.join(timeout=2.0)
+
+    def switch_ticker(self, ticker: str, session_date_et: str, center_spot: float) -> None:
+        """Dynamically switch WS price, quote, and flow subscriptions to `ticker`."""
+        tk = str(ticker or "SPX").strip().upper()
+        self.active_ticker = tk
+        self.session_date_et = session_date_et
+        if center_spot > 0:
+            self._center_spot = float(center_spot)
+
+        mkt_ws = self._market_ws
+        if mkt_ws is not None:
+            try:
+                old_tk = self._subscribed_price_ticker
+                if old_tk != tk:
+                    if old_tk == "SPX":
+                        mkt_ws.send_json({"type": "unsubscribe", "id": "uidx", "channel": "index-price", "tickers": ["SPX"]})
+                    else:
+                        mkt_ws.send_json({"type": "unsubscribe", "id": "ustk", "channel": "stock-trades", "tickers": [old_tk]})
+                    if tk == "SPX":
+                        mkt_ws.send_json({"type": "subscribe", "id": "idx-1", "channel": "index-price", "tickers": ["SPX", "VIX"]})
+                    else:
+                        mkt_ws.send_json({"type": "subscribe", "id": "stk-1", "channel": "stock-trades", "tickers": [tk]})
+                    self._subscribed_price_ticker = tk
+
+                _, new_contracts = build_nearest_contracts(tk, session_date_et, self._center_spot)
+                for i in range(0, len(self._subscribed_contracts), 50):
+                    mkt_ws.send_json({
+                        "type": "unsubscribe", "id": f"uqsw-{i}", "channel": "option-quotes",
+                        "contracts": self._subscribed_contracts[i:i + 50],
+                    })
+                for i in range(0, len(new_contracts), 50):
+                    mkt_ws.send_json({
+                        "type": "subscribe", "id": f"sqsw-{i}", "channel": "option-quotes",
+                        "contracts": new_contracts[i:i + 50],
+                    })
+                self._subscribed_contracts = new_contracts
+                self._set_status(active_ticker=tk, contracts_count=len(new_contracts))
+            except Exception:
+                pass
+
+        flow_ws = self._flow_ws
+        if flow_ws is not None:
+            try:
+                want_flow = ["SPX", "SPXW"] if tk == "SPX" else [tk]
+                if want_flow != self._subscribed_flow_tickers:
+                    flow_ws.send_json({"type": "unsubscribe", "id": "uflow", "channel": "flow", "tickers": self._subscribed_flow_tickers})
+                    flow_ws.send_json({"type": "subscribe", "id": "flow-1", "channel": "flow", "tickers": want_flow})
+                    self._subscribed_flow_tickers = want_flow
+            except Exception:
+                pass
+
+    def update_center_spot(self, spot: float) -> None:
+        """Re-center subscribed contracts when underlying moves >= 0.25% (or >=15pt for SPX)."""
+        thresh = 15.0 if self.active_ticker == "SPX" else max(0.5, self._center_spot * 0.005)
+        if spot <= 0 or abs(spot - self._center_spot) < thresh:
+            return
+        self._center_spot = spot
+        ws = self._market_ws
+        if ws is None:
+            return
+        _, new_contracts = build_nearest_contracts(self.active_ticker, self.session_date_et, spot)
+        old = set(self._subscribed_contracts)
+        new_set = set(new_contracts)
+        to_unsub = sorted(old - new_set)
+        to_sub = sorted(new_set - old)
+        try:
+            for i in range(0, len(to_unsub), 50):
+                ws.send_json({
+                    "type": "unsubscribe",
+                    "id": f"uq-{i}",
+                    "channel": "option-quotes",
+                    "contracts": to_unsub[i:i + 50],
+                })
+            for i in range(0, len(to_sub), 50):
+                ws.send_json({
+                    "type": "subscribe",
+                    "id": f"sq-{i}",
+                    "channel": "option-quotes",
+                    "contracts": to_sub[i:i + 50],
+                })
+            self._subscribed_contracts = new_contracts
+            self._set_status(contracts_count=len(new_contracts))
+        except Exception:
+            pass
+
+    def _get_fresh_token(self) -> dict[str, Any]:
+        with self._token_lock:
+            now = time.time()
+            if self._token_cache is not None and (self._token_exp_ts - now) > 90.0:
+                return self._token_cache
+            tok = stream_token(self.api_key)
+            exp_raw = tok.get("expires_at")
+            exp_ts = now + 540.0
+            if exp_raw:
+                try:
+                    exp_ts = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    pass
+            self._token_cache = tok
+            self._token_exp_ts = exp_ts
+            return tok
+
+    def _set_status(self, **updates: Any) -> None:
+        self._status.update(updates)
+        if self.on_status is not None:
+            try:
+                self.on_status(dict(self._status))
+            except Exception:
+                pass
+
+    def _run_loop(self, kind: str) -> None:
+        backoff = 2.0
+        while not self._stop.is_set():
+            ws: SimpleWebSocketClient | None = None
+            try:
+                tok_data = self._get_fresh_token()
+                ws_url = tok_data["url"] if kind == "market" else tok_data.get("flow_url", tok_data["url"])
+                ws = SimpleWebSocketClient(ws_url, ["dataplus-v1", str(tok_data["token"])])
+                ws.connect()
+                backoff = 2.0
+                if kind == "market":
+                    self._market_ws = ws
+                    self._set_status(market_ws="CONNECTED", active_ticker=self.active_ticker, last_error=None)
+                    if self.active_ticker == "SPX":
+                        ws.send_json({
+                            "type": "subscribe",
+                            "id": "idx-1",
+                            "channel": "index-price",
+                            "tickers": ["SPX", "VIX"],
+                        })
+                    else:
+                        ws.send_json({
+                            "type": "subscribe",
+                            "id": "idx-1",
+                            "channel": "index-price",
+                            "tickers": ["VIX"],
+                        })
+                        ws.send_json({
+                            "type": "subscribe",
+                            "id": "stk-1",
+                            "channel": "stock-trades",
+                            "tickers": [self.active_ticker],
+                        })
+                    self._subscribed_price_ticker = self.active_ticker
+                    _, contracts = build_nearest_contracts(
+                        self.active_ticker, self.session_date_et, self._center_spot,
+                    )
+                    for i in range(0, len(contracts), 50):
+                        ws.send_json({
+                            "type": "subscribe",
+                            "id": f"opt-{i}",
+                            "channel": "option-quotes",
+                            "contracts": contracts[i:i + 50],
+                        })
+                    self._subscribed_contracts = contracts
+                    self._set_status(contracts_count=len(contracts))
+                else:
+                    self._flow_ws = ws
+                    self._set_status(flow_ws="CONNECTED", last_error=None)
+                    want_flow = ["SPX", "SPXW"] if self.active_ticker == "SPX" else [self.active_ticker]
+                    self._subscribed_flow_tickers = want_flow
+                    ws.send_json({
+                        "type": "subscribe",
+                        "id": "flow-1",
+                        "channel": "flow",
+                        "tickers": want_flow,
+                    })
+
+                last_ping = time.monotonic()
+                while not self._stop.is_set():
+                    if time.time() >= self._token_exp_ts - 45.0:
+                        break  # preemptively rotate token cleanly
+                    try:
+                        msg = ws.recv_message(timeout=20.0)
+                    except (TimeoutError, socket.timeout):
+                        if (time.monotonic() - last_ping) >= 20.0:
+                            ws.send_ping()
+                            last_ping = time.monotonic()
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    self._dispatch_message(kind, msg)
+            except Exception as exc:
+                self._set_status(**{f"{kind}_ws": "RECONNECTING", "last_error": str(exc)[:160]})
+            finally:
+                if ws is not None:
+                    ws.close()
+                if kind == "market":
+                    self._market_ws = None
+                else:
+                    self._flow_ws = None
+            if self._stop.wait(timeout=backoff):
+                break
+            backoff = min(30.0, backoff * 1.6)
+
+    def _dispatch_message(self, kind: str, msg: dict[str, Any]) -> None:
+        mtype = str(msg.get("type") or "").lower()
+        ch = str(msg.get("channel") or "").lower()
+        if mtype in ("hello", "subscribed", "unsubscribed", "pong"):
+            return
+        payload = msg.get("data") if isinstance(msg.get("data"), dict) else msg
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if ch in ("index-price", "stock-trades") or (kind == "market" and payload.get("ticker") and (payload.get("price_usd") or payload.get("price") or payload.get("value") or payload.get("last_usd"))):
+            tk = str(payload.get("ticker") or self.active_ticker).upper()
+            raw_p = payload.get("price_usd") or payload.get("price") or payload.get("value") or payload.get("last_usd")
+            ts_str = str(payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts") or now_iso)
+            try:
+                px = float(raw_p)
+            except (TypeError, ValueError):
+                return
+            if px > 0:
+                if tk == self.active_ticker:
+                    self.update_center_spot(px)
+                    self._set_status(last_index_at=ts_str)
+                self.on_index_price(tk, px, ts_str)
+        elif ch == "option-quotes" or payload.get("contract_symbol") or payload.get("bid_usd") is not None:
+            if kind == "market":
+                self._set_status(last_quote_at=now_iso)
+                self.on_option_quote(payload)
+            else:
+                self._set_status(last_flow_at=now_iso)
+                self.on_flow_trade(payload)
+        elif ch == "flow" or kind == "flow":
+            self._set_status(last_flow_at=now_iso)
+            self.on_flow_trade(payload)
