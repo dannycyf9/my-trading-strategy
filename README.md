@@ -49,7 +49,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ## 运行测试
 
 ```bash
-# 运行全部 108 项单元测试（包含策略、GEX买方、Flow归因、脉冲/微结构、共振叠加层、Desk接口与调度）
+# 运行全部 111 项单元测试（包含策略、GEX买方、Flow归因、脉冲/微结构、共振叠加层、Desk接口与调度）
 python3 -m unittest discover -v
 
 # 单跑核心垂直价差研究测试与夹具评估

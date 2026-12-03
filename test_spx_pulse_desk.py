@@ -16,11 +16,12 @@ from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 from nightwatch_stream import (
+    NightwatchStreamManager,
     build_0dte_spxw_contracts,
     dealer_gex_live,
     decode_ws_stream_buffer,
 )
-from spx_pulse_desk import PulseDeskService, aggregate_5m_candles, make_http_handler
+from spx_pulse_desk import PulseDeskService, _latest_trading_date_et, aggregate_5m_candles, make_http_handler
 
 ET = ZoneInfo("America/New_York")
 
@@ -357,6 +358,77 @@ class TestPulseDesk(unittest.TestCase):
                     # Setting min_tier=3 suppresses tier-2 signals cleanly
                     svc.discord_min_tier = 3
                     self.assertEqual(svc.discord_min_tier, 3)
+            finally:
+                svc.store.close()
+
+    def test_8_ws_rows_batch_dispatch_and_premarket_session_date(self) -> None:
+        # 09:26 ET on a trading day initializes to today's session; 08:30 ET rolls to prior trading day
+        t_0926 = datetime(2026, 12, 3, 9, 26, 0, tzinfo=ET).astimezone(timezone.utc)
+        t_0830 = datetime(2026, 12, 3, 8, 30, 0, tzinfo=ET).astimezone(timezone.utc)
+        self.assertEqual(_latest_trading_date_et(t_0926), "2026-12-03")
+        self.assertEqual(_latest_trading_date_et(t_0830), "2026-12-02")
+
+        idx_seen = []
+        q_seen = []
+        f_seen = []
+        mgr = NightwatchStreamManager(
+            api_key="test_key_never_used",
+            session_date_et="2026-12-03",
+            on_index_price=lambda tk, px, ts: idx_seen.append((tk, px, ts)),
+            on_option_quote=lambda row: q_seen.append(row),
+            on_flow_trade=lambda row: f_seen.append(row),
+        )
+
+        # Nightwatch live `index-price` wraps rows with `index_points` + `as_of`
+        mgr._dispatch_message("market", {
+            "type": "data",
+            "channel": "index-price",
+            "rows": [{"ticker": "SPX", "as_of": "2026-12-03T14:55:40.000Z", "index_points": 7374.71}],
+        })
+        self.assertEqual(len(idx_seen), 1)
+        self.assertEqual(idx_seen[0], ("SPX", 7374.71, "2026-12-03T14:55:40.000Z"))
+        self.assertEqual(mgr._status["last_index_at"], "2026-12-03T14:55:40.000Z")
+
+        # Nightwatch live `option-quotes` & `flow` wrap rows arrays
+        mgr._dispatch_message("market", {
+            "type": "data",
+            "channel": "option-quotes",
+            "rows": [
+                {"contract_symbol": "SPXW261203C07375000", "bid_usd": 19.0, "ask_usd": 19.2},
+                {"contract_symbol": "SPXW261203P07375000", "bid_usd": 18.0, "ask_usd": 18.2},
+            ],
+        })
+        self.assertEqual(len(q_seen), 2)
+        self.assertIsNotNone(mgr._status["last_quote_at"])
+
+        mgr._dispatch_message("flow", {
+            "type": "flow",
+            "channel": "flow",
+            "rows": [{"kind": "order", "contract_symbol": "O:SPXW261203C07375000", "premium_usd": 95000, "contracts": 50}],
+        })
+        self.assertEqual(len(f_seen), 1)
+        self.assertIsNotNone(mgr._status["last_flow_at"])
+
+    def test_9_spx_index_ticks_1m_aggregation_fallback(self) -> None:
+        from nightwatch_client import NightwatchError
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "ticks_fb.sqlite3")
+            fake_client = MagicMock()
+            fake_client.stock_bars.side_effect = NightwatchError("read model unavailable")
+            fake_client.spx_index_ticks_window.return_value = [
+                {"observed_at": "2026-12-03T14:30:05Z", "index_points": 7360.0},
+                {"observed_at": "2026-12-03T14:30:40Z", "index_points": 7365.5},
+                {"observed_at": "2026-12-03T14:30:55Z", "index_points": 7363.2},
+                {"observed_at": "2026-12-03T14:31:10Z", "index_points": 7364.0},
+            ]
+            try:
+                bars = svc._fetch_1m_bars_resilient(fake_client, "2026-12-02", "SPX")
+                # 1m aggregation builds separate candles cleanly instead of one giant OHLC day bar
+                self.assertEqual(len(bars), 2)
+                self.assertEqual(bars[0]["open"], 7360.0)
+                self.assertEqual(bars[0]["high"], 7365.5)
+                self.assertEqual(bars[0]["close"], 7363.2)
+                self.assertEqual(bars[1]["open"], 7364.0)
             finally:
                 svc.store.close()
 

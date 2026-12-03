@@ -494,9 +494,9 @@ def compute_resonance_signals(
 
     ordered = sorted(bars_1m, key=lambda x: int(x["time"]))
 
-    # 1) Build per-minute directional flow buckets (`cb`, `cs`, `pb`, `ps`) strictly from past/current data
-    by_t: dict[int, dict[str, float]] = {}
-    source = "ORDERS" if flow_orders else ("FLOW_BARS" if flow_bars_1m else "NONE")
+    # 1) Build separate scale-isolated directional flow buckets: `orders_by_t` and `bars_by_t`
+    orders_by_t: dict[int, dict[str, float]] = {}
+    bars_by_t: dict[int, dict[str, float]] = {}
 
     if flow_orders:
         for o in flow_orders:
@@ -516,7 +516,7 @@ def compute_resonance_signals(
             side = str(o.get("side") or "").strip().upper()
             is_buy = side in ("AA", "A", "ASK", "AT_ASK", "ABOVE_ASK")
             is_sell = side in ("BB", "B", "BID", "AT_BID", "BELOW_BID")
-            d = by_t.setdefault(bt, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
+            d = orders_by_t.setdefault(bt, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
             if right.startswith("C"):
                 if is_buy:
                     d["cb"] += prem
@@ -527,7 +527,8 @@ def compute_resonance_signals(
                     d["pb"] += prem
                 elif is_sell:
                     d["ps"] += prem
-    elif flow_bars_1m:
+
+    if flow_bars_1m:
         for fb in flow_bars_1m:
             ts_sec = _parse_epoch_sec(fb.get("time"))
             if ts_sec is None:
@@ -535,11 +536,11 @@ def compute_resonance_signals(
             bt = ts_sec - (ts_sec % 60)
             c_val = max(0.0, float(fb.get("call_premium_usd") or 0.0))
             p_val = max(0.0, float(fb.get("put_premium_usd") or 0.0))
-            d = by_t.setdefault(bt, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
+            d = bars_by_t.setdefault(bt, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
             d["cb"] += c_val
             d["pb"] += p_val
 
-    if source == "NONE":
+    if not orders_by_t and not bars_by_t:
         return []
 
     pulse_by_t: dict[int, list[dict[str, Any]]] = {}
@@ -575,40 +576,67 @@ def compute_resonance_signals(
         tr = (h - lo) if i == 0 else max(h - lo, abs(h - float(ordered[i - 1]["close"])), abs(lo - float(ordered[i - 1]["close"])))
         atr14.append(tr if i == 0 else (atr14[-1] * 13.0 + tr) / 14.0)
 
-    floor_unit = 120_000.0 if source == "ORDERS" else 20_000.0
-    net_hist: list[float] = []
-    abs_net_hist: list[float] = []
-    cb_hist: list[float] = []
-    pb_hist: list[float] = []
+    hist_ord: dict[str, list[float]] = {"net": [], "abs_net": [], "cb": [], "pb": []}
+    hist_bar: dict[str, list[float]] = {"net": [], "abs_net": [], "cb": [], "pb": []}
     last_dir_ts: dict[str, int] = {"BULL": -1, "BEAR": -1}
     clusters: list[dict[str, Any]] = []
+    zero_f = {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0}
 
     for i, b in enumerate(ordered):
         t = int(b["time"])
         o, h, lo, c = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
         rng = max(1e-4, h - lo)
         atr = max(1e-4, atr14[i])
-        f = by_t.get(t, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
-        net_1m = (f["cb"] + f["ps"]) - (f["pb"] + f["cs"])
-        net_hist.append(net_1m)
-        abs_net_hist.append(abs(net_1m))
-        cb_hist.append(f["cb"])
-        pb_hist.append(f["pb"])
+
+        if orders_by_t and (t in orders_by_t or hist_ord["net"]):
+            fo = orders_by_t.get(t, zero_f)
+            on = (fo["cb"] + fo["ps"]) - (fo["pb"] + fo["cs"])
+            hist_ord["net"].append(on)
+            hist_ord["abs_net"].append(abs(on))
+            hist_ord["cb"].append(fo["cb"])
+            hist_ord["pb"].append(fo["pb"])
+
+        if bars_by_t:
+            fb = bars_by_t.get(t, zero_f)
+            bn = (fb["cb"] + fb["ps"]) - (fb["pb"] + fb["cs"])
+            hist_bar["net"].append(bn)
+            hist_bar["abs_net"].append(abs(bn))
+            hist_bar["cb"].append(fb["cb"])
+            hist_bar["pb"].append(fb["pb"])
 
         if i < 6:
             continue
 
-        # Adaptive causal flow scale: median of prior 30 non-zero |net_1m|
-        recent_abs = sorted(x for x in abs_net_hist[max(0, i - 30):i] if x > 0)
-        flow_unit = recent_abs[len(recent_abs) // 2] if len(recent_abs) >= 5 else (180_000.0 if source == "ORDERS" else 50_000.0)
+        if len(hist_ord["net"]) >= 6:
+            active_src = "ORDERS"
+            hh = hist_ord
+            f = orders_by_t.get(t, zero_f)
+            floor_unit = 120_000.0
+            default_unit = 180_000.0
+        elif len(hist_bar["net"]) >= 6:
+            active_src = "FLOW_BARS"
+            hh = hist_bar
+            f = bars_by_t.get(t, zero_f)
+            floor_unit = 20_000.0
+            default_unit = 50_000.0
+        else:
+            continue
+
+        n_h = len(hh["net"])
+        net_1m = hh["net"][-1]
+        prev_net_1m = hh["net"][-2]
+
+        # Adaptive causal flow scale strictly within the active source's own history
+        recent_abs = sorted(x for x in hh["abs_net"][max(0, n_h - 31) : n_h - 1] if x > 0)
+        flow_unit = recent_abs[len(recent_abs) // 2] if len(recent_abs) >= 5 else default_unit
         flow_unit = max(floor_unit, flow_unit)
 
-        net_2m = sum(net_hist[-2:])
-        prev_net_3m = sum(net_hist[-5:-2])
-        cb_2m = sum(cb_hist[-2:])
-        pb_2m = sum(pb_hist[-2:])
-        peak_cb_6m = max(sum(cb_hist[max(0, j - 1):j + 1]) for j in range(max(1, i - 6), i))
-        peak_pb_6m = max(sum(pb_hist[max(0, j - 1):j + 1]) for j in range(max(1, i - 6), i))
+        net_2m = sum(hh["net"][-2:])
+        prev_net_3m = sum(hh["net"][-5:-2])
+        cb_2m = sum(hh["cb"][-2:])
+        pb_2m = sum(hh["pb"][-2:])
+        peak_cb_6m = max(sum(hh["cb"][max(0, j - 1) : j + 1]) for j in range(max(1, n_h - 7), n_h - 1))
+        peak_pb_6m = max(sum(hh["pb"][max(0, j - 1) : j + 1]) for j in range(max(1, n_h - 7), n_h - 1))
 
         vp = vwap_map.get(t, {})
         vw = float(vp.get("vwap") or c)
@@ -630,11 +658,11 @@ def compute_resonance_signals(
 
         # Pillar 1: 买卖翻多 / 买卖翻空 (net flow flip + bar close confirm)
         bull_flip = (
-            (net_1m >= 0.85 * flow_unit and net_hist[-2] <= 0.15 * flow_unit)
+            (net_1m >= 0.85 * flow_unit and prev_net_1m <= 0.15 * flow_unit)
             or (net_2m >= 1.0 * flow_unit and prev_net_3m <= 0.2 * flow_unit)
         ) and c > o and c >= prev_c
         bear_flip = (
-            (net_1m <= -0.85 * flow_unit and net_hist[-2] >= -0.15 * flow_unit)
+            (net_1m <= -0.85 * flow_unit and prev_net_1m >= -0.15 * flow_unit)
             or (net_2m <= -1.0 * flow_unit and prev_net_3m >= -0.2 * flow_unit)
         ) and c < o and c <= prev_c
         if bull_flip:
@@ -734,7 +762,7 @@ def compute_resonance_signals(
                     "low": round(lo, 4),
                     "z_vwap": round(z_vwap, 2),
                     "label": " · ".join(tags),
-                    "source": source,
+                    "source": active_src,
                 })
 
     return clusters

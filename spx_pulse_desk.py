@@ -66,7 +66,7 @@ WATCHLIST = ("SPX", "SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL", "MSFT", "META",
 def _latest_trading_date_et(now_utc: datetime | None = None) -> str:
     now_et = (now_utc or datetime.now(timezone.utc)).astimezone(ET)
     d = now_et.date()
-    if (now_et.hour, now_et.minute) < (9, 30):
+    if (now_et.hour, now_et.minute) < (9, 0):
         d = d - timedelta(days=1)
     while not is_nyse_trading_day(d):
         d = d - timedelta(days=1)
@@ -399,6 +399,8 @@ class PulseDeskService:
         }
         self.latest_micro_frame: dict[str, Any] = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
         self._live_backup: dict[str, Any] | None = None
+        self._manual_historical: bool = False
+        self._last_saved_bar_time: int = 0
         self._notified_res_keys: set[str] = set()
         self._last_notified_res_time: int = 0
 
@@ -453,21 +455,36 @@ class PulseDeskService:
         except Exception as exc:
             info["gex_error"] = str(exc)
 
-        # 2) Cached 1m DB bars first; else fetch 1m bars
+        # 2) Cached 1m DB bars first (historical or complete 390-bar sessions); incrementally top up intraday bars
         cached = self.store.load_bars_1m(sess, ticker=tk)
-        if cached and (tk != "SPX" or any(b.get("volume", 0.0) >= 0 for b in cached)):
+        use_cached = bool(cached) and (sess != latest_sess or len(cached) >= 390) and (tk != "SPX" or any(b.get("volume", 0.0) >= 0 for b in cached))
+        if use_cached:
             with self._lock:
                 self.bars_1m = cached
                 self.spot = cached[-1]["close"]
+                self._last_saved_bar_time = int(cached[-1]["time"])
                 info["bars_loaded"] = len(cached)
         else:
-            bars_out = self._fetch_1m_bars_resilient(client, sess, tk)
-            if bars_out:
-                self.store.save_bars_1m(sess, bars_out, ticker=tk)
+            start_et = "09:30:00"
+            keep_cached = bool(cached) and len(cached) >= 5
+            if keep_cached:
+                last_dt = datetime.fromtimestamp(int(cached[-1]["time"]), tz=timezone.utc).astimezone(ET)
+                start_et = last_dt.strftime("%H:%M:00")
+            bars_out = self._fetch_1m_bars_resilient(client, sess, tk, start_time_et=start_et)
+            if keep_cached:
+                merged: dict[int, dict[str, Any]] = {int(b["time"]): b for b in cached}
+                for b in bars_out:
+                    merged[int(b["time"])] = b
+                bars_final = [merged[k] for k in sorted(merged)]
+            else:
+                bars_final = bars_out if bars_out else list(cached)
+            if bars_final:
+                self.store.save_bars_1m(sess, bars_final, ticker=tk)
                 with self._lock:
-                    self.bars_1m = bars_out
-                    self.spot = bars_out[-1]["close"]
-                    info["bars_loaded"] = len(bars_out)
+                    self.bars_1m = bars_final
+                    self.spot = bars_final[-1]["close"]
+                    self._last_saved_bar_time = int(bars_final[-1]["time"])
+                    info["bars_loaded"] = len(bars_final)
 
         # 3) 1D bars (~90 days cached in SQLite) & prev_close for gap_mid
         bars_1d = self.store.load_bars_1d(tk)
@@ -491,7 +508,12 @@ class PulseDeskService:
                     pnow = client.get(f"/v1/stocks/last-trade/{quote(tk)}")
                 pdata = pnow.get("data") if isinstance(pnow, dict) else None
                 if isinstance(pdata, dict):
-                    px = pdata.get("price_usd") or pdata.get("price") or pdata.get("last_usd")
+                    px = (
+                        pdata.get("index_points")
+                        or pdata.get("price_usd")
+                        or pdata.get("price")
+                        or pdata.get("last_usd")
+                    )
                     if isinstance(px, (int, float)) and px > 0:
                         with self._lock:
                             self.spot = float(px)
@@ -581,6 +603,7 @@ class PulseDeskService:
             self.mode = "LIVE"
             self.ticker = tk
             self.session_date_et = sess
+            self._manual_historical = (sess != _latest_trading_date_et())
             self.spot = None
             self.prev_spot = None
             self.prev_close = None
@@ -820,6 +843,7 @@ class PulseDeskService:
             self.mode = "LIVE"
             self.ticker = tk
             self.session_date_et = sess
+            self._manual_historical = (sess != _latest_trading_date_et())
             self.tracker = tracker
             self.latest_pulse = latest_pulse
             self.generations = generations
@@ -935,7 +959,14 @@ class PulseDeskService:
         summary["quota_remaining"] = self.quota_remaining
         return summary
 
-    def _fetch_1m_bars_resilient(self, client: NightwatchClient, sess: str, ticker: str = "SPX") -> list[dict[str, Any]]:
+    def _fetch_1m_bars_resilient(
+        self,
+        client: NightwatchClient,
+        sess: str,
+        ticker: str = "SPX",
+        *,
+        start_time_et: str = "09:30:00",
+    ) -> list[dict[str, Any]]:
         tk = str(ticker or "SPX").strip().upper()
         try:
             bars: list[dict[str, Any]] = []
@@ -975,21 +1006,59 @@ class PulseDeskService:
             pass
 
         if tk == "SPX":
+            # Aggregate 1-second SPX ticks into true 1m OHLC candles in 20m chunks
             try:
-                ohlc = client.index_ohlc("SPX")
-                d = ohlc.get("data") if isinstance(ohlc, dict) else None
-                if isinstance(d, dict) and d.get("open_usd") and d.get("close_usd"):
-                    et_open = datetime.fromisoformat(f"{sess}T09:30:00").replace(tzinfo=ET).astimezone(timezone.utc)
-                    return [{
-                        "time": int(et_open.timestamp()),
-                        "open": float(d["open_usd"]),
-                        "high": float(d.get("high_usd") or d["open_usd"]),
-                        "low": float(d.get("low_usd") or d["close_usd"]),
-                        "close": float(d["close_usd"]),
-                        "volume": 0.0,
-                    }]
+                sess_d = date.fromisoformat(sess)
+                ch, cm = nyse_close_hm(sess_d)
+                close_et = datetime(sess_d.year, sess_d.month, sess_d.day, ch, cm, 0, tzinfo=ET)
+                now_et = datetime.now(ET)
+                end_et = min(now_et, close_et) if sess == now_et.date().isoformat() else close_et
+                cur_et = datetime.fromisoformat(f"{sess}T{start_time_et}").replace(tzinfo=ET)
+
+                buckets: dict[int, dict[str, Any]] = {}
+                while cur_et < end_et:
+                    nxt_et = min(end_et, cur_et + timedelta(minutes=20))
+                    ticks = client.spx_index_ticks_window(
+                        sess, cur_et.strftime("%H:%M:%S"), nxt_et.strftime("%H:%M:%S"), limit=500
+                    )
+                    for tk_row in ticks:
+                        dt = _parse_ts(tk_row.get("observed_at") or tk_row.get("ts") or tk_row.get("timestamp"))
+                        px_raw = tk_row.get("index_points") if tk_row.get("index_points") is not None else tk_row.get("price_usd")
+                        if dt is None or px_raw is None:
+                            continue
+                        px = float(px_raw)
+                        if px <= 0:
+                            continue
+                        bt = int(dt.timestamp()) - (int(dt.timestamp()) % 60)
+                        b_cur = buckets.get(bt)
+                        if b_cur is None:
+                            buckets[bt] = {"time": bt, "open": px, "high": px, "low": px, "close": px, "volume": 0.0}
+                        else:
+                            b_cur["high"] = max(b_cur["high"], px)
+                            b_cur["low"] = min(b_cur["low"], px)
+                            b_cur["close"] = px
+                    cur_et = nxt_et
+                if buckets:
+                    return [buckets[k] for k in sorted(buckets)]
             except Exception:
                 pass
+
+            if start_time_et == "09:30:00":
+                try:
+                    ohlc = client.index_ohlc("SPX")
+                    d = ohlc.get("data") if isinstance(ohlc, dict) else None
+                    if isinstance(d, dict) and d.get("open_usd") and d.get("close_usd"):
+                        et_open = datetime.fromisoformat(f"{sess}T09:30:00").replace(tzinfo=ET).astimezone(timezone.utc)
+                        return [{
+                            "time": int(et_open.timestamp()),
+                            "open": float(d["open_usd"]),
+                            "high": float(d.get("high_usd") or d["open_usd"]),
+                            "low": float(d.get("low_usd") or d["close_usd"]),
+                            "close": float(d["close_usd"]),
+                            "volume": 0.0,
+                        }]
+                except Exception:
+                    pass
         return []
 
     def _fetch_1d_bars(self, client: NightwatchClient, ticker: str, end_date_et: str) -> list[dict[str, Any]]:
@@ -1126,7 +1195,7 @@ class PulseDeskService:
             return
         side = str(row.get("side") or "").strip().upper()
         has_sweep = bool(row.get("has_sweep"))
-        iv = row.get("iv_pct") or row.get("iv")
+        iv = row.get("min_iv_pct") or row.get("iv_pct") or row.get("iv")
         iv_f = float(iv) if isinstance(iv, (int, float)) and iv > 0 else None
         if iv_f is not None and iv_f > 5.0:
             iv_f /= 100.0
@@ -1227,40 +1296,51 @@ class PulseDeskService:
             tk = self.ticker
             sess = self.session_date_et
             bars_done = [b for b in self.bars_1m if int(b["time"]) <= cutoff_t]
+            bars_to_save = [b for b in bars_done if int(b["time"]) > self._last_saved_bar_time]
+            if bars_to_save:
+                self._last_saved_bar_time = int(bars_to_save[-1]["time"])
             if len(bars_done) < 7:
-                return []
-            flow_1m = list(self.flow_bars_1m)
-            orders_for_res = list(self.cached_flow_orders)
-            if not orders_for_res and self.generations:
-                orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
-            vwap = compute_vwap_bands(bars_done, flow_1m, is_index=(tk == "SPX"))
-            gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
-            micro_snap = self.micro.snapshot()
-            signals = compute_resonance_signals(
-                bars_done,
-                flow_orders=orders_for_res,
-                flow_bars_1m=flow_1m,
-                pulse_markers=list(self.tracker.markers),
-                vwap_series=vwap.get("series"),
-                gex_live=self.gex_live,
-                micro_signals=micro_snap.get("signals"),
-            )
-            min_tier = self.discord_min_tier
-            pending: list[dict[str, Any]] = []
-            for r in signals:
-                t_bar = int(r["time"])
-                key = f"{tk}:{sess}:{t_bar}:{r['direction']}"
-                if int(r["tier"]) < min_tier:
-                    continue
-                if t_bar <= self._last_notified_res_time:
-                    continue
-                if (now_sec - t_bar) > 360:
-                    continue
-                if key in self._notified_res_keys:
-                    continue
-                self._notified_res_keys.add(key)
-                self._last_notified_res_time = t_bar
-                pending.append(r)
+                bars_pending_save = bars_to_save
+                signals = []
+                pending = []
+                gex_diag = {}
+            else:
+                bars_pending_save = bars_to_save
+                flow_1m = list(self.flow_bars_1m)
+                orders_for_res = list(self.cached_flow_orders)
+                if not orders_for_res and self.generations:
+                    orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
+                vwap = compute_vwap_bands(bars_done, flow_1m, is_index=(tk == "SPX"))
+                gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
+                micro_snap = self.micro.snapshot()
+                signals = compute_resonance_signals(
+                    bars_done,
+                    flow_orders=orders_for_res,
+                    flow_bars_1m=flow_1m,
+                    pulse_markers=list(self.tracker.markers),
+                    vwap_series=vwap.get("series"),
+                    gex_live=self.gex_live,
+                    micro_signals=micro_snap.get("signals"),
+                )
+                min_tier = self.discord_min_tier
+                pending = []
+                for r in signals:
+                    t_bar = int(r["time"])
+                    key = f"{tk}:{sess}:{t_bar}:{r['direction']}"
+                    if int(r["tier"]) < min_tier:
+                        continue
+                    if t_bar <= self._last_notified_res_time:
+                        continue
+                    if (now_sec - t_bar) > 360:
+                        continue
+                    if key in self._notified_res_keys:
+                        continue
+                    self._notified_res_keys.add(key)
+                    self._last_notified_res_time = t_bar
+                    pending.append(r)
+
+        if bars_pending_save:
+            self.store.save_bars_1m(sess, bars_pending_save, ticker=tk)
 
         for r in pending:
             ev_id = f"RES-{tk}-{sess}-{r['time']}-{r['direction']}"
@@ -1829,6 +1909,15 @@ def main() -> int:
                         threading.Thread(target=server_box[0].shutdown, daemon=True).start()
                     break
             try:
+                latest_sess = _latest_trading_date_et()
+                if (
+                    service.mode == "LIVE"
+                    and not service._manual_historical
+                    and client is not None
+                    and not args.no_stream
+                    and service.session_date_et != latest_sess
+                ):
+                    service.switch_context(client, service.ticker, latest_sess)
                 service.step_5s_frame()
                 gex_tick += 1
                 if gex_tick % 6 == 0 and client is not None and not args.no_stream:

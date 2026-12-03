@@ -219,6 +219,31 @@ class TestDeskOverlays(unittest.TestCase):
         sigs_fb = compute_resonance_signals(bars, flow_orders=[], flow_bars_1m=flow_bars, vwap_series=vwap["series"])
         self.assertTrue(any(s["source"] == "FLOW_BARS" for s in sigs_fb))
 
+    def test_6_hybrid_orders_and_flow_bars_scale_isolation(self) -> None:
+        base = _et_ts("2026-12-03", "09:30")
+        bars = []
+        flow_bars = []
+        for i in range(10):
+            t = base + i * 60
+            px = 7360.0 - i * 1.4
+            bars.append({"time": t, "open": px + 0.5, "high": px + 0.9, "low": px - 1.1, "close": px, "volume": 0.0})
+            flow_bars.append({"time": t, "call_premium_usd": 1_000_000.0, "put_premium_usd": 5_000_000.0})
+        # Bottom reversal bar 10 in flow_bars_1m ($10M call vs $1M put)
+        t10 = base + 10 * 60
+        bars.append({"time": t10, "open": 7347.0, "high": 7352.0, "low": 7345.0, "close": 7351.5, "volume": 0.0})
+        flow_bars.append({"time": t10, "call_premium_usd": 10_000_000.0, "put_premium_usd": 1_000_000.0})
+        # Bar 11 + only 2 tiny live WS orders from a mid-day restart
+        t11 = base + 11 * 60
+        bars.append({"time": t11, "open": 7351.5, "high": 7353.0, "low": 7351.0, "close": 7352.5, "volume": 0.0})
+        flow_bars.append({"time": t11, "call_premium_usd": 6_000_000.0, "put_premium_usd": 1_500_000.0})
+        recent_orders = [
+            {"ts_ms": t11 * 1000 + 2000, "right": "C", "side": "AT_ASK", "premium_usd": 180_000.0},
+            {"ts_ms": t11 * 1000 + 8000, "right": "P", "side": "AT_BID", "premium_usd": 120_000.0},
+        ]
+        vwap = compute_vwap_bands(bars, flow_bars, is_index=True)
+        sigs = compute_resonance_signals(bars, flow_orders=recent_orders, flow_bars_1m=flow_bars, vwap_series=vwap["series"])
+        self.assertTrue(any(s["time"] == t10 and s["source"] == "FLOW_BARS" and s["direction"] == "BULL" for s in sigs), f"Expected t10 FLOW_BARS signal, got {sigs}")
+
 
 if __name__ == "__main__":
     unittest.main()

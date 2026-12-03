@@ -682,31 +682,69 @@ class NightwatchStreamManager:
     def _dispatch_message(self, kind: str, msg: dict[str, Any]) -> None:
         mtype = str(msg.get("type") or "").lower()
         ch = str(msg.get("channel") or "").lower()
+        if mtype == "ping":
+            ws = self._market_ws if kind == "market" else self._flow_ws
+            if ws is not None:
+                try:
+                    ws.send_json({"type": "pong"})
+                except Exception:
+                    pass
+            return
+        if mtype == "error":
+            err = msg.get("message") or msg.get("error") or msg.get("code") or "ws_error"
+            self._set_status(last_error=f"{kind} WS: {str(err)[:120]}")
+            return
         if mtype in ("hello", "subscribed", "unsubscribed", "pong"):
             return
-        payload = msg.get("data") if isinstance(msg.get("data"), dict) else msg
-        now_iso = datetime.now(timezone.utc).isoformat()
 
-        if ch in ("index-price", "stock-trades") or (kind == "market" and payload.get("ticker") and (payload.get("price_usd") or payload.get("price") or payload.get("value") or payload.get("last_usd"))):
-            tk = str(payload.get("ticker") or self.active_ticker).upper()
-            raw_p = payload.get("price_usd") or payload.get("price") or payload.get("value") or payload.get("last_usd")
-            ts_str = str(payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts") or now_iso)
-            try:
-                px = float(raw_p)
-            except (TypeError, ValueError):
-                return
-            if px > 0:
-                if tk == self.active_ticker:
-                    self.update_center_spot(px)
-                    self._set_status(last_index_at=ts_str)
-                self.on_index_price(tk, px, ts_str)
-        elif ch == "option-quotes" or payload.get("contract_symbol") or payload.get("bid_usd") is not None:
-            if kind == "market":
-                self._set_status(last_quote_at=now_iso)
+        if isinstance(msg.get("rows"), list):
+            rows = msg["rows"]
+        elif isinstance(msg.get("data"), list):
+            rows = msg["data"]
+        elif isinstance(msg.get("data"), dict):
+            rows = [msg["data"]]
+        else:
+            rows = [msg]
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        latest_idx_ts: str | None = None
+        saw_quote = False
+        saw_flow = False
+
+        for payload in rows:
+            if not isinstance(payload, dict):
+                continue
+            raw_p = None
+            for k in ("index_points", "price_usd", "price", "value", "last_usd"):
+                if payload.get(k) is not None:
+                    raw_p = payload[k]
+                    break
+
+            if ch in ("index-price", "stock-trades") or (kind == "market" and payload.get("ticker") and raw_p is not None and not payload.get("contract_symbol")):
+                tk = str(payload.get("ticker") or self.active_ticker).upper()
+                ts_str = str(payload.get("as_of") or payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts") or now_iso)
+                try:
+                    px = float(raw_p)
+                except (TypeError, ValueError):
+                    continue
+                if px > 0:
+                    if tk == self.active_ticker:
+                        self.update_center_spot(px)
+                        latest_idx_ts = ts_str
+                    self.on_index_price(tk, px, ts_str)
+            elif ch == "option-quotes" or (kind == "market" and (payload.get("contract_symbol") or payload.get("bid_usd") is not None)):
+                saw_quote = True
                 self.on_option_quote(payload)
-            else:
-                self._set_status(last_flow_at=now_iso)
+            elif ch == "flow" or kind == "flow" or payload.get("contract_symbol"):
+                saw_flow = True
                 self.on_flow_trade(payload)
-        elif ch == "flow" or kind == "flow":
-            self._set_status(last_flow_at=now_iso)
-            self.on_flow_trade(payload)
+
+        status_updates: dict[str, Any] = {}
+        if latest_idx_ts is not None:
+            status_updates["last_index_at"] = latest_idx_ts
+        if saw_quote:
+            status_updates["last_quote_at"] = now_iso
+        if saw_flow:
+            status_updates["last_flow_at"] = now_iso
+        if status_updates:
+            self._set_status(**status_updates)
