@@ -337,13 +337,15 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(out_early.status, "CANDIDATE_PUT_CREDIT")
         self.assertIn("D_negative_gamma_momentum", out_early.structures)
 
-        late_ok = datetime(2026, 11, 11, 11, 45, tzinfo=ET)
-        self.assertEqual(evaluate(fixture(late_ok), late_ok).status, "CANDIDATE_PUT_CREDIT")
+        late_ok = datetime(2026, 11, 11, 12, 30, tzinfo=ET)
+        p_late_ok = fixture(late_ok)
+        p_late_ok["quote"]["quoted_at"] = (late_ok + timedelta(seconds=25)).isoformat()
+        self.assertEqual(evaluate(p_late_ok, late_ok + timedelta(seconds=25)).status, "CANDIDATE_PUT_CREDIT")
 
-        late_blocked = datetime(2026, 11, 11, 12, 5, tzinfo=ET)
+        late_blocked = datetime(2026, 11, 11, 12, 35, tzinfo=ET)
         out_late = evaluate(fixture(late_blocked), late_blocked)
         self.assertEqual(out_late.status, "NO_TRADE")
-        self.assertIn("entry window is 10:00-12:00 ET", out_late.reasons)
+        self.assertIn("entry window is 10:00-12:30 ET", out_late.reasons)
 
     def test_near_high_and_near_low_distance_boundary(self):
         # atr = 10; 1.0 * atr (session_high=6014, spot=6004) passes, 1.5 * atr (6019) fails
@@ -484,6 +486,60 @@ class StrategyTests(unittest.TestCase):
                                   quote_age_seconds=2, now=self.now.replace(hour=13))
         self.assertTrue(time_exit.close)
         self.assertEqual(time_exit.reason, "TIME_EXIT_13_ET")
+
+    def test_quote_timestamp_skew_tolerance_and_future_rejection(self):
+        p_skew = fixture(self.now)
+        p_skew["quote"]["quoted_at"] = (self.now + timedelta(seconds=1)).isoformat()
+        self.assertEqual(evaluate(p_skew, self.now).status, "CANDIDATE_PUT_CREDIT")
+
+        p_future = fixture(self.now)
+        p_future["quote"]["quoted_at"] = (self.now + timedelta(seconds=5)).isoformat()
+        out_future = evaluate(p_future, self.now)
+        self.assertEqual(out_future.status, "NO_TRADE")
+        self.assertIn("spread quote timestamp is in the future", out_future.reasons)
+
+        p_old = fixture(self.now)
+        p_old["quote"]["quoted_at"] = (self.now - timedelta(seconds=16)).isoformat()
+        out_old = evaluate(p_old, self.now)
+        self.assertEqual(out_old.status, "NO_TRADE")
+        self.assertIn("spread quote older than 15 seconds", out_old.reasons)
+
+    def test_low_top_node_coverage_skips_delta_structures_but_allows_current_snapshot_structures(self):
+        p_delta = fixture(self.now)
+        p_delta["heatmap_30m_ago"]["data"]["cells"] = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5990, "net_dealer_gex_usd": 45e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5980, "net_dealer_gex_usd": -20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5970, "net_dealer_gex_usd": 30e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5960, "net_dealer_gex_usd": 25e6},
+        ]
+        out_delta = evaluate(p_delta, self.now)
+        self.assertEqual(out_delta.status, "NO_TRADE")
+        self.assertIsNone(out_delta.upper_positive_change_pp)
+        self.assertIn(
+            "Top-node coverage below 80%; 30m structures A/C/D/E skipped and none of B/F/G passed",
+            out_delta.reasons,
+        )
+
+        p_f = fixture(self.now)
+        p_f["session_high_usd"] = 6035
+        p_f["heatmap_30m_ago"]["data"]["cells"] = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5970, "net_dealer_gex_usd": 30e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 15e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5965, "net_dealer_gex_usd": 10e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5960, "net_dealer_gex_usd": 10e6},
+        ]
+        p_f["heatmap_now"]["data"]["cells"] = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5995, "net_dealer_gex_usd": 30e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": 15e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 10e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5980, "net_dealer_gex_usd": 10e6},
+        ]
+        p_f["bars"][-2].update(open=6002, high=6004, low=5994, close=5996)
+        p_f["bars"][-1].update(open=5998, high=6005, low=5994, close=6004)
+        out_f = evaluate(p_f, self.now)
+        self.assertEqual(out_f.status, "CANDIDATE_PUT_CREDIT")
+        self.assertIn("F_positive_node_reclaim", out_f.structures)
+        self.assertIsNone(out_f.upper_positive_change_pp)
 
 
 if __name__ == "__main__":

@@ -547,6 +547,26 @@ class MonitorTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_run_once_handles_live_quote_latency_after_pre_quote_clock(self):
+        client = FakeClient([self.example["heatmap_now"]], self.example["bars"])
+        client.now = self.now + timedelta(milliseconds=300)
+        clocks = iter([
+            self.now + timedelta(milliseconds=100),
+            self.now + timedelta(milliseconds=500),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "monitor.sqlite3")
+            book = ShadowBook(Path(directory) / "shadow.sqlite3")
+            store.save_snapshot(self.example["heatmap_30m_ago"], self.now - timedelta(minutes=30))
+            try:
+                result = run_once(client, store, self.now, now_fn=lambda: next(clocks))
+                self.assertEqual(result["status"], "RESEARCH_CANDIDATE")
+                opened = book.open_from_candidate(result, self.now)
+                self.assertEqual(opened["status"], "SHADOW_OPEN")
+            finally:
+                book.close()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,8 +142,11 @@ def _quote_plan(q: dict, equity: float, day_pnl: float, now: datetime, side: str
         friction = max(0.0, short_ask - short_bid) + max(0.0, long_ask - long_bid)
         if friction > max(0.60, 0.50 * credit):
             raise InvalidData("spread bid-ask friction too wide")
-    if not now - timedelta(seconds=15) <= ts(q["quoted_at"]) <= now:
+    q_at = ts(q["quoted_at"])
+    if q_at < now - timedelta(seconds=15):
         raise InvalidData("spread quote older than 15 seconds")
+    if q_at > now + timedelta(seconds=2):
+        raise InvalidData("spread quote timestamp is in the future")
     if day_pnl <= -250:
         raise InvalidData("daily loss gate reached")
     max_loss = 100 * (width - credit)
@@ -183,14 +186,16 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
     common = old.keys() & new.keys()
     old_cov = sum(abs(old[k]) for k in common) / sum(abs(v) for v in old.values())
     new_cov = sum(abs(new[k]) for k in common) / sum(abs(v) for v in new.values())
-    if min(old_cov, new_cov) < 0.8 or len(common) < 4:
-        return Verdict("NO_TRADE", (), ("Top-node coverage below 80%; change is not measurable",), atr)
-    o, n = _shares({k: old[k] for k in common}, spot, atr), _shares({k: new[k] for k in common}, spot, atr)
-    up_pos = n["up_pos"] - o["up_pos"]
-    down_pos = n["down_pos"] - o["down_pos"]
-    up_neg = n["up_neg"] - o["up_neg"]
-    down_neg = n["down_neg"] - o["down_neg"]
-    near_net = n["near_net"] - o["near_net"]
+    coverage_ok = len(common) >= 4 and min(old_cov, new_cov) >= 0.8
+    if coverage_ok:
+        o, n = _shares({k: old[k] for k in common}, spot, atr), _shares({k: new[k] for k in common}, spot, atr)
+        up_pos: float | None = n["up_pos"] - o["up_pos"]
+        down_pos: float | None = n["down_pos"] - o["down_pos"]
+        up_neg: float | None = n["up_neg"] - o["up_neg"]
+        down_neg: float | None = n["down_neg"] - o["down_neg"]
+        near_net: float | None = n["near_net"] - o["near_net"]
+    else:
+        up_pos = down_pos = up_neg = down_neg = near_net = None
 
     session_open = f(bars[0]["open"])
     session_vwap_proxy = sum((f(b["high"]) + f(b["low"]) + f(b["close"])) / 3.0 for b in bars) / len(bars)
@@ -239,15 +244,15 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
                     100 * v / total_new <= -10
                     for k, v in new.items())
     bull_structures: list[str] = []
-    if near_high and up_pos > 5 and down_pos < -5:
+    if coverage_ok and near_high and up_pos is not None and down_pos is not None and up_pos > 5 and down_pos < -5:
         bull_structures.append("A_gamma_forward_breakout")
     if near_high and strong_target and neg_accel:
         bull_structures.append("B_target_and_negative_acceleration")
-    if near_high and new[king] > 0 and king - spot > atr and up_neg > 5:
+    if coverage_ok and near_high and new[king] > 0 and king - spot > atr and up_neg is not None and up_neg > 5:
         bull_structures.append("C_positive_king_negative_expansion")
-    if spot - ref_30m > 1.5 * atr and new[king] < 0 and king - spot > atr and near_net < -10:
+    if coverage_ok and spot - ref_30m > 1.5 * atr and new[king] < 0 and king - spot > atr and near_net is not None and near_net < -10:
         bull_structures.append("D_negative_gamma_momentum")
-    if (centroid is not None and old_centroid is not None
+    if (coverage_ok and centroid is not None and old_centroid is not None
             and time(9, 35) <= clock <= time(10, 30)
             and centroid - spot > 2 * atr and centroid - old_centroid > 0.5 * atr):
         bull_structures.append("E_opening_centroid_forward")
@@ -262,15 +267,15 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
                          100 * v / total_new <= -10
                          for k, v in new.items())
     bear_structures: list[str] = []
-    if near_low and down_pos > 5 and up_pos < -5:
+    if coverage_ok and near_low and down_pos is not None and up_pos is not None and down_pos > 5 and up_pos < -5:
         bear_structures.append("A_bear_gamma_downward_breakout")
     if near_low and strong_down_target and neg_down_accel:
         bear_structures.append("B_bear_target_and_negative_acceleration")
-    if near_low and new[king] > 0 and spot - king > atr and down_neg > 5:
+    if coverage_ok and near_low and new[king] > 0 and spot - king > atr and down_neg is not None and down_neg > 5:
         bear_structures.append("C_bear_positive_king_negative_expansion")
-    if ref_30m - spot > 1.5 * atr and new[king] < 0 and spot - king > atr and near_net < -10:
+    if coverage_ok and ref_30m - spot > 1.5 * atr and new[king] < 0 and spot - king > atr and near_net is not None and near_net < -10:
         bear_structures.append("D_bear_negative_gamma_momentum")
-    if (centroid is not None and old_centroid is not None
+    if (coverage_ok and centroid is not None and old_centroid is not None
             and time(9, 35) <= clock <= time(10, 30)
             and spot - centroid > 2 * atr and old_centroid - centroid > 0.5 * atr):
         bear_structures.append("E_bear_opening_centroid_downward")
@@ -313,7 +318,10 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
 
     if side == "PUT_CREDIT":
         if not bull_structures:
-            reasons.append("none of SPX structures A-G passed")
+            if not coverage_ok:
+                reasons.append("Top-node coverage below 80%; 30m structures A/C/D/E skipped and none of B/F/G passed")
+            else:
+                reasons.append("none of SPX structures A-G passed")
         if bear_structures:
             reasons.append("conflicting bearish structures present")
         if spot < session_open or spot < session_vwap_proxy:
@@ -335,7 +343,10 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
         if bull_structures:
             reasons.append("bullish A-G permits only evaluated put credit candidates")
         elif not bear_structures:
-            reasons.append("none of bearish SPX structures A-G passed")
+            if not coverage_ok:
+                reasons.append("Top-node coverage below 80%; 30m structures A/C/D/E skipped and none of bearish B/F/G passed")
+            else:
+                reasons.append("none of bearish SPX structures A-G passed")
         if spot > session_open or spot > session_vwap_proxy:
             reasons.append("spot above session open or VWAP proxy")
         up_neg_now = 100 * sum(-v for k, v in new.items() if k > spot and v < 0) / total_new
@@ -354,8 +365,9 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
     else:
         reasons.append("side must be PUT_CREDIT or CALL_CREDIT")
 
-    if clock < time(10, 0) or clock > time(12, 0):
-        reasons.append("entry window is 10:00-12:00 ET")
+    bar_clock = ts(bars[-1]["end_at"]).astimezone(ET).time()
+    if bar_clock < time(10, 0) or bar_clock > time(12, 30):
+        reasons.append("entry window is 10:00-12:30 ET")
 
     plan = None
     if not reasons:

@@ -766,7 +766,8 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
         q = indicative_quote(client, bars, spot, atr, session, quote_now, side=chosen_side, heatmap_now=raw)
         eval_payload = {**base_payload, "side": chosen_side,
                         "quote": {k: v for k, v in q.items() if not k.startswith("indicative_")}}
-        result = evaluate(eval_payload, quote_now)
+        eval_now = now_fn() if now_fn is not None else now
+        result = evaluate(eval_payload, eval_now)
         output["status"] = (
             "RESEARCH_CANDIDATE"
             if result.status in ("CANDIDATE_PUT_CREDIT", "CANDIDATE_CALL_CREDIT")
@@ -894,14 +895,21 @@ def fetch_spx_spot_now(client: NightwatchClient, now: datetime) -> float:
     return spot
 
 
-def mark_open_position_1m(client: NightwatchClient, book: ShadowBook, now: datetime) -> tuple[dict, dict]:
+def mark_open_position_1m(
+    client: NightwatchClient,
+    book: ShadowBook,
+    now: datetime,
+    *,
+    now_fn: Callable[[], datetime] | None = None,
+) -> tuple[dict, dict]:
     spot_error: str | None = None
     try:
         spot: float | None = fetch_spx_spot_now(client, now)
     except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError) as exc:
         spot = None
         spot_error = str(exc)
-    shadow_result = book.evaluate_open(client, spot, now)
+    eval_now = now_fn() if now_fn is not None else now
+    shadow_result = book.evaluate_open(client, spot, eval_now)
     mark_output: dict = {
         "status": "MARK_1M" if spot is not None else "MARK_1M_SPOT_DEGRADED",
         "checked_at": now.isoformat(),
@@ -1018,7 +1026,12 @@ def main() -> int:
                     spot_for_obs: float | None = None
                     if is_1m_mark_only and book is not None:
                         try:
-                            result, shadow_result = mark_open_position_1m(client, book, now)
+                            result, shadow_result = mark_open_position_1m(
+                                client,
+                                book,
+                                now,
+                                now_fn=lambda: datetime.now(timezone.utc),
+                            )
                             if result.get("spot_usd") is not None:
                                 spot_for_obs = float(result["spot_usd"])
                                 last_spot_usd = spot_for_obs
@@ -1056,16 +1069,16 @@ def main() -> int:
                                                 last_spot_usd = spot_now
                                             except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
                                                 spot_now = None
-                                            shadow_result = book.evaluate_open(client, spot_now, now)
+                                            shadow_result = book.evaluate_open(client, spot_now, datetime.now(timezone.utc))
                                         except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc2:
                                             shadow_result = {
                                                 "status": "SHADOW_URGENT_REVIEW",
                                                 "reason": f"market data unavailable ({exc2}); local position remains open",
                                             }
                                 elif had_open:
-                                    shadow_result = book.evaluate_open(client, float(result["spot_usd"]), now)
+                                    shadow_result = book.evaluate_open(client, float(result["spot_usd"]), datetime.now(timezone.utc))
                                 elif result["status"] == "RESEARCH_CANDIDATE" and allow_new_entries:
-                                    shadow_result = book.open_from_candidate(result, now)
+                                    shadow_result = book.open_from_candidate(result, datetime.now(timezone.utc))
                             except (NightwatchError, ShadowError, KeyError, TypeError, ValueError) as exc:
                                 shadow_result = {"status": "SHADOW_URGENT_REVIEW" if book.open_position() else "SHADOW_REJECTED",
                                                  "reason": str(exc)}

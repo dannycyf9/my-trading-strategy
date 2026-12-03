@@ -71,7 +71,7 @@ class ShadowBook:
         q = observation["quote"]
         session = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
         stamp = ts(q["quoted_at"])
-        if not now - timedelta(seconds=15) <= stamp <= now:
+        if not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2):
             raise ShadowError("opening quote stale")
         if side == "PUT_CREDIT":
             width = float(q["short_strike"]) - float(q["long_strike"])
@@ -143,7 +143,7 @@ class ShadowBook:
         if set(symbols) != set(quotes):
             raise ShadowError("closing leg quote missing")
         stamps = [ts(quotes[s]["quoted_at"]) for s in symbols]
-        if any(not now - timedelta(seconds=15) <= stamp <= now for stamp in stamps):
+        if any(not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2) for stamp in stamps):
             raise ShadowError("closing leg quote stale")
         try:
             short_ask = float(quotes[symbols[0]]["ask_usd"])
@@ -159,7 +159,7 @@ class ShadowBook:
                                 side=position["side"], invalidation_spot=position["invalidation_spot"],
                                 trailing_armed=trailing_armed)
         decision = evaluate_exit(spread, short_ask=debit, long_bid=0, spot=spot,
-                                 quote_age_seconds=(now - min(stamps)).total_seconds(), now=now,
+                                 quote_age_seconds=max(0.0, (now - min(stamps)).total_seconds()), now=now,
                                  round_trip_fee_usd=ROUND_TRIP_FEE_USD)
         if not decision.close:
             if decision.arm_trailing and not trailing_armed:
