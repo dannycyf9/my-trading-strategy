@@ -13,6 +13,10 @@
 3. **引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — `09:24 ET`（`06:24 AM PT`）启动
    - 每 2 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–120 DTE、告警年龄 ≤ 5 分钟），**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签（跳板/悬崖/无序、主导墙 `+/- 上/下`、路径厚/薄）、ANCHOR 空间余量与执行价差/追高门禁（Ask 入场）。
    - 同时维护 `MAIN` 主影子账本与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），持仓按实时 Bid 执行 `-20%` 双确认硬止损、`+50%` 回吐 `20pp`（底线 `+30%`）移动止盈及 NYSE 常规/半日市收盘强平（`15:50` / `12:50 ET`），推送至 `#flow异常大单归因`。
+4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
+   - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。
+   - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）与 **L1/Flex盘口微结构**（`spx_microstructure.py`），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
+   - **全景叠加指标与底部面板**：VWAP `±1σ / ±2σ`（个股成交量加权、SPX 期权流加权或 TWAP，绝不以 SPY 替代 SPX）、GEX 磁吸/三维墙体诊断、GEX/VEX 二维热力图（`/api/heatmap`）、波动率/IV Rank 与期限结构（`/api/volatility`）、因果 ICT 结构（`IBH/IBL`、`Gap Mid`、`FVG` 失衡区回补追踪、`BSL/SSL` 扫流动性与 Killzones），支持 `state/spx_pulse_desk.sqlite3` 本地缓存免配额快速复盘与 `--reconstruct` 当日历史点火还原。
 
 ```bash
 # 管理三套无人值守 LaunchAgent（--service spx | gex-buyer | flow）
@@ -20,6 +24,11 @@ python3 manage_schedule.py --service flow --install
 python3 manage_schedule.py --service flow --status
 python3 flow_paper.py --summary
 python3 gex_buyer_paper.py --summary
+
+# 启动本地多标的 Nightwatch 只读观察台（访问 http://127.0.0.1:8765）
+python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765
+# 可选：加 --reconstruct 从 Nightwatch 回拉当日 0DTE 流水重构历史共振与点火
+python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ```
 
 三套引擎共享全局 60 RPM 节流与月度配额保护（`< 15,000` 预警、`< 3,000` 暂停开新仓），正常交易日合计月消耗约占 100,000 配额的 35%–40%。
@@ -39,6 +48,10 @@ python3 gex_buyer_paper.py --summary
 ## 运行测试
 
 ```bash
+# 运行全部 106 项单元测试（包含策略、GEX买方、Flow归因、脉冲/微结构、共振叠加层与Desk接口）
+python3 -m unittest discover -v
+
+# 单跑核心垂直价差研究测试与夹具评估
 python3 -m unittest -v test_strategy.py
 python3 spx_vertical.py /path/to/fixture.json
 ```
@@ -84,6 +97,7 @@ Discord 消息中的 `shadow_open`、`shadow_close` 明确标记为“本地模�
 - `DISCORD_PREMARKET_WEBHOOK_URL`：`#盘前计划与经济日历`（`plan`）
 - `DISCORD_GEX_BUYER_WEBHOOK_URL`：`#gex-0dte方向买方`
 - `DISCORD_FLOW_WEBHOOK_URL`：`#flow异常大单归因`
+- `DISCORD_PULSE_WEBHOOK_URL`：`#pulse观察台`（`pulse` 路由，未配置时回退至 `DISCORD_SPX_WEBHOOK_URL`）
 
 输入 JSON 事件的 `event_type` 支持 `plan`、`signal`、`submitted`、`filled`、`exit_signal`、`exit_fill`、`fault`、`ops`、`report`；每条需要 `session_date_et` 和 `signal_id`。`filled` 与 `exit_fill` 还必须提供 `broker_order_id`，以免把信号写成成交。
 
