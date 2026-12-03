@@ -97,6 +97,35 @@ class ScheduleAndCalendarTests(unittest.TestCase):
         self.assertTrue(plist_data["ProgramArguments"][3].endswith("/flow_monitor.py"))
         self.assertTrue(plist_data["StandardOutPath"].endswith("/logs/flow_engine.stdout.log"))
 
+    def test_build_pulse_desk_plist_and_start_time(self):
+        pt = ZoneInfo("America/Los_Angeles")
+        sample_now = datetime(2026, 11, 30, 8, 0, tzinfo=pt)
+        hour, minute = default_local_start_hm(sample_now, service="pulse")
+        self.assertEqual((hour, minute), (6, 26))
+
+        plist_data = build_plist_dict(Path("/tmp/repo"), "/usr/bin/python3", hour, minute, service="pulse")
+        self.assertEqual(plist_data["Label"], "com.mytradingstrategy.pulse-desk")
+        self.assertEqual(
+            plist_data["ProgramArguments"],
+            [
+                "/usr/bin/caffeinate",
+                "-ims",
+                "/usr/bin/python3",
+                "/tmp/repo/spx_pulse_desk.py",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8765",
+                "--discord",
+                "--discord-min-tier",
+                "2",
+                "--auto-exit-close",
+            ],
+        )
+        self.assertTrue(plist_data["StandardOutPath"].endswith("/logs/pulse_desk.stdout.log"))
+        xml_text = plistlib.dumps(plist_data).decode("utf-8")
+        self.assertNotIn("DISCORD_PULSE_WEBHOOK_URL", xml_text)
+
 
 if __name__ == "__main__":
     unittest.main()

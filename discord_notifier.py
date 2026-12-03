@@ -411,7 +411,7 @@ def main() -> int:
             today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
             results: dict[str, str] = {}
             any_failed = False
-            for ch in ("spx", "ops", "report", "premarket", "gex_buyer", "flow"):
+            for ch in CHANNEL_ENV_VARS:
                 primary_var = CHANNEL_ENV_VARS[ch][0]
                 if not get_secret(primary_var):
                     results[ch] = "SKIPPED (not configured)"

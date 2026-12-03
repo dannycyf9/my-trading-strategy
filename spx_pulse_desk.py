@@ -346,9 +346,11 @@ class PulseDeskService:
         *,
         db_path: Path = DEFAULT_DB_PATH,
         enable_discord: bool = False,
+        discord_min_tier: int = 2,
     ) -> None:
         self.store = DeskStore(db_path)
         self.enable_discord = enable_discord
+        self.discord_min_tier = max(2, int(discord_min_tier))
         self.client: NightwatchClient | None = None
         self._lock = threading.RLock()
         self._sse_clients: list[queue.Queue[str]] = []
@@ -397,6 +399,8 @@ class PulseDeskService:
         }
         self.latest_micro_frame: dict[str, Any] = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
         self._live_backup: dict[str, Any] | None = None
+        self._notified_res_keys: set[str] = set()
+        self._last_notified_res_time: int = 0
 
     # ---------- Backfill & Context Switching ----------
 
@@ -529,7 +533,35 @@ class PulseDeskService:
             except Exception:
                 pass
 
+        self._seed_resonance_cursor()
         return info
+
+    def _seed_resonance_cursor(self) -> None:
+        """Mark already-existing resonance bars as seen so restart/backfill never spams Discord."""
+        with self._lock:
+            if self.mode != "LIVE" or not self.bars_1m:
+                return
+            tk = self.ticker
+            sess = self.session_date_et
+            bars_1m = list(self.bars_1m)
+            flow_1m = list(self.flow_bars_1m)
+            orders_for_res = list(self.cached_flow_orders)
+            if not orders_for_res and self.generations:
+                orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
+            vwap = compute_vwap_bands(bars_1m, flow_1m, is_index=(tk == "SPX"))
+            signals = compute_resonance_signals(
+                bars_1m,
+                flow_orders=orders_for_res,
+                flow_bars_1m=flow_1m,
+                pulse_markers=list(self.tracker.markers),
+                vwap_series=vwap.get("series"),
+                gex_live=self.gex_live,
+                micro_signals=None,
+            )
+            for r in signals:
+                self._notified_res_keys.add(f"{tk}:{sess}:{r['time']}:{r['direction']}")
+                if int(r["time"]) > self._last_notified_res_time:
+                    self._last_notified_res_time = int(r["time"])
 
     def switch_context(
         self,
@@ -561,6 +593,8 @@ class PulseDeskService:
             self.recent_tape.clear()
             self.generations.clear()
             self.cached_flow_orders = []
+            self._notified_res_keys.clear()
+            self._last_notified_res_time = 0
             self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
             self.tracker = FlowEventTracker()
             self.tracker.reset(sess)
@@ -1142,9 +1176,13 @@ class PulseDeskService:
     def step_5s_frame(self, ts_utc: datetime | None = None) -> dict[str, Any]:
         """Advance engines by one causal 5-second frame (LIVE mode)."""
         now = ts_utc or datetime.now(timezone.utc)
+        emitted_res = self._check_and_deliver_live_resonance(now)
+
         with self._lock:
             if self.mode != "LIVE" or self.spot is None or not self.quotes_by_symbol:
-                return {"skipped": True, "mode": self.mode}
+                if emitted_res:
+                    self._broadcast("tick", self.get_state())
+                return {"skipped": True, "mode": self.mode, "resonance_emitted": emitted_res}
             spot = float(self.spot)
             contracts = list(self.quotes_by_symbol.values())
             trades_5s = list(self.pending_trades)
@@ -1168,13 +1206,99 @@ class PulseDeskService:
 
         if recorded is not None:
             self.store.save_event(recorded["event_id"], recorded["session_date_et"], "PULSE", recorded["ts_ms"], recorded)
-            if self.enable_discord:
-                self._deliver_pulse_discord(recorded, pulse)
         for sig in micro_snap.get("emitted_signals") or []:
             self.store.save_event(f"micro-{sig['id']}-{sig['ts_ms']}", self.session_date_et, "MICRO", sig["ts_ms"], sig)
 
         self._broadcast("tick", self.get_state())
-        return {"pulse": pulse, "recorded": recorded, "micro_signals": micro_snap.get("emitted_signals") or []}
+        return {
+            "pulse": pulse,
+            "recorded": recorded,
+            "micro_signals": micro_snap.get("emitted_signals") or [],
+            "resonance_emitted": emitted_res,
+        }
+
+    def _check_and_deliver_live_resonance(self, now: datetime) -> list[dict[str, Any]]:
+        """Detect newly completed live 1m multi-indicator resonance bars and send Discord alerts."""
+        now_sec = int(now.timestamp())
+        cutoff_t = (now_sec - (now_sec % 60)) - 60  # strictly completed 1m bars only
+        with self._lock:
+            if self.mode != "LIVE" or not self.bars_1m or self.session_date_et != _latest_trading_date_et():
+                return []
+            tk = self.ticker
+            sess = self.session_date_et
+            bars_done = [b for b in self.bars_1m if int(b["time"]) <= cutoff_t]
+            if len(bars_done) < 7:
+                return []
+            flow_1m = list(self.flow_bars_1m)
+            orders_for_res = list(self.cached_flow_orders)
+            if not orders_for_res and self.generations:
+                orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
+            vwap = compute_vwap_bands(bars_done, flow_1m, is_index=(tk == "SPX"))
+            gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
+            micro_snap = self.micro.snapshot()
+            signals = compute_resonance_signals(
+                bars_done,
+                flow_orders=orders_for_res,
+                flow_bars_1m=flow_1m,
+                pulse_markers=list(self.tracker.markers),
+                vwap_series=vwap.get("series"),
+                gex_live=self.gex_live,
+                micro_signals=micro_snap.get("signals"),
+            )
+            min_tier = self.discord_min_tier
+            pending: list[dict[str, Any]] = []
+            for r in signals:
+                t_bar = int(r["time"])
+                key = f"{tk}:{sess}:{t_bar}:{r['direction']}"
+                if int(r["tier"]) < min_tier:
+                    continue
+                if t_bar <= self._last_notified_res_time:
+                    continue
+                if (now_sec - t_bar) > 360:
+                    continue
+                if key in self._notified_res_keys:
+                    continue
+                self._notified_res_keys.add(key)
+                self._last_notified_res_time = t_bar
+                pending.append(r)
+
+        for r in pending:
+            ev_id = f"RES-{tk}-{sess}-{r['time']}-{r['direction']}"
+            self.store.save_event(ev_id, sess, "RESONANCE", r["ts_ms"], r)
+            if self.enable_discord:
+                self._deliver_resonance_discord(r, ticker=tk, session_date_et=sess, gex_diag=gex_diag)
+        return pending
+
+    def _deliver_resonance_discord(
+        self,
+        res: dict[str, Any],
+        *,
+        ticker: str,
+        session_date_et: str,
+        gex_diag: dict[str, Any],
+    ) -> str | None:
+        stars = "★" * min(4, int(res["tier"]))
+        dir_cn = "🟢 多头共振" if res["direction"] == "BULL" else "🔴 空头共振"
+        struct = gex_diag.get("structure_label") if gex_diag.get("available") else "GEX观察"
+        sig_id = f"RES-{ticker}-{session_date_et}-{res['time']}-{res['direction']}"
+        ts_iso = datetime.fromtimestamp(int(res["time"]), tz=timezone.utc).isoformat()
+        payload = {
+            "event_type": "signal",
+            "title_prefix": f"{ticker} {stars} 多指标共振",
+            "signal_id": sig_id,
+            "session_date_et": session_date_et,
+            "data_at": ts_iso,
+            "ticker": ticker,
+            "direction": res["direction"],
+            "score": f"T{res['tier']} 共振｜现价 {res['price']:.2f}｜VWAP {res['z_vwap']:+.2f}σ",
+            "reason": f"{res['label']}｜{struct}｜{SAFETY_TEXT}",
+            "embed_title": f"{dir_cn} [{stars}] {ticker} @ {res['price']:.2f} ({res['et_time']} ET)",
+        }
+        try:
+            db_file = str(self.store.path.parent / "discord_events.sqlite3")
+            return deliver_event(payload, db_path=db_file, channel="pulse")
+        except Exception:
+            return None
 
     def _build_analytics(self) -> dict[str, Any]:
         gex = self.gex_live or {}
@@ -1409,6 +1533,7 @@ class PulseDeskService:
                 self.gex_live = dict(self._live_backup["gex_live"])
                 self.cached_flow_orders = list(self._live_backup.get("cached_flow_orders") or [])
                 self._live_backup = None
+        self._seed_resonance_cursor()
         state = self.get_state()
         self._broadcast("state_full", state)
         return state
@@ -1640,13 +1765,22 @@ def main() -> int:
     parser.add_argument("--min-premium", type=int, default=50000, help="Min option order notional USD for --reconstruct (default 50000)")
     parser.add_argument("--max-flow-pages", type=int, default=80, help="Max flow pages for --reconstruct (default 80)")
     parser.add_argument("--no-stream", action="store_true", help="Disable live Nightwatch WS streams")
-    parser.add_argument("--discord", action="store_true", help="Send confirmed pulse signals to Discord")
+    parser.add_argument("--discord", action="store_true", help="Send live multi-indicator resonance alerts to Discord")
+    parser.add_argument("--discord-min-tier", type=int, default=2, choices=(2, 3), help="Min resonance tier for Discord alerts (2 or 3, default 2)")
+    parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
     args = parser.parse_args()
 
-    service = PulseDeskService(enable_discord=args.discord)
+    if args.auto_exit_close:
+        today_et = datetime.now(ET).date()
+        if not is_nyse_trading_day(today_et):
+            print(json.dumps({"status": "MARKET_CLOSED_HOLIDAY", "session_date_et": today_et.isoformat()}, ensure_ascii=False), flush=True)
+            return 0
+
+    service = PulseDeskService(enable_discord=args.discord, discord_min_tier=args.discord_min_tier)
     ws_manager: NightwatchStreamManager | None = None
     client: NightwatchClient | None = None
     stop_ev = threading.Event()
+    server_box: list[ThreadingHTTPServer] = []
 
     if not args.no_stream:
         try:
@@ -1684,6 +1818,16 @@ def main() -> int:
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=5.0):
                 break
+            if args.auto_exit_close:
+                now_et = datetime.now(ET)
+                ch, cm = nyse_close_hm(now_et.date())
+                exit_dt = now_et.replace(hour=ch, minute=cm, second=0, microsecond=0) + timedelta(minutes=5)
+                if now_et >= exit_dt:
+                    print(json.dumps({"status": "AUTO_EXIT_POST_CLOSE", "et": now_et.isoformat()}, ensure_ascii=False), flush=True)
+                    stop_ev.set()
+                    if server_box:
+                        threading.Thread(target=server_box[0].shutdown, daemon=True).start()
+                    break
             try:
                 service.step_5s_frame()
                 gex_tick += 1
@@ -1696,6 +1840,7 @@ def main() -> int:
     t_eval.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_http_handler(service))
+    server_box.append(server)
 
     def _shutdown(*_a: Any) -> None:
         stop_ev.set()

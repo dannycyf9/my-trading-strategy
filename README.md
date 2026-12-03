@@ -19,14 +19,15 @@
    - **全景叠加指标与底部面板**：VWAP `±1σ / ±2σ`（个股成交量加权、SPX 期权流加权或 TWAP，绝不以 SPY 替代 SPX）、GEX 磁吸/三维墙体诊断、GEX/VEX 二维热力图（`/api/heatmap`）、波动率/IV Rank 与期限结构（`/api/volatility`）、因果 ICT 结构（`IBH/IBL`、`Gap Mid`、`FVG` 失衡区回补追踪、`BSL/SSL` 扫流动性与 Killzones），支持 `state/spx_pulse_desk.sqlite3` 本地缓存免配额快速复盘与 `--reconstruct` 当日历史点火还原。
 
 ```bash
-# 管理三套无人值守 LaunchAgent（--service spx | gex-buyer | flow）
+# 管理四套无人值守 LaunchAgent（--service spx | gex-buyer | flow | pulse）
 python3 manage_schedule.py --service flow --install
-python3 manage_schedule.py --service flow --status
+python3 manage_schedule.py --service pulse --install
+python3 manage_schedule.py --service pulse --status
 python3 flow_paper.py --summary
 python3 gex_buyer_paper.py --summary
 
-# 启动本地多标的 Nightwatch 只读观察台（访问 http://127.0.0.1:8765）
-python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765
+# 手动启动本地多标的 Nightwatch 只读观察台（访问 http://127.0.0.1:8765，可选 --discord 推共振提醒）
+python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --discord --discord-min-tier 2
 # 可选：加 --reconstruct 从 Nightwatch 回拉当日 0DTE 流水重构历史共振与点火
 python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ```
@@ -48,7 +49,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ## 运行测试
 
 ```bash
-# 运行全部 106 项单元测试（包含策略、GEX买方、Flow归因、脉冲/微结构、共振叠加层与Desk接口）
+# 运行全部 108 项单元测试（包含策略、GEX买方、Flow归因、脉冲/微结构、共振叠加层、Desk接口与调度）
 python3 -m unittest discover -v
 
 # 单跑核心垂直价差研究测试与夹具评估
@@ -114,13 +115,14 @@ python3 discord_notifier.py --test-all-channels            # 逐一测试已配�
 
 ### Mac mini 无人值守自动盯盘（`launchd` + `caffeinate`）
 
-在美西时区睡觉期间，可安装系统级 `LaunchAgent`，每个工作日自动按美东 `09:20 ET`（美西 `06:20 AM`）唤醒运行 `market_monitor.py --watch --shadow --discord`（节假日自动退出，收盘 `13:00 ET` 自动结束），日志保存在被 Git 忽略的 `logs/` 目录：
+在美西时区睡觉期间，可安装系统级 `LaunchAgent`，每个工作日自动按美东开盘前（`09:20–09:26 ET`，美西 `06:20–06:26 AM`）唤醒运行各引擎，支持节假日自动退出与盘后自动收尾，日志保存在被 Git 忽略的 `logs/` 目录：
 
 ```bash
-python3 manage_schedule.py --preview     # 预览生成的 launchd XML plist（不含任何密钥）
-python3 manage_schedule.py --install     # 安装并启用工作日自动任务
-python3 manage_schedule.py --status      # 查看运行与加载状态
-python3 manage_schedule.py --uninstall   # 停用并移除自动任务
+python3 manage_schedule.py --preview                 # 预览生成的 launchd XML plist（不含任何密钥）
+python3 manage_schedule.py --service pulse --preview # 预览 Pulse 观察台（09:26 ET 自启 + ≥2柱共振推Discord + 收盘后5分钟自动退出）
+python3 manage_schedule.py --service pulse --install # 安装并启用观察台工作日自动任务
+python3 manage_schedule.py --status                  # 查看运行与加载状态
+python3 manage_schedule.py --uninstall               # 停用并移除自动任务
 ```
 
 > 建议同时在 Mac mini 的「系统设置 → 能源」开启 **“显示器关闭时防止自动进入睡眠”**（并确保在 `.env` 已通过 `python3 secrets_loader.py --setup` 保存凭证）。

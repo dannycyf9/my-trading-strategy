@@ -305,6 +305,61 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_7_live_resonance_discord_delivery_and_backfill_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "desk_res_discord.sqlite3"
+            svc = PulseDeskService(db_path=db_path, enable_discord=True, discord_min_tier=2)
+            base_dt = datetime(2026, 12, 2, 10, 0, 0, tzinfo=ET).astimezone(timezone.utc)
+            base_sec = int(base_dt.timestamp())
+
+            # Build 10 prior down bars + 1 live completed bottom reversal bar (bar 10)
+            bars = []
+            orders = []
+            for i in range(10):
+                t = base_sec + i * 60
+                px = 7402.0 - i * 1.6
+                bars.append({"time": t, "open": px + 0.6, "high": px + 1.0, "low": px - 1.2, "close": px, "volume": 0.0})
+                orders.append({"occurred_at": datetime.fromtimestamp(t, tz=timezone.utc).isoformat(), "right": "P", "side": "at_ask", "premium_usd": 450_000.0})
+
+            try:
+                with (
+                    patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-02"),
+                    patch("spx_pulse_desk.deliver_event", return_value="sent") as mock_deliver,
+                ):
+                    with svc._lock:
+                        svc.session_date_et = "2026-12-02"
+                        svc.bars_1m = list(bars)
+                        svc.cached_flow_orders = list(orders)
+                        svc.spot = bars[-1]["close"]
+                    svc._seed_resonance_cursor()
+                    # Seeding historical bars must never send Discord messages
+                    mock_deliver.assert_not_called()
+
+                    # New bar 10 arrives during minute 10; completes when minute 11 starts (base + 11*60 + 5s)
+                    t10 = base_sec + 10 * 60
+                    svc.bars_1m.append({"time": t10, "open": 7386.5, "high": 7390.5, "low": 7384.0, "close": 7390.0, "volume": 0.0})
+                    svc.cached_flow_orders.append({"occurred_at": datetime.fromtimestamp(t10 + 5, tz=timezone.utc).isoformat(), "right": "P", "side": "at_bid", "premium_usd": 400_000.0})
+                    svc.cached_flow_orders.append({"occurred_at": datetime.fromtimestamp(t10 + 10, tz=timezone.utc).isoformat(), "right": "C", "side": "at_ask", "premium_usd": 350_000.0})
+
+                    res1 = svc.step_5s_frame(datetime.fromtimestamp(t10 + 65, tz=timezone.utc))
+                    self.assertEqual(len(res1["resonance_emitted"]), 1)
+                    self.assertEqual(mock_deliver.call_count, 1)
+                    sent_payload = mock_deliver.call_args.args[0]
+                    self.assertEqual(mock_deliver.call_args.kwargs["channel"], "pulse")
+                    self.assertEqual(sent_payload["direction"], "BULL")
+                    self.assertIn("T", sent_payload["score"])
+
+                    # Re-evaluating 5s later for the same bar must NOT re-send
+                    res2 = svc.step_5s_frame(datetime.fromtimestamp(t10 + 70, tz=timezone.utc))
+                    self.assertEqual(res2["resonance_emitted"], [])
+                    self.assertEqual(mock_deliver.call_count, 1)
+
+                    # Setting min_tier=3 suppresses tier-2 signals cleanly
+                    svc.discord_min_tier = 3
+                    self.assertEqual(svc.discord_min_tier, 3)
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

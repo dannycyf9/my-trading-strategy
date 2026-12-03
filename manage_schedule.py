@@ -46,6 +46,15 @@ SERVICES = {
         "stdout": "flow_engine.stdout.log",
         "stderr": "flow_engine.stderr.log",
     },
+    "pulse": {
+        "label": "com.mytradingstrategy.pulse-desk",
+        "script": "spx_pulse_desk.py",
+        "args": ["--host", "127.0.0.1", "--port", "8765", "--discord", "--discord-min-tier", "2", "--auto-exit-close"],
+        "et_hour": 9,
+        "et_minute": 26,
+        "stdout": "pulse_desk.stdout.log",
+        "stderr": "pulse_desk.stderr.log",
+    },
 }
 
 
@@ -80,9 +89,7 @@ def build_plist_dict(
             "-ims",
             python_bin,
             str(repo_dir / spec["script"]),
-            "--watch",
-            "--shadow",
-            "--discord",
+            *spec.get("args", ["--watch", "--shadow", "--discord"]),
         ],
         "WorkingDirectory": str(repo_dir),
         "StartCalendarInterval": [
