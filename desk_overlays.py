@@ -113,6 +113,8 @@ def compute_vwap_bands(
             "vwap": round(vwap, 4),
             "upper1": round(vwap + sd, 4),
             "lower1": round(vwap - sd, 4),
+            "upper2": round(vwap + 2.0 * sd, 4),
+            "lower2": round(vwap - 2.0 * sd, 4),
         })
 
     return {"basis": basis, "label": label, "series": series}
@@ -451,3 +453,288 @@ def format_heatmap_grid(
         "max_abs_usd": round(window_max_abs, 2),
         "generated_at": hm.get("generated_at"),
     }
+
+
+def _parse_epoch_sec(raw: Any) -> int | None:
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        return int(v / 1000.0) if v > 1e11 else int(v)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        return None
+
+
+def compute_resonance_signals(
+    bars_1m: list[dict[str, Any]],
+    *,
+    flow_orders: list[dict[str, Any]] | None = None,
+    flow_bars_1m: list[dict[str, Any]] | None = None,
+    pulse_markers: list[dict[str, Any]] | None = None,
+    vwap_series: list[dict[str, Any]] | None = None,
+    gex_live: dict[str, Any] | None = None,
+    micro_signals: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Compute strictly causal multi-indicator resonance signal clusters (tier >= 2).
+
+    Combines 4 independent intraday pillars (+ optional L1/Flex microstructure confirmation):
+      1. 买卖翻多 / 买卖翻空 (net flow flip + bar close confirmation)
+      2. 承接吸收 / 派发压制 (support/resistance absorption or distribution + wick/body)
+      3. ★Put空竭 / ★Call多竭 (one-sided buyer exhaustion + opposing bar close)
+      4. ⚡点火 / ⚡中继点火 (Flow Pulse ignition/reversal with VWAP ±1.25σ anti-chase guard)
+      5. ◆微结构 (verified liquidity/flex confirmation when available)
+    """
+    if not bars_1m or len(bars_1m) < 7:
+        return []
+
+    ordered = sorted(bars_1m, key=lambda x: int(x["time"]))
+
+    # 1) Build per-minute directional flow buckets (`cb`, `cs`, `pb`, `ps`) strictly from past/current data
+    by_t: dict[int, dict[str, float]] = {}
+    source = "ORDERS" if flow_orders else ("FLOW_BARS" if flow_bars_1m else "NONE")
+
+    if flow_orders:
+        for o in flow_orders:
+            ts_sec = _parse_epoch_sec(
+                o.get("occurred_at") or o.get("bucket_start_at") or o.get("ts_utc") or o.get("ts_ms") or o.get("timestamp")
+            )
+            if ts_sec is None:
+                continue
+            bt = ts_sec - (ts_sec % 60)
+            try:
+                prem = float(o.get("premium_usd") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if prem <= 0:
+                continue
+            right = str(o.get("right") or "").strip().upper()
+            side = str(o.get("side") or "").strip().upper()
+            is_buy = side in ("AA", "A", "ASK", "AT_ASK", "ABOVE_ASK")
+            is_sell = side in ("BB", "B", "BID", "AT_BID", "BELOW_BID")
+            d = by_t.setdefault(bt, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
+            if right.startswith("C"):
+                if is_buy:
+                    d["cb"] += prem
+                elif is_sell:
+                    d["cs"] += prem
+            elif right.startswith("P"):
+                if is_buy:
+                    d["pb"] += prem
+                elif is_sell:
+                    d["ps"] += prem
+    elif flow_bars_1m:
+        for fb in flow_bars_1m:
+            ts_sec = _parse_epoch_sec(fb.get("time"))
+            if ts_sec is None:
+                continue
+            bt = ts_sec - (ts_sec % 60)
+            c_val = max(0.0, float(fb.get("call_premium_usd") or 0.0))
+            p_val = max(0.0, float(fb.get("put_premium_usd") or 0.0))
+            d = by_t.setdefault(bt, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
+            d["cb"] += c_val
+            d["pb"] += p_val
+
+    if source == "NONE":
+        return []
+
+    pulse_by_t: dict[int, list[dict[str, Any]]] = {}
+    for m in (pulse_markers or []):
+        ts_sec = _parse_epoch_sec(m.get("ts_ms") or m.get("time"))
+        if ts_sec is not None:
+            bt = ts_sec - (ts_sec % 60)
+            pulse_by_t.setdefault(bt, []).append(m)
+
+    micro_by_t: dict[int, list[dict[str, Any]]] = {}
+    for s in (micro_signals or []):
+        if not s.get("verified", True):
+            continue
+        ts_sec = _parse_epoch_sec(s.get("ts_ms") or s.get("time"))
+        if ts_sec is not None:
+            bt = ts_sec - (ts_sec % 60)
+            micro_by_t.setdefault(bt, []).append(s)
+
+    vwap_map: dict[int, dict[str, Any]] = {
+        int(v["time"]): v for v in (vwap_series or []) if v.get("time") is not None
+    }
+
+    # Causal rolling technical context (EMA9, EMA21, ATR14)
+    ema9: list[float] = []
+    ema21: list[float] = []
+    atr14: list[float] = []
+    for i, b in enumerate(ordered):
+        c = float(b["close"])
+        h = float(b["high"])
+        lo = float(b["low"])
+        ema9.append(c if i == 0 else 0.2 * c + 0.8 * ema9[-1])
+        ema21.append(c if i == 0 else (2.0 / 22.0) * c + (20.0 / 22.0) * ema21[-1])
+        tr = (h - lo) if i == 0 else max(h - lo, abs(h - float(ordered[i - 1]["close"])), abs(lo - float(ordered[i - 1]["close"])))
+        atr14.append(tr if i == 0 else (atr14[-1] * 13.0 + tr) / 14.0)
+
+    floor_unit = 120_000.0 if source == "ORDERS" else 20_000.0
+    net_hist: list[float] = []
+    abs_net_hist: list[float] = []
+    cb_hist: list[float] = []
+    pb_hist: list[float] = []
+    last_dir_ts: dict[str, int] = {"BULL": -1, "BEAR": -1}
+    clusters: list[dict[str, Any]] = []
+
+    for i, b in enumerate(ordered):
+        t = int(b["time"])
+        o, h, lo, c = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
+        rng = max(1e-4, h - lo)
+        atr = max(1e-4, atr14[i])
+        f = by_t.get(t, {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0})
+        net_1m = (f["cb"] + f["ps"]) - (f["pb"] + f["cs"])
+        net_hist.append(net_1m)
+        abs_net_hist.append(abs(net_1m))
+        cb_hist.append(f["cb"])
+        pb_hist.append(f["pb"])
+
+        if i < 6:
+            continue
+
+        # Adaptive causal flow scale: median of prior 30 non-zero |net_1m|
+        recent_abs = sorted(x for x in abs_net_hist[max(0, i - 30):i] if x > 0)
+        flow_unit = recent_abs[len(recent_abs) // 2] if len(recent_abs) >= 5 else (180_000.0 if source == "ORDERS" else 50_000.0)
+        flow_unit = max(floor_unit, flow_unit)
+
+        net_2m = sum(net_hist[-2:])
+        prev_net_3m = sum(net_hist[-5:-2])
+        cb_2m = sum(cb_hist[-2:])
+        pb_2m = sum(pb_hist[-2:])
+        peak_cb_6m = max(sum(cb_hist[max(0, j - 1):j + 1]) for j in range(max(1, i - 6), i))
+        peak_pb_6m = max(sum(pb_hist[max(0, j - 1):j + 1]) for j in range(max(1, i - 6), i))
+
+        vp = vwap_map.get(t, {})
+        vw = float(vp.get("vwap") or c)
+        sd = max(0.5 * atr, float(vp.get("upper1") or c) - vw)
+        z_vwap = (c - vw) / max(1e-4, sd)
+        move_8m = c - float(ordered[max(0, i - 8)]["close"])
+
+        win10 = ordered[max(0, i - 10):i]
+        lo10 = min(float(x["low"]) for x in win10)
+        hi10 = max(float(x["high"]) for x in win10)
+        win15 = ordered[max(0, i - 15):i]
+        hi15 = max(float(x["high"]) for x in win15)
+
+        prev_b = ordered[i - 1]
+        prev_c, prev_h, prev_lo = float(prev_b["close"]), float(prev_b["high"]), float(prev_b["low"])
+
+        bull_tags: list[str] = []
+        bear_tags: list[str] = []
+
+        # Pillar 1: 买卖翻多 / 买卖翻空 (net flow flip + bar close confirm)
+        bull_flip = (
+            (net_1m >= 0.85 * flow_unit and net_hist[-2] <= 0.15 * flow_unit)
+            or (net_2m >= 1.0 * flow_unit and prev_net_3m <= 0.2 * flow_unit)
+        ) and c > o and c >= prev_c
+        bear_flip = (
+            (net_1m <= -0.85 * flow_unit and net_hist[-2] >= -0.15 * flow_unit)
+            or (net_2m <= -1.0 * flow_unit and prev_net_3m >= -0.2 * flow_unit)
+        ) and c < o and c <= prev_c
+        if bull_flip:
+            bull_tags.append("▲买卖翻多")
+        if bear_flip:
+            bear_tags.append("▼买卖翻空")
+
+        # Pillar 2: 承接吸收 / 派发压制
+        low_wick = (min(o, c) - lo) / rng
+        up_wick = (h - max(o, c)) / rng
+        at_support = (
+            (lo <= lo10 + 0.35 * atr)
+            or (prev_lo <= lo10 + 0.25 * atr and c > prev_h)
+            or (abs(lo - vw) <= 0.4 * atr and c > vw)
+        )
+        if at_support and (f["ps"] > f["pb"] or net_1m >= 0.5 * flow_unit) and c > o and (low_wick >= 0.25 or (c - o) >= 0.4 * atr):
+            bull_tags.append("▲承接吸收")
+
+        at_resist = (
+            (h >= hi10 - 0.35 * atr)
+            or (prev_h >= hi10 - 0.25 * atr and c < prev_lo)
+            or (z_vwap >= 1.15)
+        )
+        bear_dist_flow = (
+            (f["cs"] >= 0.8 * max(1.0, f["cb"]) and f["cs"] >= flow_unit)
+            or (net_1m <= -0.7 * flow_unit)
+        )
+        if at_resist and bear_dist_flow and c < o and (up_wick >= 0.25 or (o - c) >= 0.5 * atr):
+            bear_tags.append("▼派发压制")
+
+        # Pillar 3: ★Put空竭 / ★Call多竭
+        if peak_pb_6m >= 1.2 * flow_unit and pb_2m <= 0.35 * peak_pb_6m and c > o and c > prev_c and net_2m > 0:
+            bull_tags.append("★Put空竭")
+
+        stretched_hi = (h >= hi15 - 0.3 * atr) or (prev_h >= hi15 - 0.3 * atr) or (z_vwap >= 1.15)
+        call_exhaust_flow = (
+            (peak_cb_6m >= 1.8 * flow_unit and cb_2m <= 0.60 * peak_cb_6m)
+            or (f["cs"] >= 1.1 * flow_unit and f["cs"] >= 0.75 * max(1.0, f["cb"]))
+            or (f["pb"] >= 0.8 * flow_unit and f["cb"] < peak_cb_6m * 0.5)
+        )
+        if stretched_hi and c < o and call_exhaust_flow:
+            bear_tags.append("★Call多竭")
+
+        # Pillar 4: ⚡点火 / ⚡中继点火 / ⚡空头反转 (with Anti-Chase Guard)
+        pm_win = [m for off in (0, -60) for m in pulse_by_t.get(t + off, [])]
+        overbought = (z_vwap >= 1.25 and move_8m >= 2.8 * atr) or (z_vwap >= 1.85)
+        oversold = (z_vwap <= -1.25 and move_8m <= -2.8 * atr) or (z_vwap <= -1.85)
+
+        has_bull_ig = (
+            any(m.get("direction") == "BULL" for m in pm_win)
+            or (net_1m >= 1.1 * flow_unit and (c - o) >= 0.45 * atr)
+        ) and c > o
+        has_bear_ig = (
+            any(m.get("direction") == "BEAR" for m in pm_win)
+            or (net_1m <= -1.1 * flow_unit and (o - c) >= 0.45 * atr)
+        ) and c < o
+
+        if has_bull_ig and not bear_tags and not overbought:
+            bull_tags.append("⚡中继点火" if ema9[i] >= ema21[i] else "⚡多头点火")
+        if has_bear_ig and not bull_tags and not oversold:
+            bear_tags.append("⚡空头点火" if ema9[i] <= ema21[i] else "⚡空头反转")
+
+        # Anti-chase suppression on stretched extensions
+        if overbought and len(bull_tags) < 3:
+            bull_tags = []
+        if oversold and len(bear_tags) < 3:
+            bear_tags = []
+
+        # Pillar 5 (bonus confirmation): verified L1/Flex microstructure signal
+        mc_win = [s for off in (0, -60, -120) for s in micro_by_t.get(t + off, [])]
+        if bull_tags and any(s.get("direction") == "BULL" for s in mc_win):
+            bull_tags.append("◆微结构")
+        if bear_tags and any(s.get("direction") == "BEAR" for s in mc_win):
+            bear_tags.append("◆微结构")
+
+        side: str | None = None
+        tags: list[str] = []
+        if len(bull_tags) >= 2 and len(bull_tags) > len(bear_tags):
+            side, tags = "BULL", bull_tags
+        elif len(bear_tags) >= 2 and len(bear_tags) > len(bull_tags):
+            side, tags = "BEAR", bear_tags
+
+        if side:
+            cooldown = 120 if len(tags) >= 3 else 300
+            if (t - last_dir_ts[side]) >= cooldown:
+                last_dir_ts[side] = t
+                et_hm = datetime.fromtimestamp(t, tz=timezone.utc).astimezone(ET).strftime("%H:%M")
+                clusters.append({
+                    "time": t,
+                    "ts_ms": t * 1000,
+                    "et_time": et_hm,
+                    "direction": side,
+                    "tier": len(tags),
+                    "tags": tags,
+                    "price": round(c, 4),
+                    "high": round(h, 4),
+                    "low": round(lo, 4),
+                    "z_vwap": round(z_vwap, 2),
+                    "label": " · ".join(tags),
+                    "source": source,
+                })
+
+    return clusters

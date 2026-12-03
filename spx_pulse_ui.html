@@ -170,8 +170,8 @@
     /* Main Workspace */
     .main { display: grid; grid-template-columns: 1fr 340px; flex: 1; min-height: 0; }
     .left-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); }
-    .chart-main { flex: 1; position: relative; min-height: 240px; }
-    .ict-canvas { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
+    .chart-main { flex: 1; position: relative; min-height: 240px; overflow: hidden; }
+    .ict-canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; pointer-events: none; z-index: 4; }
     .chart-label {
       position: absolute; left: 10px; top: 5px; z-index: 10; font-size: 11px;
       color: var(--muted); background: rgba(8, 13, 22, 0.82); padding: 2px 7px;
@@ -316,7 +316,7 @@
       <button class="btn active" id="btnMagnet" onclick="toggleOverlay('showMagnet')">☑ 磁吸/墙位</button>
       <button class="btn active" id="btnIct" onclick="toggleOverlay('showIct')">☑ ICT结构</button>
       <button class="btn active" id="btnLabels" onclick="toggleOverlay('showText')">☑ 信号标签</button>
-      <button class="btn active" id="btnFold" onclick="toggleOverlay('foldSame')">折叠(15m)</button>
+      <button class="btn active" id="btnResMode" onclick="cycleResMode()">共振(≥2)</button>
       <button class="btn active" id="btnSound" onclick="toggleOverlay('soundEnabled')">提示音</button>
 
       <div class="micro-wrap">
@@ -434,6 +434,7 @@
 const opts = {
   tf: '1m',
   foldSame: true,
+  resMode: 'res2',
   showText: true,
   showVwap: true,
   showMagnet: true,
@@ -456,7 +457,7 @@ let calDataDates = new Set();
 let calEarliest1dDate = '';
 let calLatestDate = '';
 
-let mainChart, candleSeries, vwapLine, vwapUpLine, vwapDnLine;
+let mainChart, candleSeries, vwapLine, vwapUpLine, vwapDnLine, vwapUp2Line, vwapDn2Line;
 let flowChart, flowCallSeries, flowPutSeries, flowCumSeries;
 let miniChart, miniZSeries;
 let priceLines = [];
@@ -514,6 +515,8 @@ function initCharts() {
   vwapLine = mainChart.addLineSeries({ color: '#22d3ee', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
   vwapUpLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
   vwapDnLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
+  vwapUp2Line = mainChart.addLineSeries({ color: 'rgba(129,140,248,0.40)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+  vwapDn2Line = mainChart.addLineSeries({ color: 'rgba(129,140,248,0.40)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
 
   const flowBox = document.getElementById('flowChartBox');
   flowChart = LightweightCharts.createChart(flowBox, {
@@ -532,7 +535,7 @@ function initCharts() {
 
   const syncLogical = (src, targets) => {
     src.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-      if (src === mainChart) requestAnimationFrame(drawIctCanvas);
+      if (src === mainChart) scheduleOverlayDraw();
       if (syncingRange || !range || range.from == null || range.to == null || opts.tf === '1d') return;
       syncingRange = true;
       try {
@@ -543,6 +546,7 @@ function initCharts() {
       } finally { syncingRange = false; }
     });
   };
+  mainChart.timeScale().subscribeVisibleTimeRangeChange(() => scheduleOverlayDraw());
   syncLogical(mainChart, [flowChart, miniChart]);
   syncLogical(flowChart, [mainChart, miniChart]);
 
@@ -550,8 +554,19 @@ function initCharts() {
     if (mainChart) mainChart.resize(mainBox.clientWidth, mainBox.clientHeight);
     if (flowChart && opts.bottomTab === 'flow') flowChart.resize(flowBox.clientWidth, flowBox.clientHeight);
     if (miniChart && opts.bottomTab === 'micro') miniChart.resize(miniBox.clientWidth, miniBox.clientHeight);
-    requestAnimationFrame(drawIctCanvas);
+    scheduleOverlayDraw();
   }).observe(document.querySelector('.left-col'));
+}
+
+let overlayRaf = 0;
+function scheduleOverlayDraw() {
+  if (overlayRaf) cancelAnimationFrame(overlayRaf);
+  overlayRaf = requestAnimationFrame(() => {
+    overlayRaf = requestAnimationFrame(() => {
+      overlayRaf = 0;
+      drawIctCanvas();
+    });
+  });
 }
 
 function snapBarTime(tsSec) {
@@ -566,84 +581,230 @@ function drawIctCanvas() {
   const dpr = window.devicePixelRatio || 1;
   const w = box.clientWidth;
   const h = box.clientHeight;
-  if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-    canvas.width = Math.floor(w * dpr);
-    canvas.height = Math.floor(h * dpr);
+  if (w <= 0 || h <= 0) return;
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(h * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH || canvas.style.width !== `${w}px`) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
   }
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
 
-  if (!lastState || !opts.showIct || opts.tf === '1d') return;
-  const ict = lastState.ict || {};
+  if (!lastState || opts.tf === '1d') return;
   const ts = mainChart.timeScale();
-  const plotW = Math.max(0, w - 70);
+  const rightScaleW = (typeof mainChart.priceScale('right')?.width === 'function' ? mainChart.priceScale('right').width() : 68) || 68;
+  const timeScaleH = (typeof ts.height === 'function' ? ts.height() : 26) || 26;
+  const plotW = Math.max(0, w - rightScaleW);
+  const plotH = Math.max(0, h - timeScaleH);
+  if (plotW <= 20 || plotH <= 20) return;
 
-  // Macro / Silver Bullet shading
-  for (const s of (ict.sessions || [])) {
-    const x1 = ts.timeToCoordinate(snapBarTime(s.start));
-    const x2 = ts.timeToCoordinate(snapBarTime(s.end));
-    if (x1 === null && x2 === null) continue;
-    const lx = x1 === null ? 0 : Math.max(0, x1);
-    const rx = x2 === null ? plotW : Math.min(plotW, x2);
-    if (rx <= lx) continue;
-    ctx.fillStyle = s.color || 'rgba(59, 130, 246, 0.08)';
-    ctx.fillRect(lx, 0, rx - lx, h - 24);
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
-    ctx.font = '10px sans-serif';
-    ctx.fillText(s.name, lx + 4, h - 30);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, plotW, plotH);
+  ctx.clip();
+
+  const candles = getActiveCandles(lastState);
+  let barSpacing = 8;
+  if (candles.length >= 2) {
+    const midIdx = Math.max(1, Math.min(candles.length - 1, Math.floor(candles.length * 0.7)));
+    const xA = ts.timeToCoordinate(candles[midIdx - 1].time);
+    const xB = ts.timeToCoordinate(candles[midIdx].time);
+    if (xA !== null && xB !== null && Math.abs(xB - xA) > 0.5) {
+      barSpacing = Math.max(4, Math.min(16, Math.abs(xB - xA)));
+    }
   }
 
-  // FVG rectangles
-  for (const f of (ict.fvgs || [])) {
-    const x1 = ts.timeToCoordinate(snapBarTime(f.start_time));
-    const x2 = ts.timeToCoordinate(snapBarTime(f.end_time));
-    const y1 = candleSeries.priceToCoordinate(f.top);
-    const y2 = candleSeries.priceToCoordinate(f.bottom);
-    if (y1 === null || y2 === null || (x1 === null && x2 === null)) continue;
-    const lx = x1 === null ? 0 : Math.max(0, x1);
-    const rx = x2 === null ? plotW : Math.min(plotW, x2);
-    if (rx <= lx) continue;
-    const topY = Math.min(y1, y2);
-    const heightY = Math.max(2, Math.abs(y2 - y1));
-    const isBull = f.kind === 'BULL_FVG';
-    const alpha = f.mitigated ? 0.07 : 0.18;
-    ctx.fillStyle = isBull ? `rgba(16, 185, 129, ${alpha})` : `rgba(239, 68, 68, ${alpha})`;
-    ctx.fillRect(lx, topY, rx - lx, heightY);
-    ctx.strokeStyle = isBull ? 'rgba(16, 185, 129, 0.45)' : 'rgba(239, 68, 68, 0.45)';
-    ctx.lineWidth = 0.8;
-    ctx.strokeRect(lx, topY, rx - lx, heightY);
+  if (opts.showIct) {
+    const ict = lastState.ict || {};
+    // Macro / Silver Bullet shading
+    for (const s of (ict.sessions || [])) {
+      const x1 = ts.timeToCoordinate(snapBarTime(s.start));
+      const x2 = ts.timeToCoordinate(snapBarTime(s.end));
+      if (x1 === null && x2 === null) continue;
+      const lx = x1 === null ? 0 : Math.max(0, x1);
+      const rx = x2 === null ? plotW : Math.min(plotW, x2);
+      if (rx <= lx) continue;
+      ctx.fillStyle = s.color || 'rgba(59, 130, 246, 0.08)';
+      ctx.fillRect(lx, 0, rx - lx, plotH);
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.font = '10px sans-serif';
+      ctx.fillText(s.name, lx + 4, plotH - 6);
+    }
+
+    // FVG rectangles
+    for (const f of (ict.fvgs || [])) {
+      const x1 = ts.timeToCoordinate(snapBarTime(f.start_time));
+      const x2 = ts.timeToCoordinate(snapBarTime(f.end_time));
+      const y1 = candleSeries.priceToCoordinate(f.top);
+      const y2 = candleSeries.priceToCoordinate(f.bottom);
+      if (y1 === null || y2 === null || (x1 === null && x2 === null)) continue;
+      const lx = x1 === null ? 0 : Math.max(0, x1);
+      const rx = x2 === null ? plotW : Math.min(plotW, x2);
+      if (rx <= lx) continue;
+      const topY = Math.min(y1, y2);
+      const heightY = Math.max(2, Math.abs(y2 - y1));
+      const isBull = f.kind === 'BULL_FVG';
+      const alpha = f.mitigated ? 0.07 : 0.16;
+      ctx.fillStyle = isBull ? `rgba(16, 185, 129, ${alpha})` : `rgba(239, 68, 68, ${alpha})`;
+      ctx.fillRect(lx, topY, rx - lx, heightY);
+      ctx.strokeStyle = isBull ? 'rgba(16, 185, 129, 0.42)' : 'rgba(239, 68, 68, 0.42)';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(lx, topY, rx - lx, heightY);
+    }
   }
+
+  // Multi-Indicator Resonance Light Columns & Stacked Rounded Pill Badges
+  if (opts.resMode !== 'all') {
+    const minTier = opts.resMode === 'res3' ? 3 : 2;
+    const rawRes = (lastState.resonance_signals || []).filter((r) => (r.tier || 0) >= minTier);
+    const barByTime = new Map();
+    for (const c of candles) barByTime.set(c.time, c);
+
+    const byBucket = new Map();
+    for (const r of rawRes) {
+      const bt = snapBarTime(r.time);
+      const prev = byBucket.get(bt);
+      if (!prev || (r.tier || 0) > (prev.tier || 0)) byBucket.set(bt, { ...r, bt });
+    }
+    const items = Array.from(byBucket.values())
+      .map((it) => ({ ...it, x: ts.timeToCoordinate(it.bt) }))
+      .filter((it) => it.x !== null && it.x >= 6 && it.x <= plotW - 6);
+
+    // Run priority + collision filtering first so light columns & pills match 1:1
+    const prioritized = [...items].sort((a, b) => (b.tier - a.tier) || (a.bt - b.bt));
+    const placedTopXs = [];
+    const placedBotXs = [];
+    const placed = [];
+
+    for (const it of prioritized) {
+      const isBull = it.direction === 'BULL';
+      const lane = isBull ? placedBotXs : placedTopXs;
+      if (lane.some((px) => Math.abs(px - it.x) < 74)) continue;
+      const bar = barByTime.get(it.bt) || { high: it.high || it.price, low: it.low || it.price };
+      const anchorY = candleSeries.priceToCoordinate(isBull ? bar.low : bar.high);
+      if (anchorY === null) continue;
+      lane.push(it.x);
+      placed.push({ ...it, isBull, anchorY });
+    }
+
+    // Draw subtle vertical resonance light column ONLY for placed clusters
+    for (const it of placed) {
+      const strong = (it.tier || 2) >= 3;
+      const colW = Math.max(barSpacing * (strong ? 1.35 : 0.9), strong ? 8 : 5);
+      ctx.fillStyle = it.isBull
+        ? (strong ? 'rgba(16, 185, 129, 0.15)' : 'rgba(16, 185, 129, 0.09)')
+        : (strong ? 'rgba(239, 68, 68, 0.15)' : 'rgba(239, 68, 68, 0.09)');
+      ctx.fillRect(it.x - colW / 2, 0, colW, plotH);
+    }
+
+    // Draw crisp stacked pill badges directly anchored above/below candle high/low
+    if (opts.showText) {
+      const pillH = 16;
+      const pillGap = 2;
+      ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      for (const it of placed) {
+        const tags = (it.tags || []).slice(0, 3);
+        if (!tags.length) continue;
+        const stackH = tags.length * pillH + (tags.length - 1) * pillGap;
+        const clampedAnchor = Math.max(4, Math.min(plotH - 4, it.anchorY));
+        const standoff = 26;
+        let topY = it.isBull ? (clampedAnchor + standoff) : (clampedAnchor - standoff - stackH);
+        topY = Math.max(6, Math.min(plotH - 6 - stackH, topY));
+
+        const maxTw = Math.max(...tags.map((tg) => ctx.measureText(tg).width));
+        const pillW = Math.max(58, Math.ceil(maxTw + 12));
+        const pxLeft = Math.max(4, Math.min(plotW - pillW - 4, it.x - pillW / 2));
+
+        // Callout dashed stem + crisp arrowhead pointing straight at candle extreme
+        const tipY = it.isBull ? (clampedAnchor + 4) : (clampedAnchor - 4);
+        const edgeY = it.isBull ? topY : (topY + stackH);
+        const pointerCol = it.isBull ? 'rgba(45, 212, 191, 0.85)' : 'rgba(248, 113, 113, 0.85)';
+        if ((it.isBull && edgeY > tipY + 5) || (!it.isBull && edgeY < tipY - 5)) {
+          ctx.save();
+          ctx.strokeStyle = pointerCol;
+          ctx.fillStyle = pointerCol;
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([3, 2]);
+          ctx.beginPath();
+          ctx.moveTo(it.x, edgeY);
+          ctx.lineTo(it.x, it.isBull ? (tipY + 5) : (tipY - 5));
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.beginPath();
+          if (it.isBull) {
+            ctx.moveTo(it.x, tipY);
+            ctx.lineTo(it.x - 3.5, tipY + 6);
+            ctx.lineTo(it.x + 3.5, tipY + 6);
+          } else {
+            ctx.moveTo(it.x, tipY);
+            ctx.lineTo(it.x - 3.5, tipY - 6);
+            ctx.lineTo(it.x + 3.5, tipY - 6);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+
+        for (let k = 0; k < tags.length; k++) {
+          const py = topY + k * (pillH + pillGap);
+          ctx.fillStyle = it.isBull ? 'rgba(13, 110, 95, 0.94)' : 'rgba(153, 27, 27, 0.94)';
+          ctx.strokeStyle = it.isBull ? 'rgba(45, 212, 191, 0.85)' : 'rgba(248, 113, 113, 0.85)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          if (ctx.roundRect) ctx.roundRect(pxLeft, py, pillW, pillH, 4);
+          else ctx.rect(pxLeft, py, pillW, pillH);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillText(tags[k], pxLeft + pillW / 2, py + pillH / 2 + 0.5);
+        }
+      }
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+    }
+  }
+  ctx.restore();
 }
 
 function buildMarkers(state) {
   if (opts.tf === '1d') return [];
-  const pulseMarkers = [...(state.pulse_markers || [])];
-  const microSigs = [...((state.micro && state.micro.signals) || [])].filter((s) => s.verified);
   const sweeps = opts.showIct ? [...((state.ict && state.ict.sweeps) || [])] : [];
   const out = [];
 
-  for (const m of pulseMarkers) {
-    const barT = snapBarTime(Math.floor(m.ts_ms / 1000));
-    const isBull = m.direction === 'BULL';
-    let faded = false;
-    if (opts.foldSame) {
-      const newer = pulseMarkers.find((x) => x.direction === m.direction && x.ts_ms > m.ts_ms && (x.ts_ms - m.ts_ms) <= 900_000);
-      if (newer) faded = true;
+  if (opts.resMode === 'all') {
+    const pulseMarkers = [...(state.pulse_markers || [])];
+    const microSigs = [...((state.micro && state.micro.signals) || [])].filter((s) => s.verified);
+    for (const m of pulseMarkers) {
+      const barT = snapBarTime(Math.floor(m.ts_ms / 1000));
+      const isBull = m.direction === 'BULL';
+      let faded = false;
+      if (opts.foldSame) {
+        const newer = pulseMarkers.find((x) => x.direction === m.direction && x.ts_ms > m.ts_ms && (x.ts_ms - m.ts_ms) <= 900_000);
+        if (newer) faded = true;
+      }
+      const baseColor = isBull ? (faded ? 'rgba(16,185,129,0.35)' : '#10b981') : (faded ? 'rgba(239,68,68,0.35)' : '#ef4444');
+      out.push({
+        time: barT, position: isBull ? 'belowBar' : 'aboveBar', color: baseColor,
+        shape: isBull ? 'arrowUp' : 'arrowDown', text: opts.showText ? m.label : '', size: faded ? 1 : 2,
+      });
     }
-    const baseColor = isBull ? (faded ? 'rgba(16,185,129,0.35)' : '#10b981') : (faded ? 'rgba(239,68,68,0.35)' : '#ef4444');
-    out.push({
-      time: barT, position: isBull ? 'belowBar' : 'aboveBar', color: baseColor,
-      shape: isBull ? 'arrowUp' : 'arrowDown', text: opts.showText ? m.label : '', size: faded ? 1 : 2,
-    });
-  }
-  for (const s of microSigs) {
-    const isBull = s.direction === 'BULL';
-    out.push({
-      time: snapBarTime(Math.floor(s.ts_ms / 1000)), position: isBull ? 'belowBar' : 'aboveBar',
-      color: isBull ? '#38bdf8' : '#fbbf24', shape: 'circle',
-      text: opts.showText ? `◆ ${s.short || s.id}` : '◆', size: 1,
-    });
+    for (const s of microSigs) {
+      const isBull = s.direction === 'BULL';
+      out.push({
+        time: snapBarTime(Math.floor(s.ts_ms / 1000)), position: isBull ? 'belowBar' : 'aboveBar',
+        color: isBull ? '#38bdf8' : '#fbbf24', shape: 'circle',
+        text: opts.showText ? `◆ ${s.short || s.id}` : '◆', size: 1,
+      });
+    }
   }
   for (const sw of sweeps) {
     const isBull = sw.kind === 'SSL_SWEEP';
@@ -703,7 +864,7 @@ function resetViewport() {
   if (!lastState) return;
   const candles = getActiveCandles(lastState);
   applyDefaultViewport(candles.length);
-  requestAnimationFrame(drawIctCanvas);
+  scheduleOverlayDraw();
 }
 
 function getActiveCandles(state) {
@@ -799,8 +960,10 @@ function renderState(state) {
         vwapLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).vwap } : { time: c.time }));
         vwapUpLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).upper1 } : { time: c.time }));
         vwapDnLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).lower1 } : { time: c.time }));
+        vwapUp2Line.setData(candles.map((c) => (vwapMap.has(c.time) && vwapMap.get(c.time).upper2 != null) ? { time: c.time, value: vwapMap.get(c.time).upper2 } : { time: c.time }));
+        vwapDn2Line.setData(candles.map((c) => (vwapMap.has(c.time) && vwapMap.get(c.time).lower2 != null) ? { time: c.time, value: vwapMap.get(c.time).lower2 } : { time: c.time }));
       } else {
-        vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]);
+        vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]); vwapUp2Line.setData([]); vwapDn2Line.setData([]);
       }
 
       if (opts.tf !== '1d' && flowCallSeries && flowPutSeries && flowCumSeries) {
@@ -816,7 +979,7 @@ function renderState(state) {
         miniZSeries.setData(candles.map((c) => zBucket.has(c.time) ? { time: c.time, value: zBucket.get(c.time) } : { time: c.time }));
       }
     } else if (candleSeries) {
-      candleSeries.setData([]); vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]);
+      candleSeries.setData([]); vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]); vwapUp2Line.setData([]); vwapDn2Line.setData([]);
       if (flowCallSeries) { flowCallSeries.setData([]); flowPutSeries.setData([]); flowCumSeries.setData([]); }
       if (miniZSeries) miniZSeries.setData([]);
     }
@@ -834,7 +997,7 @@ function renderState(state) {
       }
     }
   }
-  requestAnimationFrame(drawIctCanvas);
+  scheduleOverlayDraw();
 
   // Flow summary header
   const fs = state.flow_summary || {};
@@ -889,12 +1052,23 @@ function renderState(state) {
   document.getElementById('popRes').textContent = (ml.res_atm_z != null || ml.res_rr25_z != null) ? `${(ml.res_atm_z??0).toFixed(2)} / ${(ml.res_rr25_z??0).toFixed(2)}` : '冷启动(<20桶)';
 
   // Events List
-  const allEvents = [
-    ...(state.pulse_markers || []).map((x) => ({ ...x, kind: 'PULSE' })),
-    ...((state.micro && state.micro.signals) || []).map((x) => ({ ...x, kind: 'MICRO', label: `◆ ${x.short || x.label}`, direction: x.direction === 'BEAR' ? 'BEAR' : (x.direction === 'BULL' ? 'BULL' : 'WATCH') })),
-  ].sort((a, b) => b.ts_ms - a.ts_ms);
+  const resList = (state.resonance_signals || []);
+  let allEvents;
+  if (opts.resMode === 'all') {
+    allEvents = [
+      ...resList.map((r) => ({ ts_ms: r.ts_ms, direction: r.direction, label: `${'★'.repeat(Math.min(4, r.tier))} ${r.label}`, et_time: r.et_time, spot: r.price })),
+      ...(state.pulse_markers || []).map((x) => ({ ...x, kind: 'PULSE' })),
+      ...((state.micro && state.micro.signals) || []).map((x) => ({ ...x, kind: 'MICRO', label: `◆ ${x.short || x.label}`, direction: x.direction === 'BEAR' ? 'BEAR' : (x.direction === 'BULL' ? 'BULL' : 'WATCH') })),
+    ].sort((a, b) => b.ts_ms - a.ts_ms);
+  } else {
+    const minTier = opts.resMode === 'res3' ? 3 : 2;
+    allEvents = resList
+      .filter((r) => (r.tier || 0) >= minTier)
+      .map((r) => ({ ts_ms: r.ts_ms, direction: r.direction, label: `${'★'.repeat(Math.min(4, r.tier))} ${r.label}`, et_time: r.et_time, spot: r.price }))
+      .sort((a, b) => b.ts_ms - a.ts_ms);
+  }
   document.getElementById('evCount').textContent = `${allEvents.length} 条`;
-  document.getElementById('eventsList').innerHTML = allEvents.slice(0, 50).map((e) => {
+  document.getElementById('eventsList').innerHTML = allEvents.slice(0, 60).map((e) => {
     const cls = e.direction === 'BULL' ? 'bull' : (e.direction === 'BEAR' ? 'bear' : 'watch');
     return `<div class="ev-row ${cls}" onclick="jumpToTime(${Math.floor(e.ts_ms / 1000)})"><span>${e.label}</span><span class="c-muted">${e.et_time || '--'} · ${e.spot ?? ''}</span></div>`;
   }).join('');
@@ -928,6 +1102,16 @@ function setTimeframe(tf) {
   if (lastState) renderState(lastState);
 }
 
+function cycleResMode() {
+  const order = ['res2', 'res3', 'all'];
+  opts.resMode = order[(order.indexOf(opts.resMode) + 1) % order.length];
+  const btn = document.getElementById('btnResMode');
+  const labels = { res2: '共振(≥2)', res3: '强共振(≥3)', all: '全部原始' };
+  btn.textContent = labels[opts.resMode];
+  btn.classList.toggle('active', opts.resMode !== 'all');
+  if (lastState) renderState(lastState);
+}
+
 function toggleOverlay(key) {
   opts[key] = !opts[key];
   const mapBtn = {
@@ -942,7 +1126,6 @@ function toggleOverlay(key) {
     el.textContent = `${opts[key] ? '☑' : '☐'} ${lbl}`;
     el.classList.toggle('active', opts[key]);
   }
-  document.getElementById('btnFold').classList.toggle('active', opts.foldSame);
   document.getElementById('btnSound').classList.toggle('active', opts.soundEnabled);
   if (lastState) renderState(lastState);
 }

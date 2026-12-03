@@ -34,6 +34,7 @@ from desk_overlays import (
     compute_cumulative_flow,
     compute_gex_diagnostics,
     compute_ict_overlays,
+    compute_resonance_signals,
     compute_vwap_bands,
     format_heatmap_grid,
 )
@@ -383,6 +384,7 @@ class PulseDeskService:
         self.pending_trades: list[dict[str, Any]] = []
         self.recent_tape: deque[dict[str, Any]] = deque(maxlen=80)
         self.generations: deque[dict[str, Any]] = deque(maxlen=420)  # ~35m of 5s frames
+        self.cached_flow_orders: list[dict[str, Any]] = []
         self._heatmap_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
         self.micro = MicrostructureEngine(is_index=True)
@@ -517,7 +519,10 @@ class PulseDeskService:
             info["flow_bars_error"] = str(exc)
 
         # 6) Auto-replay cached historical Pulse markers if saved in SQLite (0 API calls)
-        if self.store.load_hist_flow_orders(sess, ticker=tk):
+        hist_orders = self.store.load_hist_flow_orders(sess, ticker=tk)
+        with self._lock:
+            self.cached_flow_orders = hist_orders
+        if hist_orders:
             try:
                 replay_info = self._replay_cached_session(sess, ticker=tk)
                 info["cached_pulse_markers"] = replay_info.get("markers_count", 0)
@@ -555,6 +560,7 @@ class PulseDeskService:
             self.pending_trades.clear()
             self.recent_tape.clear()
             self.generations.clear()
+            self.cached_flow_orders = []
             self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
             self.tracker = FlowEventTracker()
             self.tracker.reset(sess)
@@ -783,6 +789,7 @@ class PulseDeskService:
             self.tracker = tracker
             self.latest_pulse = latest_pulse
             self.generations = generations
+            self.cached_flow_orders = list(flow_rows)
             for _, tr in norm_orders[-40:]:
                 self.recent_tape.appendleft(tr)
             if cur_gex:
@@ -1117,6 +1124,9 @@ class PulseDeskService:
             }
             if trade["is_0dte"]:
                 self.pending_trades.append(trade)
+            self.cached_flow_orders.append(trade)
+            if len(self.cached_flow_orders) > 4500:
+                self.cached_flow_orders = self.cached_flow_orders[-4000:]
             self.recent_tape.appendleft(trade)
 
             # Update live 1m Flow Call/Put bar
@@ -1213,6 +1223,7 @@ class PulseDeskService:
                     "bars_1m": list(self.bars_1m),
                     "flow_bars_1m": list(self.flow_bars_1m),
                     "gex_live": dict(self.gex_live),
+                    "cached_flow_orders": list(self.cached_flow_orders),
                 }
             self.mode = "DEMO"
             sess = _latest_trading_date_et()
@@ -1221,6 +1232,7 @@ class PulseDeskService:
             self.flow_bars_1m = []
             self.recent_tape.clear()
             self.generations.clear()
+            self.cached_flow_orders = []
             self.micro.reset(sess)
             self.tracker.reset(sess)
 
@@ -1385,6 +1397,7 @@ class PulseDeskService:
             self.ticker = "SPX"
             self.micro = MicrostructureEngine(is_index=True)
             self.generations.clear()
+            self.cached_flow_orders = []
             self.tracker.reset(self.session_date_et)
             self.latest_pulse = {"state": "WARMING", "reason": "awaiting_live_frames", "safety": SAFETY_TEXT, "safety_code": OBSERVATION_SAFETY}
             self.latest_micro_frame = {"available": False, "status": "等待实时帧", "safety": SAFETY_TEXT}
@@ -1394,6 +1407,7 @@ class PulseDeskService:
                 self.bars_1m = list(self._live_backup["bars_1m"])
                 self.flow_bars_1m = list(self._live_backup["flow_bars_1m"])
                 self.gex_live = dict(self._live_backup["gex_live"])
+                self.cached_flow_orders = list(self._live_backup.get("cached_flow_orders") or [])
                 self._live_backup = None
         state = self.get_state()
         self._broadcast("state_full", state)
@@ -1414,6 +1428,20 @@ class PulseDeskService:
             ict = compute_ict_overlays(bars_1m, prev_close=self.prev_close, session_date_et=self.session_date_et)
             gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
             flow_cum = compute_cumulative_flow(flow_1m, step_sec=60)
+            micro_snap = self.micro.snapshot()
+            orders_for_res = list(self.cached_flow_orders)
+            if not orders_for_res and self.generations:
+                orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
+            pulse_markers = list(self.tracker.markers)
+            resonance_signals = compute_resonance_signals(
+                bars_1m,
+                flow_orders=orders_for_res,
+                flow_bars_1m=flow_1m,
+                pulse_markers=pulse_markers,
+                vwap_series=vwap.get("series"),
+                gex_live=self.gex_live,
+                micro_signals=micro_snap.get("signals"),
+            )
             return {
                 "mode": self.mode,
                 "ticker": tk,
@@ -1438,9 +1466,10 @@ class PulseDeskService:
                 "vwap": vwap,
                 "ict": ict,
                 "pulse": dict(self.latest_pulse),
-                "pulse_markers": list(self.tracker.markers),
+                "pulse_markers": pulse_markers,
                 "pulse_logs": list(self.tracker.logs),
-                "micro": self.micro.snapshot(),
+                "resonance_signals": resonance_signals,
+                "micro": micro_snap,
                 "recent_tape": list(self.recent_tape)[:40],
                 "safety": SAFETY_TEXT,
                 "safety_code": OBSERVATION_SAFETY,

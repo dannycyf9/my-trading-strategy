@@ -11,6 +11,7 @@ from desk_overlays import (
     compute_cumulative_flow,
     compute_gex_diagnostics,
     compute_ict_overlays,
+    compute_resonance_signals,
     compute_vwap_bands,
     format_heatmap_grid,
 )
@@ -154,6 +155,69 @@ class TestDeskOverlays(unittest.TestCase):
         king_cells = [c for row in hm["rows"] for c in row["cells"] if c["is_king"]]
         self.assertEqual(len(king_cells), 1)
         self.assertEqual(king_cells[0]["strike"], 7405.0)
+
+    def test_5_vwap_2sigma_and_causal_multi_indicator_resonance(self) -> None:
+        base = _et_ts("2026-12-02", "09:30")
+        bars = []
+        orders = []
+
+        # 0..9: initial selloff 7402 -> 7386 on Put-buying surge
+        for i in range(10):
+            t = base + i * 60
+            px = 7402.0 - i * 1.6
+            bars.append({"time": t, "open": px + 0.6, "high": px + 1.0, "low": px - 1.2, "close": px, "volume": 0.0})
+            orders.append({"ts_ms": t * 1000, "right": "P", "side": "AT_ASK", "premium_usd": 450_000.0})
+
+        # 10: bottom absorption + Put exhaustion + flow flip BULL! (low wick + Put Bid + Call Ask, close up)
+        t10 = base + 10 * 60
+        bars.append({"time": t10, "open": 7386.5, "high": 7390.5, "low": 7384.0, "close": 7390.0, "volume": 0.0})
+        orders.append({"ts_ms": t10 * 1000, "right": "P", "side": "AT_BID", "premium_usd": 400_000.0})
+        orders.append({"ts_ms": t10 * 1000 + 5000, "right": "C", "side": "AT_ASK", "premium_usd": 350_000.0})
+
+        # 11..16: rally high & stretch above +2sigma VWAP (bar 15 tries to chase BULL — must be suppressed by Anti-Chase!)
+        for k in range(6):
+            idx = 11 + k
+            t = base + idx * 60
+            px = 7392.0 + k * 5.0
+            bars.append({"time": t, "open": px - 3.5, "high": px + 0.5, "low": px - 3.8, "close": px, "volume": 0.0})
+            orders.append({"ts_ms": t * 1000, "right": "C", "side": "AT_ASK", "premium_usd": 700_000.0 if k < 4 else 180_000.0})
+
+        # 17: Top exhaustion & distribution reversal BEAR! (stretched above VWAP + Call Bid + red close)
+        t17 = base + 17 * 60
+        bars.append({"time": t17, "open": 7417.5, "high": 7419.5, "low": 7412.0, "close": 7412.5, "volume": 0.0})
+        orders.append({"ts_ms": t17 * 1000, "right": "C", "side": "AT_BID", "premium_usd": 650_000.0})
+        orders.append({"ts_ms": t17 * 1000 + 2000, "right": "P", "side": "AT_ASK", "premium_usd": 400_000.0})
+
+        vwap = compute_vwap_bands(bars, is_index=True)
+        self.assertIn("upper2", vwap["series"][-1])
+        self.assertIn("lower2", vwap["series"][-1])
+        self.assertGreater(vwap["series"][-1]["upper2"], vwap["series"][-1]["upper1"])
+
+        # Fake late bull pulse at stretched bar 15 to verify anti-chase suppression
+        pulse_markers = [{"ts_ms": (base + 15 * 60) * 1000, "direction": "BULL", "state": "TREND_IGNITION"}]
+        sigs = compute_resonance_signals(
+            bars,
+            flow_orders=orders,
+            pulse_markers=pulse_markers,
+            vwap_series=vwap["series"],
+        )
+
+        # Must catch bottom BULL reversal at t10 and top BEAR reversal at t17, and NOT chase at t15!
+        bull_t10 = [s for s in sigs if s["time"] == t10 and s["direction"] == "BULL"]
+        self.assertTrue(bull_t10, f"Expected bottom BULL resonance at t10, got {sigs}")
+        self.assertGreaterEqual(bull_t10[0]["tier"], 2)
+
+        chase_t15 = [s for s in sigs if s["time"] == (base + 15 * 60) and s["direction"] == "BULL"]
+        self.assertEqual(chase_t15, [])
+
+        bear_t17 = [s for s in sigs if s["time"] == t17 and s["direction"] == "BEAR"]
+        self.assertTrue(bear_t17, f"Expected top BEAR resonance at t17, got {sigs}")
+        self.assertIn("★Call多竭", bear_t17[0]["tags"])
+
+        # Verify fallback to flow_bars_1m when no order tape exists
+        flow_bars = [{"time": b["time"], "call_premium_usd": 200_000.0 if i >= 10 and i <= 15 else 50_000.0, "put_premium_usd": 300_000.0 if i < 10 or i == 17 else 40_000.0} for i, b in enumerate(bars)]
+        sigs_fb = compute_resonance_signals(bars, flow_orders=[], flow_bars_1m=flow_bars, vwap_series=vwap["series"])
+        self.assertTrue(any(s["source"] == "FLOW_BARS" for s in sigs_fb))
 
 
 if __name__ == "__main__":
