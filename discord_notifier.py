@@ -170,10 +170,16 @@ def _sanitize_embed_fields(raw_fields: list[dict]) -> list[dict]:
 
 
 def _default_embed_color(kind: str, event: dict) -> int:
+    explicit = event.get("embed_color")
+    if isinstance(explicit, int) and not isinstance(explicit, bool):
+        return explicit
     pnl = _parse_number(event.get("realized_pnl_usd"))
     if kind in ("shadow_close", "exit_fill"):
         return 0xEF4444 if (pnl is not None and pnl < 0) else 0x22C55E
-    if kind in ("shadow_open", "filled", "signal"):
+    if kind == "signal":
+        direction = str(event.get("direction") or "").strip().upper()
+        return 0xEF4444 if direction in ("BEAR", "PUT", "SHORT") else 0x22C55E
+    if kind in ("shadow_open", "filled"):
         return 0x22C55E
     if kind == "exit_signal":
         return 0xF59E0B
@@ -194,6 +200,8 @@ def _default_username(kind: str, title_prefix: str, event: dict) -> str:
         candidate = "GEX 方向买方模拟盘"
     elif "Flow" in title_prefix:
         candidate = "Flow 异动归因模拟盘"
+    elif "共振" in title_prefix or "点火" in title_prefix:
+        candidate = "Nightwatch 多指标点火观察台"
     elif "SPX" in title_prefix:
         candidate = "SPX 0DTE 垂直研究模拟盘"
     else:

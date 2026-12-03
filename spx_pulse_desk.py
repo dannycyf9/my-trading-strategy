@@ -1372,7 +1372,10 @@ class PulseDeskService:
             "direction": res["direction"],
             "score": f"T{res['tier']} 共振｜现价 {res['price']:.2f}｜VWAP {res['z_vwap']:+.2f}σ",
             "reason": f"{res['label']}｜{struct}｜{SAFETY_TEXT}",
+            "embed_username": "Nightwatch 多指标点火观察台",
+            "embed_color": 0x22C55E if res["direction"] == "BULL" else 0xEF4444,
             "embed_title": f"{dir_cn} [{stars}] {ticker} @ {res['price']:.2f} ({res['et_time']} ET)",
+            "embed_footer": f"{sig_id} · 交易日 {session_date_et} · {SAFETY_TEXT}",
         }
         try:
             db_file = str(self.store.path.parent / "discord_events.sqlite3")
@@ -1406,7 +1409,10 @@ class PulseDeskService:
             "direction": ev["direction"],
             "score": f"{ev['lead_score']} 分（分差 {ev['margin']}｜G1:{gates.get('g1')} G2:{gates.get('g2')} G3:{gates.get('g3')} G4:{gates.get('g4')}）",
             "reason": f"{ev['label']}｜{ev['resonance_tier']}｜现价 {ev['spot']:.2f}｜{SAFETY_TEXT}",
+            "embed_username": "Nightwatch 多指标点火观察台",
+            "embed_color": 0x22C55E if ev["direction"] == "BULL" else 0xEF4444,
             "embed_title": f"{ev['label']} ({self.ticker}) @ {ev['spot']:.2f}（{ev['lead_score']}分）",
+            "embed_footer": f"{ev['event_id']} · 交易日 {ev['session_date_et']} · {SAFETY_TEXT}",
         }
         try:
             deliver_event(payload, channel="pulse")

@@ -350,6 +350,14 @@ class TestPulseDesk(unittest.TestCase):
                     self.assertEqual(sent_payload["direction"], "BULL")
                     self.assertIn("T", sent_payload["score"])
 
+                    from discord_notifier import build_payload
+                    built_bull = build_payload(sent_payload)
+                    self.assertEqual(built_bull["username"], "Nightwatch 多指标点火观察台")
+                    self.assertEqual(built_bull["embeds"][0]["color"], 0x22C55E)
+                    built_bear = build_payload({**sent_payload, "direction": "BEAR", "embed_color": None})
+                    self.assertEqual(built_bear["username"], "Nightwatch 多指标点火观察台")
+                    self.assertEqual(built_bear["embeds"][0]["color"], 0xEF4444)
+
                     # Re-evaluating 5s later for the same bar must NOT re-send
                     res2 = svc.step_5s_frame(datetime.fromtimestamp(t10 + 70, tz=timezone.utc))
                     self.assertEqual(res2["resonance_emitted"], [])
