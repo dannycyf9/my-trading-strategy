@@ -49,7 +49,7 @@ SERVICES = {
     "pulse": {
         "label": "com.mytradingstrategy.pulse-desk",
         "script": "spx_pulse_desk.py",
-        "args": ["--host", "127.0.0.1", "--port", "8765", "--discord", "--discord-min-tier", "2", "--auto-exit-close"],
+        "args": ["--host", "127.0.0.1", "--port", "8765", "--discord", "--discord-min-tier", "2", "--t3-shadow", "--auto-exit-close"],
         "et_hour": 9,
         "et_minute": 26,
         "stdout": "pulse_desk.stdout.log",

@@ -1,0 +1,292 @@
+import io
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+from pulse_t3_paper import (
+    PulseT3Book,
+    PulseT3BookError,
+    format_summary_text,
+    select_atm_spxw_contract,
+)
+from spx_pulse_desk import PulseDeskService, make_http_handler
+
+ET = ZoneInfo("America/New_York")
+
+
+class PulseT3PaperTests(unittest.TestCase):
+    def setUp(self):
+        self.t_entry = datetime(2026, 12, 3, 10, 45, 5, tzinfo=ET)
+
+    def _quote(self, bid: float, ask: float, at: datetime) -> dict:
+        return {
+            "contract_symbol": "SPXW261203C07380000",
+            "bid_usd": bid,
+            "ask_usd": ask,
+            "quoted_at": at.isoformat(),
+        }
+
+    def _signal(self, t_et: datetime, *, direction: str = "BULL", tier: int = 3, price: float = 7381.2) -> dict:
+        return {
+            "time": int(t_et.timestamp()) - (int(t_et.timestamp()) % 60),
+            "ts_ms": (int(t_et.timestamp()) - (int(t_et.timestamp()) % 60)) * 1000,
+            "et_time": t_et.strftime("%H:%M"),
+            "direction": direction,
+            "tier": tier,
+            "tags": ["▲买卖翻多", "★Put空竭", "⚡中继点火"],
+            "price": price,
+            "z_vwap": 0.42,
+            "label": "▲买卖翻多 · ★Put空竭 · ⚡中继点火",
+        }
+
+    def test_select_atm_spxw_contract_rounding(self):
+        self.assertEqual(
+            select_atm_spxw_contract(7381.2, "2026-12-03", "BULL"),
+            ("SPXW261203C07380000", 7380.0, "C"),
+        )
+        self.assertEqual(
+            select_atm_spxw_contract(7383.8, "2026-12-03", "BEAR"),
+            ("SPXW261203P07385000", 7385.0, "P"),
+        )
+        with self.assertRaises(PulseT3BookError):
+            select_atm_spxw_contract(-1.0, "2026-12-03", "BULL")
+
+    def test_open_from_signal_gates_and_immediate_reentry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = PulseT3Book(Path(tmp) / "t3.sqlite3")
+            try:
+                sig_t2 = self._signal(self.t_entry, tier=2)
+                with self.assertRaisesRegex(PulseT3BookError, "T3\\+"):
+                    book.open_from_signal(sig_t2, self._quote(10.0, 10.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+
+                early = datetime(2026, 12, 3, 9, 35, tzinfo=ET)
+                with self.assertRaisesRegex(PulseT3BookError, "09:40-15:20 ET"):
+                    book.open_from_signal(self._signal(early), self._quote(10.0, 10.4, early), early, session_date_et="2026-12-03")
+
+                late = datetime(2026, 12, 3, 15, 25, tzinfo=ET)
+                with self.assertRaisesRegex(PulseT3BookError, "09:40-15:20 ET"):
+                    book.open_from_signal(self._signal(late), self._quote(10.0, 10.4, late), late, session_date_et="2026-12-03")
+
+                # Spread > 10% rejected
+                with self.assertRaisesRegex(PulseT3BookError, "cap"):
+                    book.open_from_signal(self._signal(self.t_entry), self._quote(8.0, 9.5, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+
+                # Valid T3+ opens 1 contract at ask
+                opened = book.open_from_signal(self._signal(self.t_entry), self._quote(10.0, 10.5, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+                self.assertEqual(opened["status"], "SHADOW_OPEN")
+                self.assertEqual(opened["quantity"], 1)
+                self.assertEqual(opened["entry_price"], 10.5)
+                self.assertEqual(opened["contract_symbol"], "SPXW261203C07380000")
+
+                # Second concurrent position blocked
+                t2 = self.t_entry + timedelta(minutes=2)
+                with self.assertRaisesRegex(PulseT3BookError, "max concurrent"):
+                    book.open_from_signal(self._signal(t2, direction="BEAR"), self._quote(10.0, 10.4, t2), t2, session_date_et="2026-12-03")
+
+                # Close via -22% stop loss -> immediate re-entry allowed without cooldown or daily loss gate
+                t3 = self.t_entry + timedelta(minutes=3)
+                closed = book.mark_open_position(self._quote(7.8, 8.2, t3), 7376.0, t3)
+                self.assertEqual(closed["status"], "SHADOW_CLOSE")
+                self.assertEqual(closed["reason"], "INITIAL_STOP_LOSS")
+                self.assertEqual(closed["realized_pnl_usd"], round((7.8 - 10.5) * 100.0 - 2.0, 2))
+
+                t4 = t3 + timedelta(minutes=1)
+                reopened = book.open_from_signal(
+                    self._signal(t4, direction="BEAR", tier=4, price=7374.0),
+                    {"contract_symbol": "SPXW261203P07375000", "bid_usd": 11.0, "ask_usd": 11.4, "quoted_at": t4.isoformat()},
+                    t4,
+                    session_date_et="2026-12-03",
+                )
+                self.assertEqual(reopened["status"], "SHADOW_OPEN")
+                self.assertEqual(reopened["direction"], "BEAR")
+            finally:
+                book.close()
+
+    def test_gex_0dte_exit_mechanics_and_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = PulseT3Book(Path(tmp) / "t3.sqlite3")
+            try:
+                # 1) Trailing ratchet exit: open at $10.00 -> peak $13.00 (+30%) -> pull back to $11.50 (+15% <= floor +17.5%)
+                t0 = datetime(2026, 12, 3, 10, 0, tzinfo=ET)
+                book.open_from_signal(self._signal(t0, tier=3), self._quote(9.6, 10.0, t0), t0, session_date_et="2026-12-03")
+                t1 = t0 + timedelta(minutes=3)
+                hold = book.mark_open_position(self._quote(13.0, 13.4, t1), 7390.0, t1)
+                self.assertEqual(hold["status"], "SHADOW_HOLD")
+                self.assertEqual(hold["peak_roi_pct"], 30.0)
+                t2 = t0 + timedelta(minutes=5)
+                trail_close = book.mark_open_position(self._quote(11.5, 11.9, t2), 7385.0, t2)
+                self.assertEqual(trail_close["status"], "SHADOW_CLOSE")
+                self.assertEqual(trail_close["reason"], "TRAILING_STOP")
+                self.assertEqual(trail_close["realized_pnl_usd"], 148.0)
+
+                # 2) +150% HARD_TP_CAP
+                t3 = datetime(2026, 12, 3, 11, 0, tzinfo=ET)
+                book.open_from_signal(self._signal(t3, tier=4), self._quote(9.6, 10.0, t3), t3, session_date_et="2026-12-03")
+                t4 = t3 + timedelta(minutes=4)
+                tp_close = book.mark_open_position(self._quote(25.0, 25.5, t4), 7415.0, t4)
+                self.assertEqual(tp_close["reason"], "HARD_TP_CAP")
+
+                # 3) 25m stagnation truncation + stale quote guard
+                t5 = datetime(2026, 12, 3, 12, 0, tzinfo=ET)
+                book.open_from_signal(self._signal(t5, tier=3), self._quote(9.6, 10.0, t5), t5, session_date_et="2026-12-03")
+                t_stale = t5 + timedelta(minutes=10)
+                urgent = book.mark_open_position(self._quote(9.8, 10.2, t5), 7380.0, t_stale)
+                self.assertEqual(urgent["status"], "SHADOW_URGENT_REVIEW")
+                self.assertIsNotNone(book.open_position())
+
+                t_stag = t5 + timedelta(minutes=26)
+                stag_close = book.mark_open_position(self._quote(8.4, 8.8, t_stag), 7378.0, t_stag)
+                self.assertEqual(stag_close["reason"], "THETA_STAGNATION_TRUNCATE_25M")
+
+                # 4) EOD 15:50 ET close (and 12:50 ET on early close)
+                t6 = datetime(2026, 12, 3, 15, 10, tzinfo=ET)
+                book.open_from_signal(self._signal(t6, tier=3), self._quote(9.6, 10.0, t6), t6, session_date_et="2026-12-03")
+                t_eod = datetime(2026, 12, 3, 15, 50, tzinfo=ET)
+                eod_close = book.mark_open_position(self._quote(10.2, 10.5, t_eod), 7382.0, t_eod)
+                self.assertEqual(eod_close["reason"], "EOD_0DTE_CLOSE")
+
+                early_day = datetime(2026, 12, 24, 12, 10, tzinfo=ET)
+                book.open_from_signal(
+                    self._signal(early_day, tier=3),
+                    {"contract_symbol": "SPXW261224C07380000", "bid_usd": 9.6, "ask_usd": 10.0, "quoted_at": early_day.isoformat()},
+                    early_day,
+                    session_date_et="2026-12-24",
+                )
+                early_eod = datetime(2026, 12, 24, 12, 50, tzinfo=ET)
+                early_close = book.mark_open_position(
+                    {"contract_symbol": "SPXW261224C07380000", "bid_usd": 10.5, "ask_usd": 10.9, "quoted_at": early_eod.isoformat()},
+                    7383.0,
+                    early_eod,
+                )
+                self.assertEqual(early_close["reason"], "EOD_0DTE_CLOSE")
+
+                s_day = book.summary("2026-12-03")
+                self.assertEqual(s_day["closed_trades"], 4)
+                self.assertEqual(s_day["wins"], 3)
+                self.assertEqual(s_day["losses"], 1)
+                self.assertEqual(s_day["win_rate_pct"], 75.0)
+                self.assertEqual(s_day["by_tier"]["T3"]["trades"], 3)
+                self.assertEqual(s_day["by_tier"]["T4"]["trades"], 1)
+                txt = format_summary_text(s_day)
+                self.assertIn("已平仓 4 笔", txt)
+            finally:
+                book.close()
+
+    def test_pulse_desk_service_t3_end_to_end_and_http_summary(self):
+        class FakeQuoteClient:
+            def __init__(self) -> None:
+                self.bids_by_call = [(10.0, 10.4), (7.6, 8.0)]
+                self.idx = 0
+                self.now_ref = datetime(2026, 12, 3, 10, 40, tzinfo=ET).astimezone(timezone.utc)
+
+            def option_quotes(self, symbols: list[str]) -> dict:
+                bid, ask = self.bids_by_call[min(self.idx, len(self.bids_by_call) - 1)]
+                self.idx += 1
+                return {
+                    "_meta": {"stale": False},
+                    "data": {
+                        "quotes": [
+                            {
+                                "contract_symbol": symbols[0],
+                                "bid_usd": bid,
+                                "ask_usd": ask,
+                                "quoted_at": self.now_ref.isoformat(),
+                            }
+                        ],
+                        "unavailable": [],
+                    },
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(
+                db_path=Path(tmp) / "desk.sqlite3",
+                enable_discord=True,
+                discord_min_tier=2,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmp) / "t3.sqlite3",
+            )
+            fake_client = FakeQuoteClient()
+            svc.client = fake_client
+
+            # Build 10 downtrend bars followed by strong BULL T3 reversal bar (flip + exhaust + ignition)
+            base_et = datetime(2026, 12, 3, 10, 30, tzinfo=ET)
+            base_sec = int(base_et.timestamp())
+            bars = []
+            orders = []
+            for i in range(10):
+                t = base_sec + i * 60
+                px = 7400.0 - i * 2.0
+                bars.append({"time": t, "open": px + 0.6, "high": px + 1.0, "low": px - 1.2, "close": px, "volume": 0.0})
+                orders.append({"occurred_at": datetime.fromtimestamp(t, tz=timezone.utc).isoformat(), "right": "P", "side": "at_ask", "premium_usd": 500_000.0})
+
+            try:
+                with (
+                    patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-03"),
+                    patch("spx_pulse_desk.deliver_event", return_value="sent") as mock_deliver,
+                ):
+                    with svc._lock:
+                        svc.session_date_et = "2026-12-03"
+                        svc.bars_1m = list(bars)
+                        svc.cached_flow_orders = list(orders)
+                        svc.spot = bars[-1]["close"]
+                    svc._seed_resonance_cursor()
+
+                    # New bar 10 with large BULL flip + absorption + ignition -> T3+ BULL
+                    t10 = base_sec + 10 * 60
+                    svc.bars_1m.append({"time": t10, "open": 7380.0, "high": 7385.5, "low": 7376.0, "close": 7384.8, "volume": 0.0})
+                    svc.cached_flow_orders.append({"occurred_at": datetime.fromtimestamp(t10 + 5, tz=timezone.utc).isoformat(), "right": "P", "side": "at_bid", "premium_usd": 450_000.0})
+                    svc.cached_flow_orders.append({"occurred_at": datetime.fromtimestamp(t10 + 10, tz=timezone.utc).isoformat(), "right": "C", "side": "at_ask", "premium_usd": 900_000.0})
+                    svc.spot = 7384.8
+
+                    t_fire = datetime.fromtimestamp(t10 + 65, tz=timezone.utc)
+                    fake_client.now_ref = t_fire
+                    res1 = svc.step_5s_frame(t_fire)
+                    self.assertEqual(len(res1["resonance_emitted"]), 1)
+                    self.assertGreaterEqual(res1["resonance_emitted"][0]["tier"], 3)
+                    self.assertIsNotNone(svc.t3_book.open_position())
+                    # Signal card + shadow_open card both sent to pulse channel
+                    self.assertEqual(mock_deliver.call_count, 2)
+                    self.assertEqual(mock_deliver.call_args_list[1].args[0]["event_type"], "shadow_open")
+                    self.assertEqual(mock_deliver.call_args_list[1].kwargs["channel"], "pulse")
+
+                    # +60s mark hits -22% stop -> closes shadow position & delivers shadow_close
+                    t_mark = t_fire + timedelta(seconds=60)
+                    fake_client.now_ref = t_mark
+                    svc.step_5s_frame(t_mark)
+                    self.assertIsNone(svc.t3_book.open_position())
+                    self.assertEqual(mock_deliver.call_count, 3)
+                    self.assertEqual(mock_deliver.call_args_list[2].args[0]["event_type"], "shadow_close")
+
+                    # HTTP GET /api/t3-shadow returns live summary (socket-free handler check)
+                    cls = make_http_handler(svc)
+                    h = object.__new__(cls)
+                    h.path = "/api/t3-shadow"
+                    h.request_version = "HTTP/1.1"
+                    h.command = "GET"
+                    h.wfile = io.BytesIO()
+                    status_box = {"code": 0}
+                    h.send_response = lambda c, m=None: status_box.__setitem__("code", int(c))
+                    h.send_header = lambda k, v: None
+                    h.end_headers = lambda: None
+                    h.do_GET()
+                    self.assertEqual(status_box["code"], 200)
+                    st = json.loads(h.wfile.getvalue().decode("utf-8"))
+                    self.assertTrue(st["enabled"])
+                    self.assertEqual(st["today"]["closed_trades"], 1)
+                    self.assertEqual(st["today"]["losses"], 1)
+
+                    rep = svc.publish_t3_daily_report("2026-12-03")
+                    self.assertEqual(rep, "sent")
+                    self.assertEqual(mock_deliver.call_count, 4)
+                    self.assertEqual(mock_deliver.call_args_list[3].args[0]["event_type"], "report")
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

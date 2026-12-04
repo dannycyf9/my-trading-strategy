@@ -119,6 +119,7 @@ class ScheduleAndCalendarTests(unittest.TestCase):
                 "--discord",
                 "--discord-min-tier",
                 "2",
+                "--t3-shadow",
                 "--auto-exit-close",
             ],
         )

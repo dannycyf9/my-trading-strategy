@@ -49,6 +49,15 @@ from nightwatch_stream import (
     nearest_option_expiration,
     volatility_bundle,
 )
+from pulse_t3_paper import (
+    DEFAULT_DB_PATH as DEFAULT_T3_DB_PATH,
+    ENTRY_END_ET as T3_ENTRY_END_ET,
+    ENTRY_START_ET as T3_ENTRY_START_ET,
+    PulseT3Book,
+    PulseT3BookError,
+    format_summary_text as format_t3_summary_text,
+    select_atm_spxw_contract,
+)
 from spx_flow_pulse import FlowEventTracker, calculate_flow_pulse
 from spx_microstructure import (
     SAFETY_CODE as OBSERVATION_SAFETY,
@@ -347,10 +356,16 @@ class PulseDeskService:
         db_path: Path = DEFAULT_DB_PATH,
         enable_discord: bool = False,
         discord_min_tier: int = 2,
+        enable_t3_shadow: bool = False,
+        t3_book_path: Path | None = None,
     ) -> None:
         self.store = DeskStore(db_path)
         self.enable_discord = enable_discord
         self.discord_min_tier = max(2, int(discord_min_tier))
+        self.enable_t3_shadow = bool(enable_t3_shadow)
+        self.t3_book: PulseT3Book | None = (
+            PulseT3Book(t3_book_path or DEFAULT_T3_DB_PATH) if self.enable_t3_shadow else None
+        )
         self.client: NightwatchClient | None = None
         self._lock = threading.RLock()
         self._sse_clients: list[queue.Queue[str]] = []
@@ -403,6 +418,8 @@ class PulseDeskService:
         self._last_saved_bar_time: int = 0
         self._notified_res_keys: set[str] = set()
         self._last_notified_res_time: int = 0
+        self._last_t3_mark_at: datetime | None = None
+        self._last_t3_urgent_at: datetime | None = None
 
     # ---------- Backfill & Context Switching ----------
 
@@ -1246,6 +1263,8 @@ class PulseDeskService:
         """Advance engines by one causal 5-second frame (LIVE mode)."""
         now = ts_utc or datetime.now(timezone.utc)
         emitted_res = self._check_and_deliver_live_resonance(now)
+        if self.t3_book is not None and self.mode == "LIVE" and not self._manual_historical:
+            self.maybe_mark_t3_shadow(now)
 
         with self._lock:
             if self.mode != "LIVE" or self.spot is None or not self.quotes_by_symbol:
@@ -1347,7 +1366,186 @@ class PulseDeskService:
             self.store.save_event(ev_id, sess, "RESONANCE", r["ts_ms"], r)
             if self.enable_discord:
                 self._deliver_resonance_discord(r, ticker=tk, session_date_et=sess, gex_diag=gex_diag)
+            if self.t3_book is not None and tk == "SPX" and int(r.get("tier") or 0) >= 3:
+                self._maybe_open_t3_shadow(r, session_date_et=sess, now=now)
         return pending
+
+    def _fetch_single_option_quote(self, symbol: str) -> dict[str, Any] | None:
+        if self.client is None:
+            return None
+        try:
+            resp = self.client.option_quotes([symbol])
+        except Exception:
+            return None
+        if not isinstance(resp, dict) or (resp.get("_meta") or {}).get("stale"):
+            return None
+        data = resp.get("data", resp)
+        if not isinstance(data, dict) or data.get("unavailable"):
+            return None
+        target = symbol.strip().upper()
+        for q in data.get("quotes") or []:
+            if isinstance(q, dict) and str(q.get("contract_symbol") or "").strip().upper() == target:
+                return q
+        return None
+
+    def _maybe_open_t3_shadow(
+        self,
+        res: dict[str, Any],
+        *,
+        session_date_et: str,
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        if self.t3_book is None or int(res.get("tier") or 0) < 3:
+            return None
+        if self.t3_book.open_position() is not None:
+            return None
+        clock = now.astimezone(ET).time()
+        if clock < T3_ENTRY_START_ET or clock > T3_ENTRY_END_ET:
+            return None
+        try:
+            symbol, _strike, _right = select_atm_spxw_contract(
+                float(res.get("price") or 0.0),
+                session_date_et,
+                str(res.get("direction") or ""),
+            )
+            quote = self._fetch_single_option_quote(symbol)
+            opened = self.t3_book.open_from_signal(
+                res,
+                quote,
+                now,
+                session_date_et=session_date_et,
+                ticker="SPX",
+            )
+        except (PulseT3BookError, ValueError, KeyError, TypeError) as exc:
+            print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": str(exc)}, ensure_ascii=False), flush=True)
+            return None
+        self._last_t3_mark_at = now
+        print(json.dumps(opened, ensure_ascii=False), flush=True)
+        if self.enable_discord:
+            right_cn = "Call" if opened["right"] == "C" else "Put"
+            side_icon = "🟢" if opened["direction"] == "BULL" else "🔴"
+            payload = {
+                "event_type": "shadow_open",
+                "title_prefix": f"Pulse T{opened['tier']} 0DTE 买方",
+                "signal_id": f"{opened['simulation_id']}-t3-open",
+                "session_date_et": session_date_et,
+                "data_at": now.isoformat(),
+                "ticker": "SPX",
+                "direction": f"{opened['direction']}（买 {right_cn}）",
+                "contract": f"{opened['contract_symbol']} × {opened['quantity']}",
+                "entry_price": f"${opened['entry_price']:.2f}",
+                "score": f"T{opened['tier']}｜VWAP {opened['z_vwap']:+.2f}σ｜现价 {opened['entry_spot']:.2f}",
+                "reason": f"{opened['tags_label']}｜本地模拟 · 非券商订单",
+                "embed_username": "Nightwatch 多指标点火观察台",
+                "embed_color": 0x22C55E if opened["direction"] == "BULL" else 0xEF4444,
+                "embed_title": f"{side_icon} [T{opened['tier']}] 模拟买入 {opened['contract_symbol']} @ ${opened['entry_price']:.2f}",
+                "embed_footer": f"{opened['simulation_id']} · 本地模拟（非券商订单）",
+            }
+            try:
+                db_file = str(self.store.path.parent / "discord_events.sqlite3")
+                deliver_event(payload, db_path=db_file, channel="pulse")
+            except Exception:
+                pass
+        return opened
+
+    def maybe_mark_t3_shadow(self, now: datetime) -> dict[str, Any] | None:
+        if self.t3_book is None:
+            return None
+        open_pos = self.t3_book.open_position()
+        if open_pos is None:
+            return None
+        if self._last_t3_mark_at is not None and (now - self._last_t3_mark_at).total_seconds() < 55.0:
+            return None
+        self._last_t3_mark_at = now
+        sym = str(open_pos["contract_symbol"])
+        quote = self._fetch_single_option_quote(sym)
+        ev = self.t3_book.mark_open_position(quote, self.spot, now)
+        if ev is None:
+            return None
+        status = ev.get("status")
+        if status == "SHADOW_CLOSE":
+            print(json.dumps(ev, ensure_ascii=False), flush=True)
+            if self.enable_discord:
+                pnl = float(ev["realized_pnl_usd"])
+                icon = "✅" if pnl >= 0 else "❌"
+                payload = {
+                    "event_type": "shadow_close",
+                    "title_prefix": f"Pulse T{ev['tier']} 0DTE 买方",
+                    "signal_id": f"{ev['simulation_id']}-t3-close",
+                    "session_date_et": ev["session_date_et"],
+                    "data_at": now.isoformat(),
+                    "ticker": "SPX",
+                    "direction": ev["direction"],
+                    "contract": f"{ev['contract_symbol']} × {ev['quantity']}",
+                    "entry_price": f"${ev['entry_price']:.2f}",
+                    "exit_price": f"${ev['exit_price']:.2f}",
+                    "roi_pct": f"{ev['roi_pct']:+.2f}%",
+                    "realized_pnl_usd": pnl,
+                    "reason": f"退出原因：{ev['reason']}（持仓 {ev['held_minutes']}m｜峰值 {ev['peak_roi_pct']:+.1f}%）｜本地模拟 · 非券商订单",
+                    "embed_username": "Nightwatch 多指标点火观察台",
+                    "embed_color": 0x22C55E if pnl >= 0 else 0xEF4444,
+                    "embed_title": f"{icon} [T{ev['tier']}] 模拟平仓 {ev['contract_symbol']}｜{pnl:+.2f} ({ev['roi_pct']:+.2f}%)",
+                    "embed_footer": f"{ev['simulation_id']} · 本地模拟（非券商订单）",
+                }
+                try:
+                    db_file = str(self.store.path.parent / "discord_events.sqlite3")
+                    deliver_event(payload, db_path=db_file, channel="pulse")
+                except Exception:
+                    pass
+        elif status == "SHADOW_URGENT_REVIEW":
+            print(json.dumps(ev, ensure_ascii=False), flush=True)
+            if self.enable_discord and (
+                self._last_t3_urgent_at is None or (now - self._last_t3_urgent_at).total_seconds() >= 300.0
+            ):
+                self._last_t3_urgent_at = now
+                sess = str(open_pos["session_date_et"])
+                payload = {
+                    "event_type": "fault",
+                    "title_prefix": "Pulse T3+ 0DTE 模拟盘",
+                    "signal_id": f"{ev['simulation_id']}-urgent-{int(now.timestamp()) // 300}",
+                    "session_date_et": sess,
+                    "ticker": "SPX",
+                    "reason": f"{ev['contract_symbol']} 盯市报价异常（{ev['reason']}），本地仓位保持 OPEN",
+                    "embed_username": "Nightwatch 多指标点火观察台",
+                }
+                try:
+                    db_file = str(self.store.path.parent / "discord_events.sqlite3")
+                    deliver_event(payload, db_path=db_file, channel="pulse")
+                except Exception:
+                    pass
+        return ev
+
+    def get_t3_shadow_status(self) -> dict[str, Any]:
+        if self.t3_book is None:
+            return {"enabled": False, "open_position": None, "today": None, "cumulative": None}
+        return {
+            "enabled": True,
+            "open_position": self.t3_book.open_position(),
+            "today": self.t3_book.summary(self.session_date_et),
+            "cumulative": self.t3_book.summary(),
+        }
+
+    def publish_t3_daily_report(self, session_date_et: str) -> str | None:
+        if self.t3_book is None or not self.enable_discord:
+            return None
+        today = self.t3_book.summary(session_date_et)
+        cum = self.t3_book.summary()
+        payload = {
+            "event_type": "report",
+            "title_prefix": "Pulse T3+ 0DTE 模拟盘",
+            "signal_id": f"pulse-t3-close-{session_date_et}",
+            "session_date_et": session_date_et,
+            "session_summary": format_t3_summary_text(today),
+            "cumulative_summary": format_t3_summary_text(cum),
+            "quota_remaining": self.quota_remaining,
+            "embed_username": "Nightwatch 多指标点火观察台",
+            "embed_footer": f"Pulse T3+ 本地模拟 · 非券商订单 · {session_date_et}",
+        }
+        try:
+            db_file = str(self.store.path.parent / "discord_events.sqlite3")
+            return deliver_event(payload, db_path=db_file, channel="pulse")
+        except Exception:
+            return None
 
     def _deliver_resonance_discord(
         self,
@@ -1752,7 +1950,10 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 self._send_json(HTTPStatus.OK, service.get_state())
                 return
             if parsed.path == "/api/health":
-                self._send_json(HTTPStatus.OK, {"status": "ok", "mode": service.mode, "ticker": service.ticker, "safety": SAFETY_TEXT})
+                self._send_json(HTTPStatus.OK, {"status": "ok", "mode": service.mode, "ticker": service.ticker, "safety": SAFETY_TEXT, "t3_shadow": service.enable_t3_shadow})
+                return
+            if parsed.path == "/api/t3-shadow":
+                self._send_json(HTTPStatus.OK, service.get_t3_shadow_status())
                 return
             if parsed.path == "/api/heatmap":
                 qs = parse_qs(parsed.query or "")
@@ -1853,6 +2054,7 @@ def main() -> int:
     parser.add_argument("--no-stream", action="store_true", help="Disable live Nightwatch WS streams")
     parser.add_argument("--discord", action="store_true", help="Send live multi-indicator resonance alerts to Discord")
     parser.add_argument("--discord-min-tier", type=int, default=2, choices=(2, 3), help="Min resonance tier for Discord alerts (2 or 3, default 2)")
+    parser.add_argument("--t3-shadow", action="store_true", help="Simulate buying 1 ATM 0DTE SPXW Call/Put on T3+ SPX signals with GEX-0DTE ratchet exits")
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
     args = parser.parse_args()
 
@@ -1862,7 +2064,11 @@ def main() -> int:
             print(json.dumps({"status": "MARKET_CLOSED_HOLIDAY", "session_date_et": today_et.isoformat()}, ensure_ascii=False), flush=True)
             return 0
 
-    service = PulseDeskService(enable_discord=args.discord, discord_min_tier=args.discord_min_tier)
+    service = PulseDeskService(
+        enable_discord=args.discord,
+        discord_min_tier=args.discord_min_tier,
+        enable_t3_shadow=args.t3_shadow,
+    )
     ws_manager: NightwatchStreamManager | None = None
     client: NightwatchClient | None = None
     stop_ev = threading.Event()
@@ -1909,6 +2115,8 @@ def main() -> int:
                 ch, cm = nyse_close_hm(now_et.date())
                 exit_dt = now_et.replace(hour=ch, minute=cm, second=0, microsecond=0) + timedelta(minutes=5)
                 if now_et >= exit_dt:
+                    if args.t3_shadow and args.discord:
+                        service.publish_t3_daily_report(now_et.date().isoformat())
                     print(json.dumps({"status": "AUTO_EXIT_POST_CLOSE", "et": now_et.isoformat()}, ensure_ascii=False), flush=True)
                     stop_ev.set()
                     if server_box:
@@ -1954,6 +2162,8 @@ def main() -> int:
         stop_ev.set()
         if ws_manager is not None:
             ws_manager.stop()
+        if service.t3_book is not None:
+            service.t3_book.close()
         service.store.close()
     return 0
 
