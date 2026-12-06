@@ -93,7 +93,9 @@ class TestDeskOverlays(unittest.TestCase):
         self.assertAlmostEqual(ict["gap_mid"], 99.0)
         self.assertAlmostEqual(ict["ibh"], 107.0)
         self.assertAlmostEqual(ict["ibl"], 99.5)
-        self.assertEqual(len(ict["sessions"]), 4)
+        self.assertEqual(len(ict["sessions"]), 10)
+        self.assertIsNotNone(ict["first_p_fvg"])
+        self.assertTrue(ict["first_p_fvg"]["is_first_p_fvg"])
 
         bull_fvgs = [f for f in ict["fvgs"] if f["kind"] == "BULL_FVG"]
         self.assertTrue(len(bull_fvgs) >= 1)
@@ -105,6 +107,21 @@ class TestDeskOverlays(unittest.TestCase):
         bsl = [s for s in ict["sweeps"] if s["kind"] == "BSL_SWEEP"]
         self.assertEqual(len(bsl), 1)
         self.assertEqual(bsl[0]["time"], base + 20 * 60)
+        self.assertIn("cisd_confirmed", bsl[0])
+        self.assertIn("srp_score", bsl[0])
+
+    def test_3b_ifvg_inversion_and_late_macro_tags(self) -> None:
+        base = _et_ts("2026-12-02", "15:25")
+        bars = [{"time": base + i * 60, "open": 105.0, "high": 105.5, "low": 104.5, "close": 105.0, "volume": 100.0} for i in range(30)]
+        # Create a 09:30-style FVG inside bars? Wait: use late session sweep at 15:40 (CM-1) and 15:52 (CM-3)
+        bars[2] = {"time": base + 120, "open": 106.0, "high": 108.0, "low": 106.0, "close": 107.5, "volume": 100.0}
+        # Inversion bar closes below bars[0].high (105.5) -> BEAR_IFVG
+        bars[3] = {"time": base + 180, "open": 107.0, "high": 107.2, "low": 104.0, "close": 104.2, "volume": 100.0}
+        # BSL sweep at 15:42 (index 17)
+        bars[17] = {"time": _et_ts("2026-12-02", "15:42"), "open": 105.3, "high": 109.0, "low": 104.8, "close": 104.9, "volume": 100.0}
+        ict = compute_ict_overlays(bars, prev_close=105.0, session_date_et="2026-12-02")
+        self.assertTrue(any(f["inverted"] and f["inverted_kind"] == "BEAR_IFVG" for f in ict["fvgs"]))
+        self.assertTrue(any(s["macro_tag"] == "CM-1 15:30预谋" for s in ict["sweeps"]))
 
     def test_4_compute_gex_diagnostics_cumulative_flow_and_heatmap(self) -> None:
         gex_live = {
@@ -243,6 +260,38 @@ class TestDeskOverlays(unittest.TestCase):
         vwap = compute_vwap_bands(bars, flow_bars, is_index=True)
         sigs = compute_resonance_signals(bars, flow_orders=recent_orders, flow_bars_1m=flow_bars, vwap_series=vwap["series"])
         self.assertTrue(any(s["time"] == t10 and s["source"] == "FLOW_BARS" and s["direction"] == "BULL" for s in sigs), f"Expected t10 FLOW_BARS signal, got {sigs}")
+
+    def test_7_cross_index_smt_and_dual_cisd_trap_cap(self) -> None:
+        from desk_overlays import compute_cross_index_smt
+
+        base = _et_ts("2026-12-03", "10:00")
+        p_bars = []
+        s_bars = []
+        for i in range(25):
+            t = base + i * 60
+            # Both drift down modestly over bars 0..17, with prior lows = 7350 (p) / 500 (s)
+            p_px = 7360.0 - (i % 5) * 2.0
+            s_px = 505.0 - (i % 5) * 0.5
+            p_bars.append({"time": t, "open": p_px + 0.5, "high": p_px + 1.0, "low": p_px - 0.5, "close": p_px, "volume": 100.0})
+            s_bars.append({"time": t, "open": s_px + 0.2, "high": s_px + 0.4, "low": s_px - 0.2, "close": s_px, "volume": 100.0})
+        # Make bar 15 bullish so bar 16 starts a fresh bearish delivery run, then explicit prior swing lows at bar 16
+        p_bars[15] = {"time": base + 15 * 60, "open": 7354.0, "high": 7356.0, "low": 7353.5, "close": 7355.5, "volume": 100.0}
+        s_bars[15] = {"time": base + 15 * 60, "open": 502.0, "high": 503.0, "low": 501.8, "close": 502.8, "volume": 100.0}
+        p_bars[16] = {"time": base + 16 * 60, "open": 7356.0, "high": 7356.5, "low": 7350.0, "close": 7351.0, "volume": 100.0}
+        s_bars[16] = {"time": base + 16 * 60, "open": 503.0, "high": 503.2, "low": 500.0, "close": 500.5, "volume": 100.0}
+        # Bar 17: Primary sweeps below 7350 and reclaims + breaks CISD (>7356), while sibling holds >= 500 and NEVER breaks CISD (>503)
+        p_bars[17] = {"time": base + 17 * 60, "open": 7350.5, "high": 7358.0, "low": 7347.0, "close": 7357.5, "volume": 100.0}
+        s_bars[17] = {"time": base + 17 * 60, "open": 501.0, "high": 502.0, "low": 500.5, "close": 501.2, "volume": 100.0}
+        # Bars 18..24: sibling remains flat/bearish without breaking CISD -> >4m later becomes SINGLE_ONLY_TRAP
+        for j in range(18, 25):
+            t = base + j * 60
+            p_bars[j] = {"time": t, "open": 7356.0, "high": 7358.0, "low": 7355.0, "close": 7357.0, "volume": 100.0}
+            s_bars[j] = {"time": t, "open": 501.5, "high": 501.8, "low": 500.2, "close": 500.8, "volume": 100.0}
+
+        res = compute_cross_index_smt(p_bars, s_bars)
+        self.assertTrue(any(e["kind"] == "BULL_SMT" and e["primary_swept"] for e in res["events"]))
+        self.assertEqual(res["by_time"][base + 17 * 60]["bull_cisd_status"], "PENDING")
+        self.assertEqual(res["latest"]["bull_cisd_status"], "SINGLE_ONLY_TRAP")
 
 
 if __name__ == "__main__":

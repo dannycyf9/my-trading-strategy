@@ -697,6 +697,55 @@ class FlowEngineTests(unittest.TestCase):
             finally:
                 book.close()
 
+    def test_purple_wall_asymmetry_and_squeeze_trap(self):
+        # 1) Isolated Above-Spot Purple (Broken Put Wall) penalizes Call & blocks room
+        hm_broken = _sample_heatmap(
+            self.now_et,
+            spot=100.0,
+            cells=[
+                {"strike_usd": 98.0, "expiration": "2026-12-18", "net_dealer_gex_usd": 300_000.0},
+                {"strike_usd": 102.0, "expiration": "2026-12-18", "net_dealer_gex_usd": -1_000_000.0},
+            ],
+        )
+        res_call = classify_gex_3d(
+            hm_broken, right="C", strike=103.0, expiration="2026-12-18", dte=17, now_et=self.now_et, cfg=self.cfg
+        )
+        self.assertEqual(res_call.purple_regime, "ABOVE_BROKEN_PW")
+        self.assertFalse(res_call.anchor_room_ok)
+        self.assertEqual(res_call.anchor_permission, "破位紫阻警示")
+        self.assertLessEqual(res_call.score, 0)
+
+        # 2) Below-Spot Purple->Yellow vacuum channel gives +2 Put boost
+        hm_put = _sample_heatmap(
+            self.now_et,
+            spot=100.0,
+            cells=[
+                {"strike_usd": 101.0, "expiration": "2026-12-18", "net_dealer_gex_usd": 400_000.0},
+                {"strike_usd": 97.0, "expiration": "2026-12-18", "net_dealer_gex_usd": -1_000_000.0},
+                {"strike_usd": 93.0, "expiration": "2026-12-18", "net_dealer_gex_usd": 900_000.0},
+            ],
+        )
+        res_put = classify_gex_3d(
+            hm_put, right="P", strike=97.0, expiration="2026-12-18", dte=17, now_et=self.now_et, cfg=self.cfg
+        )
+        self.assertEqual(res_put.purple_regime, "BELOW_VACUUM_YELLOW")
+        self.assertGreaterEqual(res_put.score, 2)
+
+        # 3) PLTR-style Above Purple + Outer Yellow warns Put squeeze trap
+        hm_pltr = _sample_heatmap(
+            self.now_et,
+            spot=100.0,
+            cells=[
+                {"strike_usd": 102.0, "expiration": "2026-12-18", "net_dealer_gex_usd": -1_000_000.0},
+                {"strike_usd": 106.0, "expiration": "2026-12-18", "net_dealer_gex_usd": 900_000.0},
+            ],
+        )
+        res_pltr = classify_gex_3d(
+            hm_pltr, right="P", strike=99.0, expiration="2026-12-18", dte=17, now_et=self.now_et, cfg=self.cfg
+        )
+        self.assertEqual(res_pltr.purple_regime, "ABOVE_SQUEEZE_TRAP")
+        self.assertIsNotNone(res_pltr.purple_warning)
+
 
 if __name__ == "__main__":
     unittest.main()

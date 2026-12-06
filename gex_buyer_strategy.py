@@ -1119,10 +1119,106 @@ def _find_springboard(ticker: str, fr: HeatmapFrame, cx: IntradayContext, gmin: 
     ), ""
 
 
-def _find_squeeze(fr: HeatmapFrame, cx: IntradayContext, gmin: float, regime: str, history: list[HeatmapFrame]) -> tuple[_StructureCandidate | None, str]:
+def _purple_to_yellow_channel(
+    cells: tuple[tuple[float, float], ...],
+    spot: float,
+    gmin: float,
+    *,
+    below: bool,
+) -> tuple[float, float, float, float] | None:
+    """Find dominant negative GEX ('Purple') paired with outer positive GEX ('Yellow') magnet."""
+    if spot <= 0:
+        return None
+    if below:
+        neg_nodes = [(k, g) for k, g in cells if g <= -gmin and k < spot and (spot - k) / spot <= 0.035]
+        if not neg_nodes:
+            return None
+        pk, pg = min(neg_nodes, key=lambda c: c[1])
+        pos_outer = [(k, g) for k, g in cells if g >= max(gmin, 0.50 * abs(pg)) and k < pk]
+        if not pos_outer:
+            return None
+        yk, yg = max(pos_outer, key=lambda c: c[1])
+        return pk, pg, yk, yg
+    neg_nodes = [(k, g) for k, g in cells if g <= -gmin and k > spot and (k - spot) / spot <= 0.035]
+    if not neg_nodes:
+        return None
+    pk, pg = min(neg_nodes, key=lambda c: c[1])
+    pos_outer = [(k, g) for k, g in cells if g >= max(gmin, 0.50 * abs(pg)) and k > pk]
+    if not pos_outer:
+        return None
+    yk, yg = max(pos_outer, key=lambda c: c[1])
+    return pk, pg, yk, yg
+
+
+def _find_avalanche(
+    ticker: str,
+    fr: HeatmapFrame,
+    cx: IntradayContext,
+    gmin: float,
+    regime: str,
+    history: list[HeatmapFrame],
+    clock_et: time | None = None,
+) -> tuple[_StructureCandidate | None, str]:
+    """Downside Purple->Yellow vacuum waterfall (Playbook VACUUM_TO_MAGNET_INTRADAY)."""
+    S, cells, idx = fr.spot, fr.cells, is_index(ticker)
+    if regime == "RANGE_BUFFER":
+        return None, "RANGE_BUFFER regime"
+    chan = _purple_to_yellow_channel(cells, S, gmin, below=True)
+    if chan is None:
+        return None, "no below Purple->Yellow vacuum channel"
+    pk, pg, yk, yg = chan
+    if clock_et is not None and clock_et > time(10, 30):
+        if node_growth_state(history, pk) == "GROWING":
+            return None, "post-10:30 purple GEX expansion favors pin (2.1% breakout)"
+    if any(yk < k < S and g >= max(gmin, 0.25 * yg) for k, g in cells):
+        return None, "intermediate positive floor blocks avalanche"
+    veto_pin, pin_note = _pin_veto(cells, S, yk, yg)
+    if veto_pin:
+        return None, pin_note
+    run = (S - yk) / S
+    min_sp = HW.min_target_space_index if idx else 0.012
+    if not (min_sp <= run <= 0.055):
+        return None, f"avalanche runway {run * 100:.2f}% out of range"
+    ok, gap_note = _gap_ok(cells, S, yk)
+    if not ok:
+        return None, gap_note
+    path = [(k, g) for k, g in cells if yk < k < S and abs(g) >= 0.1 * gmin]
+    ns, ps = sum(-g for _, g in path if g < 0), sum(g for _, g in path if g > 0)
+    if ns <= 0 or ns < SQ_PATH_NEG_RATIO * ps:
+        return None, "insufficient negative gamma fuel along avalanche path"
+    t5, t15 = cx.tick_ret_5m, cx.ret_15m
+    if t5 is None or t15 is None:
+        return None, "insufficient 5m/15m return context"
+    if not (cx.intraday_ret <= -0.0015 and t5 <= 0 and t15 <= -0.0008 and S <= cx.vwap):
+        return None, "bearish breakdown criteria unmet"
+    if len(history) < 4:
+        return None, "need 4 snapshots for 15m avalanche momentum"
+    prev_spots = [f.spot for f in history[-4:-1]]
+    drop = 1.0 - S / prev_spots[0]
+    if not (S < min(prev_spots) and drop >= SQ_MOMENTUM_15M):
+        return None, "not a 15m low with >= -0.3% momentum"
+    return _StructureCandidate(
+        "SHORT_GAMMA_AVALANCHE", "BEARISH", pk, pg, yk, None, run,
+        run / _stop_risk(None), "EFFECTIVE_BREAKOUT",
+        f"Purple {pk:g} -> Yellow {yk:g} ({run * 100:.2f}%) | neg fuel {ns / 1e6:.1f}M",
+    ), ""
+
+
+def _find_squeeze(
+    fr: HeatmapFrame,
+    cx: IntradayContext,
+    gmin: float,
+    regime: str,
+    history: list[HeatmapFrame],
+    clock_et: time | None = None,
+) -> tuple[_StructureCandidate | None, str]:
     S, cells = fr.spot, fr.cells
     if regime == "RANGE_BUFFER":
         return None, "RANGE_BUFFER regime"
+    if clock_et is not None and clock_et > time(10, 30):
+        near_neg = [k for k, g in cells if g <= -gmin and S * 0.995 <= k <= S * 1.005]
+        if any(node_growth_state(history, k) == "GROWING" for k in near_neg):
+            return None, "post-10:30 purple GEX expansion favors pin (2.1% breakout)"
     above = [(k, g) for k, g in cells if g > 0 and k > S]
     if not above:
         return None, "no positive node above spot"
@@ -1131,6 +1227,8 @@ def _find_squeeze(fr: HeatmapFrame, cx: IntradayContext, gmin: float, regime: st
     pos_total = sum(g for _, g in cells if g > 0) or 1.0
     if cw[1] < max(gmin, 2.0 * tp) or cw[1] / pos_total < 0.18:
         return None, "call wall concentration < 18% or below threshold"
+    if clock_et is not None and clock_et >= time(13, 0) and cw[1] / pos_total < 0.25:
+        return None, "afternoon 0DTE squeeze requires >= 25% outer Yellow magnet"
     if any(S < k < cw[0] and g > 0.25 * cw[1] for k, g in cells):
         return None, "intermediate positive wall blocks squeeze"
     step = _strike_step(cells, S)
@@ -1221,7 +1319,8 @@ def evaluate_gex_buyer(
     finders = (
         ("CLIFF", lambda: _find_cliff(ticker, cur, cx, gmin, migration, history)),
         ("SPRINGBOARD", lambda: _find_springboard(ticker, cur, cx, gmin, migration, history)),
-        ("SQUEEZE", lambda: _find_squeeze(cur, cx, gmin, regime, history)),
+        ("SQUEEZE", lambda: _find_squeeze(cur, cx, gmin, regime, history, clock)),
+        ("AVALANCHE", lambda: _find_avalanche(ticker, cur, cx, gmin, regime, history, clock)),
     )
     for label, fn in finders:
         cand, why = fn()

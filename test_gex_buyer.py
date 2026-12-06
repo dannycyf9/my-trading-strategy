@@ -524,6 +524,44 @@ class GexBuyerTests(unittest.TestCase):
         t_eod = datetime(2026, 12, 1, 15, 50, 10, tzinfo=ET)
         self.assertEqual(next_mark_tick(t_eod), datetime(2026, 12, 1, 15, 50, 25, tzinfo=ET))
 
+    def test_downside_avalanche_and_1030_polarity_flip(self):
+        # Downside Purple->Yellow vacuum channel fires SHORT_GAMMA_AVALANCHE before 10:30 even if Purple is GROWING
+        now_am = datetime(2026, 11, 11, 10, 20, tzinfo=ET)
+        t0 = now_am - timedelta(minutes=25)
+        t1 = now_am - timedelta(minutes=20)
+        t2 = now_am - timedelta(minutes=15)
+        t3 = now_am - timedelta(minutes=5)
+        next_exp = (now_am.date() + timedelta(days=3)).isoformat()
+        extra = {next_exp: {98.5: -2.0e6}}
+        c_early = [(97.0, 4.0e6), (98.5, -2.5e6), (99.0, -2.0e6), (101.0, 1.0e6)]
+        c_grow = [(97.0, 4.0e6), (98.5, -3.5e6), (99.0, -2.5e6), (101.0, 1.0e6)]
+        hist_am = [
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t0, 100.2, c_early, extra), now_am, check_freshness=False),
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t1, 100.1, c_early, extra), now_am, check_freshness=False),
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t2, 100.0, c_grow, extra), now_am, check_freshness=False),
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t3, 99.6, c_grow, extra), now_am, check_freshness=True),
+        ]
+        cand_am, reasons_am = evaluate_gex_buyer("AMD", hist_am, now_am)
+        self.assertIsNotNone(cand_am, f"Expected AVALANCHE before 10:30, got {reasons_am}")
+        self.assertEqual(cand_am.structure_type, "SHORT_GAMMA_AVALANCHE")
+        self.assertEqual(cand_am.right, "P")
+
+        # Exact same growing purple structure AFTER 10:30 ET is blocked by 10:30 polarity flip (2.1% breakout rule)
+        now_pm = datetime(2026, 11, 11, 11, 15, tzinfo=ET)
+        t0p = now_pm - timedelta(minutes=25)
+        t1p = now_pm - timedelta(minutes=20)
+        t2p = now_pm - timedelta(minutes=15)
+        t3p = now_pm - timedelta(minutes=5)
+        hist_pm = [
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t0p, 100.2, c_early, extra), now_pm, check_freshness=False),
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t1p, 100.1, c_early, extra), now_pm, check_freshness=False),
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t2p, 100.0, c_grow, extra), now_pm, check_freshness=False),
+            parse_heatmap_frame("AMD", _hm_payload("AMD", t3p, 99.6, c_grow, extra), now_pm, check_freshness=True),
+        ]
+        cand_pm, reasons_pm = evaluate_gex_buyer("AMD", hist_pm, now_pm)
+        self.assertIsNone(cand_pm)
+        self.assertTrue(any("post-10:30 purple GEX expansion favors pin" in r for r in reasons_pm))
+
 
 if __name__ == "__main__":
     unittest.main()

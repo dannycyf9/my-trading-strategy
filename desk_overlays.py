@@ -14,7 +14,7 @@ Safety: OBSERVATION_ONLY — strictly causal (no future bars used).
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -156,82 +156,159 @@ def compute_ict_overlays(
     ibh = round(max(float(b["high"]) for b in ib_bars), 4) if ib_bars else None
     ibl = round(min(float(b["low"]) for b in ib_bars), 4) if ib_bars else None
 
-    # Causal FVGs + causal mitigation tracking
+    # Causal FVGs + 9:30 1st P.FVG + causal mitigation & IFVG inversion tracking
     fvgs: list[dict[str, Any]] = []
     last_time = int(ordered[-1]["time"])
+    first_p_start = int(datetime.fromisoformat(f"{sess}T09:30:00").replace(tzinfo=ET).astimezone(timezone.utc).timestamp())
+    first_p_end = int(datetime.fromisoformat(f"{sess}T09:45:00").replace(tzinfo=ET).astimezone(timezone.utc).timestamp())
+    found_first_p = False
     for i in range(2, len(ordered)):
         b0, b2 = ordered[i - 2], ordered[i]
         spot_ref = max(1e-6, float(b2["close"]))
         min_gap = 0.0004 * spot_ref
+        t0 = int(b0["time"])
 
         if float(b2["low"]) > float(b0["high"]) and (float(b2["low"]) - float(b0["high"])) >= min_gap:
+            top_px = round(float(b2["low"]), 4)
+            bot_px = round(float(b0["high"]), 4)
+            is_first_p = (not found_first_p) and (first_p_start <= t0 <= first_p_end)
+            if is_first_p:
+                found_first_p = True
             fvgs.append({
                 "kind": "BULL_FVG",
-                "start_time": int(b0["time"]),
+                "start_time": t0,
                 "end_time": last_time,
-                "top": round(float(b2["low"]), 4),
-                "bottom": round(float(b0["high"]), 4),
+                "top": top_px,
+                "bottom": bot_px,
+                "ce_level": round(0.5 * (top_px + bot_px), 4),
+                "is_first_p_fvg": is_first_p,
                 "mitigated": False,
                 "mitigated_time": None,
+                "inverted": False,
+                "inverted_time": None,
+                "inverted_kind": None,
                 "_created_idx": i,
             })
         elif float(b2["high"]) < float(b0["low"]) and (float(b0["low"]) - float(b2["high"])) >= min_gap:
+            top_px = round(float(b0["low"]), 4)
+            bot_px = round(float(b2["high"]), 4)
+            is_first_p = (not found_first_p) and (first_p_start <= t0 <= first_p_end)
+            if is_first_p:
+                found_first_p = True
             fvgs.append({
                 "kind": "BEAR_FVG",
-                "start_time": int(b0["time"]),
+                "start_time": t0,
                 "end_time": last_time,
-                "top": round(float(b0["low"]), 4),
-                "bottom": round(float(b2["high"]), 4),
+                "top": top_px,
+                "bottom": bot_px,
+                "ce_level": round(0.5 * (top_px + bot_px), 4),
+                "is_first_p_fvg": is_first_p,
                 "mitigated": False,
                 "mitigated_time": None,
+                "inverted": False,
+                "inverted_time": None,
+                "inverted_kind": None,
                 "_created_idx": i,
             })
 
-    # Causal mitigation pass strictly after FVG creation bar
+    # Causal mitigation & IFVG inversion pass strictly after FVG creation bar
     for fvg in fvgs:
         c_idx = fvg.pop("_created_idx")
         mid_lvl = 0.5 * (fvg["top"] + fvg["bottom"])
         for j in range(c_idx + 1, len(ordered)):
             bj = ordered[j]
-            if fvg["kind"] == "BULL_FVG" and float(bj["low"]) <= mid_lvl:
-                fvg["mitigated"] = True
-                fvg["mitigated_time"] = int(bj["time"])
-                fvg["end_time"] = int(bj["time"])
-                break
-            if fvg["kind"] == "BEAR_FVG" and float(bj["high"]) >= mid_lvl:
-                fvg["mitigated"] = True
-                fvg["mitigated_time"] = int(bj["time"])
-                fvg["end_time"] = int(bj["time"])
-                break
+            bt = int(bj["time"])
+            b_close = float(bj["close"])
+            if fvg["kind"] == "BULL_FVG":
+                if not fvg["mitigated"] and float(bj["low"]) <= mid_lvl:
+                    fvg["mitigated"] = True
+                    fvg["mitigated_time"] = bt
+                    fvg["end_time"] = bt
+                if b_close < fvg["bottom"]:
+                    fvg["inverted"] = True
+                    fvg["inverted_time"] = bt
+                    fvg["inverted_kind"] = "BEAR_IFVG"
+                    fvg["mitigated"] = True
+                    fvg["mitigated_time"] = fvg["mitigated_time"] or bt
+                    fvg["end_time"] = bt
+                    break
+            else:
+                if not fvg["mitigated"] and float(bj["high"]) >= mid_lvl:
+                    fvg["mitigated"] = True
+                    fvg["mitigated_time"] = bt
+                    fvg["end_time"] = bt
+                if b_close > fvg["top"]:
+                    fvg["inverted"] = True
+                    fvg["inverted_time"] = bt
+                    fvg["inverted_kind"] = "BULL_IFVG"
+                    fvg["mitigated"] = True
+                    fvg["mitigated_time"] = fvg["mitigated_time"] or bt
+                    fvg["end_time"] = bt
+                    break
 
-    # Prioritize unmitigated + most recent FVGs (up to 12)
+    first_p_fvg = next((f for f in fvgs if f.get("is_first_p_fvg")), None)
     recent_fvgs = fvgs[-12:]
+    if first_p_fvg is not None and first_p_fvg not in recent_fvgs:
+        recent_fvgs = [first_p_fvg, *recent_fvgs[-11:]]
 
-    # Causal BSL/SSL liquidity sweeps using prior 15-bar confirmed swing pivots
+    # Helper: causal CISD (Change in State of Delivery) series
+    bull_cisd_at, bear_cisd_at = _compute_causal_cisd_flags(ordered)
+
+    # Causal BSL/SSL liquidity sweeps using prior 15-bar confirmed swing pivots + CISD / 50% C.E / 15:30-MOC tags
     sweeps: list[dict[str, Any]] = []
     lookback = 15
     for i in range(lookback + 2, len(ordered)):
         win = ordered[i - lookback:i]
         prior_hi = max(float(x["high"]) for x in win)
         prior_lo = min(float(x["low"]) for x in win)
+        box_ce = 0.5 * (prior_hi + prior_lo)
         bi = ordered[i]
         hi, lo, cl, op = float(bi["high"]), float(bi["low"]), float(bi["close"]), float(bi["open"])
-        if hi > prior_hi and cl < prior_hi and cl < op:
-            if not sweeps or (int(bi["time"]) - sweeps[-1]["time"]) >= 300:
-                sweeps.append({"time": int(bi["time"]), "price": round(hi, 4), "kind": "BSL_SWEEP", "label": "BSL扫高"})
-        elif lo < prior_lo and cl > prior_lo and cl > op:
-            if not sweeps or (int(bi["time"]) - sweeps[-1]["time"]) >= 300:
-                sweeps.append({"time": int(bi["time"]), "price": round(lo, 4), "kind": "SSL_SWEEP", "label": "SSL扫低"})
+        t_i = int(bi["time"])
+        et_clock = datetime.fromtimestamp(t_i, tz=timezone.utc).astimezone(ET).time()
+        macro_tag = None
+        if time(15, 28) <= et_clock <= time(15, 47):
+            macro_tag = "CM-1 15:30预谋"
+        elif time(15, 48) <= et_clock <= time(15, 56):
+            macro_tag = "CM-3 MOC海龟汤"
 
-    # ET Macro / Killzone windows
+        if hi > prior_hi and cl < prior_hi and cl < op:
+            if not sweeps or (t_i - sweeps[-1]["time"]) >= 300:
+                cisd_ok = bear_cisd_at[i] or (i + 1 < len(ordered) and bear_cisd_at[i + 1])
+                ce_broken = cl < box_ce
+                srp_score = (30 if cl < prior_hi else 0) + (30 if cisd_ok else 0) + (15 if ce_broken else 0)
+                sweeps.append({
+                    "time": t_i, "price": round(hi, 4), "kind": "BSL_SWEEP", "label": "BSL扫高",
+                    "cisd_confirmed": cisd_ok, "ce_broken": ce_broken, "srp_score": srp_score, "macro_tag": macro_tag,
+                })
+        elif lo < prior_lo and cl > prior_lo and cl > op:
+            if not sweeps or (t_i - sweeps[-1]["time"]) >= 300:
+                cisd_ok = bull_cisd_at[i] or (i + 1 < len(ordered) and bull_cisd_at[i + 1])
+                ce_broken = cl > box_ce
+                srp_score = (30 if cl > prior_lo else 0) + (30 if cisd_ok else 0) + (15 if ce_broken else 0)
+                sweeps.append({
+                    "time": t_i, "price": round(lo, 4), "kind": "SSL_SWEEP", "label": "SSL扫低",
+                    "cisd_confirmed": cisd_ok, "ce_broken": ce_broken, "srp_score": srp_score, "macro_tag": macro_tag,
+                })
+
+    # Latest bar CBP / SRP causal precursor scores (01_ES_NQ Report formulas)
+    precursors = _compute_latest_precursors(ordered, sweeps)
+
+    # Full RTH ET Macro / Killzone windows
     def _et_epoch(hm: str) -> int:
         return int(datetime.fromisoformat(f"{sess}T{hm}:00").replace(tzinfo=ET).astimezone(timezone.utc).timestamp())
 
     sessions = [
+        {"name": "Open Impulse", "start": _et_epoch("09:30"), "end": _et_epoch("09:49"), "color": "rgba(245, 158, 11, 0.06)"},
         {"name": "Macro 1", "start": _et_epoch("09:50"), "end": _et_epoch("10:10"), "color": "rgba(59, 130, 246, 0.08)"},
         {"name": "Silver Bullet", "start": _et_epoch("10:00"), "end": _et_epoch("11:00"), "color": "rgba(99, 102, 241, 0.06)"},
         {"name": "Macro 2", "start": _et_epoch("10:50"), "end": _et_epoch("11:10"), "color": "rgba(59, 130, 246, 0.08)"},
+        {"name": "Lunch Macro", "start": _et_epoch("11:50"), "end": _et_epoch("12:10"), "color": "rgba(148, 163, 184, 0.06)"},
+        {"name": "PM Macro 1", "start": _et_epoch("13:10"), "end": _et_epoch("13:40"), "color": "rgba(59, 130, 246, 0.07)"},
         {"name": "PM SB", "start": _et_epoch("14:00"), "end": _et_epoch("15:00"), "color": "rgba(16, 185, 129, 0.06)"},
+        {"name": "PM Macro 2", "start": _et_epoch("14:50"), "end": _et_epoch("15:10"), "color": "rgba(59, 130, 246, 0.07)"},
+        {"name": "15:30 Premed", "start": _et_epoch("15:15"), "end": _et_epoch("15:45"), "color": "rgba(168, 85, 247, 0.07)"},
+        {"name": "MOC Macro", "start": _et_epoch("15:50"), "end": _et_epoch("16:00"), "color": "rgba(239, 68, 68, 0.07)"},
     ]
 
     return {
@@ -241,9 +318,156 @@ def compute_ict_overlays(
         "ibh": ibh,
         "ibl": ibl,
         "fvgs": recent_fvgs,
+        "first_p_fvg": first_p_fvg,
         "sweeps": sweeps[-10:],
+        "precursors": precursors,
         "sessions": sessions,
     }
+
+
+def _compute_causal_cisd_flags(ordered: list[dict[str, Any]]) -> tuple[list[bool], list[bool]]:
+    """Detect Change in State of Delivery (CISD) strictly causally at bar close."""
+    n = len(ordered)
+    bull_flags = [False] * n
+    bear_flags = [False] * n
+    last_down_open: float | None = None
+    last_up_open: float | None = None
+    for i, b in enumerate(ordered):
+        op, cl = float(b["open"]), float(b["close"])
+        if cl > op and last_down_open is not None and cl > last_down_open:
+            bull_flags[i] = True
+            last_down_open = None
+        if cl < op and last_up_open is not None and cl < last_up_open:
+            bear_flags[i] = True
+            last_up_open = None
+        if cl < op:
+            # Anchor start of consecutive bearish delivery run (prev bar wasn't bearish, else keep series open)
+            if i == 0 or float(ordered[i - 1]["close"]) >= float(ordered[i - 1]["open"]):
+                last_down_open = op
+        elif cl > op:
+            if i == 0 or float(ordered[i - 1]["close"]) <= float(ordered[i - 1]["open"]):
+                last_up_open = op
+    return bull_flags, bear_flags
+
+
+def _compute_latest_precursors(
+    ordered: list[dict[str, Any]],
+    sweeps: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute causal CBP (Consolidation Breakout) & SRP (Sweep Reversal) scores on latest bar."""
+    if len(ordered) < 6:
+        return {"cbp_bull": 0, "cbp_bear": 0, "srp_latest": 0}
+    box = ordered[-min(10, len(ordered)):]
+    box_hi = max(float(b["high"]) for b in box)
+    box_lo = min(float(b["low"]) for b in box)
+    rng = max(1e-6, box_hi - box_lo)
+    recent3 = ordered[-3:]
+    outer_bull = all(float(b["close"]) >= box_lo + 0.65 * rng for b in recent3)
+    outer_bear = all(float(b["close"]) <= box_lo + 0.35 * rng for b in recent3)
+    wicks_lo = sum(min(float(b["open"]), float(b["close"])) - float(b["low"]) for b in recent3)
+    wicks_hi = sum(float(b["high"]) - max(float(b["open"]), float(b["close"])) for b in recent3)
+    cbp_bull = (35 if outer_bull else 0) + (25 if wicks_lo > wicks_hi else 0) + (15 if (float(box[-1]["high"]) - float(box[-1]["low"])) >= 0.8 * (rng / len(box)) else 0)
+    cbp_bear = (35 if outer_bear else 0) + (25 if wicks_hi > wicks_lo else 0) + (15 if (float(box[-1]["high"]) - float(box[-1]["low"])) >= 0.8 * (rng / len(box)) else 0)
+    srp_latest = int(sweeps[-1]["srp_score"]) if sweeps else 0
+    return {"cbp_bull": cbp_bull, "cbp_bear": cbp_bear, "srp_latest": srp_latest}
+
+
+def compute_cross_index_smt(
+    primary_bars_1m: list[dict[str, Any]],
+    sibling_bars_1m: list[dict[str, Any]],
+    *,
+    lookback: int = 15,
+    cisd_window_sec: int = 240,
+) -> dict[str, Any]:
+    """Strictly causal dual-index SMT divergence & 4-minute Dual-CISD closure evaluator."""
+    if not primary_bars_1m or not sibling_bars_1m:
+        return {"events": [], "by_time": {}, "latest": None}
+
+    p_map = {int(b["time"]): b for b in primary_bars_1m}
+    s_map = {int(b["time"]): b for b in sibling_bars_1m}
+    common_t = sorted(p_map.keys() & s_map.keys())
+    if len(common_t) < lookback + 2:
+        return {"events": [], "by_time": {}, "latest": None}
+
+    p_ord = [p_map[t] for t in common_t]
+    s_ord = [s_map[t] for t in common_t]
+    p_bull_cisd, p_bear_cisd = _compute_causal_cisd_flags(p_ord)
+    s_bull_cisd, s_bear_cisd = _compute_causal_cisd_flags(s_ord)
+
+    last_p_bull: int | None = None
+    last_s_bull: int | None = None
+    last_p_bear: int | None = None
+    last_s_bear: int | None = None
+
+    events: list[dict[str, Any]] = []
+    by_time: dict[int, dict[str, Any]] = {}
+
+    for i, t in enumerate(common_t):
+        if p_bull_cisd[i]:
+            last_p_bull = t
+        if s_bull_cisd[i]:
+            last_s_bull = t
+        if p_bear_cisd[i]:
+            last_p_bear = t
+        if s_bear_cisd[i]:
+            last_s_bear = t
+
+        smt_bull = False
+        smt_bear = False
+        primary_swept = False
+        if i >= lookback:
+            p_win = p_ord[i - lookback:i]
+            s_win = s_ord[i - lookback:i]
+            p_hi = max(float(x["high"]) for x in p_win)
+            p_lo = min(float(x["low"]) for x in p_win)
+            s_hi = max(float(x["high"]) for x in s_win)
+            s_lo = min(float(x["low"]) for x in s_win)
+
+            pb = p_ord[i]
+            sb = s_ord[i]
+            p_swept_low = float(pb["low"]) < p_lo and float(pb["close"]) > float(pb["open"])
+            s_swept_low = float(sb["low"]) < s_lo and float(sb["close"]) > float(sb["open"])
+            p_held_low = float(pb["low"]) >= p_lo
+            s_held_low = float(sb["low"]) >= s_lo
+
+            p_swept_high = float(pb["high"]) > p_hi and float(pb["close"]) < float(pb["open"])
+            s_swept_high = float(sb["high"]) > s_hi and float(sb["close"]) < float(sb["open"])
+            p_held_high = float(pb["high"]) <= p_hi
+            s_held_high = float(sb["high"]) <= s_hi
+
+            if (p_swept_low and s_held_low) or (s_swept_low and p_held_low):
+                smt_bull = True
+                primary_swept = p_swept_low
+                events.append({"time": t, "kind": "BULL_SMT", "primary_swept": primary_swept})
+            if (p_swept_high and s_held_high) or (s_swept_high and p_held_high):
+                smt_bear = True
+                primary_swept = p_swept_high
+                events.append({"time": t, "kind": "BEAR_SMT", "primary_swept": primary_swept})
+
+        def _cisd_status(lp: int | None, ls: int | None) -> str:
+            if lp is None:
+                return "NONE"
+            age_p = t - lp
+            if ls is not None and abs(lp - ls) <= cisd_window_sec and (t - min(lp, ls)) <= cisd_window_sec:
+                return "CONFIRMED"
+            if age_p <= cisd_window_sec:
+                return "PENDING"
+            if ls is None or ls < lp - cisd_window_sec:
+                return "SINGLE_ONLY_TRAP"
+            return "NONE"
+
+        rec = {
+            "time": t,
+            "smt_bull": smt_bull,
+            "smt_bear": smt_bear,
+            "primary_swept": primary_swept,
+            "bull_cisd_status": _cisd_status(last_p_bull, last_s_bull),
+            "bear_cisd_status": _cisd_status(last_p_bear, last_s_bear),
+        }
+        by_time[t] = rec
+
+    latest = by_time[common_t[-1]] if common_t else None
+    return {"events": events[-20:], "by_time": by_time, "latest": latest}
 
 
 def compute_gex_diagnostics(gex_live: dict[str, Any] | None, spot: float | None) -> dict[str, Any]:
@@ -479,6 +703,7 @@ def compute_resonance_signals(
     vwap_series: list[dict[str, Any]] | None = None,
     gex_live: dict[str, Any] | None = None,
     micro_signals: list[dict[str, Any]] | None = None,
+    sibling_bars_1m: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Compute strictly causal multi-indicator resonance signal clusters (tier >= 2).
 
@@ -581,6 +806,8 @@ def compute_resonance_signals(
     last_dir_ts: dict[str, int] = {"BULL": -1, "BEAR": -1}
     clusters: list[dict[str, Any]] = []
     zero_f = {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0}
+    cross_smt = compute_cross_index_smt(ordered, sibling_bars_1m) if sibling_bars_1m else None
+    cross_by_t = cross_smt["by_time"] if cross_smt else {}
 
     for i, b in enumerate(ordered):
         t = int(b["time"])
@@ -745,8 +972,25 @@ def compute_resonance_signals(
         elif len(bear_tags) >= 2 and len(bear_tags) > len(bull_tags):
             side, tags = "BEAR", bear_tags
 
+        single_cisd_trap = False
+        if side and cross_by_t:
+            # Causal 4-minute cross-index SMT & Dual-CISD check
+            win_smt = [cross_by_t[t - off] for off in (0, 60, 120, 180, 240) if (t - off) in cross_by_t]
+            if side == "BULL":
+                has_smt = any(w["smt_bull"] for w in win_smt)
+                cisd_st = cross_by_t[t]["bull_cisd_status"] if t in cross_by_t else "NONE"
+            else:
+                has_smt = any(w["smt_bear"] for w in win_smt)
+                cisd_st = cross_by_t[t]["bear_cisd_status"] if t in cross_by_t else "NONE"
+            if cisd_st == "CONFIRMED" or has_smt:
+                tags.append("◆双指SMT/CISD")
+            elif cisd_st == "SINGLE_ONLY_TRAP":
+                single_cisd_trap = True
+                tags.append("⚠单指CISD陷阱")
+
         if side:
-            cooldown = 120 if len(tags) >= 3 else 300
+            eff_tier = min(len(tags), 2) if single_cisd_trap else len(tags)
+            cooldown = 120 if eff_tier >= 3 else 300
             if (t - last_dir_ts[side]) >= cooldown:
                 last_dir_ts[side] = t
                 et_hm = datetime.fromtimestamp(t, tz=timezone.utc).astimezone(ET).strftime("%H:%M")
@@ -755,8 +999,9 @@ def compute_resonance_signals(
                     "ts_ms": t * 1000,
                     "et_time": et_hm,
                     "direction": side,
-                    "tier": len(tags),
+                    "tier": eff_tier,
                     "tags": tags,
+                    "single_cisd_trap": single_cisd_trap,
                     "price": round(c, 4),
                     "high": round(h, 4),
                     "low": round(lo, 4),

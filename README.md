@@ -9,15 +9,15 @@
 1. **引擎 1 · SPX 0DTE 垂直价差卖方 (`market_monitor.py`)** — `09:20 ET`（`06:20 AM PT`）启动
    - 仅使用 `SPX` Heatmap + 5 分钟 K 线，10:00–12:30 ET 入场、13:00 ET 强平，推送至 `#spx日内垂直交易`。
 2. **引擎 2 · GEX 0DTE/1DTE 方向买方 (`gex_buyer_monitor.py`)** — `09:22 ET`（`06:22 AM PT`）启动
-   - 扫描 15 只高流动性核心标的（5 分钟 Heatmap 快照 + 1 分钟批量报价与 Parity 现货校验），3 层评分≥55，-22%/+150% 双轨棘轮管理（**2 次连续确认 + 宽点差 >15% `Stops-on-Hold` 暂停止损 + 标的端 ATR / Delta 自适应吊灯追踪**），`15:40 ET` 强平 0DTE（避开 MOC 尾盘跳空），推送至 `#gex-0dte方向买方`。
+   - 扫描 15 只高流动性核心标的（5 分钟 Heatmap 快照 + 1 分钟批量报价与 Parity 现货校验），3 层评分≥55（含 **`SHORT_GAMMA_AVALANCHE` 下行紫→黄真空瀑布**与 **`10:30 ET` 负 GEX 增仓极性分水岭**防御），-22%/+150% 双轨棘轮管理（**2 次连续确认 + 宽点差 >15% `Stops-on-Hold` 暂停止损 + 标的端 ATR / Delta 自适应吊灯追踪**），`15:40 ET` 强平 0DTE（避开 MOC 尾盘跳空），推送至 `#gex-0dte方向买方`。
 3. **引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — `09:24 ET`（`06:24 AM PT`）启动
-   - 每 2 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–120 DTE、告警年龄 ≤ 5 分钟），**前置过滤 OPRA 绑股多腿/对倒条件码**（`k/n-s/c/d/h/P/QCC`）并划分 **`ISO_OPENING / SWEEP / LOB_OPENING / AUCTION_SMALL / STANDARD`** 确信度层级；**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签、ANCHOR 空间余量与执行价差/追高门禁（Ask 入场）。
+   - 每 2 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–120 DTE、告警年龄 ≤ 5 分钟），**前置过滤 OPRA 绑股多腿/对倒条件码**（`k/n-s/c/d/h/P/QCC`）并划分 **`ISO_OPENING / SWEEP / LOB_OPENING / AUCTION_SMALL / STANDARD`** 确信度层级；**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签、ANCHOR 空间余量、**非对称大紫规则**（区分下方紫→黄吸铁 `+2`、上方破位大紫 `ABOVE_BROKEN_PW` 禁追 Call 扣分与 `ABOVE_SQUEEZE_TRAP` 逼空警示）与执行价差/追高门禁（Ask 入场）。
    - 同时维护 `MAIN` 主影子账本与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模，持仓按实时 Bid 执行 `-20%` 双确认硬止损（宽点差 >15% 触发 `Stops-on-Hold` 暂停止损）、`+50%` 回吐 `20pp`（底线 `+30%`）移动止盈及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），推送至 `#flow异常大单归因`。
 4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
    - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。
-   - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`** 与 **25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
+   - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt`，单指超 4 分钟未跟进触发 `SINGLE_ONLY_TRAP` 限制升档至 T3+）与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`** 与 **25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
    - **Pulse T3+ 0DTE 本地影子模拟 (`pulse_t3_paper.py` / `--t3-shadow`)**：美东 `09:40–15:20 ET` 内监测到 `SPX` 出现 **T3+** 强共振且当前空仓时，自动在本地 `state/pulse_t3_book.sqlite3` 模拟买入 1 张平值 0DTE `SPXW` Call/Put（实时 Ask 入场、Bid 出场、往返 `$2` 手续费），沿用升级后的 GEX 0DTE 退出引擎（`1.3 × ATR_5m` 标端初始保护 + Delta 自适应吊灯 + `-22%` 2-tick 确认硬止损 + 宽点差 >15% `Stops-on-Hold` + `25m` 钝化截断 + `15:40 ET` / 半日市 `12:40 ET` 强平），可通过 `GET /api/t3-shadow` 与 `pulse_t3_paper.py --summary` 查看胜率与资金收益率，并将开平仓与收盘汇总推送至 `#pulse观察台`（**严格本地模拟，不发送券商订单**）。
-   - **全景叠加指标与底部面板**：VWAP `±1σ / ±2σ`（个股成交量加权、SPX 期权流加权或 TWAP，绝不以 SPY 替代 SPX）、GEX 磁吸/三维墙体诊断、GEX/VEX 二维热力图（`/api/heatmap`）、波动率/IV Rank 与期限结构（`/api/volatility`）、因果 ICT 结构（`IBH/IBL`、`Gap Mid`、`FVG` 失衡区回补追踪、`BSL/SSL` 扫流动性与 Killzones），支持 `state/spx_pulse_desk.sqlite3` 本地缓存免配额快速复盘与 `--reconstruct` 当日历史点火还原。
+   - **全景叠加指标与底部面板**：VWAP `±1σ / ±2σ`（个股成交量加权、SPX 期权流加权或 TWAP，绝不以 SPY 替代 SPX）、GEX 磁吸/三维墙体诊断、GEX/VEX 二维热力图（`/api/heatmap`）、波动率/IV Rank 与期限结构（`/api/volatility`）、完整 **RTH 全时段 ICT Macro 窗口（含 `09:30 1st P.FVG` / 因果 `IFVG` 反转、`CISD` + `50% C.E` 识别、`15:30 预谋 CM-1` / `MOC 海龟汤 CM-3` 与 `CBP/SRP` 前兆评分）**、因果 ICT 结构（`IBH/IBL`、`Gap Mid`、`FVG` 失衡区回补追踪、`BSL/SSL` 扫流动性），支持 `state/spx_pulse_desk.sqlite3` 本地缓存免配额快速复盘与 `--reconstruct` 当日历史点火还原。
 
 ```bash
 # 管理四套无人值守 LaunchAgent（--service spx | gex-buyer | flow | pulse）
@@ -43,7 +43,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 - **双向对称结构（A–G）+ 分层环境门禁**：
   - 看涨结构（`PUT_CREDIT`）：`A–E` 顺势/重心结构需满足现价站在开盘价与日内均价代理（VWAP proxy）上方；若通过**正 Gamma 墙体防守/均值回归结构**（`G` 支撑防守或净 GEX ≥ 0 下的 `F` 正节点收回），不再硬卡开盘价/VWAP proxy。**`G` 墙体须通过 30 分钟持续性检验（较 30 分钟前未衰减 >35%，或净 GEX ≥ 25% 下占全盘 ≥ 25%）**。同时均需满足无负 Gamma 急跌加速、5 分钟回踩/支撑或节点收回确认，短腿在回踩低点与 1×5 分钟波幅以下；选腿若命中强负 GEX 节点（占比 ≥ 15%）自动外移 5 点避让，并记录正 GEX 防守墙。
   - 看跌结构（`CALL_CREDIT`）：对称看跌 `A–E` 需位于开盘价与 VWAP proxy 下方；正 Gamma 下的 `F_bear / G_bear` 阻力防守同样豁免开盘价/VWAP proxy 限制并受同款墙体持续性检验，均需满足无负 Gamma 逼空加速、5 分钟反抽受阻或节点跌破收回确认，短腿在反抽高点与 1×5 分钟波幅以上；同理避让强负 GEX 节点。
-  - **高波动扩展保护**：当日内 5 分钟 `ATR / Spot ≥ 0.28%` 或输入 `VIX1D ≥ 25` 时自动暂停新开卖方信用价差。
+  - **高波动扩展与外侧 35% 吸收保护**：当日内 5 分钟 `ATR / Spot ≥ 0.28%` 或输入 `VIX1D ≥ 25` 时自动暂停新开卖方信用价差；若最近 3 根 K 线稳守近期 6 根盘整箱体外侧 35%（且未破 `50% C.E` 中轴），暂停逆势卖出看跌/看涨信用价差。
 - 5 分钟波幅按参考图定义为最近最多 14 根 5 分钟 K 线高低差的**中位数**，不是 Wilder ATR。
 - Heatmap 的占比按当前可见的 0DTE Top 节点绝对 GEX 作分母，30 分钟变化只对两次快照共有节点计算。共同节点覆盖任意一次快照绝对 GEX 不到 80% 时，自动跳过依赖 30 分钟变化的结构（`A/C/D/E`），仅允许仅依赖当前快照的结构（`B/F/G`）继续参与评估。这个测量仍受 Top 截断偏差影响，不能当作全市场占比。
 - 正负 GEX 是对冲方式估计，不单独决定价格方向。`A–G` 是未验证的研究假设。
@@ -53,7 +53,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ## 运行测试
 
 ```bash
-# 运行全部 126 项单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、共振叠加层与防过拟合晋级门禁）
+# 运行全部 131 项单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、ICT+双指SMT叠加层与防过拟合晋级门禁）
 python3 -m unittest discover -v
 
 # 离线查看 4 套影子账本的日频 DSR / CPCV / CVaR95 统计诊断

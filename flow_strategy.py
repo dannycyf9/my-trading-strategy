@@ -120,6 +120,8 @@ class Gex3DResult:
     anchor_room_reason: str | None = None
     generated_at: str | None = None
     reason: str | None = None
+    purple_regime: str | None = None
+    purple_warning: str | None = None
 
 
 @dataclass(frozen=True)
@@ -482,9 +484,36 @@ def classify_gex_3d(
         elif pos_strike > neg_strike and spot <= pos_strike:
             structure = "悬崖"
 
+    purple_regime: str | None = None
+    purple_warning: str | None = None
+    purple_delta = 0
+    if dom_sign == "-":
+        abs_dom = abs(dom_val)
+        outer_yellow_above = any(k > dom_strike and v >= 0.50 * abs_dom for k, v in nodes.items() if v > 0)
+        outer_yellow_below = any(k < dom_strike and v >= 0.50 * abs_dom for k, v in nodes.items() if v > 0)
+        if not up and dom_side == "下":
+            if outer_yellow_below:
+                purple_delta = 2
+                purple_regime = "BELOW_VACUUM_YELLOW"
+            else:
+                purple_delta = 1
+                purple_regime = "BELOW_VACUUM"
+        elif up and dom_side == "上":
+            if outer_yellow_above:
+                purple_delta = 0
+                purple_regime = "ABOVE_PURPLE_TO_YELLOW"
+            else:
+                purple_delta = -1
+                purple_regime = "ABOVE_BROKEN_PW"
+                purple_warning = "上方孤立大紫(Broken Put Wall)阻力，禁追Call"
+        elif not up and dom_side == "上" and outer_yellow_above:
+            purple_delta = -1
+            purple_regime = "ABOVE_SQUEEZE_TRAP"
+            purple_warning = "上方紫→黄逼空陷阱警示(慎死扛Put)"
+
     score = (
         (1 if path_density == "薄" else 0)
-        + (1 if ahead and dom_sign == "-" else 0)
+        + purple_delta
         - (1 if structure == ("悬崖" if up else "跳板") else 0)
     )
     label = f"GEX {structure}结构 | 主导墙{dom_sign}{dom_side} | 路径{path_density}"
@@ -492,6 +521,10 @@ def classify_gex_3d(
     room_ok, permission, tgt_wall, room_pct, room_reason = _anchor_room(
         agg_all, spot, right, dte, now_et, cfg
     )
+    if room_ok and up and purple_regime == "ABOVE_BROKEN_PW" and abs(dom_strike / spot - 1.0) <= 0.03:
+        room_ok = False
+        permission = "破位紫阻警示"
+        room_reason = f"上方孤立破位大紫 {dom_strike:g} 压制"
     return Gex3DResult(
         ok=True,
         spot_usd=round(spot, 4),
@@ -511,6 +544,8 @@ def classify_gex_3d(
         anchor_room_reason=room_reason,
         generated_at=str(gen_raw),
         reason=None,
+        purple_regime=purple_regime,
+        purple_warning=purple_warning,
     )
 
 

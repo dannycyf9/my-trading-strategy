@@ -379,6 +379,8 @@ def run_flow_scan_cycle(
             "structure": gex.structure,
             "anchor_permission": gex.anchor_permission,
             "anchor_room_pct": gex.anchor_room_pct,
+            "purple_regime": gex.purple_regime,
+            "purple_warning": gex.purple_warning,
         }
 
         try:

@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 
 from desk_overlays import (
     aggregate_candles,
+    compute_cross_index_smt,
     compute_cumulative_flow,
     compute_gex_diagnostics,
     compute_ict_overlays,
@@ -393,6 +394,8 @@ class PulseDeskService:
 
         self.bars_1m: list[dict[str, Any]] = []
         self.bars_1d: list[dict[str, Any]] = []
+        self.sibling_bars_1m: list[dict[str, Any]] = []
+        self._last_sibling_fetch_at: float = 0.0
         self.flow_bars_1m: list[dict[str, Any]] = []
         self.gex_live: dict[str, Any] = {}
         self.gex_etag: str | None = None
@@ -596,6 +599,7 @@ class PulseDeskService:
                 vwap_series=vwap.get("series"),
                 gex_live=self.gex_live,
                 micro_signals=None,
+                sibling_bars_1m=(list(self.sibling_bars_1m) if tk == "SPX" else None),
             )
             for r in signals:
                 self._notified_res_keys.add(f"{tk}:{sess}:{r['time']}:{r['direction']}")
@@ -625,6 +629,8 @@ class PulseDeskService:
             self.prev_spot = None
             self.prev_close = None
             self.bars_1m = []
+            self.sibling_bars_1m = []
+            self._last_sibling_fetch_at = 0.0
             self.flow_bars_1m = []
             self.gex_live = {}
             self.gex_etag = None
@@ -1259,9 +1265,30 @@ class PulseDeskService:
             else:
                 fb["put_premium_usd"] += prem
 
+    def _maybe_refresh_sibling_bars(self, now: datetime) -> None:
+        """Fetch lightweight QQQ 1m bars at most once per 60s when watching LIVE SPX."""
+        now_sec = now.timestamp()
+        with self._lock:
+            if self.mode != "LIVE" or self.ticker != "SPX" or self._manual_historical or not self.bars_1m:
+                return
+            if self.client is None or (now_sec - self._last_sibling_fetch_at) < 60.0:
+                return
+            client = self.client
+            sess = self.session_date_et
+            self._last_sibling_fetch_at = now_sec
+        try:
+            qqq_bars = self._fetch_1m_bars_resilient(client, sess, "QQQ")
+        except Exception:
+            return
+        if qqq_bars:
+            with self._lock:
+                if self.ticker == "SPX" and self.session_date_et == sess:
+                    self.sibling_bars_1m = qqq_bars
+
     def step_5s_frame(self, ts_utc: datetime | None = None) -> dict[str, Any]:
         """Advance engines by one causal 5-second frame (LIVE mode)."""
         now = ts_utc or datetime.now(timezone.utc)
+        self._maybe_refresh_sibling_bars(now)
         emitted_res = self._check_and_deliver_live_resonance(now)
         if self.t3_book is not None and self.mode == "LIVE" and not self._manual_historical:
             self.maybe_mark_t3_shadow(now)
@@ -1340,6 +1367,7 @@ class PulseDeskService:
                     vwap_series=vwap.get("series"),
                     gex_live=self.gex_live,
                     micro_signals=micro_snap.get("signals"),
+                    sibling_bars_1m=(list(self.sibling_bars_1m) if tk == "SPX" else None),
                 )
                 min_tier = self.discord_min_tier
                 pending = []
@@ -1854,6 +1882,8 @@ class PulseDeskService:
             if not orders_for_res and self.generations:
                 orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
             pulse_markers = list(self.tracker.markers)
+            sib_bars = list(self.sibling_bars_1m[-390:]) if is_spx else []
+            cross_smt = compute_cross_index_smt(bars_1m, sib_bars) if (is_spx and sib_bars) else {"events": [], "latest": None}
             resonance_signals = compute_resonance_signals(
                 bars_1m,
                 flow_orders=orders_for_res,
@@ -1862,6 +1892,7 @@ class PulseDeskService:
                 vwap_series=vwap.get("series"),
                 gex_live=self.gex_live,
                 micro_signals=micro_snap.get("signals"),
+                sibling_bars_1m=(sib_bars if is_spx else None),
             )
             return {
                 "mode": self.mode,
@@ -1886,6 +1917,10 @@ class PulseDeskService:
                 "gex_diag": gex_diag,
                 "vwap": vwap,
                 "ict": ict,
+                "cross_index_smt": {
+                    "latest": cross_smt.get("latest"),
+                    "events": cross_smt.get("events") or [],
+                },
                 "pulse": dict(self.latest_pulse),
                 "pulse_markers": pulse_markers,
                 "pulse_logs": list(self.tracker.logs),

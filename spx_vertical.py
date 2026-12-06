@@ -349,6 +349,14 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
         pullback = strong_pullback or support_hold or reclaim_bull
         if not pullback:
             reasons.append("no completed pullback confirmation")
+        box_bars = bars[-min(6, len(bars)):]
+        box_hi = max(f(b["high"]) for b in box_bars)
+        box_lo = min(f(b["low"]) for b in box_bars)
+        box_rng = box_hi - box_lo
+        if box_rng > 0 and len(bars) >= 3:
+            box_ce = box_lo + 0.5 * box_rng
+            if all(f(b["close"]) <= box_lo + 0.35 * box_rng for b in bars[-3:]) and f(b1["close"]) < box_ce:
+                reasons.append("outer-35% downside absorption active (75.8% breakdown risk); wait for 50% C.E reclaim")
     elif side == "CALL_CREDIT":
         if bull_structures:
             reasons.append("bullish A-G permits only evaluated put credit candidates")
@@ -378,6 +386,14 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
         rejection = strong_rejection or resistance_hold or reclaim_bear
         if not rejection:
             reasons.append("no completed bearish retest confirmation")
+        box_bars = bars[-min(6, len(bars)):]
+        box_hi = max(f(b["high"]) for b in box_bars)
+        box_lo = min(f(b["low"]) for b in box_bars)
+        box_rng = box_hi - box_lo
+        if box_rng > 0 and len(bars) >= 3:
+            box_ce = box_lo + 0.5 * box_rng
+            if all(f(b["close"]) >= box_lo + 0.65 * box_rng for b in bars[-3:]) and f(b1["close"]) > box_ce:
+                reasons.append("outer-35% upside absorption active (75.8% breakout risk); wait for 50% C.E break")
     else:
         reasons.append("side must be PUT_CREDIT or CALL_CREDIT")
 

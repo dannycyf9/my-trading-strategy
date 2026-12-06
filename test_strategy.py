@@ -700,6 +700,20 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(out_vix.status, "NO_TRADE")
         self.assertIn("high volatility expansion regime: credit spread paused", out_vix.reasons)
 
+    def test_outer_35_absorption_blocks_counter_credit_spread(self):
+        # Selling CALL_CREDIT while last 3 bars hug top 35% of recent 6-bar box without 50% C.E break is blocked
+        b = bearish_fixture(self.now)
+        # Keep box_rng > 0 with lows around 5995 and closes >= 6002 (> 5995 + 0.65*10 = 6001.5)
+        b["bars"][-6].update(open=5996, high=6005, low=5995, close=6003)
+        b["bars"][-5].update(open=6002, high=6005, low=5999, close=6003)
+        b["bars"][-4].update(open=6002, high=6005, low=5999, close=6003)
+        b["bars"][-3].update(open=6002, high=6005, low=6000, close=6003)
+        b["bars"][-2].update(open=6002, high=6005, low=6001, close=6004)
+        b["bars"][-1].update(open=6003, high=6005, low=6001, close=6002.5)
+        out_b = evaluate(b, self.now)
+        self.assertEqual(out_b.status, "NO_TRADE")
+        self.assertTrue(any("outer-35% upside absorption active" in r for r in out_b.reasons))
+
 
 if __name__ == "__main__":
     unittest.main()
