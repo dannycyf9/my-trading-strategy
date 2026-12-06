@@ -292,8 +292,6 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
         not bear_structures
         and net_gex_ratio >= 0.20
         and calm_4bar
-        and spot >= session_open
-        and spot >= session_vwap_proxy
         and bool(sup_walls)
         and min(f(b["close"]) for b in last4) >= max(sup_walls)
         and (not res_walls or spot - max(sup_walls) <= min(res_walls) - spot)
@@ -302,8 +300,6 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
         not bull_structures
         and net_gex_ratio >= 0.20
         and calm_4bar
-        and spot <= session_open
-        and spot <= session_vwap_proxy
         and bool(res_walls)
         and max(f(b["close"]) for b in last4) <= min(res_walls)
         and (not sup_walls or min(res_walls) - spot <= spot - max(sup_walls))
@@ -324,7 +320,11 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
                 reasons.append("none of SPX structures A-G passed")
         if bear_structures:
             reasons.append("conflicting bearish structures present")
-        if spot < session_open or spot < session_vwap_proxy:
+        has_wall_defense_bull = (
+            "G_positive_gamma_support_defense" in bull_structures
+            or ("F_positive_node_reclaim" in bull_structures and net_gex_ratio >= 0.0)
+        )
+        if not has_wall_defense_bull and (spot < session_open or spot < session_vwap_proxy):
             reasons.append("spot below session open or VWAP proxy")
         down_neg_now = 100 * sum(-v for k, v in new.items() if k < spot and v < 0) / total_new
         if down_neg_now >= 30 and f(bars[-1]["close"]) < f(bars[-4]["close"]) - atr:
@@ -347,7 +347,11 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
                 reasons.append("Top-node coverage below 80%; 30m structures A/C/D/E skipped and none of bearish B/F/G passed")
             else:
                 reasons.append("none of bearish SPX structures A-G passed")
-        if spot > session_open or spot > session_vwap_proxy:
+        has_wall_defense_bear = (
+            "G_bear_positive_gamma_resistance_defense" in bear_structures
+            or ("F_bear_positive_node_reclaim" in bear_structures and net_gex_ratio >= 0.0)
+        )
+        if not has_wall_defense_bear and (spot > session_open or spot > session_vwap_proxy):
             reasons.append("spot above session open or VWAP proxy")
         up_neg_now = 100 * sum(-v for k, v in new.items() if k > spot and v < 0) / total_new
         if up_neg_now >= 30 and f(bars[-1]["close"]) > f(bars[-4]["close"]) + atr:

@@ -39,7 +39,8 @@ class ShadowBook:
             invalidation_spot REAL NOT NULL, opened_at TEXT NOT NULL,
             open_quote_at TEXT NOT NULL, closed_at TEXT, close_quote_at TEXT,
             debit_points REAL, realized_pnl_usd REAL, close_reason TEXT,
-            trailing_armed INTEGER NOT NULL DEFAULT 0, fees_usd REAL NOT NULL DEFAULT 0.0)""")
+            trailing_armed INTEGER NOT NULL DEFAULT 0, fees_usd REAL NOT NULL DEFAULT 0.0,
+            spot_breach_hits INTEGER NOT NULL DEFAULT 0)""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "side" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
@@ -47,6 +48,8 @@ class ShadowBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN trailing_armed INTEGER NOT NULL DEFAULT 0")
         if "fees_usd" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN fees_usd REAL NOT NULL DEFAULT 0.0")
+        if "spot_breach_hits" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN spot_breach_hits INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_open_shadow ON positions(status) WHERE status = 'OPEN'")
         self.db.commit()
 
@@ -154,22 +157,27 @@ class ShadowBook:
             raise ShadowError("closing bid/ask invalid")
         debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
         trailing_armed = bool(position["trailing_armed"])
+        spot_breach_hits = int(position.get("spot_breach_hits") or 0)
         spread = SpreadPosition(credit_usd=position["credit_points"],
                                 width_points=position["width_points"], quantity=1,
                                 side=position["side"], invalidation_spot=position["invalidation_spot"],
-                                trailing_armed=trailing_armed)
+                                trailing_armed=trailing_armed,
+                                spot_breach_hits=spot_breach_hits)
         decision = evaluate_exit(spread, short_ask=debit, long_bid=0, spot=spot,
                                  quote_age_seconds=max(0.0, (now - min(stamps)).total_seconds()), now=now,
                                  round_trip_fee_usd=ROUND_TRIP_FEE_USD)
         if not decision.close:
-            if decision.arm_trailing and not trailing_armed:
-                self.db.execute("UPDATE positions SET trailing_armed=1 WHERE id=? AND status='OPEN'",
-                                (position["id"],))
+            new_armed = trailing_armed or decision.arm_trailing
+            new_hits = decision.spot_breach_hits
+            if new_armed != trailing_armed or new_hits != spot_breach_hits:
+                self.db.execute("UPDATE positions SET trailing_armed=?, spot_breach_hits=? WHERE id=? AND status='OPEN'",
+                                (int(new_armed), int(new_hits), position["id"]))
                 self.db.commit()
-                trailing_armed = True
+                trailing_armed = new_armed
             return {"status": "SHADOW_HOLD", "simulation_id": position["id"],
                     "estimated_pnl_usd": decision.estimated_pnl_usd,
                     "trailing_armed": trailing_armed,
+                    "spot_breach_hits": new_hits,
                     "spot_verified": spot is not None}
         if decision.estimated_pnl_usd is None:
             raise ShadowError(decision.reason)

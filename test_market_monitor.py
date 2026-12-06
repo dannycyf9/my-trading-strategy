@@ -9,12 +9,12 @@ from urllib.error import HTTPError
 
 from local_paper import ShadowBook
 from market_monitor import (DataUnavailable, Store, _aggregate_ticks_to_5m_bar,
-                            assert_discover, extract_spx_gex_king,
-                            fetch_spx_spot_now, flush_king_followups,
-                            mark_open_position_1m, next_mark_tick, next_tick,
-                            normalize_bars, osi_put, publish_daily_report,
-                            record_king_close, record_king_open, run_once,
-                            select_strikes)
+                            assert_discover, compute_invalidation_spot,
+                            extract_spx_gex_king, fetch_spx_spot_now,
+                            flush_king_followups, mark_open_position_1m,
+                            next_mark_tick, next_tick, normalize_bars, osi_put,
+                            publish_daily_report, record_king_close,
+                            record_king_open, run_once, select_strikes)
 from nightwatch_client import NightwatchClient, NightwatchError
 from test_strategy import ET, bearish_fixture, fixture
 
@@ -260,8 +260,15 @@ class MonitorTests(unittest.TestCase):
                 client = OneMinClient(mark_time, spot=5999.0, short_ask=2.2, long_bid=0.9)
                 mark_out, shadow_out = mark_open_position_1m(client, book, mark_time)
                 self.assertEqual(mark_out["status"], "MARK_1M")
-                self.assertEqual(shadow_out["status"], "SHADOW_CLOSE")
-                self.assertEqual(shadow_out["reason"], "SPOT_INVALIDATION")
+                self.assertEqual(shadow_out["status"], "SHADOW_HOLD")
+                self.assertEqual(shadow_out["spot_breach_hits"], 1)
+
+                mark_time2 = mark_time + timedelta(minutes=1)
+                client.now = mark_time2
+                mark_out2, shadow_out2 = mark_open_position_1m(client, book, mark_time2)
+                self.assertEqual(mark_out2["status"], "MARK_1M")
+                self.assertEqual(shadow_out2["status"], "SHADOW_CLOSE")
+                self.assertEqual(shadow_out2["reason"], "SPOT_INVALIDATION")
                 self.assertIsNone(book.open_position())
                 self.assertEqual(client.heatmap_calls, 0)
                 self.assertEqual(client.bars_calls, 0)
@@ -566,6 +573,21 @@ class MonitorTests(unittest.TestCase):
             finally:
                 book.close()
                 store.close()
+
+    def test_compute_invalidation_spot_buffers_two_bars_and_caps_inside_short_strike(self):
+        # Dec 4 CALL_CREDIT 7335 case: b2_high=7330.22, b1_high=7325.69, atr=17.5 -> min(7334.60, 7333.0) = 7333.0
+        bars_call = [
+            {"open": 7318.86, "high": 7330.22, "low": 7312.83, "close": 7325.79},
+            {"open": 7325.47, "high": 7325.69, "low": 7309.80, "close": 7313.42},
+        ]
+        self.assertEqual(compute_invalidation_spot(bars_call, 7335.0, 17.5, "CALL_CREDIT"), 7333.0)
+
+        # PUT_CREDIT with tighter ATR: max(7307.0 - 0.25*8 = 7305.0, 7295+2=7297) = 7305.0
+        bars_put = [
+            {"open": 7312.0, "high": 7318.0, "low": 7307.0, "close": 7314.0},
+            {"open": 7314.0, "high": 7320.0, "low": 7310.0, "close": 7318.0},
+        ]
+        self.assertEqual(compute_invalidation_spot(bars_put, 7295.0, 8.0, "PUT_CREDIT"), 7305.0)
 
 
 if __name__ == "__main__":

@@ -541,6 +541,108 @@ class StrategyTests(unittest.TestCase):
         self.assertIn("F_positive_node_reclaim", out_f.structures)
         self.assertIsNone(out_f.upper_positive_change_pp)
 
+    def test_positive_gex_wall_defense_f_and_g_allowed_below_open_vwap_but_blocked_in_neg_gex(self):
+        # 1) Positive-GEX G_positive_gamma_support_defense passes even below open & VWAP proxy
+        p_g = fixture(self.now)
+        p_g["session_high_usd"] = 6025
+        p_g["bars"][0]["open"] = 6012.0  # > spot 6004
+        for b in p_g["bars"][:-4]:
+            b.update(open=6010.0, high=6015.0, low=6005.0, close=6010.0)
+        g_cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6000, "net_dealer_gex_usd": 45e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5985, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 15e6},
+        ]
+        p_g["heatmap_30m_ago"]["data"]["cells"] = g_cells
+        p_g["heatmap_now"]["data"]["cells"] = list(g_cells)
+        out_g = evaluate(p_g, self.now)
+        self.assertEqual(out_g.status, "CANDIDATE_PUT_CREDIT")
+        self.assertIn("G_positive_gamma_support_defense", out_g.structures)
+
+        # 2) Positive-GEX F_positive_node_reclaim (net_gex_ratio >= 0) passes below open & VWAP proxy
+        p_f = fixture(self.now)
+        p_f["session_high_usd"] = 6035
+        p_f["bars"][0]["open"] = 6012.0
+        for b in p_f["bars"][:-4]:
+            b.update(open=6010.0, high=6015.0, low=6005.0, close=6010.0)
+        f_pos_cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5995, "net_dealer_gex_usd": 30e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": 15e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 10e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5980, "net_dealer_gex_usd": 10e6},
+        ]
+        p_f["heatmap_30m_ago"]["data"]["cells"] = f_pos_cells
+        p_f["heatmap_now"]["data"]["cells"] = list(f_pos_cells)
+        p_f["bars"][-2].update(open=6002, high=6004, low=5994, close=5996)
+        p_f["bars"][-1].update(open=5998, high=6005, low=5994, close=6004)
+        out_f_pos = evaluate(p_f, self.now)
+        self.assertEqual(out_f_pos.status, "CANDIDATE_PUT_CREDIT")
+        self.assertIn("F_positive_node_reclaim", out_f_pos.structures)
+
+        # 3) Symmetrical G_bear above open/VWAP passes CALL_CREDIT
+        b_g = bearish_fixture(self.now)
+        b_g["session_low_usd"] = 5975
+        b_g["bars"][0]["open"] = 5988.0  # < spot 5996
+        for b in b_g["bars"][:-4]:
+            b.update(open=5990.0, high=5995.0, low=5985.0, close=5990.0)
+        bear_cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6000, "net_dealer_gex_usd": 45e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 15e6},
+        ]
+        b_g["heatmap_30m_ago"]["data"]["cells"] = bear_cells
+        b_g["heatmap_now"]["data"]["cells"] = list(bear_cells)
+        out_bg = evaluate(b_g, self.now)
+        self.assertEqual(out_bg.status, "CANDIDATE_CALL_CREDIT")
+        self.assertIn("G_bear_positive_gamma_resistance_defense", out_bg.structures)
+
+        # 4) Net-negative GEX F_positive_node_reclaim below open/VWAP remains blocked
+        p_neg = fixture(self.now)
+        p_neg["session_high_usd"] = 6035
+        p_neg["bars"][0]["open"] = 6012.0
+        for b in p_neg["bars"][:-4]:
+            b.update(open=6010.0, high=6015.0, low=6005.0, close=6010.0)
+        f_neg_cells = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5995, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6015, "net_dealer_gex_usd": -30e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": -25e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5980, "net_dealer_gex_usd": -20e6},
+        ]
+        p_neg["heatmap_30m_ago"]["data"]["cells"] = f_neg_cells
+        p_neg["heatmap_now"]["data"]["cells"] = list(f_neg_cells)
+        p_neg["bars"][-2].update(open=6002, high=6004, low=5994, close=5996)
+        p_neg["bars"][-1].update(open=5998, high=6005, low=5994, close=6004)
+        out_neg = evaluate(p_neg, self.now)
+        self.assertEqual(out_neg.status, "NO_TRADE")
+        self.assertIn("spot below session open or VWAP proxy", out_neg.reasons)
+
+    def test_spot_invalidation_requires_two_consecutive_ticks_while_loss_limit_is_instant(self):
+        pos = SpreadPosition(1.5, 5.0, 1, "CALL_CREDIT", 7333.0)
+        # First tick >= invalidation stays HOLD with hit=1
+        d1 = evaluate_exit(pos, short_ask=2.2, long_bid=0.1, spot=7334.0, quote_age_seconds=2, now=self.now)
+        self.assertFalse(d1.close)
+        self.assertEqual(d1.spot_breach_hits, 1)
+
+        # Recovery resets counter to 0
+        d_rec = evaluate_exit(SpreadPosition(1.5, 5.0, 1, "CALL_CREDIT", 7333.0, spot_breach_hits=d1.spot_breach_hits),
+                               short_ask=1.5, long_bid=0.1, spot=7329.0, quote_age_seconds=2, now=self.now)
+        self.assertFalse(d_rec.close)
+        self.assertEqual(d_rec.spot_breach_hits, 0)
+
+        # Second consecutive breach closes with SPOT_INVALIDATION
+        d2 = evaluate_exit(SpreadPosition(1.5, 5.0, 1, "CALL_CREDIT", 7333.0, spot_breach_hits=1),
+                           short_ask=2.2, long_bid=0.1, spot=7335.0, quote_age_seconds=2, now=self.now)
+        self.assertTrue(d2.close)
+        self.assertEqual(d2.reason, "SPOT_INVALIDATION")
+        self.assertEqual(d2.spot_breach_hits, 2)
+
+        # $125 hard loss limit closes immediately on tick 1 without waiting for 2 spot ticks
+        d_hard = evaluate_exit(pos, short_ask=2.8, long_bid=0.0, spot=7334.0, quote_age_seconds=2, now=self.now)
+        self.assertTrue(d_hard.close)
+        self.assertEqual(d_hard.reason, "LOSS_LIMIT_125_PER_CONTRACT")
+
 
 if __name__ == "__main__":
     unittest.main()

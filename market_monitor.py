@@ -618,6 +618,23 @@ def select_strikes(
     return short, long, defense_wall
 
 
+def compute_invalidation_spot(
+    bars: list[dict],
+    short_strike: float,
+    atr: float,
+    side: str,
+) -> float:
+    """Compute a structural invalidation spot buffered by 2 bars + 0.25 ATR inside short strike."""
+    recent = bars[-2:] if len(bars) >= 2 else bars[-1:]
+    if side == "PUT_CREDIT":
+        raw_inv = min(float(b["low"]) for b in recent) - 0.25 * float(atr)
+        return round(min(float(bars[-1]["low"]), max(raw_inv, float(short_strike) + 2.0)), 2)
+    if side == "CALL_CREDIT":
+        raw_inv = max(float(b["high"]) for b in recent) + 0.25 * float(atr)
+        return round(max(float(bars[-1]["high"]), min(raw_inv, float(short_strike) - 2.0)), 2)
+    raise DataUnavailable("unsupported spread side")
+
+
 def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
                      atr: float, session: str, now: datetime, *,
                      side: str = "PUT_CREDIT", heatmap_now: dict | None = None) -> dict:
@@ -782,7 +799,7 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
                            "indicative_max_loss_usd": q["indicative_max_loss_usd"]}
         if q.get("defense_wall") is not None:
             output["quote"]["defense_wall"] = q["defense_wall"]
-        output["invalidation_spot"] = bars[-1]["low"] if chosen_side == "PUT_CREDIT" else bars[-1]["high"]
+        output["invalidation_spot"] = compute_invalidation_spot(bars, float(q["short_strike"]), atr, chosen_side)
     output["new_observation"] = store.record(bucket, output)
     return output
 

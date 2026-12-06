@@ -133,8 +133,29 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(opened["side"], "CALL_CREDIT")
         self.assertEqual(opened["short_symbol"], "SPXW261111C06010000")
         self.assertEqual(opened["long_symbol"], "SPXW261111C06015000")
-        t1 = self.now + timedelta(minutes=5)
-        closed = self.book.evaluate_open(Quotes(t1, short_ask=1.5, long_bid=0.6), 6002.0, t1)
+
+        # Tick 1 above invalidation holds with spot_breach_hits=1 (survives DB reopen)
+        t1 = self.now + timedelta(minutes=1)
+        hold1 = self.book.evaluate_open(Quotes(t1, short_ask=1.5, long_bid=0.6), 6002.0, t1)
+        self.assertEqual(hold1["status"], "SHADOW_HOLD")
+        self.assertEqual(hold1["spot_breach_hits"], 1)
+        self.book.close()
+        self.book = ShadowBook(Path(self.temp.name) / "shadow.sqlite3")
+        self.assertEqual(self.book.open_position()["spot_breach_hits"], 1)
+
+        # Recovery resets spot_breach_hits back to 0
+        t2 = self.now + timedelta(minutes=2)
+        hold_rec = self.book.evaluate_open(Quotes(t2, short_ask=1.3, long_bid=0.6), 5998.0, t2)
+        self.assertEqual(hold_rec["status"], "SHADOW_HOLD")
+        self.assertEqual(hold_rec["spot_breach_hits"], 0)
+
+        # Two consecutive breaches trigger SPOT_INVALIDATION
+        t3 = self.now + timedelta(minutes=3)
+        hold2 = self.book.evaluate_open(Quotes(t3, short_ask=1.5, long_bid=0.6), 6001.0, t3)
+        self.assertEqual(hold2["status"], "SHADOW_HOLD")
+        self.assertEqual(hold2["spot_breach_hits"], 1)
+        t4 = self.now + timedelta(minutes=4)
+        closed = self.book.evaluate_open(Quotes(t4, short_ask=1.5, long_bid=0.6), 6002.0, t4)
         self.assertEqual(closed["status"], "SHADOW_CLOSE")
         self.assertEqual(closed["side"], "CALL_CREDIT")
         self.assertEqual(closed["reason"], "SPOT_INVALIDATION")
