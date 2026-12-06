@@ -237,6 +237,37 @@ class TestMicrostructure(unittest.TestCase):
         r_bear = evaluate_microstructure_resonance(fake_micro, tg2 + timedelta(seconds=60), "P")
         self.assertEqual(r_bear["alignment"], "opposed")
 
+    def test_6_variance_clock_and_skew_leading_signals(self) -> None:
+        from spx_microstructure import effective_variance_tau_years
+
+        t_open_y, frac_open = effective_variance_tau_years(23400.0, 0.0, 23400.0)
+        t_mid_y, frac_mid = effective_variance_tau_years(11700.0, 11700.0, 23400.0)
+        t_close_y, frac_close = effective_variance_tau_years(120.0, 23280.0, 23400.0)
+        self.assertAlmostEqual(frac_open, 1.0, places=4)
+        self.assertGreater(frac_open, frac_mid)
+        self.assertGreater(frac_mid, frac_close)
+        self.assertGreaterEqual(t_close_y * 365.0 * 86400.0, 60.0)
+
+        # Steep 25-delta put skew shock should emit skew_steepening_bear
+        eng_bear = MicrostructureEngine(is_index=True)
+        t_start = datetime(2026, 12, 2, 10, 0, tzinfo=ET).astimezone(timezone.utc)
+        last_res = {}
+        for i in range(60):
+            t = t_start + timedelta(seconds=30 * i)
+            p_sk = 0.015 if i < 55 else 0.085
+            last_res = eng_bear.update(7400.0, _make_chain(7400.0, t, call_skew=0.0, put_skew=p_sk), t)
+        self.assertTrue(last_res["variance_clock"])
+        self.assertIn("skew_steepening_bear", {s["id"] for s in eng_bear.signals})
+
+        # Call skew inversion shock should emit call_skew_inversion_bull
+        eng_bull = MicrostructureEngine(is_index=True)
+        for i in range(60):
+            t = t_start + timedelta(seconds=30 * i)
+            c_sk = 0.00 if i < 55 else 0.080
+            p_sk = 0.015 if i < 55 else 0.00
+            eng_bull.update(7400.0, _make_chain(7400.0, t, call_skew=c_sk, put_skew=p_sk), t)
+        self.assertIn("call_skew_inversion_bull", {s["id"] for s in eng_bull.signals})
+
 
 if __name__ == "__main__":
     unittest.main()

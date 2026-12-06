@@ -57,7 +57,11 @@ class ShadowTests(unittest.TestCase):
 
     def test_exit_records_pnl_once_and_daily_loss_blocks_reentry(self):
         self.book.open_from_candidate(self.obs, self.now)
-        later = self.now + timedelta(minutes=5)
+        t1 = self.now + timedelta(minutes=5)
+        hold = self.book.evaluate_open(Quotes(t1, short_ask=4.9, long_bid=0), 5980, t1)
+        self.assertEqual(hold["status"], "SHADOW_HOLD")
+        self.assertEqual(hold["loss_breach_hits"], 1)
+        later = self.now + timedelta(minutes=6)
         result = self.book.evaluate_open(Quotes(later, short_ask=4.9, long_bid=0), 5980, later)
         self.assertEqual(result["status"], "SHADOW_CLOSE")
         self.assertEqual(result["realized_pnl_usd"], -414.0)
@@ -94,7 +98,10 @@ class ShadowTests(unittest.TestCase):
         obs2["quote"] = dict(self.obs["quote"], quoted_at=t2.isoformat())
         self.book.open_from_candidate(obs2, t2)
         t3 = self.now + timedelta(minutes=15)
-        res2 = self.book.evaluate_open(Quotes(t3, short_ask=2.3, long_bid=0.0), 6000, t3)
+        h_loss = self.book.evaluate_open(Quotes(t3, short_ask=2.3, long_bid=0.0), 6000, t3)
+        self.assertEqual(h_loss["status"], "SHADOW_HOLD")
+        t4 = self.now + timedelta(minutes=16)
+        res2 = self.book.evaluate_open(Quotes(t4, short_ask=2.3, long_bid=0.0), 6000, t4)
         self.assertEqual(res2["status"], "SHADOW_CLOSE")
         self.assertEqual(res2["realized_pnl_usd"], -154.0)
 
@@ -163,8 +170,11 @@ class ShadowTests(unittest.TestCase):
     def test_same_day_revenge_reversal_and_post_stopout_blocked(self):
         self.book.open_from_candidate(self.obs, self.now)
         t1 = self.now + timedelta(minutes=5)
-        # Debit 2.3 + 0.1 slippage = 2.4 -> pnl -$154 after $4 round-trip fee (above -$250 daily limit)
-        res = self.book.evaluate_open(Quotes(t1, short_ask=2.3, long_bid=0.0), 6000, t1)
+        # Debit 2.3 + 0.1 slippage = 2.4 -> pnl -$154 after $4 round-trip fee (2-tick confirmed)
+        h1 = self.book.evaluate_open(Quotes(t1, short_ask=2.3, long_bid=0.0), 6000, t1)
+        self.assertEqual(h1["status"], "SHADOW_HOLD")
+        t1b = self.now + timedelta(minutes=6)
+        res = self.book.evaluate_open(Quotes(t1b, short_ask=2.3, long_bid=0.0), 6000, t1b)
         self.assertEqual(res["reason"], "LOSS_LIMIT_125_PER_CONTRACT")
         self.assertEqual(res["realized_pnl_usd"], -154.0)
 

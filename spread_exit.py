@@ -17,6 +17,9 @@ class SpreadPosition:
     trailing_armed: bool = False
     spot_breach_hits: int = 0
     required_spot_breach_hits: int = 2
+    loss_breach_hits: int = 0
+    required_loss_breach_hits: int = 2
+    max_stop_spread_pct: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -26,12 +29,18 @@ class ExitDecision:
     estimated_pnl_usd: float | None
     arm_trailing: bool = False
     spot_breach_hits: int = 0
+    loss_breach_hits: int = 0
+    stops_on_hold: bool = False
+    close_short_only: bool = False
 
 
 def evaluate_exit(pos: SpreadPosition, *, short_ask: float | None,
                   long_bid: float | None, spot: float | None, quote_age_seconds: float,
                   now: datetime, data_healthy: bool = True,
-                  round_trip_fee_usd: float = 0.0) -> ExitDecision:
+                  round_trip_fee_usd: float = 0.0,
+                  short_bid: float | None = None,
+                  long_ask: float | None = None,
+                  slippage_points: float = 0.0) -> ExitDecision:
     if pos.side not in ("PUT_CREDIT", "CALL_CREDIT") or pos.quantity < 1:
         raise ValueError("invalid position")
     if pos.credit_usd <= 0 or pos.credit_usd >= pos.width_points:
@@ -46,21 +55,130 @@ def evaluate_exit(pos: SpreadPosition, *, short_ask: float | None,
         next_breach_hits = (pos.spot_breach_hits + 1) if crossed else 0
     if not data_healthy or quote_age_seconds > 15 or short_ask is None or long_bid is None:
         # A broker order is never inferred from stale data; operator must resolve a live position.
-        return ExitDecision(True, "URGENT_MANUAL_REVIEW_DATA_FAILURE", None, spot_breach_hits=pos.spot_breach_hits)
+        return ExitDecision(
+            True,
+            "URGENT_MANUAL_REVIEW_DATA_FAILURE",
+            None,
+            spot_breach_hits=pos.spot_breach_hits,
+            loss_breach_hits=pos.loss_breach_hits,
+        )
     if short_ask < 0 or long_bid < 0:
-        return ExitDecision(True, "URGENT_MANUAL_REVIEW_BAD_QUOTE", None, spot_breach_hits=pos.spot_breach_hits)
-    debit = max(0.0, short_ask - long_bid)
+        return ExitDecision(
+            True,
+            "URGENT_MANUAL_REVIEW_BAD_QUOTE",
+            None,
+            spot_breach_hits=pos.spot_breach_hits,
+            loss_breach_hits=pos.loss_breach_hits,
+        )
+    if short_bid is not None and (short_bid < 0 or short_bid > short_ask):
+        return ExitDecision(
+            True,
+            "URGENT_MANUAL_REVIEW_BAD_QUOTE",
+            None,
+            spot_breach_hits=pos.spot_breach_hits,
+            loss_breach_hits=pos.loss_breach_hits,
+        )
+    if long_ask is not None and (long_ask < 0 or long_bid > long_ask):
+        return ExitDecision(
+            True,
+            "URGENT_MANUAL_REVIEW_BAD_QUOTE",
+            None,
+            spot_breach_hits=pos.spot_breach_hits,
+            loss_breach_hits=pos.loss_breach_hits,
+        )
+
+    debit = max(0.0, short_ask - long_bid) + max(0.0, float(slippage_points))
     pnl = round((pos.credit_usd - debit) * 100 * pos.quantity - round_trip_fee_usd * pos.quantity, 2)
+    close_short_only = long_bid == 0.0 and short_ask > 0.0
+
+    if short_bid is not None and long_ask is not None:
+        short_mid = 0.5 * (short_bid + short_ask)
+        long_mid = 0.5 * (long_bid + long_ask)
+        clean_mid_debit = max(0.0, short_mid - long_mid)
+        net_spread_w = (short_ask - short_bid) + (long_ask - long_bid)
+        stops_on_hold = (
+            short_bid <= 0.0
+            or (short_mid > 0.25 and (short_ask - short_bid) / short_mid > pos.max_stop_spread_pct)
+            or (clean_mid_debit > 0.50 and net_spread_w / clean_mid_debit > 0.35)
+        )
+        loss_threshold = min(pos.credit_usd * 2.0, pos.credit_usd + 1.25)
+        loss_breached = (not stops_on_hold) and (clean_mid_debit >= loss_threshold)
+        loss_reason = "LOSS_LIMIT_1X_CLEAN_MID"
+    else:
+        stops_on_hold = False
+        loss_breached = debit >= pos.credit_usd + 1.25
+        loss_reason = "LOSS_LIMIT_125_PER_CONTRACT"
+
+    if stops_on_hold:
+        next_loss_hits = pos.loss_breach_hits
+    else:
+        next_loss_hits = (pos.loss_breach_hits + 1) if loss_breached else 0
+
     if expired:
-        return ExitDecision(True, "TIME_EXIT_13_ET", pnl, spot_breach_hits=next_breach_hits)
-    if debit >= pos.credit_usd + 1.25:
-        return ExitDecision(True, "LOSS_LIMIT_125_PER_CONTRACT", pnl, spot_breach_hits=next_breach_hits)
+        return ExitDecision(
+            True,
+            "TIME_EXIT_13_ET",
+            pnl,
+            spot_breach_hits=next_breach_hits,
+            loss_breach_hits=next_loss_hits,
+        )
     if crossed and next_breach_hits >= max(1, pos.required_spot_breach_hits):
-        return ExitDecision(True, "SPOT_INVALIDATION", pnl, spot_breach_hits=next_breach_hits)
+        return ExitDecision(
+            True,
+            "SPOT_INVALIDATION",
+            pnl,
+            spot_breach_hits=next_breach_hits,
+            loss_breach_hits=next_loss_hits,
+        )
+    if loss_breached and next_loss_hits >= max(1, pos.required_loss_breach_hits):
+        return ExitDecision(
+            True,
+            loss_reason,
+            pnl,
+            spot_breach_hits=next_breach_hits,
+            loss_breach_hits=next_loss_hits,
+        )
+    if stops_on_hold:
+        return ExitDecision(
+            False,
+            "HOLD_STOPS_ON_HOLD",
+            pnl,
+            spot_breach_hits=next_breach_hits,
+            loss_breach_hits=next_loss_hits,
+            stops_on_hold=True,
+        )
     if debit <= pos.credit_usd * 0.25:
-        return ExitDecision(True, "TAKE_PROFIT_75_PERCENT_CREDIT", pnl, spot_breach_hits=next_breach_hits)
+        return ExitDecision(
+            True,
+            "TAKE_PROFIT_75_PERCENT_CREDIT",
+            pnl,
+            spot_breach_hits=next_breach_hits,
+            loss_breach_hits=next_loss_hits,
+            close_short_only=close_short_only,
+        )
     if pos.trailing_armed and debit >= pos.credit_usd * 0.75:
-        return ExitDecision(True, "TRAILING_PROFIT_LOCK_25_PERCENT", pnl, spot_breach_hits=next_breach_hits)
+        return ExitDecision(
+            True,
+            "TRAILING_PROFIT_LOCK_25_PERCENT",
+            pnl,
+            spot_breach_hits=next_breach_hits,
+            loss_breach_hits=next_loss_hits,
+            close_short_only=close_short_only,
+        )
     if not pos.trailing_armed and debit <= pos.credit_usd * 0.50:
-        return ExitDecision(False, "HOLD_TRAILING_ARMED", pnl, arm_trailing=True, spot_breach_hits=next_breach_hits)
-    return ExitDecision(False, "HOLD_SPOT_UNAVAILABLE" if spot is None else "HOLD", pnl, arm_trailing=False, spot_breach_hits=next_breach_hits)
+        return ExitDecision(
+            False,
+            "HOLD_TRAILING_ARMED",
+            pnl,
+            arm_trailing=True,
+            spot_breach_hits=next_breach_hits,
+            loss_breach_hits=next_loss_hits,
+        )
+    return ExitDecision(
+        False,
+        "HOLD_SPOT_UNAVAILABLE" if spot is None else "HOLD",
+        pnl,
+        arm_trailing=False,
+        spot_breach_hits=next_breach_hits,
+        loss_breach_hits=next_loss_hits,
+    )

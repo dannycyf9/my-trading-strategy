@@ -340,7 +340,7 @@ def _exit_reason_cn(reason: str | None) -> str:
         "STRUCTURE_TARGET": "到达结构目标位",
         "HARD_TAKE_PROFIT": "触及 +150% 硬止盈上限",
         "SCALE_OUT_50": "触及 +80% 减半止盈",
-        "EOD_0DTE_CLOSE": "15:50 ET 0DTE 尾盘强平",
+        "EOD_0DTE_CLOSE": "15:40 ET 0DTE 尾盘强平（避开 MOC 跳空）",
     }
     raw = str(reason or "平仓")
     return mapping.get(raw, raw)

@@ -29,6 +29,10 @@ ET = ZoneInfo("America/New_York")
 STRATEGY_VERSION = "flow-gex-1.0"
 OCC_RE = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})\Z")
 ASK_SIDES = {"A", "AA", "AT_ASK", "ABOVE_ASK", "ASK"}
+EXCLUDED_OPRA_CONDITIONS = frozenset({
+    "k", "n", "o", "p", "q", "r", "s", "c", "d", "h", "P",
+    "SLCN", "SCLI", "MLCT", "QCC", "STOCK_TIED",
+})
 
 
 @dataclass(frozen=True)
@@ -72,7 +76,8 @@ class FlowConfig:
     trail_floor_pct: float = 0.30
     exit_dte: int = 1
     max_hold_days: int = 14
-    flat_by_hm: tuple[int, int] = (15, 50)
+    flat_by_hm: tuple[int, int] = (15, 40)
+    stops_on_hold_spread_pct: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,7 @@ class FlowAlert:
     has_sweep: bool = False
     session_volume: int | None = None
     open_interest: int | None = None
+    condition_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +219,10 @@ def normalize_flow_trade(row: dict[str, Any], now_et: datetime) -> FlowAlert | N
         return None
     if row.get("is_package") is True:
         return None
+    raw_cond = row.get("trade_condition") or row.get("condition_code") or row.get("opra_condition")
+    condition_code = str(raw_cond).strip() if raw_cond is not None and str(raw_cond).strip() else None
+    if condition_code in EXCLUDED_OPRA_CONDITIONS:
+        return None
 
     side_raw = str(row.get("side") or row.get("aggressor") or "").strip().upper()
     if side_raw not in ASK_SIDES:
@@ -274,7 +284,36 @@ def normalize_flow_trade(row: dict[str, Any], now_et: datetime) -> FlowAlert | N
         has_sweep=bool(row.get("has_sweep")),
         session_volume=int(vol) if vol is not None else None,
         open_interest=int(oi) if oi is not None else None,
+        condition_code=condition_code,
     )
+
+
+def classify_flow_conviction(alert: FlowAlert) -> dict[str, Any]:
+    """Rank Flow alert conviction using ISO sweep status, Vol/OI freshness, and auction flag."""
+    vol_oi_ratio: float | None = None
+    is_opening_fresh = False
+    if alert.session_volume is not None and alert.open_interest is not None:
+        if alert.open_interest > 0:
+            vol_oi_ratio = round(alert.session_volume / float(alert.open_interest), 2)
+            is_opening_fresh = alert.session_volume > alert.open_interest
+        elif alert.session_volume > 0:
+            is_opening_fresh = True
+    if alert.has_sweep and is_opening_fresh:
+        tier, weight = "ISO_OPENING", 1.50
+    elif alert.has_sweep:
+        tier, weight = "SWEEP", 1.25
+    elif is_opening_fresh:
+        tier, weight = "LOB_OPENING", 1.15
+    elif alert.condition_code in ("a", "SLAN") and alert.premium_usd < 250_000:
+        tier, weight = "AUCTION_SMALL", 0.70
+    else:
+        tier, weight = "STANDARD", 1.00
+    return {
+        "vol_oi_ratio": vol_oi_ratio,
+        "is_opening_fresh": is_opening_fresh,
+        "conviction_tier": tier,
+        "conviction_weight": weight,
+    }
 
 
 def hard_filter(alert: FlowAlert, cfg: FlowConfig, now_et: datetime) -> str | None:
@@ -542,8 +581,10 @@ def evaluate_flow_exit(
     bid_usd: float | None,
     now_et: datetime,
     cfg: FlowConfig,
+    *,
+    ask_usd: float | None = None,
 ) -> FlowExitDecision:
-    """Layer 5 exit rules evaluated against live realizable bid price."""
+    """Layer 5 exit rules evaluated against live realizable bid price with Stops-on-Hold."""
     et = now_et.astimezone(ET)
     entry = float(pos["entry_ask_usd"])
     peak_bid = float(pos.get("peak_bid_usd") or entry)
@@ -551,7 +592,7 @@ def evaluate_flow_exit(
     trailing_armed = bool(pos.get("trailing_armed"))
     roi_pct = round(((bid_usd / entry) - 1.0) * 100.0, 2) if (bid_usd is not None and bid_usd > 0) else None
 
-    flat_hm = nyse_flat_by_hm(et.date(), cfg.flat_by_hm, lead_minutes=10)
+    flat_hm = nyse_flat_by_hm(et.date(), cfg.flat_by_hm, lead_minutes=20)
     if (et.hour, et.minute) >= flat_hm:
         return FlowExitDecision(True, "EOD_FLATTEN", peak_bid, stop_hits, trailing_armed, roi_pct)
 
@@ -565,6 +606,11 @@ def evaluate_flow_exit(
 
     if bid_usd is None or not math.isfinite(bid_usd) or bid_usd <= 0:
         return FlowExitDecision(False, "HOLD_MISSING_BID", peak_bid, stop_hits, trailing_armed, None)
+
+    if ask_usd is not None and math.isfinite(ask_usd):
+        mid = 0.5 * (bid_usd + ask_usd)
+        if ask_usd < bid_usd or (mid >= 0.25 and (ask_usd - bid_usd) / mid > cfg.stops_on_hold_spread_pct):
+            return FlowExitDecision(False, "HOLD_STOPS_ON_HOLD", peak_bid, stop_hits, trailing_armed, roi_pct)
 
     ret = (bid_usd / entry) - 1.0
     next_peak = max(peak_bid, bid_usd)

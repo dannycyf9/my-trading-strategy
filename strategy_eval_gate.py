@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Offline anti-overfitting & promotion gate evaluator for local shadow ledgers.
+
+Implements Doc 07 + Doc 09 statistical validation over trading-day granularity:
+  - Strict daily PnL aggregation (true statistical sample size is days, not frames)
+  - Autocorrelation-adjusted effective sample size T_eff
+  - Non-normal Probabilistic Sharpe Ratio (PSR) & Deflated Sharpe Ratio (DSR)
+  - Contiguous-block Purged / Embargoed CPCV OOS validation
+  - Uncapped-loss tail CVaR_95 and conservative stressed execution slippage check
+
+Read-only offline diagnostics; never submits broker orders.
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import math
+import sqlite3
+import statistics
+from pathlib import Path
+from typing import Any
+
+EULER_GAMMA = 0.5772156649015329
+STANDARD_NORM_Z = 1.6448536269514722  # Phi^{-1}(0.95) for MinTRL
+
+
+LEDGER_SPECS: dict[str, dict[str, Any]] = {
+    "spx_vertical": {
+        "db_path": "state/shadow_book.sqlite3",
+        "capital_usd": 5000.0,
+        "pnl_col": "realized_pnl_usd",
+        "fee_expr": "COALESCE(fees_usd, 0.0)",
+        "where": "status = 'CLOSED'",
+        "qty_expr": "1",
+    },
+    "gex_buyer": {
+        "db_path": "state/gex_buyer_book.sqlite3",
+        "capital_usd": 5000.0,
+        "pnl_col": "realized_pnl_usd",
+        "fee_expr": "COALESCE(fees_usd, 0.0)",
+        "where": "status = 'CLOSED'",
+        "qty_expr": "COALESCE(initial_qty, 1)",
+    },
+    "flow": {
+        "db_path": "state/flow_book.sqlite3",
+        "capital_usd": 7500.0,
+        "pnl_col": "net_pnl_usd",
+        "fee_expr": "COALESCE(entry_fee_usd, 0.0) + COALESCE(exit_fee_usd, 0.0)",
+        "where": "status = 'CLOSED' AND ledger = 'MAIN'",
+        "qty_expr": "COALESCE(quantity, 1)",
+    },
+    "pulse_t3": {
+        "db_path": "state/pulse_t3_book.sqlite3",
+        "capital_usd": 5000.0,
+        "pnl_col": "realized_pnl_usd",
+        "fee_expr": "COALESCE(fees_usd, 0.0)",
+        "where": "status = 'CLOSED'",
+        "qty_expr": "COALESCE(quantity, 1)",
+    },
+}
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """Acklam's inverse standard normal CDF (p in (0, 1))."""
+    if not (0.0 < p < 1.0):
+        raise ValueError("p must be in (0, 1)")
+    a = (
+        -3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
+        1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
+        6.680131188771972e01, -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
+        -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    plow, phigh = 0.02425, 1.0 - 0.02425
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    if p <= phigh:
+        q = p - 0.5
+        r = q * q
+        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (
+            ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+    )
+
+
+def load_ledger_trades(ledger_name: str, db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Read closed shadow trades from SQLite without mutating state."""
+    if ledger_name not in LEDGER_SPECS:
+        raise ValueError(f"unknown ledger: {ledger_name}")
+    spec = LEDGER_SPECS[ledger_name]
+    path = Path(db_path) if db_path is not None else Path(spec["db_path"])
+    if not path.exists():
+        return []
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+        if not cols:
+            return []
+        has_closed_at = "closed_at" in cols
+        order_col = "COALESCE(closed_at, opened_at)" if has_closed_at else "opened_at"
+        qty_expr = spec["qty_expr"] if all(k in cols for k in ("quantity",) if "quantity" in spec["qty_expr"]) or "initial_qty" in cols else "1"
+        if ledger_name == "gex_buyer" and "initial_qty" not in cols:
+            qty_expr = "1"
+        if ledger_name in ("flow", "pulse_t3") and "quantity" not in cols:
+            qty_expr = "1"
+        query = (
+            f"SELECT session_date_et, {spec['pnl_col']} AS pnl_usd, "
+            f"{spec['fee_expr']} AS fees_usd, {qty_expr} AS qty "
+            f"FROM positions WHERE {spec['where']} "
+            f"ORDER BY session_date_et ASC, {order_col} ASC"
+        )
+        rows = conn.execute(query).fetchall()
+        return [
+            {
+                "session_date_et": str(r["session_date_et"]),
+                "pnl_usd": float(r["pnl_usd"] or 0.0),
+                "fees_usd": float(r["fees_usd"] or 0.0),
+                "quantity": max(1, int(r["qty"] or 1)),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def aggregate_daily_pnl(
+    trades: list[dict[str, Any]],
+    capital_usd: float = 5000.0,
+) -> list[tuple[str, float, float]]:
+    """Aggregate trade PnLs strictly into chronological trading-day returns."""
+    if capital_usd <= 0:
+        raise ValueError("capital_usd must be positive")
+    by_day: dict[str, float] = {}
+    for tr in trades:
+        day = str(tr["session_date_et"])
+        by_day[day] = by_day.get(day, 0.0) + float(tr["pnl_usd"])
+    return [
+        (day, round(pnl, 4), pnl / float(capital_usd))
+        for day, pnl in sorted(by_day.items(), key=lambda kv: kv[0])
+    ]
+
+
+def compute_moments(returns: list[float]) -> dict[str, float]:
+    """Compute sample Sharpe, skewness, excess kurtosis, lag-1 autocorr, and T_eff."""
+    n = len(returns)
+    if n == 0:
+        return {
+            "t_days": 0,
+            "t_eff": 0.0,
+            "mean_ret": 0.0,
+            "std_ret": 0.0,
+            "sr_daily": 0.0,
+            "sr_annual": 0.0,
+            "skew": 0.0,
+            "excess_kurtosis": 0.0,
+            "rho1": 0.0,
+        }
+    mean_r = statistics.mean(returns)
+    if n < 2:
+        return {
+            "t_days": n,
+            "t_eff": float(n),
+            "mean_ret": mean_r,
+            "std_ret": 0.0,
+            "sr_daily": 0.0,
+            "sr_annual": 0.0,
+            "skew": 0.0,
+            "excess_kurtosis": 0.0,
+            "rho1": 0.0,
+        }
+    var_pop = sum((x - mean_r) ** 2 for x in returns) / n
+    sd_pop = math.sqrt(var_pop)
+    sd_sample = statistics.stdev(returns)
+    sr_daily = (mean_r / sd_sample) if sd_sample > 1e-12 else 0.0
+    sr_annual = sr_daily * math.sqrt(252.0)
+
+    if sd_pop > 1e-12:
+        m3 = sum(((x - mean_r) / sd_pop) ** 3 for x in returns) / n
+        m4 = sum(((x - mean_r) / sd_pop) ** 4 for x in returns) / n
+        skew = m3
+        excess_kurt = m4 - 3.0
+    else:
+        skew = 0.0
+        excess_kurt = 0.0
+
+    rho1 = 0.0
+    if n >= 3 and var_pop > 1e-12:
+        r0 = returns[:-1]
+        r1 = returns[1:]
+        m0 = statistics.mean(r0)
+        m1 = statistics.mean(r1)
+        cov = sum((a - m0) * (b - m1) for a, b in zip(r0, r1))
+        d0 = sum((a - m0) ** 2 for a in r0)
+        d1 = sum((b - m1) ** 2 for b in r1)
+        denom = math.sqrt(d0 * d1)
+        if denom > 1e-12:
+            rho1 = max(-0.80, min(0.80, cov / denom))
+
+    rho_adj = max(0.0, rho1)
+    t_eff = max(2.0, float(n) * (1.0 - rho_adj) / (1.0 + rho_adj))
+    return {
+        "t_days": n,
+        "t_eff": round(t_eff, 2),
+        "mean_ret": round(mean_r, 6),
+        "std_ret": round(sd_sample, 6),
+        "sr_daily": round(sr_daily, 4),
+        "sr_annual": round(sr_annual, 3),
+        "skew": round(skew, 4),
+        "excess_kurtosis": round(excess_kurt, 4),
+        "rho1": round(rho1, 4),
+    }
+
+
+def expected_max_sharpe(n_trials: int, std_sr_null: float) -> float:
+    """Bailey & Lopez de Prado (2014) expected maximum Sharpe under null trials."""
+    if n_trials <= 1 or std_sr_null <= 0:
+        return 0.0
+    z1 = _norm_ppf(1.0 - 1.0 / float(n_trials))
+    z2 = _norm_ppf(1.0 - 1.0 / (float(n_trials) * math.e))
+    return std_sr_null * ((1.0 - EULER_GAMMA) * z1 + EULER_GAMMA * z2)
+
+
+def probabilistic_sharpe_ratio(
+    sr: float,
+    sr_benchmark: float,
+    t_eff: float,
+    skew: float,
+    excess_kurtosis: float,
+) -> float:
+    """Non-normal PSR = Phi((SR - SR0) / SE_SR)."""
+    if t_eff <= 1.0:
+        return 0.5
+    inner = 1.0 - skew * sr + ((excess_kurtosis + 2.0) / 4.0) * (sr ** 2)
+    inner = max(0.05, inner)
+    se = math.sqrt(inner / (t_eff - 1.0))
+    if se <= 1e-12:
+        return 1.0 if sr > sr_benchmark else 0.0
+    return _norm_cdf((sr - sr_benchmark) / se)
+
+
+def deflated_sharpe_ratio(returns: list[float], n_trials: int = 1) -> dict[str, Any]:
+    """Compute PSR (vs 0) and DSR (vs expected max null Sharpe across n_trials)."""
+    mom = compute_moments(returns)
+    t_days = int(mom["t_days"])
+    t_eff = float(mom["t_eff"])
+    sr_daily = float(mom["sr_daily"])
+    skew = float(mom["skew"])
+    ex_kurt = float(mom["excess_kurtosis"])
+
+    # Theoretical null variance of per-day Sharpe estimates ~ 1 / T_eff
+    std_null = math.sqrt(1.0 / max(t_eff - 1.0, 1.0)) if t_eff > 1.0 else 0.0
+    sr_bench = expected_max_sharpe(max(1, int(n_trials)), std_null)
+
+    psr = probabilistic_sharpe_ratio(sr_daily, 0.0, t_eff, skew, ex_kurt)
+    dsr = probabilistic_sharpe_ratio(sr_daily, sr_bench, t_eff, skew, ex_kurt)
+
+    if sr_daily > 1e-6:
+        penalty = max(0.05, 1.0 - skew * sr_daily + ((ex_kurt + 2.0) / 4.0) * (sr_daily ** 2))
+        min_trl = round(1.0 + penalty * ((STANDARD_NORM_Z / sr_daily) ** 2), 1)
+    else:
+        min_trl = None
+
+    return {
+        **mom,
+        "n_trials": max(1, int(n_trials)),
+        "sr_benchmark_daily": round(sr_bench, 4),
+        "psr": round(psr, 4),
+        "dsr": round(dsr, 4),
+        "min_trl_days": min_trl,
+    }
+
+
+def cpcv_contiguous_oos(
+    returns: list[float],
+    n_blocks: int = 6,
+    k_test: int = 2,
+    embargo_days: int = 1,
+) -> dict[str, Any]:
+    """Contiguous-block Combinatorial Purged Cross-Validation OOS Sharpe audit."""
+    t_days = len(returns)
+    if t_days < n_blocks * 2 or n_blocks <= k_test or k_test < 1:
+        return {
+            "n_splits": 0,
+            "median_oos_sharpe_annual": None,
+            "positive_oos_ratio": None,
+            "pbo_proxy": None,
+        }
+    block_size = t_days // n_blocks
+    blocks = []
+    for i in range(n_blocks):
+        s = i * block_size
+        e = (i + 1) * block_size if i < n_blocks - 1 else t_days
+        blocks.append((s, e))
+
+    oos_sharpes: list[float] = []
+    for test_idx in itertools.combinations(range(n_blocks), k_test):
+        test_set = set(test_idx)
+        oos_rets: list[float] = []
+        # Strictly evaluate non-overlapping purged OOS returns on held-out contiguous blocks
+        for bi in test_idx:
+            s, e = blocks[bi]
+            # Embargo leading boundary days when preceded by an in-sample block
+            lead = embargo_days if (bi > 0 and (bi - 1) not in test_set) else 0
+            seg = returns[min(e, s + lead):e]
+            oos_rets.extend(seg)
+        if len(oos_rets) < 2:
+            continue
+        sd = statistics.stdev(oos_rets)
+        sr_ann = (statistics.mean(oos_rets) / sd) * math.sqrt(252.0) if sd > 1e-12 else 0.0
+        oos_sharpes.append(sr_ann)
+
+    if not oos_sharpes:
+        return {
+            "n_splits": 0,
+            "median_oos_sharpe_annual": None,
+            "positive_oos_ratio": None,
+            "pbo_proxy": None,
+        }
+    pos_ratio = sum(1 for s in oos_sharpes if s > 0.0) / len(oos_sharpes)
+    return {
+        "n_splits": len(oos_sharpes),
+        "median_oos_sharpe_annual": round(statistics.median(oos_sharpes), 3),
+        "positive_oos_ratio": round(pos_ratio, 4),
+        "pbo_proxy": round(1.0 - pos_ratio, 4),
+    }
+
+
+def trade_tail_and_cost_metrics(
+    trades: list[dict[str, Any]],
+    extra_slippage_per_contract_usd: float = 10.0,
+) -> dict[str, Any]:
+    """Compute Profit Factor, CVaR_95, Max Drawdown, and stressed-cost Net PnL (never capping losses)."""
+    n = len(trades)
+    if n == 0:
+        return {
+            "closed_trades": 0,
+            "win_rate_pct": None,
+            "profit_factor": None,
+            "total_net_pnl_usd": 0.0,
+            "total_fees_usd": 0.0,
+            "max_drawdown_usd": 0.0,
+            "cvar_95_usd": None,
+            "worst_trade_usd": None,
+            "stressed_net_pnl_usd": 0.0,
+        }
+    pnls = [float(t["pnl_usd"]) for t in trades]
+    fees = sum(float(t.get("fees_usd") or 0.0) for t in trades)
+    qtys = [max(1, int(t.get("quantity") or 1)) for t in trades]
+
+    wins = sum(1 for p in pnls if p > 0)
+    gross_win = sum(p for p in pnls if p > 0)
+    gross_loss = sum(-p for p in pnls if p < 0)
+    if gross_loss > 0:
+        pf: float | None = round(gross_win / gross_loss, 3)
+    elif gross_win > 0:
+        pf = 999.0
+    else:
+        pf = 0.0
+
+    eq = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for p in pnls:
+        eq += p
+        peak = max(peak, eq)
+        max_dd = max(max_dd, peak - eq)
+
+    sorted_pnls = sorted(pnls)
+    tail_k = max(1, int(math.ceil(0.05 * n)))
+    cvar_95 = statistics.mean(sorted_pnls[:tail_k])
+    stressed_pnl = sum(p - extra_slippage_per_contract_usd * q for p, q in zip(pnls, qtys))
+
+    return {
+        "closed_trades": n,
+        "win_rate_pct": round(100.0 * wins / n, 2),
+        "profit_factor": pf,
+        "total_net_pnl_usd": round(sum(pnls), 2),
+        "total_fees_usd": round(fees, 2),
+        "max_drawdown_usd": round(max_dd, 2),
+        "cvar_95_usd": round(cvar_95, 2),
+        "worst_trade_usd": round(sorted_pnls[0], 2),
+        "stressed_net_pnl_usd": round(stressed_pnl, 2),
+    }
+
+
+def evaluate_promotion_gate(
+    ledger_name: str,
+    trades: list[dict[str, Any]],
+    *,
+    capital_usd: float = 5000.0,
+    n_trials: int = 1,
+    min_days: int = 60,
+    extra_slippage_per_contract_usd: float = 10.0,
+) -> dict[str, Any]:
+    """Run the 6-gate offline statistical audit (Doc 07 + Doc 09)."""
+    daily = aggregate_daily_pnl(trades, capital_usd=capital_usd)
+    returns = [r for _, _, r in daily]
+    dsr_stats = deflated_sharpe_ratio(returns, n_trials=n_trials)
+    cpcv_stats = cpcv_contiguous_oos(returns)
+    tail_stats = trade_tail_and_cost_metrics(
+        trades, extra_slippage_per_contract_usd=extra_slippage_per_contract_usd
+    )
+
+    t_days = int(dsr_stats["t_days"])
+    pf = tail_stats["profit_factor"]
+    cvar = tail_stats["cvar_95_usd"]
+    med_oos = cpcv_stats["median_oos_sharpe_annual"]
+
+    gates = {
+        "G0_MIN_DAYS": t_days >= min_days,
+        "G1_POSITIVE_NET_AND_STRESSED": (
+            tail_stats["total_net_pnl_usd"] > 0.0 and tail_stats["stressed_net_pnl_usd"] > 0.0
+        ),
+        "G2_PROFIT_FACTOR": pf is not None and pf >= 1.25,
+        "G3_DSR": float(dsr_stats["dsr"]) >= 0.85,
+        "G4_CPCV_OOS": med_oos is not None and float(med_oos) > 0.0 and float(cpcv_stats["positive_oos_ratio"] or 0.0) >= 0.60,
+        "G5_TAIL_CVAR": cvar is not None and abs(float(cvar)) <= 0.15 * float(capital_usd),
+    }
+
+    if not gates["G0_MIN_DAYS"]:
+        verdict = "INSUFFICIENT_SAMPLE"
+    elif all(gates.values()):
+        verdict = "PROMOTE_READY"
+    else:
+        verdict = "REJECT_OVERFIT_OR_NEGATIVE"
+
+    return {
+        "ledger": ledger_name,
+        "verdict": verdict,
+        "capital_usd": float(capital_usd),
+        "min_days_required": int(min_days),
+        "gates": gates,
+        "daily_stats": dsr_stats,
+        "cpcv_oos": cpcv_stats,
+        "trade_tail_and_cost": tail_stats,
+    }
+
+
+def _format_report(results: list[dict[str, Any]]) -> str:
+    lines = ["=== Offline Anti-Overfitting & Promotion Gate Report (Doc 07 + Doc 09) ==="]
+    for res in results:
+        ds = res["daily_stats"]
+        tc = res["trade_tail_and_cost"]
+        cp = res["cpcv_oos"]
+        lines.append(
+            f"\n[{res['ledger']}] verdict={res['verdict']} "
+            f"(days={ds['t_days']}/{res['min_days_required']}, t_eff={ds['t_eff']}, "
+            f"trades={tc['closed_trades']}, trials={ds['n_trials']})"
+        )
+        lines.append(
+            f"  PnL=${tc['total_net_pnl_usd']:+.2f} | StressedPnL=${tc['stressed_net_pnl_usd']:+.2f} | "
+            f"Fees=${tc['total_fees_usd']:.2f} | PF={tc['profit_factor']} | MaxDD=${tc['max_drawdown_usd']:.2f} | "
+            f"CVaR95={tc['cvar_95_usd']}"
+        )
+        lines.append(
+            f"  SR_ann={ds['sr_annual']} | Skew={ds['skew']} | ExKurt={ds['excess_kurtosis']} | "
+            f"PSR={ds['psr']} | DSR={ds['dsr']} | MinTRL_days={ds['min_trl_days']}"
+        )
+        lines.append(
+            f"  CPCV(splits={cp['n_splits']}): med_OOS_SR={cp['median_oos_sharpe_annual']} | "
+            f"pos_OOS_ratio={cp['positive_oos_ratio']} | PBO_proxy={cp['pbo_proxy']}"
+        )
+        failed = [k for k, ok in res["gates"].items() if not ok]
+        lines.append(f"  Failed gates: {', '.join(failed) if failed else 'NONE'}")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Offline anti-overfitting & DSR promotion gate evaluator")
+    parser.add_argument("--ledger", choices=sorted(LEDGER_SPECS), help="single shadow ledger to audit")
+    parser.add_argument("--all", action="store_true", help="audit all four shadow ledgers")
+    parser.add_argument("--db", help="override SQLite DB path when auditing a single --ledger")
+    parser.add_argument("--trials", type=int, default=4, help="independent parameter trials tested (N)")
+    parser.add_argument("--min-days", type=int, default=60, help="minimum trading days required")
+    parser.add_argument("--extra-slippage", type=float, default=10.0, help="stressed slippage USD per contract")
+    parser.add_argument("--json", action="store_true", help="output JSON instead of text report")
+    args = parser.parse_args()
+
+    if not args.all and not args.ledger:
+        parser.error("specify --all or --ledger <name>")
+
+    targets = sorted(LEDGER_SPECS) if args.all else [args.ledger]
+    results = []
+    for name in targets:
+        spec = LEDGER_SPECS[name]
+        db_override = Path(args.db) if (args.db and not args.all) else None
+        trades = load_ledger_trades(name, db_path=db_override)
+        results.append(
+            evaluate_promotion_gate(
+                name,
+                trades,
+                capital_usd=float(spec["capital_usd"]),
+                n_trials=max(1, int(args.trials)),
+                min_days=max(2, int(args.min_days)),
+                extra_slippage_per_contract_usd=max(0.0, float(args.extra_slippage)),
+            )
+        )
+
+    if args.json:
+        print(json.dumps(results if len(results) > 1 else results[0], ensure_ascii=False, indent=2))
+    else:
+        print(_format_report(results))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

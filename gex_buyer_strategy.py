@@ -171,7 +171,13 @@ class ExitWeights:
     stage2_stag_mae_floor_pct: float = -15.0
 
     max_intraday_hold_minutes: float = 180.0
-    eod_0dte_force_close_hhmm: tuple[int, int] = (15, 50)
+    eod_0dte_force_close_hhmm: tuple[int, int] = (15, 40)
+    stops_on_hold_spread_pct: float = 0.15
+    required_stop_confirm_ticks: int = 2
+    use_delta_chandelier: bool = True
+    chandelier_base_atr: float = 2.4
+    chandelier_deep_itm_atr: float = 1.4
+    atr_initial_stop_mult: float = 1.3
 
 
 EW = ExitWeights()
@@ -200,6 +206,9 @@ class PositionState:
     trailing_stop_level_pct: float = -999.0
     breakeven_locked: bool = False
     trailing_active: bool = False
+    stop_confirm_hits: int = 0
+    spot_stop_hits: int = 0
+    entry_atr_5m: float = 0.0
 
 
 def min_gex(ticker: str, spot: float) -> float:
@@ -424,6 +433,35 @@ def update_spot_ratchet_stop(pos: PositionState, w: ExitWeights = EW) -> float:
     return pos.stop_loss_spot
 
 
+def compute_delta_chandelier_stop(
+    pos: PositionState,
+    atr_5m: float,
+    option_delta: float | None = None,
+    w: ExitWeights = EW,
+) -> float:
+    """Underlying Delta-adaptive Chandelier trailing stop (tightens from 2.4 to 1.4 ATR)."""
+    if atr_5m <= 0 or not math.isfinite(atr_5m) or pos.peak_spot <= 0:
+        return pos.stop_loss_spot
+    if option_delta is not None and math.isfinite(option_delta) and 0.0 < abs(option_delta) <= 1.0:
+        abs_d = abs(option_delta)
+    else:
+        abs_d = min(0.85, max(0.50, 0.50 + max(0.0, pos.peak_roi_pct - 25.0) * (0.30 / 95.0)))
+    if abs_d <= 0.50:
+        mult = w.chandelier_base_atr
+    elif abs_d >= 0.80:
+        mult = w.chandelier_deep_itm_atr
+    else:
+        ratio = (abs_d - 0.50) / 0.30
+        mult = w.chandelier_base_atr - ratio * (w.chandelier_base_atr - w.chandelier_deep_itm_atr)
+    if pos.direction == "BULLISH":
+        cand = pos.peak_spot - mult * atr_5m
+        return max(pos.stop_loss_spot, cand) if pos.stop_loss_spot > 0 else cand
+    if pos.direction == "BEARISH":
+        cand = pos.peak_spot + mult * atr_5m
+        return min(pos.stop_loss_spot, cand) if pos.stop_loss_spot > 0 else cand
+    return pos.stop_loss_spot
+
+
 def evaluate_exit_tick(
     pos: PositionState,
     current_spot: float | None,
@@ -431,6 +469,10 @@ def evaluate_exit_tick(
     held_minutes: float,
     current_et_hhmm: tuple[int, int] = (14, 0),
     w: ExitWeights = EW,
+    *,
+    current_option_ask: float | None = None,
+    atr_5m: float | None = None,
+    option_delta: float | None = None,
 ) -> tuple[str, str | None, float]:
     """Dual-track mark-to-market exit engine: HOLD, SCALE_OUT_50, or CLOSE_ALL."""
     unrealized_roi_pct = round(((current_option_price - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
@@ -442,6 +484,28 @@ def evaluate_exit_tick(
         pos.peak_roi_pct = unrealized_roi_pct
         if current_spot is not None and current_spot > 0:
             pos.peak_spot = current_spot
+
+    stops_on_hold = False
+    if current_option_ask is not None and math.isfinite(current_option_ask):
+        mid = 0.5 * (current_option_price + current_option_ask)
+        stops_on_hold = (
+            current_option_price <= 0.0
+            or current_option_ask < current_option_price
+            or (mid >= 0.25 and (current_option_ask - current_option_price) / mid > w.stops_on_hold_spread_pct)
+        )
+
+    eff_atr = float(atr_5m) if (atr_5m is not None and math.isfinite(atr_5m) and atr_5m > 0) else pos.entry_atr_5m
+    if eff_atr > 0 and pos.entry_spot > 0:
+        if pos.initial_stop_loss_spot <= 0 and pos.stop_loss_spot <= 0:
+            init_stop = (
+                pos.entry_spot - w.atr_initial_stop_mult * eff_atr
+                if pos.direction == "BULLISH"
+                else pos.entry_spot + w.atr_initial_stop_mult * eff_atr
+            )
+            pos.initial_stop_loss_spot = init_stop
+            pos.stop_loss_spot = init_stop
+        if w.use_delta_chandelier and (pos.peak_roi_pct >= 25.0 or pos.breakeven_locked):
+            pos.stop_loss_spot = compute_delta_chandelier_stop(pos, eff_atr, option_delta, w)
 
     update_spot_ratchet_stop(pos, w)
     if not pos.is_same_day_overnight:
@@ -463,6 +527,9 @@ def evaluate_exit_tick(
             or (pos.direction == "BEARISH" and current_spot >= pos.stop_loss_spot)
         )
     )
+    if current_spot is not None and pos.stop_loss_spot > 0:
+        pos.spot_stop_hits = (pos.spot_stop_hits + 1) if stop_spot_hit else 0
+
     target_hit = (
         current_spot is not None
         and pos.target_spot > 0
@@ -472,27 +539,29 @@ def evaluate_exit_tick(
         )
     )
 
+    req_hits = max(1, int(w.required_stop_confirm_ticks))
+
+    def _confirm_option_stop(reason: str) -> tuple[str, str | None, float]:
+        pos.stop_confirm_hits += 1
+        if pos.stop_confirm_hits >= req_hits:
+            return "CLOSE_ALL", reason, current_option_price
+        return "HOLD", "HOLD_STOP_BREACH_1", current_option_price
+
     if pos.is_same_day_overnight:
-        if stop_spot_hit:
+        if stop_spot_hit and pos.spot_stop_hits >= req_hits:
             return "CLOSE_ALL", "SPOT_STOP_OVERNIGHT", current_option_price
-        if unrealized_roi_pct <= w.initial_stop_loss_roi_pct:
-            return "CLOSE_ALL", "INITIAL_STOP_LOSS_OVERNIGHT", current_option_price
+        if not stops_on_hold and unrealized_roi_pct <= w.initial_stop_loss_roi_pct:
+            return _confirm_option_stop("INITIAL_STOP_LOSS_OVERNIGHT")
+        pos.stop_confirm_hits = 0 if not stops_on_hold else pos.stop_confirm_hits
         if unrealized_roi_pct >= 60.0 and pos.quantity >= 2 and not pos.partial_harvested:
             pos.partial_harvested = True
             return "SCALE_OUT_50", "SCALE_OUT_50_OVERNIGHT", current_option_price
-        return "HOLD", None, current_option_price
+        return "HOLD", ("HOLD_STOPS_ON_HOLD" if stops_on_hold else None), current_option_price
 
     if pos.is_0dte and current_et_hhmm >= w.eod_0dte_force_close_hhmm:
         return "CLOSE_ALL", "EOD_0DTE_CLOSE", current_option_price
 
-    if pos.is_0dte and held_minutes >= w.stage0_0dte_minutes and pos.peak_roi_pct <= w.stage0_0dte_max_mfe_pct and unrealized_roi_pct <= w.stage0_0dte_mae_floor_pct:
-        return "CLOSE_ALL", "DEAD_MOMENTUM_TRUNCATE_0DTE_8M", current_option_price
-    if held_minutes >= w.stage1_dead_minutes and pos.peak_roi_pct < w.stage1_dead_max_mfe_pct and unrealized_roi_pct <= w.stage1_dead_mae_floor_pct:
-        return "CLOSE_ALL", "DEAD_MOMENTUM_TRUNCATE_10M", current_option_price
-    if held_minutes >= w.stage2_stag_minutes and pos.peak_roi_pct < w.stage2_stag_max_mfe_pct and unrealized_roi_pct <= w.stage2_stag_mae_floor_pct:
-        return "CLOSE_ALL", "THETA_STAGNATION_TRUNCATE_25M", current_option_price
-
-    if stop_spot_hit:
+    if stop_spot_hit and pos.spot_stop_hits >= req_hits:
         is_spot_be = (
             (pos.direction == "BULLISH" and pos.stop_loss_spot >= pos.entry_spot)
             or (pos.direction == "BEARISH" and pos.stop_loss_spot <= pos.entry_spot)
@@ -503,23 +572,35 @@ def evaluate_exit_tick(
     if held_minutes >= w.max_intraday_hold_minutes:
         return "CLOSE_ALL", "MAX_HOLD", current_option_price
 
+    if stops_on_hold:
+        return "HOLD", "HOLD_STOPS_ON_HOLD", current_option_price
+
+    if pos.is_0dte and held_minutes >= w.stage0_0dte_minutes and pos.peak_roi_pct <= w.stage0_0dte_max_mfe_pct and unrealized_roi_pct <= w.stage0_0dte_mae_floor_pct:
+        return _confirm_option_stop("DEAD_MOMENTUM_TRUNCATE_0DTE_8M")
+    if held_minutes >= w.stage1_dead_minutes and pos.peak_roi_pct < w.stage1_dead_max_mfe_pct and unrealized_roi_pct <= w.stage1_dead_mae_floor_pct:
+        return _confirm_option_stop("DEAD_MOMENTUM_TRUNCATE_10M")
+    if held_minutes >= w.stage2_stag_minutes and pos.peak_roi_pct < w.stage2_stag_max_mfe_pct and unrealized_roi_pct <= w.stage2_stag_mae_floor_pct:
+        return _confirm_option_stop("THETA_STAGNATION_TRUNCATE_25M")
+
     if unrealized_roi_pct >= w.scale_out_half_roi_pct and pos.quantity >= 2 and not pos.partial_harvested:
         pos.partial_harvested = True
         pos.breakeven_locked = True
         pos.trailing_stop_level_pct = max(pos.trailing_stop_level_pct, w.breakeven_floor_roi_pct)
+        pos.stop_confirm_hits = 0
         return "SCALE_OUT_50", "SCALE_OUT_50", current_option_price
 
     if unrealized_roi_pct >= w.hard_take_profit_roi_pct:
         return "CLOSE_ALL", "HARD_TP_CAP", current_option_price
     if pos.trailing_active and unrealized_roi_pct <= pos.trailing_stop_level_pct:
-        return "CLOSE_ALL", "TRAILING_STOP", current_option_price
+        return _confirm_option_stop("TRAILING_STOP")
     if pos.breakeven_locked and unrealized_roi_pct <= w.breakeven_floor_roi_pct:
-        return "CLOSE_ALL", "BREAKEVEN_STOP", current_option_price
+        return _confirm_option_stop("BREAKEVEN_STOP")
     if pos.soft_stop_level_pct > w.initial_stop_loss_roi_pct and unrealized_roi_pct <= pos.soft_stop_level_pct:
-        return "CLOSE_ALL", "RATCHET_SOFT_STOP", current_option_price
+        return _confirm_option_stop("RATCHET_SOFT_STOP")
     if not pos.breakeven_locked and unrealized_roi_pct <= w.initial_stop_loss_roi_pct:
-        return "CLOSE_ALL", "INITIAL_STOP_LOSS", current_option_price
+        return _confirm_option_stop("INITIAL_STOP_LOSS")
 
+    pos.stop_confirm_hits = 0
     return "HOLD", None, current_option_price
 
 

@@ -40,7 +40,7 @@ class ShadowBook:
             open_quote_at TEXT NOT NULL, closed_at TEXT, close_quote_at TEXT,
             debit_points REAL, realized_pnl_usd REAL, close_reason TEXT,
             trailing_armed INTEGER NOT NULL DEFAULT 0, fees_usd REAL NOT NULL DEFAULT 0.0,
-            spot_breach_hits INTEGER NOT NULL DEFAULT 0)""")
+            spot_breach_hits INTEGER NOT NULL DEFAULT 0, loss_breach_hits INTEGER NOT NULL DEFAULT 0)""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "side" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
@@ -50,6 +50,8 @@ class ShadowBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN fees_usd REAL NOT NULL DEFAULT 0.0")
         if "spot_breach_hits" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN spot_breach_hits INTEGER NOT NULL DEFAULT 0")
+        if "loss_breach_hits" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN loss_breach_hits INTEGER NOT NULL DEFAULT 0")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_open_shadow ON positions(status) WHERE status = 'OPEN'")
         self.db.commit()
 
@@ -105,7 +107,10 @@ class ShadowBook:
             ).fetchall()
             if any(float(r["realized_pnl_usd"] or 0.0) < 0 and r["side"] != side for r in closed_today):
                 raise ShadowError("same-day revenge reversal blocked after loss")
-            if any(r["close_reason"] in ("SPOT_INVALIDATION", "LOSS_LIMIT_125_PER_CONTRACT") for r in closed_today):
+            if any(
+                r["close_reason"] in ("SPOT_INVALIDATION", "LOSS_LIMIT_125_PER_CONTRACT", "LOSS_LIMIT_1X_CLEAN_MID")
+                for r in closed_today
+            ):
                 raise ShadowError("same-day re-entry blocked after stop-out")
             self.db.execute("""INSERT INTO positions
                 (id,session_date_et,status,side,short_symbol,long_symbol,short_strike,long_strike,
@@ -155,29 +160,51 @@ class ShadowBook:
             raise ShadowError("closing bid/ask invalid") from exc
         if not all(math.isfinite(v) and v >= 0 for v in (short_ask, long_bid)):
             raise ShadowError("closing bid/ask invalid")
+        short_bid: float | None = None
+        long_ask: float | None = None
+        raw_sb = quotes[symbols[0]].get("bid_usd")
+        raw_la = quotes[symbols[1]].get("ask_usd")
+        if raw_sb is not None and raw_la is not None:
+            try:
+                sb_val = float(raw_sb)
+                la_val = float(raw_la)
+                if math.isfinite(sb_val) and sb_val >= 0 and math.isfinite(la_val) and la_val >= 0:
+                    short_bid = sb_val
+                    long_ask = la_val
+            except (TypeError, ValueError):
+                pass
         debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
         trailing_armed = bool(position["trailing_armed"])
         spot_breach_hits = int(position.get("spot_breach_hits") or 0)
+        loss_breach_hits = int(position.get("loss_breach_hits") or 0)
         spread = SpreadPosition(credit_usd=position["credit_points"],
                                 width_points=position["width_points"], quantity=1,
                                 side=position["side"], invalidation_spot=position["invalidation_spot"],
                                 trailing_armed=trailing_armed,
-                                spot_breach_hits=spot_breach_hits)
-        decision = evaluate_exit(spread, short_ask=debit, long_bid=0, spot=spot,
+                                spot_breach_hits=spot_breach_hits,
+                                loss_breach_hits=loss_breach_hits)
+        decision = evaluate_exit(spread, short_ask=short_ask, long_bid=long_bid, spot=spot,
                                  quote_age_seconds=max(0.0, (now - min(stamps)).total_seconds()), now=now,
-                                 round_trip_fee_usd=ROUND_TRIP_FEE_USD)
+                                 round_trip_fee_usd=ROUND_TRIP_FEE_USD,
+                                 short_bid=short_bid, long_ask=long_ask,
+                                 slippage_points=SLIPPAGE_POINTS)
         if not decision.close:
             new_armed = trailing_armed or decision.arm_trailing
             new_hits = decision.spot_breach_hits
-            if new_armed != trailing_armed or new_hits != spot_breach_hits:
-                self.db.execute("UPDATE positions SET trailing_armed=?, spot_breach_hits=? WHERE id=? AND status='OPEN'",
-                                (int(new_armed), int(new_hits), position["id"]))
+            new_loss_hits = decision.loss_breach_hits
+            if new_armed != trailing_armed or new_hits != spot_breach_hits or new_loss_hits != loss_breach_hits:
+                self.db.execute(
+                    "UPDATE positions SET trailing_armed=?, spot_breach_hits=?, loss_breach_hits=? WHERE id=? AND status='OPEN'",
+                    (int(new_armed), int(new_hits), int(new_loss_hits), position["id"]),
+                )
                 self.db.commit()
                 trailing_armed = new_armed
             return {"status": "SHADOW_HOLD", "simulation_id": position["id"],
                     "estimated_pnl_usd": decision.estimated_pnl_usd,
                     "trailing_armed": trailing_armed,
                     "spot_breach_hits": new_hits,
+                    "loss_breach_hits": new_loss_hits,
+                    "stops_on_hold": decision.stops_on_hold,
                     "spot_verified": spot is not None}
         if decision.estimated_pnl_usd is None:
             raise ShadowError(decision.reason)
@@ -198,6 +225,7 @@ class ShadowBook:
                 "side": position["side"],
                 "debit_points": debit, "realized_pnl_usd": decision.estimated_pnl_usd,
                 "fees_usd": ROUND_TRIP_FEE_USD,
+                "close_short_only": decision.close_short_only,
                 "spot_verified": spot is not None,
                 "short_strike": position["short_strike"],
                 "long_strike": position["long_strike"],

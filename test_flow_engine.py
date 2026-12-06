@@ -266,18 +266,40 @@ class FlowEngineTests(unittest.TestCase):
         self.assertTrue(d_trail.should_exit)
         self.assertEqual(d_trail.reason, "TRAILING_STOP_20PP")
 
-        # Regular EOD 15:50 ET flatten
-        eod_regular = datetime(2026, 12, 1, 15, 50, 0, tzinfo=ET)
+        # Regular EOD 15:40 ET flatten (MOC shield)
+        eod_regular = datetime(2026, 12, 1, 15, 40, 0, tzinfo=ET)
         self.assertEqual(evaluate_flow_exit(pos, 5.10, eod_regular, self.cfg).reason, "EOD_FLATTEN")
 
-        # NYSE Early-Close 12:50 ET flatten (Day after Thanksgiving 2026-11-27 & Christmas Eve 2026-12-24)
-        eod_early_1 = datetime(2026, 11, 27, 12, 50, 0, tzinfo=ET)
+        # Wide spread Stops-on-Hold pauses -20% stop
+        wide_hold = evaluate_flow_exit(pos, 3.80, self.now_et + timedelta(minutes=10), self.cfg, ask_usd=5.20)
+        self.assertFalse(wide_hold.should_exit)
+        self.assertEqual(wide_hold.reason, "HOLD_STOPS_ON_HOLD")
+
+        # NYSE Early-Close 12:40 ET flatten (Day after Thanksgiving 2026-11-27 & Christmas Eve 2026-12-24)
+        eod_early_1 = datetime(2026, 11, 27, 12, 40, 0, tzinfo=ET)
         pos_early1 = {**pos, "session_date_et": "2026-11-27"}
         self.assertEqual(evaluate_flow_exit(pos_early1, 5.10, eod_early_1, self.cfg).reason, "EOD_FLATTEN")
 
-        eod_early_2 = datetime(2026, 12, 24, 12, 50, 0, tzinfo=ET)
+        eod_early_2 = datetime(2026, 12, 24, 12, 40, 0, tzinfo=ET)
         pos_early2 = {**pos, "session_date_et": "2026-12-24", "expiration": "2026-12-31"}
         self.assertEqual(evaluate_flow_exit(pos_early2, 5.10, eod_early_2, self.cfg).reason, "EOD_FLATTEN")
+
+        # OPRA excluded condition & conviction tiering
+        from flow_strategy import classify_flow_conviction
+        stock_tied = _sample_flow_row(self.now_et)
+        stock_tied["condition_code"] = "k"
+        self.assertIsNone(normalize_flow_trade(stock_tied, self.now_et))
+        conv_std = classify_flow_conviction(normalize_flow_trade(_sample_flow_row(self.now_et), self.now_et))
+        self.assertEqual(conv_std["conviction_tier"], "STANDARD")
+        self.assertEqual(conv_std["conviction_weight"], 1.00)
+        conv_iso = classify_flow_conviction(
+            normalize_flow_trade(
+                _sample_flow_row(self.now_et, has_sweep=True, session_volume=800, open_interest=200),
+                self.now_et,
+            )
+        )
+        self.assertEqual(conv_iso["conviction_tier"], "ISO_OPENING")
+        self.assertEqual(conv_iso["conviction_weight"], 1.50)
 
         # DTE <= 1 exit
         next_day_exp = datetime(2026, 12, 17, 10, 0, 0, tzinfo=ET)
@@ -301,7 +323,8 @@ class FlowEngineTests(unittest.TestCase):
                 main_pos = book.open_position(
                     ledger="MAIN", alert=alert, gate=gate, gex=gex, quantity=2, now_et=self.now_et
                 )
-                self.assertEqual(main_pos["entry_fee_usd"], 0.08)
+                self.assertEqual(main_pos["entry_fee_usd"], 1.30)
+                self.assertEqual(main_pos["conviction_tier"], "STANDARD")
 
                 # Same ticker+right rejected for capacity -> routed to F1_SHADOW
                 cap_why = book.check_main_capacity(
@@ -314,17 +337,18 @@ class FlowEngineTests(unittest.TestCase):
                     quantity=1, now_et=self.now_et, reject_reason=cap_why,
                 )
                 self.assertEqual(f1_pos["quantity"], 1)
-                self.assertEqual(f1_pos["entry_fee_usd"], 0.04)
+                self.assertEqual(f1_pos["entry_fee_usd"], 0.65)
 
-                # Close MAIN with $200 gross profit -> net $200 - $0.16 fees = $199.84
+                # Close MAIN with $200 gross profit -> net $200 - $2.60 fees = $197.40
                 closed = book.close_position(
                     main_pos["position_id"], exit_bid_usd=6.00, exit_reason="TRAILING_STOP_20PP", now_et=self.now_et
                 )
-                self.assertEqual(closed["net_pnl_usd"], 199.84)
+                self.assertEqual(closed["net_pnl_usd"], 197.40)
 
                 summary = book.summary("2026-12-01")
                 self.assertEqual(summary["main"]["closed_count"], 1)
-                self.assertEqual(summary["main"]["net_pnl_usd"], 199.84)
+                self.assertEqual(summary["main"]["net_pnl_usd"], 197.40)
+                self.assertIn("STANDARD", summary["main"]["by_conviction_tier"])
                 self.assertEqual(summary["f1_shadow"]["open_count"], 1)
             finally:
                 book.close()

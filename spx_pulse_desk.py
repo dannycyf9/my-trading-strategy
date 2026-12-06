@@ -1388,6 +1388,17 @@ class PulseDeskService:
                 return q
         return None
 
+    def _current_atr_5m(self) -> float:
+        candles = aggregate_5m_candles(self.bars_1m)
+        if not candles:
+            return 0.0
+        window = candles[-min(14, len(candles)):]
+        ranges = sorted(max(0.0, float(c["high"]) - float(c["low"])) for c in window)
+        mid = len(ranges) // 2
+        if len(ranges) % 2 == 1:
+            return round(ranges[mid], 4)
+        return round(0.5 * (ranges[mid - 1] + ranges[mid]), 4)
+
     def _maybe_open_t3_shadow(
         self,
         res: dict[str, Any],
@@ -1415,6 +1426,7 @@ class PulseDeskService:
                 now,
                 session_date_et=session_date_et,
                 ticker="SPX",
+                atr_5m=self._current_atr_5m(),
             )
         except (PulseT3BookError, ValueError, KeyError, TypeError) as exc:
             print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": str(exc)}, ensure_ascii=False), flush=True)
@@ -1459,7 +1471,7 @@ class PulseDeskService:
         self._last_t3_mark_at = now
         sym = str(open_pos["contract_symbol"])
         quote = self._fetch_single_option_quote(sym)
-        ev = self.t3_book.mark_open_position(quote, self.spot, now)
+        ev = self.t3_book.mark_open_position(quote, self.spot, now, atr_5m=self._current_atr_5m())
         if ev is None:
             return None
         status = ev.get("status")

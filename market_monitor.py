@@ -489,7 +489,7 @@ def record_king_close(
     }
     append_king_observation(record, log_path)
 
-    if sim_id and reason in ("SPOT_INVALIDATION", "LOSS_LIMIT_125_PER_CONTRACT"):
+    if sim_id and reason in ("SPOT_INVALIDATION", "LOSS_LIMIT_125_PER_CONTRACT", "LOSS_LIMIT_1X_CLEAN_MID"):
         store.set_meta(
             f"king_followup:{sim_id}",
             json.dumps({

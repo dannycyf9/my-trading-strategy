@@ -16,12 +16,12 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from flow_strategy import ExecutionGateResult, FlowAlert, Gex3DResult
+from flow_strategy import ExecutionGateResult, FlowAlert, Gex3DResult, classify_flow_conviction
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_DB = Path("state/flow_book.sqlite3")
 DEFAULT_DECISION_LOG = Path("logs/flow_decisions.jsonl")
-OPTION_FEE_PER_CONTRACT_SIDE = 0.04
+OPTION_FEE_PER_CONTRACT_SIDE = 0.65
 MAX_OPEN_MAIN = 5
 MAX_NEW_PER_DAY_MAIN = 5
 MAX_OPEN_F1_SHADOW = 15
@@ -80,8 +80,19 @@ class FlowBook:
             exit_bid_usd REAL,
             exit_reason TEXT,
             net_pnl_usd REAL NOT NULL DEFAULT 0.0,
-            roi_pct REAL
+            roi_pct REAL,
+            has_sweep INTEGER NOT NULL DEFAULT 0,
+            conviction_tier TEXT DEFAULT 'STANDARD',
+            vol_oi_ratio REAL
         )""")
+        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
+        for col_def in (
+            ("has_sweep", "INTEGER NOT NULL DEFAULT 0"),
+            ("conviction_tier", "TEXT DEFAULT 'STANDARD'"),
+            ("vol_oi_ratio", "REAL"),
+        ):
+            if col_def[0] not in cols:
+                self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
         self.db.execute("""CREATE TABLE IF NOT EXISTS seen_aggregates (
             aggregate_id TEXT PRIMARY KEY,
             session_date_et TEXT NOT NULL,
@@ -253,6 +264,7 @@ class FlowBook:
                 seq += 1
                 pos_id = f"{prefix}-{day_compact}-{seq:03d}"
 
+            conv = classify_flow_conviction(alert)
             self.db.execute(
                 """INSERT INTO positions (
                     position_id, ledger, status, session_date_et, aggregate_id,
@@ -261,8 +273,9 @@ class FlowBook:
                     entry_ask_usd, entry_bid_usd, peak_bid_usd, stop_hits, trailing_armed,
                     gex_ok, gex_structure, gex_dom_sign, gex_dom_side, gex_path_density,
                     gex_score, gex_label, anchor_permission, anchor_room_pct,
-                    f1_below_avg, f1_gap_pct, reject_reason, opened_at, open_quote_at, entry_fee_usd
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    f1_below_avg, f1_gap_pct, reject_reason, opened_at, open_quote_at, entry_fee_usd,
+                    has_sweep, conviction_tier, vol_oi_ratio
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     pos_id, ledger, "OPEN", session, alert.aggregate_id,
                     alert.ticker, alert.contract_symbol, alert.expiration, alert.right,
@@ -274,6 +287,7 @@ class FlowBook:
                     gex.anchor_room_pct,
                     None if gate.f1_below_avg is None else int(gate.f1_below_avg),
                     gate.f1_gap_pct, reject_reason, et.isoformat(), gate.quoted_at, entry_fee,
+                    int(alert.has_sweep), conv["conviction_tier"], conv["vol_oi_ratio"],
                 ),
             )
             self.db.commit()
@@ -380,7 +394,7 @@ class FlowBook:
             ).fetchone()[0]
         )
         closed_rows = self.db.execute(
-            f"SELECT net_pnl_usd, roi_pct, entry_fee_usd, exit_fee_usd, f1_below_avg "
+            f"SELECT net_pnl_usd, roi_pct, entry_fee_usd, exit_fee_usd, f1_below_avg, conviction_tier "
             f"FROM positions WHERE ledger = ? AND status = 'CLOSED'{where_session} ORDER BY closed_at ASC",
             params,
         ).fetchall()
@@ -395,10 +409,17 @@ class FlowBook:
         peak = 0.0
         eq = 0.0
         max_dd = 0.0
+        by_conviction: dict[str, dict[str, Any]] = {}
         for r in closed_rows:
             eq += float(r["net_pnl_usd"])
             peak = max(peak, eq)
             max_dd = max(max_dd, peak - eq)
+            ct = str(r["conviction_tier"] or "STANDARD")
+            cb = by_conviction.setdefault(ct, {"n": 0, "wins": 0, "net_pnl_usd": 0.0})
+            cb["n"] += 1
+            if float(r["net_pnl_usd"]) > 0:
+                cb["wins"] += 1
+            cb["net_pnl_usd"] = round(cb["net_pnl_usd"] + float(r["net_pnl_usd"]), 2)
 
         f1_stats: dict[str, dict[str, Any]] = {}
         for label, flag in (("true", 1), ("false", 0)):
@@ -423,6 +444,7 @@ class FlowBook:
             "total_fees_usd": fees,
             "max_drawdown_usd": round(max_dd, 2),
             "f1_below_avg_stats": f1_stats,
+            "by_conviction_tier": by_conviction,
         }
 
     def summary(self, session_date_et: str | None = None) -> dict[str, Any]:

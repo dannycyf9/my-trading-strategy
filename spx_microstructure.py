@@ -70,6 +70,7 @@ COOLDOWN_RICH_PUTS_FLOOR_ACCUM = 1800.0
 COOLDOWN_SPOT_UP_VOL_UP_RESID = 600.0
 COOLDOWN_LIQ_SIGNAL = 300.0
 COOLDOWN_TXN_SIGNAL = 240.0
+COOLDOWN_SKEW_SIGNAL = 300.0
 
 VERIFIED_MICRO_SIGNALS = frozenset({
     "late_rich_calls_top",
@@ -78,6 +79,8 @@ VERIFIED_MICRO_SIGNALS = frozenset({
     "late_put_exhaustion_bull",
     "rich_puts_floor_accum_bull",
     "spot_up_vol_up_resid",
+    "skew_steepening_bear",
+    "call_skew_inversion_bull",
 })
 
 SIGNAL_META: dict[str, dict[str, str]] = {
@@ -87,6 +90,8 @@ SIGNAL_META: dict[str, dict[str, str]] = {
     "late_put_exhaustion_bull": {"label": "尾盘Put空竭修复", "short": "★Put空竭", "direction": "BULL", "priority": "HIGH"},
     "rich_puts_floor_accum_bull": {"label": "高Put曲率筑底吸筹", "short": "▲Put筑底承接", "direction": "BULL", "priority": "HIGH"},
     "spot_up_vol_up_resid": {"label": "急拉升波残差滞涨", "short": "★Call多竭", "direction": "BEAR", "priority": "NORMAL"},
+    "skew_steepening_bear": {"label": "25Δ Put偏度急陡(看空预警)", "short": "▼Skew急陡空", "direction": "BEAR", "priority": "HIGH"},
+    "call_skew_inversion_bull": {"label": "25Δ Call偏度倒挂(看多追价)", "short": "▲Call偏度倒挂多", "direction": "BULL", "priority": "HIGH"},
     "call_liq_repel": {"label": "Call L1撤单排斥", "short": "L1 Call排斥", "direction": "BEAR", "priority": "NORMAL"},
     "put_liq_repel": {"label": "Put L1撤单托底", "short": "L1 Put排斥", "direction": "BULL", "priority": "NORMAL"},
     "put_liq_vacuum_watch": {"label": "下行流动性真空(慎接飞刀)", "short": "⚠Put真空警示", "direction": "WATCH", "priority": "WARN"},
@@ -107,6 +112,27 @@ def _norm_pdf(x: float) -> float:
 
 def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
+
+
+def effective_variance_tau_years(
+    secs_to_close: float,
+    secs_from_open: float,
+    session_total_secs: float = SESSION_SECONDS,
+) -> tuple[float, float]:
+    """U-shaped intraday Variance Clock with 60s ATM singularity floor."""
+    total = max(3600.0, float(session_total_secs))
+    u = _clamp(float(secs_from_open) / total, 0.0, 1.0)
+    base_e_close = math.exp(-1.0 / 0.12)
+
+    def _cum_w(x: float) -> float:
+        return x + 0.09 * (1.0 - math.exp(-x / 0.10)) + 0.084 * (math.exp(-(1.0 - x) / 0.12) - base_e_close)
+
+    w_full = _cum_w(1.0)
+    w_now = _cum_w(u)
+    var_frac = _clamp((w_full - w_now) / max(w_full, 1e-9), 0.0, 1.0)
+    # Respect exact close proximity when <60s left linearly, otherwise smooth Variance Clock with 60s floor.
+    eff_tau_sec = max(60.0, var_frac * total) if secs_to_close > 60.0 else max(MIN_TAU_SECONDS, var_frac * total)
+    return eff_tau_sec / SECONDS_PER_YEAR, var_frac
 
 
 def _bsm_forward(forward: float, strike: float, t_years: float, sigma: float, right: str) -> tuple[float, float, float]:
@@ -429,8 +455,8 @@ class MicrostructureEngine:
         if not valid_contracts:
             return self._unavailable(ts_utc, ts_sec, spot, "无有效双边期权报价")
 
-        tau_sec = max(MIN_TAU_SECONDS, secs_to_close)
-        t_years = tau_sec / SECONDS_PER_YEAR
+        session_total_secs = max(3600.0, secs_to_close + secs_from_open)
+        t_years, tau_var_frac = effective_variance_tau_years(secs_to_close, secs_from_open, session_total_secs)
         sqrt_t = math.sqrt(t_years)
 
         solved: list[dict[str, Any]] = []
@@ -500,7 +526,7 @@ class MicrostructureEngine:
 
         # Missing bid pulls penalty when size_backed
         if size_backed:
-            tau_ratio_term = 4.0 * math.sqrt(_clamp(tau_sec / SESSION_SECONDS, 0.0, 2.0))
+            tau_ratio_term = 4.0 * math.sqrt(_clamp(tau_var_frac, 0.0, 2.0))
             for r_side, arr in (("C", call_scores), ("P", put_scores)):
                 pulls = min(MAX_MISSING_PULLS_PER_SIDE, empty_bid_pulls[r_side])
                 if pulls > 0:
@@ -596,14 +622,16 @@ class MicrostructureEngine:
         cur_ref_b = bucket_by_id.get(cur_bucket_id - 6)
         res_atm_z: float | None = None
         res_rr25_z: float | None = None
+        d_rr25_3m: float | None = None
         if cur_ref_b is not None:
             cur_d_spot = spot - cur_ref_b["spot"]
+            d_rr25_3m = rr25 - cur_ref_b["rr25"]
             res_atm_z = _causal_ols_residual_z(
                 ols_atm_pairs, cur_d_spot, atm_iv - cur_ref_b["atm_iv"],
                 slope_bounds=(-0.02, 0.0), sd_floor=0.004,
             )
             res_rr25_z = _causal_ols_residual_z(
-                ols_rr_pairs, cur_d_spot, rr25 - cur_ref_b["rr25"],
+                ols_rr_pairs, cur_d_spot, d_rr25_3m,
                 slope_bounds=None, sd_floor=0.008,
             )
 
@@ -639,6 +667,9 @@ class MicrostructureEngine:
             "put_flex_15d": round(put_flex_15d, 6),
             "rr25": round(rr25, 6),
             "bfly25": round(bfly25, 6),
+            "tau_var_frac": round(tau_var_frac, 4),
+            "variance_clock": True,
+            "d_rr25_3m": round(d_rr25_3m, 6) if d_rr25_3m is not None else None,
             "bs_cp_flex": round(bs_cp_flex, 6),
             "bs_cp_ema": round(bs_cp_ema, 6),
             "bs_cp_base60": round(bs_cp_base60, 6) if bs_cp_base60 is not None else None,
@@ -985,6 +1016,29 @@ class MicrostructureEngine:
                     "spot_up_vol_up_resid", ts_utc, ts_sec, spot,
                     f"急拉升波滞涨 res_atm_z={res_atm_z:+.2f}, res_rr25_z={res_rr25_z:+.2f}",
                     arm_after_fire=False,
+                ))
+
+        # 6b. 25-Delta Intraday Skew Steepening & Call Skew Inversion (Doc 06)
+        if not bilateral and res_rr25_z is not None and p_3m is not None:
+            skew_3m_chg = rr25 - p_3m["rr25"]
+            if (
+                res_rr25_z <= -2.0
+                and skew_3m_chg <= -0.025
+                and self._can_fire("skew_steepening_bear", ts_sec, COOLDOWN_SKEW_SIGNAL)
+            ):
+                out.append(self._emit_signal(
+                    "skew_steepening_bear", ts_utc, ts_sec, spot,
+                    f"25Δ Put偏度急陡 res_rr25_z={res_rr25_z:+.2f}, ΔRR25_3m={skew_3m_chg:+.3f}",
+                ))
+            if (
+                res_rr25_z >= 2.0
+                and skew_3m_chg >= 0.025
+                and rr25 > 0.0
+                and self._can_fire("call_skew_inversion_bull", ts_sec, COOLDOWN_SKEW_SIGNAL)
+            ):
+                out.append(self._emit_signal(
+                    "call_skew_inversion_bull", ts_utc, ts_sec, spot,
+                    f"25Δ Call偏度倒挂 res_rr25_z={res_rr25_z:+.2f}, RR25={rr25:+.3f}",
                 ))
 
         # 7. L1 Repel vs Liquidity Vacuum guardrail

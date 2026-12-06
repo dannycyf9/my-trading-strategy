@@ -212,28 +212,56 @@ class GexBuyerTests(unittest.TestCase):
         self.assertEqual(spot, 141.0)
 
     def test_dual_track_exit_ratchet_and_time_truncation(self):
-        # 1) -22% initial hard stop loss
+        from gex_buyer_strategy import compute_delta_chandelier_stop
+
+        # 1) -22% initial hard stop loss (2-tick confirmation + Stops-on-Hold wide spread guard)
         p1 = PositionState("p1", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
-        act, rsn, _ = evaluate_exit_tick(p1, current_spot=139.5, current_option_price=1.55, held_minutes=5.0, current_et_hhmm=(11, 0), w=EW)
+        # Wide spread (>15%) suspends option loss stop -> HOLD_STOPS_ON_HOLD
+        act_w, rsn_w, _ = evaluate_exit_tick(
+            p1, current_spot=139.5, current_option_price=1.55, held_minutes=4.0,
+            current_et_hhmm=(10, 59), w=EW, current_option_ask=2.10,
+        )
+        self.assertEqual((act_w, rsn_w), ("HOLD", "HOLD_STOPS_ON_HOLD"))
+        # Normal spread requires 2 consecutive ticks to confirm INITIAL_STOP_LOSS
+        act1, rsn1, _ = evaluate_exit_tick(
+            p1, current_spot=139.5, current_option_price=1.55, held_minutes=5.0,
+            current_et_hhmm=(11, 0), w=EW, current_option_ask=1.60,
+        )
+        self.assertEqual((act1, rsn1), ("HOLD", "HOLD_STOP_BREACH_1"))
+        act, rsn, _ = evaluate_exit_tick(
+            p1, current_spot=139.5, current_option_price=1.55, held_minutes=6.0,
+            current_et_hhmm=(11, 1), w=EW, current_option_ask=1.60,
+        )
         self.assertEqual((act, rsn), ("CLOSE_ALL", "INITIAL_STOP_LOSS"))
 
-        # 2) 18-min dead momentum truncation (MFE < +4%, ROI <= -17%)
+        # 2) 18-min dead momentum truncation (MFE < +4%, ROI <= -17%, 2-tick confirmed)
         p2 = PositionState("p2", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
-        act2, rsn2, _ = evaluate_exit_tick(p2, current_spot=139.6, current_option_price=1.65, held_minutes=19.0, current_et_hhmm=(11, 15), w=EW)
+        evaluate_exit_tick(p2, current_spot=139.6, current_option_price=1.65, held_minutes=19.0, current_et_hhmm=(11, 15), w=EW)
+        act2, rsn2, _ = evaluate_exit_tick(p2, current_spot=139.6, current_option_price=1.65, held_minutes=20.0, current_et_hhmm=(11, 16), w=EW)
         self.assertEqual((act2, rsn2), ("CLOSE_ALL", "DEAD_MOMENTUM_TRUNCATE_10M"))
 
-        # 3) Peak +50% arms continuous ratchet (~34.1%), pullback triggers TRAILING_STOP when spot > spot_ratchet
+        # 3) Peak +50% arms continuous ratchet (~34.1%), pullback confirms TRAILING_STOP in 2 ticks
         p3 = PositionState("p3", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
         act3a, _, _ = evaluate_exit_tick(p3, current_spot=142.0, current_option_price=3.00, held_minutes=12.0, current_et_hhmm=(11, 10), w=EW)
         self.assertEqual(act3a, "HOLD")
         self.assertGreater(p3.trailing_stop_level_pct, 30.0)
-        act3b, rsn3b, _ = evaluate_exit_tick(p3, current_spot=141.8, current_option_price=2.60, held_minutes=15.0, current_et_hhmm=(11, 13), w=EW)
+        act3_h, rsn3_h, _ = evaluate_exit_tick(p3, current_spot=141.8, current_option_price=2.60, held_minutes=15.0, current_et_hhmm=(11, 13), w=EW)
+        self.assertEqual((act3_h, rsn3_h), ("HOLD", "HOLD_STOP_BREACH_1"))
+        act3b, rsn3b, _ = evaluate_exit_tick(p3, current_spot=141.8, current_option_price=2.60, held_minutes=16.0, current_et_hhmm=(11, 14), w=EW)
         self.assertEqual((act3b, rsn3b), ("CLOSE_ALL", "TRAILING_STOP"))
 
-        # 4) 15:50 ET mandatory 0DTE close
+        # 4) 15:40 ET mandatory 0DTE MOC-shield close
         p4 = PositionState("p4", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
-        act4, rsn4, _ = evaluate_exit_tick(p4, current_spot=140.5, current_option_price=2.10, held_minutes=15.0, current_et_hhmm=(15, 50), w=EW)
+        act4, rsn4, _ = evaluate_exit_tick(p4, current_spot=140.5, current_option_price=2.10, held_minutes=15.0, current_et_hhmm=(15, 40), w=EW)
         self.assertEqual((act4, rsn4), ("CLOSE_ALL", "EOD_0DTE_CLOSE"))
+
+        # 5) Delta-adaptive Chandelier tightens stop as |delta| approaches 0.80
+        p5 = PositionState("p5", "SPX", "BULLISH", 7000.0, 10.0, 6987.0, 6987.0, 7050.0, peak_spot=7030.0, peak_roi_pct=90.0)
+        stop_50d = compute_delta_chandelier_stop(p5, atr_5m=10.0, option_delta=0.50, w=EW)
+        stop_80d = compute_delta_chandelier_stop(p5, atr_5m=10.0, option_delta=0.80, w=EW)
+        self.assertAlmostEqual(stop_50d, 7030.0 - 2.4 * 10.0, places=2)
+        self.assertAlmostEqual(stop_80d, 7030.0 - 1.4 * 10.0, places=2)
+        self.assertGreater(stop_80d, stop_50d)
 
     def test_shadow_book_locks_scale_out_and_fees(self):
         cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(self.now), self.now)
@@ -345,13 +373,17 @@ class GexBuyerTests(unittest.TestCase):
                 self.assertEqual(scan_out["shadow_events"][0]["status"], "SHADOW_OPEN")
                 self.assertEqual(client.quote_calls, 1)
 
-                # Intermediate 1m mark closes at -22% stop WITHOUT calling heatmap_snapshot_for
+                # Intermediate 1m mark holds on 1st -22% tick and closes on 2nd consecutive -22% tick
                 hm_before = client.heatmap_calls
                 t1 = self.now + timedelta(minutes=1)
                 client.mark_now = t1
                 client.bid = 2.40
                 client.ask = 2.50
-                mark_out = run_mark_cycle(client, store, book, t1)
+                mark_hold = run_mark_cycle(client, store, book, t1)
+                self.assertEqual(mark_hold["shadow_events"][0]["status"], "SHADOW_HOLD")
+                t2 = self.now + timedelta(minutes=2)
+                client.mark_now = t2
+                mark_out = run_mark_cycle(client, store, book, t2)
                 self.assertEqual(client.heatmap_calls, hm_before)
                 self.assertEqual(mark_out["shadow_events"][0]["status"], "SHADOW_CLOSE")
                 self.assertEqual(mark_out["shadow_events"][0]["reason"], "INITIAL_STOP_LOSS")

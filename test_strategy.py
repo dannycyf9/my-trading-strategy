@@ -136,9 +136,15 @@ class StrategyTests(unittest.TestCase):
 
     def test_exit_loss_and_time(self):
         pos = SpreadPosition(1, 5, 1, "PUT_CREDIT", 5980)
-        x = evaluate_exit(pos, short_ask=3, long_bid=0.5, spot=6000,
-                          quote_age_seconds=2, now=self.now)
-        self.assertEqual(x.reason, "LOSS_LIMIT_125_PER_CONTRACT")
+        x1 = evaluate_exit(pos, short_ask=3, long_bid=0.5, spot=6000,
+                           quote_age_seconds=2, now=self.now)
+        self.assertFalse(x1.close)
+        self.assertEqual(x1.loss_breach_hits, 1)
+        pos2 = SpreadPosition(1, 5, 1, "PUT_CREDIT", 5980, loss_breach_hits=x1.loss_breach_hits)
+        x2 = evaluate_exit(pos2, short_ask=3, long_bid=0.5, spot=6000,
+                           quote_age_seconds=2, now=self.now)
+        self.assertTrue(x2.close)
+        self.assertEqual(x2.reason, "LOSS_LIMIT_125_PER_CONTRACT")
         x = evaluate_exit(pos, short_ask=0.7, long_bid=0.3, spot=6000,
                           quote_age_seconds=2, now=self.now.replace(hour=13))
         self.assertEqual(x.reason, "TIME_EXIT_13_ET")
@@ -472,15 +478,21 @@ class StrategyTests(unittest.TestCase):
         self.assertFalse(hold.close)
         self.assertEqual(hold.reason, "HOLD_SPOT_UNAVAILABLE")
 
-        loss = evaluate_exit(pos, short_ask=2.30, long_bid=0.0, spot=None,
-                             quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
-        self.assertTrue(loss.close)
-        self.assertEqual(loss.reason, "LOSS_LIMIT_125_PER_CONTRACT")
+        loss1 = evaluate_exit(pos, short_ask=2.30, long_bid=0.0, spot=None,
+                              quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertFalse(loss1.close)
+        self.assertEqual(loss1.loss_breach_hits, 1)
+        loss2 = evaluate_exit(SpreadPosition(1.0, 5.0, 1, "PUT_CREDIT", 5980, loss_breach_hits=1),
+                              short_ask=2.30, long_bid=0.0, spot=None,
+                              quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
+        self.assertTrue(loss2.close)
+        self.assertEqual(loss2.reason, "LOSS_LIMIT_125_PER_CONTRACT")
 
         tp75 = evaluate_exit(pos, short_ask=0.25, long_bid=0.0, spot=None,
                              quote_age_seconds=2, now=self.now, round_trip_fee_usd=4.0)
         self.assertTrue(tp75.close)
         self.assertEqual(tp75.reason, "TAKE_PROFIT_75_PERCENT_CREDIT")
+        self.assertTrue(tp75.close_short_only)
 
         time_exit = evaluate_exit(pos, short_ask=0.80, long_bid=0.0, spot=None,
                                   quote_age_seconds=2, now=self.now.replace(hour=13))
@@ -638,10 +650,55 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(d2.reason, "SPOT_INVALIDATION")
         self.assertEqual(d2.spot_breach_hits, 2)
 
-        # $125 hard loss limit closes immediately on tick 1 without waiting for 2 spot ticks
-        d_hard = evaluate_exit(pos, short_ask=2.8, long_bid=0.0, spot=7334.0, quote_age_seconds=2, now=self.now)
-        self.assertTrue(d_hard.close)
-        self.assertEqual(d_hard.reason, "LOSS_LIMIT_125_PER_CONTRACT")
+        # Stops-on-Hold pauses option loss stop under wide spread
+        d_wide = evaluate_exit(
+            pos,
+            short_ask=3.5, long_bid=0.1, short_bid=1.5, long_ask=0.4,
+            spot=7330.0, quote_age_seconds=2, now=self.now,
+        )
+        self.assertFalse(d_wide.close)
+        self.assertTrue(d_wide.stops_on_hold)
+        self.assertEqual(d_wide.reason, "HOLD_STOPS_ON_HOLD")
+
+        # Clean-Mid 1.0x loss requires 2 consecutive clean polls -> LOSS_LIMIT_1X_CLEAN_MID
+        c1 = evaluate_exit(
+            pos,
+            short_ask=3.1, long_bid=0.1, short_bid=2.9, long_ask=0.2,
+            spot=7330.0, quote_age_seconds=2, now=self.now,
+        )
+        self.assertFalse(c1.close)
+        self.assertEqual(c1.loss_breach_hits, 1)
+        c2 = evaluate_exit(
+            SpreadPosition(1.5, 5.0, 1, "CALL_CREDIT", 7333.0, loss_breach_hits=1),
+            short_ask=3.1, long_bid=0.1, short_bid=2.9, long_ask=0.2,
+            spot=7330.0, quote_age_seconds=2, now=self.now,
+        )
+        self.assertTrue(c2.close)
+        self.assertEqual(c2.reason, "LOSS_LIMIT_1X_CLEAN_MID")
+
+    def test_spx_wall_persistence_and_high_vol_guard(self):
+        p_decay = fixture(self.now)
+        p_decay["session_high_usd"] = 6025
+        p_decay["heatmap_30m_ago"]["data"]["cells"] = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6000, "net_dealer_gex_usd": 80e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5985, "net_dealer_gex_usd": 15e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 20e6},
+        ]
+        p_decay["heatmap_now"]["data"]["cells"] = [
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6000, "net_dealer_gex_usd": 45e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 6025, "net_dealer_gex_usd": 20e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5985, "net_dealer_gex_usd": 15e6},
+            {"expiration": self.now.date().isoformat(), "strike_usd": 5975, "net_dealer_gex_usd": 20e6},
+        ]
+        out_decay = evaluate(p_decay, self.now)
+        self.assertNotIn("G_positive_gamma_support_defense", out_decay.structures)
+
+        p_vix = fixture(self.now)
+        p_vix["vix1d"] = 27.5
+        out_vix = evaluate(p_vix, self.now)
+        self.assertEqual(out_vix.status, "NO_TRADE")
+        self.assertIn("high volatility expansion regime: credit spread paused", out_vix.reasons)
 
 
 if __name__ == "__main__":

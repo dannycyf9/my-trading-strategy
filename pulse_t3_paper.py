@@ -128,6 +128,11 @@ class PulseT3Book:
             trailing_stop_level_pct REAL NOT NULL DEFAULT -999.0,
             breakeven_locked INTEGER NOT NULL DEFAULT 0,
             trailing_active INTEGER NOT NULL DEFAULT 0,
+            stop_loss_spot REAL NOT NULL DEFAULT 0.0,
+            initial_stop_loss_spot REAL NOT NULL DEFAULT 0.0,
+            entry_atr_5m REAL NOT NULL DEFAULT 0.0,
+            stop_confirm_hits INTEGER NOT NULL DEFAULT 0,
+            spot_stop_hits INTEGER NOT NULL DEFAULT 0,
             closed_at TEXT,
             close_quote_at TEXT,
             exit_spot REAL,
@@ -137,6 +142,16 @@ class PulseT3Book:
             fees_usd REAL NOT NULL DEFAULT 0.0,
             close_reason TEXT
         )""")
+        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
+        for col_def in (
+            ("stop_loss_spot", "REAL NOT NULL DEFAULT 0.0"),
+            ("initial_stop_loss_spot", "REAL NOT NULL DEFAULT 0.0"),
+            ("entry_atr_5m", "REAL NOT NULL DEFAULT 0.0"),
+            ("stop_confirm_hits", "INTEGER NOT NULL DEFAULT 0"),
+            ("spot_stop_hits", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col_def[0] not in cols:
+                self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
         self.db.commit()
 
     def close(self) -> None:
@@ -156,6 +171,7 @@ class PulseT3Book:
         *,
         session_date_et: str,
         ticker: str = "SPX",
+        atr_5m: float = 0.0,
     ) -> dict[str, Any]:
         clean_ticker = str(ticker or "").strip().upper()
         if clean_ticker != "SPX":
@@ -186,6 +202,15 @@ class PulseT3Book:
         tags_label = str(signal.get("label") or "")
         z_vwap = float(signal.get("z_vwap") or 0.0)
 
+        clean_atr = float(atr_5m) if (atr_5m is not None and math.isfinite(float(atr_5m)) and float(atr_5m) > 0) else 0.0
+        init_stop_spot = 0.0
+        if clean_atr > 0 and spot > 0:
+            init_stop_spot = (
+                spot - self.ew.atr_initial_stop_mult * clean_atr
+                if direction == "BULL"
+                else spot + self.ew.atr_initial_stop_mult * clean_atr
+            )
+
         try:
             self.db.execute("BEGIN IMMEDIATE")
             if self.db.execute("SELECT 1 FROM positions WHERE id = ?", (sim_id,)).fetchone():
@@ -202,8 +227,9 @@ class PulseT3Book:
                     tier, tags_label, z_vwap, expiration, strike_usd,
                     contract_symbol, quantity, entry_spot, entry_option_price,
                     opened_at, open_quote_at, peak_spot, peak_option_price,
-                    soft_stop_level_pct, fees_usd
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    soft_stop_level_pct, stop_loss_spot, initial_stop_loss_spot,
+                    entry_atr_5m, fees_usd
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     sim_id,
                     session_date_et,
@@ -225,6 +251,9 @@ class PulseT3Book:
                     spot,
                     ask,
                     self.ew.initial_stop_loss_roi_pct,
+                    init_stop_spot,
+                    init_stop_spot,
+                    clean_atr,
                     open_fee,
                 ),
             )
@@ -261,6 +290,8 @@ class PulseT3Book:
         quote: dict[str, Any] | None,
         current_spot: float | None,
         now: datetime,
+        *,
+        atr_5m: float = 0.0,
     ) -> dict[str, Any] | None:
         row = self.open_position()
         if row is None:
@@ -300,6 +331,14 @@ class PulseT3Book:
                 "contract_symbol": sym,
                 "reason": "invalid closing bid_usd",
             }
+        ask: float | None = None
+        if quote.get("ask_usd") is not None:
+            try:
+                ask_val = float(quote["ask_usd"])
+                if math.isfinite(ask_val) and ask_val >= 0:
+                    ask = ask_val
+            except (TypeError, ValueError):
+                ask = None
 
         spot_clean = (
             float(current_spot)
@@ -312,8 +351,8 @@ class PulseT3Book:
             direction="BULLISH" if row["direction"] == "BULL" else "BEARISH",
             entry_spot=float(row["entry_spot"]),
             entry_option_price=float(row["entry_option_price"]),
-            initial_stop_loss_spot=0.0,
-            stop_loss_spot=0.0,
+            initial_stop_loss_spot=float(row["initial_stop_loss_spot"] or 0.0),
+            stop_loss_spot=float(row["stop_loss_spot"] or 0.0),
             target_spot=0.0,
             is_0dte=True,
             quantity=int(row["quantity"]),
@@ -325,9 +364,12 @@ class PulseT3Book:
             trailing_stop_level_pct=float(row["trailing_stop_level_pct"]),
             breakeven_locked=bool(row["breakeven_locked"]),
             trailing_active=bool(row["trailing_active"]),
+            stop_confirm_hits=int(row["stop_confirm_hits"] or 0),
+            spot_stop_hits=int(row["spot_stop_hits"] or 0),
+            entry_atr_5m=float(row["entry_atr_5m"] or 0.0),
         )
         held_min = max(0.0, (now - parse_ts(row["opened_at"])).total_seconds() / 60.0)
-        flat_hhmm = nyse_flat_by_hm(now_et.date())
+        flat_hhmm = nyse_flat_by_hm(now_et.date(), default_hm=(15, 40), lead_minutes=20)
         ew = replace(self.ew, eod_0dte_force_close_hhmm=flat_hhmm)
         action, reason, exit_px = evaluate_exit_tick(
             pos,
@@ -336,6 +378,8 @@ class PulseT3Book:
             held_minutes=held_min,
             current_et_hhmm=(now_et.hour, now_et.minute),
             w=ew,
+            current_option_ask=ask,
+            atr_5m=atr_5m if atr_5m > 0 else None,
         )
         roi_pct = round(((exit_px - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
 
@@ -344,7 +388,9 @@ class PulseT3Book:
                 """UPDATE positions SET
                     peak_spot=?, peak_option_price=?, peak_roi_pct=?,
                     soft_stop_level_pct=?, trailing_stop_level_pct=?,
-                    breakeven_locked=?, trailing_active=?
+                    stop_loss_spot=?, initial_stop_loss_spot=?,
+                    breakeven_locked=?, trailing_active=?,
+                    stop_confirm_hits=?, spot_stop_hits=?
                    WHERE id=? AND status='OPEN'""",
                 (
                     pos.peak_spot,
@@ -352,8 +398,12 @@ class PulseT3Book:
                     pos.peak_roi_pct,
                     pos.soft_stop_level_pct,
                     pos.trailing_stop_level_pct,
+                    pos.stop_loss_spot,
+                    pos.initial_stop_loss_spot,
                     int(pos.breakeven_locked),
                     int(pos.trailing_active),
+                    int(pos.stop_confirm_hits),
+                    int(pos.spot_stop_hits),
                     row["id"],
                 ),
             )
@@ -366,6 +416,10 @@ class PulseT3Book:
                 "roi_pct": roi_pct,
                 "peak_roi_pct": pos.peak_roi_pct,
                 "trailing_stop_level_pct": pos.trailing_stop_level_pct,
+                "stop_loss_spot": pos.stop_loss_spot,
+                "stop_confirm_hits": pos.stop_confirm_hits,
+                "spot_stop_hits": pos.spot_stop_hits,
+                "hold_reason": reason,
                 "spot_verified": spot_clean is not None,
             }
 

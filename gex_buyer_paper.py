@@ -79,6 +79,9 @@ class GexBuyerBook:
             breakeven_locked INTEGER NOT NULL DEFAULT 0,
             trailing_active INTEGER NOT NULL DEFAULT 0,
             partial_harvested INTEGER NOT NULL DEFAULT 0,
+            stop_confirm_hits INTEGER NOT NULL DEFAULT 0,
+            spot_stop_hits INTEGER NOT NULL DEFAULT 0,
+            entry_atr_5m REAL NOT NULL DEFAULT 0.0,
             closed_at TEXT,
             close_quote_at TEXT,
             exit_option_price REAL,
@@ -86,6 +89,13 @@ class GexBuyerBook:
             fees_usd REAL NOT NULL DEFAULT 0.0,
             close_reason TEXT
         )""")
+        cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
+        if "stop_confirm_hits" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN stop_confirm_hits INTEGER NOT NULL DEFAULT 0")
+        if "spot_stop_hits" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN spot_stop_hits INTEGER NOT NULL DEFAULT 0")
+        if "entry_atr_5m" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN entry_atr_5m REAL NOT NULL DEFAULT 0.0")
         self.db.commit()
 
     def close(self) -> None:
@@ -239,6 +249,14 @@ class GexBuyerBook:
                     "reason": "invalid closing bid_usd",
                 })
                 continue
+            ask: float | None = None
+            if q.get("ask_usd") is not None:
+                try:
+                    ask_val = float(q["ask_usd"])
+                    if math.isfinite(ask_val) and ask_val >= 0:
+                        ask = ask_val
+                except (TypeError, ValueError):
+                    ask = None
 
             parity_q = quotes_by_symbol.get(row["parity_symbol"])
             call_q, put_q = (q, parity_q) if row["right"] == "C" else (parity_q, q)
@@ -266,6 +284,9 @@ class GexBuyerBook:
                 trailing_stop_level_pct=float(row["trailing_stop_level_pct"]),
                 breakeven_locked=bool(row["breakeven_locked"]),
                 trailing_active=bool(row["trailing_active"]),
+                stop_confirm_hits=int(row["stop_confirm_hits"] or 0),
+                spot_stop_hits=int(row["spot_stop_hits"] or 0),
+                entry_atr_5m=float(row["entry_atr_5m"] or 0.0),
             )
             held_min = max(0.0, (now - parse_ts(row["opened_at"])).total_seconds() / 60.0)
             action, reason, exit_px = evaluate_exit_tick(
@@ -275,6 +296,7 @@ class GexBuyerBook:
                 held_minutes=held_min,
                 current_et_hhmm=et_hhmm,
                 w=self.ew,
+                current_option_ask=ask,
             )
             roi_pct = round(((exit_px - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
 
@@ -283,12 +305,14 @@ class GexBuyerBook:
                     """UPDATE positions SET
                         peak_spot=?, peak_option_price=?, peak_roi_pct=?,
                         soft_stop_level_pct=?, trailing_stop_level_pct=?,
-                        stop_loss_spot=?, breakeven_locked=?, trailing_active=?
+                        stop_loss_spot=?, breakeven_locked=?, trailing_active=?,
+                        stop_confirm_hits=?, spot_stop_hits=?
                        WHERE id=? AND status='OPEN'""",
                     (
                         pos.peak_spot, pos.peak_option_price, pos.peak_roi_pct,
                         pos.soft_stop_level_pct, pos.trailing_stop_level_pct,
                         pos.stop_loss_spot, int(pos.breakeven_locked), int(pos.trailing_active),
+                        int(pos.stop_confirm_hits), int(pos.spot_stop_hits),
                         row["id"],
                     ),
                 )
@@ -301,6 +325,9 @@ class GexBuyerBook:
                     "remaining_qty": pos.quantity,
                     "roi_pct": roi_pct,
                     "peak_roi_pct": pos.peak_roi_pct,
+                    "stop_confirm_hits": pos.stop_confirm_hits,
+                    "spot_stop_hits": pos.spot_stop_hits,
+                    "hold_reason": reason,
                     "spot_verified": spot is not None,
                 })
                 continue

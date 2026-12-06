@@ -345,10 +345,16 @@ class MonitorTests(unittest.TestCase):
                 self.assertFalse(hold_shadow["spot_verified"])
 
                 t2 = self.now + timedelta(minutes=2)
-                close_out, close_shadow = mark_open_position_1m(DegradedSpotClient(t2, short_ask=2.30, long_bid=0.0), book, t2)
+                close_hold_out, close_hold_shadow = mark_open_position_1m(DegradedSpotClient(t2, short_ask=2.30, long_bid=0.0), book, t2)
+                self.assertEqual(close_hold_out["status"], "MARK_1M_SPOT_DEGRADED")
+                self.assertEqual(close_hold_shadow["status"], "SHADOW_HOLD")
+                self.assertEqual(close_hold_shadow["loss_breach_hits"], 1)
+
+                t3 = self.now + timedelta(minutes=3)
+                close_out, close_shadow = mark_open_position_1m(DegradedSpotClient(t3, short_ask=2.30, long_bid=0.0), book, t3)
                 self.assertEqual(close_out["status"], "MARK_1M_SPOT_DEGRADED")
                 self.assertEqual(close_shadow["status"], "SHADOW_CLOSE")
-                self.assertEqual(close_shadow["reason"], "LOSS_LIMIT_125_PER_CONTRACT")
+                self.assertEqual(close_shadow["reason"], "LOSS_LIMIT_1X_CLEAN_MID")
                 self.assertFalse(close_shadow["spot_verified"])
                 self.assertIsNone(book.open_position())
             finally:

@@ -285,9 +285,17 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
     net_gex_ratio = sum(new.values()) / total_new
     last4 = bars[-4:]
     calm_4bar = (max(f(b["high"]) for b in last4) - min(f(b["low"]) for b in last4)) <= 2.5 * atr
+
+    def _is_persistent_wall(strike: float, val: float) -> bool:
+        if strike in old and old[strike] > 0:
+            return val >= 0.65 * old[strike]
+        return (100.0 * val / total_new >= 25.0) and (net_gex_ratio >= 0.25)
+
     major_pos_walls = [(k, v) for k, v in new.items() if v > 0 and 100 * v / total_new >= 20]
-    sup_walls = [k for k, _ in major_pos_walls if 0 <= spot - k <= 2.0 * atr]
-    res_walls = [k for k, _ in major_pos_walls if 0 <= k - spot <= 2.0 * atr]
+    sup_walls = [k for k, v in major_pos_walls if 0 <= spot - k <= 2.0 * atr and _is_persistent_wall(k, v)]
+    res_walls = [k for k, v in major_pos_walls if 0 <= k - spot <= 2.0 * atr and _is_persistent_wall(k, v)]
+    decayed_sup = [k for k, v in major_pos_walls if 0 <= spot - k <= 2.0 * atr and not _is_persistent_wall(k, v)]
+    decayed_res = [k for k, v in major_pos_walls if 0 <= k - spot <= 2.0 * atr and not _is_persistent_wall(k, v)]
     bull_pin = (
         not bear_structures
         and net_gex_ratio >= 0.20
@@ -318,6 +326,8 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
                 reasons.append("Top-node coverage below 80%; 30m structures A/C/D/E skipped and none of B/F/G passed")
             else:
                 reasons.append("none of SPX structures A-G passed")
+            if decayed_sup and net_gex_ratio >= 0.20 and calm_4bar:
+                reasons.append("support positive GEX wall decayed (>35% vs 30m ago); skipped G wall defense")
         if bear_structures:
             reasons.append("conflicting bearish structures present")
         has_wall_defense_bull = (
@@ -347,6 +357,8 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
                 reasons.append("Top-node coverage below 80%; 30m structures A/C/D/E skipped and none of bearish B/F/G passed")
             else:
                 reasons.append("none of bearish SPX structures A-G passed")
+            if decayed_res and net_gex_ratio >= 0.20 and calm_4bar:
+                reasons.append("resistance positive GEX wall decayed (>35% vs 30m ago); skipped G wall defense")
         has_wall_defense_bear = (
             "G_bear_positive_gamma_resistance_defense" in bear_structures
             or ("F_bear_positive_node_reclaim" in bear_structures and net_gex_ratio >= 0.0)
@@ -368,6 +380,12 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
             reasons.append("no completed bearish retest confirmation")
     else:
         reasons.append("side must be PUT_CREDIT or CALL_CREDIT")
+
+    raw_vix1d = payload.get("vix1d")
+    vix1d_val = f(raw_vix1d) if raw_vix1d is not None else None
+    atr_pct = atr / spot if spot > 0 else 0.0
+    if (vix1d_val is not None and vix1d_val >= 25.0) or atr_pct >= 0.0028:
+        reasons.append("high volatility expansion regime: credit spread paused")
 
     bar_clock = ts(bars[-1]["end_at"]).astimezone(ET).time()
     if bar_clock < time(10, 0) or bar_clock > time(12, 30):

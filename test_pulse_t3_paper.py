@@ -87,9 +87,13 @@ class PulseT3PaperTests(unittest.TestCase):
                 with self.assertRaisesRegex(PulseT3BookError, "max concurrent"):
                     book.open_from_signal(self._signal(t2, direction="BEAR"), self._quote(10.0, 10.4, t2), t2, session_date_et="2026-12-03")
 
-                # Close via -22% stop loss -> immediate re-entry allowed without cooldown or daily loss gate
+                # Close via -22% stop loss (2 consecutive ticks) -> immediate re-entry allowed
                 t3 = self.t_entry + timedelta(minutes=3)
-                closed = book.mark_open_position(self._quote(7.8, 8.2, t3), 7376.0, t3)
+                hold_stop = book.mark_open_position(self._quote(7.8, 8.2, t3), 7376.0, t3)
+                self.assertEqual(hold_stop["status"], "SHADOW_HOLD")
+                self.assertEqual(hold_stop["stop_confirm_hits"], 1)
+                t3b = self.t_entry + timedelta(minutes=4)
+                closed = book.mark_open_position(self._quote(7.8, 8.2, t3b), 7376.0, t3b)
                 self.assertEqual(closed["status"], "SHADOW_CLOSE")
                 self.assertEqual(closed["reason"], "INITIAL_STOP_LOSS")
                 self.assertEqual(closed["realized_pnl_usd"], round((7.8 - 10.5) * 100.0 - 2.0, 2))
@@ -110,7 +114,7 @@ class PulseT3PaperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             book = PulseT3Book(Path(tmp) / "t3.sqlite3")
             try:
-                # 1) Trailing ratchet exit: open at $10.00 -> peak $13.00 (+30%) -> pull back to $11.50 (+15% <= floor +17.5%)
+                # 1) Trailing ratchet exit: open at $10.00 -> peak $13.00 (+30%) -> 2 ticks at $11.50 (+15%) closes
                 t0 = datetime(2026, 12, 3, 10, 0, tzinfo=ET)
                 book.open_from_signal(self._signal(t0, tier=3), self._quote(9.6, 10.0, t0), t0, session_date_et="2026-12-03")
                 t1 = t0 + timedelta(minutes=3)
@@ -118,7 +122,10 @@ class PulseT3PaperTests(unittest.TestCase):
                 self.assertEqual(hold["status"], "SHADOW_HOLD")
                 self.assertEqual(hold["peak_roi_pct"], 30.0)
                 t2 = t0 + timedelta(minutes=5)
-                trail_close = book.mark_open_position(self._quote(11.5, 11.9, t2), 7385.0, t2)
+                trail_hold = book.mark_open_position(self._quote(11.5, 11.9, t2), 7385.0, t2)
+                self.assertEqual(trail_hold["status"], "SHADOW_HOLD")
+                t2b = t0 + timedelta(minutes=6)
+                trail_close = book.mark_open_position(self._quote(11.5, 11.9, t2b), 7385.0, t2b)
                 self.assertEqual(trail_close["status"], "SHADOW_CLOSE")
                 self.assertEqual(trail_close["reason"], "TRAILING_STOP")
                 self.assertEqual(trail_close["realized_pnl_usd"], 148.0)
@@ -139,13 +146,16 @@ class PulseT3PaperTests(unittest.TestCase):
                 self.assertIsNotNone(book.open_position())
 
                 t_stag = t5 + timedelta(minutes=26)
-                stag_close = book.mark_open_position(self._quote(8.4, 8.8, t_stag), 7378.0, t_stag)
+                stag_hold = book.mark_open_position(self._quote(8.4, 8.8, t_stag), 7378.0, t_stag)
+                self.assertEqual(stag_hold["status"], "SHADOW_HOLD")
+                t_stag2 = t5 + timedelta(minutes=27)
+                stag_close = book.mark_open_position(self._quote(8.4, 8.8, t_stag2), 7378.0, t_stag2)
                 self.assertEqual(stag_close["reason"], "THETA_STAGNATION_TRUNCATE_25M")
 
-                # 4) EOD 15:50 ET close (and 12:50 ET on early close)
+                # 4) EOD 15:40 ET close (and 12:40 ET on early close)
                 t6 = datetime(2026, 12, 3, 15, 10, tzinfo=ET)
                 book.open_from_signal(self._signal(t6, tier=3), self._quote(9.6, 10.0, t6), t6, session_date_et="2026-12-03")
-                t_eod = datetime(2026, 12, 3, 15, 50, tzinfo=ET)
+                t_eod = datetime(2026, 12, 3, 15, 40, tzinfo=ET)
                 eod_close = book.mark_open_position(self._quote(10.2, 10.5, t_eod), 7382.0, t_eod)
                 self.assertEqual(eod_close["reason"], "EOD_0DTE_CLOSE")
 
@@ -156,7 +166,7 @@ class PulseT3PaperTests(unittest.TestCase):
                     early_day,
                     session_date_et="2026-12-24",
                 )
-                early_eod = datetime(2026, 12, 24, 12, 50, tzinfo=ET)
+                early_eod = datetime(2026, 12, 24, 12, 40, tzinfo=ET)
                 early_close = book.mark_open_position(
                     {"contract_symbol": "SPXW261224C07380000", "bid_usd": 10.5, "ask_usd": 10.9, "quoted_at": early_eod.isoformat()},
                     7383.0,
@@ -253,10 +263,15 @@ class PulseT3PaperTests(unittest.TestCase):
                     self.assertEqual(mock_deliver.call_args_list[1].args[0]["event_type"], "shadow_open")
                     self.assertEqual(mock_deliver.call_args_list[1].kwargs["channel"], "pulse")
 
-                    # +60s mark hits -22% stop -> closes shadow position & delivers shadow_close
-                    t_mark = t_fire + timedelta(seconds=60)
-                    fake_client.now_ref = t_mark
-                    svc.step_5s_frame(t_mark)
+                    # +60s & +120s marks hit -22% stop (2-tick confirmed) -> closes shadow position & delivers shadow_close
+                    t_mark1 = t_fire + timedelta(seconds=60)
+                    fake_client.now_ref = t_mark1
+                    svc.step_5s_frame(t_mark1)
+                    self.assertIsNotNone(svc.t3_book.open_position())
+
+                    t_mark2 = t_fire + timedelta(seconds=120)
+                    fake_client.now_ref = t_mark2
+                    svc.step_5s_frame(t_mark2)
                     self.assertIsNone(svc.t3_book.open_position())
                     self.assertEqual(mock_deliver.call_count, 3)
                     self.assertEqual(mock_deliver.call_args_list[2].args[0]["event_type"], "shadow_close")

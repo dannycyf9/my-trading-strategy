@@ -38,6 +38,7 @@ from flow_strategy import (
     FlowAlert,
     FlowConfig,
     classify_gex_3d,
+    classify_flow_conviction,
     compute_flow_quantity,
     evaluate_flow_exit,
     execution_gate,
@@ -287,6 +288,7 @@ def run_flow_scan_cycle(
         book.mark_seen(alert.aggregate_id, session, et.isoformat())
         counts["new_alerts"] += 1
 
+        conv = classify_flow_conviction(alert)
         base_log: dict[str, Any] = {
             "ts_et": et.isoformat(),
             "session_date_et": session,
@@ -299,6 +301,8 @@ def run_flow_scan_cycle(
             "side": alert.side,
             "premium_usd": alert.premium_usd,
             "avg_price_usd": alert.avg_price_usd,
+            "has_sweep": alert.has_sweep,
+            "conviction": conv,
         }
 
         hard_why = hard_filter(alert, cfg, et)
@@ -500,6 +504,16 @@ def _extract_fresh_bid(quote: dict[str, Any] | None, now_et: datetime, max_age_s
     return round(bid, 4), None
 
 
+def _extract_optional_ask(quote: dict[str, Any] | None) -> float | None:
+    if not isinstance(quote, dict) or quote.get("ask_usd") is None:
+        return None
+    try:
+        ask = float(quote["ask_usd"])
+    except (TypeError, ValueError):
+        return None
+    return round(ask, 4) if (math.isfinite(ask) and ask >= 0) else None
+
+
 def run_flow_mark_cycle(
     client: NightwatchClient,
     book: FlowBook,
@@ -552,7 +566,8 @@ def run_flow_mark_cycle(
     shadow_events: list[dict[str, Any]] = []
     for row in open_rows:
         sym = str(row["contract_symbol"])
-        bid, quote_err = _extract_fresh_bid(quotes.get(sym), quote_now, cfg.max_mark_quote_age_sec)
+        quote_obj = quotes.get(sym)
+        bid, quote_err = _extract_fresh_bid(quote_obj, quote_now, cfg.max_mark_quote_age_sec)
         if quote_err is not None or bid is None:
             if row["ledger"] == "MAIN":
                 shadow_events.append({
@@ -564,7 +579,8 @@ def run_flow_mark_cycle(
                 })
             continue
 
-        decision = evaluate_flow_exit(row, bid, quote_now, cfg)
+        ask = _extract_optional_ask(quote_obj)
+        decision = evaluate_flow_exit(row, bid, quote_now, cfg, ask_usd=ask)
         book.update_mark(
             row["position_id"],
             peak_bid_usd=decision.next_peak_bid_usd,
@@ -880,7 +896,7 @@ def main() -> int:
             try:
                 while True:
                     et = datetime.now(ET)
-                    flat_h, flat_m = nyse_flat_by_hm(et.date(), cfg.flat_by_hm, lead_minutes=10)
+                    flat_h, flat_m = nyse_flat_by_hm(et.date(), cfg.flat_by_hm, lead_minutes=20)
                     flat_cutoff = time(flat_h, flat_m, 25)
                     open_all = book.open_positions()
                     main_open = sum(1 for r in open_all if r["ledger"] == "MAIN")
