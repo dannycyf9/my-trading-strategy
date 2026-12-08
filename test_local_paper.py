@@ -221,6 +221,60 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(closed["fees_usd"], 4.0)
         self.assertEqual(closed["realized_pnl_usd"], 16.0)
 
+    def test_evaluate_open_retries_transient_unavailable_quote_once(self):
+        class FlakyQuotes:
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.calls = 0
+
+            def option_quotes(self, symbols):
+                self.calls += 1
+                return self._responses.pop(0)
+
+        self.book.open_from_candidate(self.obs, self.now)
+        t1 = self.now + timedelta(minutes=5)
+        t1_retry = t1 + timedelta(seconds=1.5)
+        ok_resp = {
+            "data": {
+                "quotes": [
+                    {"contract_symbol": "SPXW261111P05990000", "ask_usd": 0.8, "bid_usd": 0.7, "quoted_at": t1_retry.isoformat()},
+                    {"contract_symbol": "SPXW261111P05985000", "bid_usd": 0.2, "ask_usd": 0.3, "quoted_at": t1_retry.isoformat()},
+                ],
+                "unavailable": [],
+            }
+        }
+        sleeps = []
+        client_recover = FlakyQuotes([
+            {"data": {"quotes": [], "unavailable": ["SPXW261111P05990000"]}},
+            ok_resp,
+        ])
+        res = self.book.evaluate_open(
+            client_recover,
+            6000,
+            t1,
+            retry_delay_sec=1.5,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        self.assertEqual(res["status"], "SHADOW_HOLD")
+        self.assertEqual(client_recover.calls, 2)
+        self.assertEqual(sleeps, [1.5])
+
+        sleeps2 = []
+        client_fail = FlakyQuotes([
+            {"data": {"quotes": [], "unavailable": ["SPXW261111P05990000"]}},
+            {"data": {"quotes": [], "unavailable": ["SPXW261111P05990000"]}},
+        ])
+        with self.assertRaisesRegex(ShadowError, "closing quote unavailable"):
+            self.book.evaluate_open(
+                client_fail,
+                6000,
+                t1,
+                retry_delay_sec=1.5,
+                sleep_fn=lambda s: sleeps2.append(s),
+            )
+        self.assertEqual(client_fail.calls, 2)
+        self.assertEqual(sleeps2, [1.5])
+
 
 if __name__ == "__main__":
     unittest.main()

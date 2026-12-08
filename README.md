@@ -12,7 +12,7 @@
    - 扫描 15 只高流动性核心标的（5 分钟 Heatmap 快照 + 1 分钟批量报价与 Parity 现货校验），3 层评分≥55（含 **`SHORT_GAMMA_AVALANCHE` 下行紫→黄真空瀑布**与 **`10:30 ET` 负 GEX 增仓极性分水岭**防御），-22%/+150% 双轨棘轮管理（**2 次连续确认 + 宽点差 >15% `Stops-on-Hold` 暂停止损 + 标的端 ATR / Delta 自适应吊灯追踪**），`15:40 ET` 强平 0DTE（避开 MOC 尾盘跳空），推送至 `#gex-0dte方向买方`。
 3. **引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — `09:24 ET`（`06:24 AM PT`）启动
    - 每 2 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–120 DTE、告警年龄 ≤ 5 分钟），**前置过滤 OPRA 绑股多腿/对倒条件码**（`k/n-s/c/d/h/P/QCC`）并划分 **`ISO_OPENING / SWEEP / LOB_OPENING / AUCTION_SMALL / STANDARD`** 确信度层级；**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签、ANCHOR 空间余量、**非对称大紫规则**（区分下方紫→黄吸铁 `+2`、上方破位大紫 `ABOVE_BROKEN_PW` 禁追 Call 扣分与 `ABOVE_SQUEEZE_TRAP` 逼空警示）与执行价差/追高门禁（Ask 入场）。
-   - 同时维护 `MAIN` 主影子账本与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模，持仓按实时 Bid 执行 `-20%` 双确认硬止损（宽点差 >15% 触发 `Stops-on-Hold` 暂停止损）、`+50%` 回吐 `20pp`（底线 `+30%`）移动止盈及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），推送至 `#flow异常大单归因`。
+   - 同时维护 `MAIN` 主影子账本与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模，持仓按实时 Bid 执行 `-20%` 双确认硬止损（宽点差 >15% 触发 `Stops-on-Hold` 暂停止损）、`+50%` 回吐 `20pp`（底线 `+30%`）移动止盈及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），缺失合约报价自动退避 `1.0s` 重试一次且连续 2 分钟缺失再推送 Discord 故障告警，推送至 `#flow异常大单归因`。
 4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
    - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。
    - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt`，单指超 4 分钟未跟进触发 `SINGLE_ONLY_TRAP` 限制升档至 T3+）与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`** 与 **25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
@@ -53,7 +53,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ## 运行测试
 
 ```bash
-# 运行全部 131 项单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、ICT+双指SMT叠加层与防过拟合晋级门禁）
+# 运行全部 134 项单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、ICT+双指SMT叠加层、报价重试/告警防抖与防过拟合晋级门禁）
 python3 -m unittest discover -v
 
 # 离线查看 4 套影子账本的日频 DSR / CPCV / CVaR95 统计诊断
@@ -91,7 +91,7 @@ python3 market_monitor.py --watch --shadow
 # 已在进程环境安全设置 Webhook 时，另加 --discord 发送研究信号和本地模拟记录
 ```
 
-`--shadow` 用 Nightwatch 已完成的 SPX Heatmap、5 分钟价格和 SPXW 两腿报价，在被 Git 忽略的 `state/shadow_book.sqlite3` 中记录**本地假设成交**。它不连接 Nightwatch 网页模拟账户、Robinhood 或其他券商；网页里不会出现订单。开仓按短腿 bid 减长腿 ask，再扣 0.10 点模拟滑点并记 `$2` 开仓手续费；平仓按短腿 ask 减长腿 bid，再加 0.10 点模拟滑点并按来回 `$4`（`$2` 开 + `$2` 平）计入 Robinhood SPXW 估算手续费。这些是研究用的假设价格，不是实际成交证明，也不代表真实订单拒绝或极端流动性风险。每次只开一组 5 点宽价差，最大理论亏损不超过 `$500`，并保留 `$1,000` 的 `$5,000` 策略额度；日内**已实现**净亏损达到 `$250` 停止新仓。已开仓按每 1 分钟盯盘两腿报价，按 `spread_exit.py` 的失效价、`$125` 止损、+50% 激活/+25% 锁利/+75% 止盈棘轮与 `13:00 ET` 时间规则记录模拟退出（`trailing_armed` 状态持久化）。数据缺失或报价过期时，仓位留在账本并输出 `SHADOW_URGENT_REVIEW`，需要人工核查。
+`--shadow` 用 Nightwatch 已完成的 SPX Heatmap、5 分钟价格和 SPXW 两腿报价，在被 Git 忽略的 `state/shadow_book.sqlite3` 中记录**本地假设成交**。它不连接 Nightwatch 网页模拟账户、Robinhood 或其他券商；网页里不会出现订单。开仓按短腿 bid 减长腿 ask，再扣 0.10 点模拟滑点并记 `$2` 开仓手续费；平仓按短腿 ask 减长腿 bid，再加 0.10 点模拟滑点并按来回 `$4`（`$2` 开 + `$2` 平）计入 Robinhood SPXW 估算手续费。这些是研究用的假设价格，不是实际成交证明，也不代表真实订单拒绝或极端流动性风险。每次只开一组 5 点宽价差，最大理论亏损不超过 `$500`，并保留 `$1,000` 的 `$5,000` 策略额度；日内**已实现**净亏损达到 `$250` 停止新仓。已开仓按每 1 分钟盯盘两腿报价（若遇到瞬时不可用/缺腿先退避 `1.5s` 重试一次），按 `spread_exit.py` 的失效价、`$125` 止损、+50% 激活/+25% 锁利/+75% 止盈棘轮与 `13:00 ET` 时间规则记录模拟退出（`trailing_armed` 状态持久化）。数据持续缺失或报价过期时，仓位留在账本并输出 `SHADOW_URGENT_REVIEW`（连续 2 分钟异常推送 Discord 告警），需要人工核查。
 
 Discord 消息中的 `shadow_open`、`shadow_close` 明确标记为“本地模拟、假设成交”，不使用券商成交事件类型。模拟账本只供分析，不能用来衡量真实执行质量。运行前仍需用真实授权数据验证 Nightwatch 返回字段；没有设置 `YEHANGSHE_API_KEY` 时，程序在启动校验处停止。
 

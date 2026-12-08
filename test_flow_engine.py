@@ -746,6 +746,48 @@ class FlowEngineTests(unittest.TestCase):
         self.assertEqual(res_pltr.purple_regime, "ABOVE_SQUEEZE_TRAP")
         self.assertIsNotNone(res_pltr.purple_warning)
 
+    def test_fetch_quotes_map_backoff_and_fault_miss_streak_debounce(self):
+        class SplitBatchClient:
+            def __init__(self):
+                self.calls = []
+
+            def option_quotes_batch(self, contracts):
+                self.calls.append(tuple(contracts))
+                if len(self.calls) == 1:
+                    return {"data": {"quotes": [{"contract_symbol": "AAPL261218C00250000", "bid_usd": 3.0}]}, "_meta": {"stale": False}}
+                return {"data": {"quotes": [{"contract_symbol": "SPY261231P00692000", "bid_usd": 4.8}]}, "_meta": {"stale": False}}
+
+        client = SplitBatchClient()
+        sleeps = []
+        qmap = flow_monitor._fetch_quotes_map(
+            client,
+            ["AAPL261218C00250000", "SPY261231P00692000"],
+            retry_delay_sec=1.0,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(client.calls, [("AAPL261218C00250000", "SPY261231P00692000"), ("SPY261231P00692000",)])
+        self.assertIn("SPY261231P00692000", qmap)
+
+        # Debounce single-minute SHADOW_URGENT_REVIEW and reset on clean mark cycle
+        streaks = {}
+        urgent = {"status": "SHADOW_URGENT_REVIEW", "position_id": "FLOW-20261208-003", "ticker": "SPY", "reason": "missing closing quote"}
+        close_ev = {"status": "SHADOW_CLOSE", "position_id": "FLOW-20261208-001", "ticker": "NVDA"}
+
+        out1 = flow_monitor.filter_flow_mark_discord_events([urgent, close_ev], {"FLOW-20261208-003", "FLOW-20261208-001"}, streaks)
+        self.assertEqual(out1, [close_ev])
+        self.assertEqual(streaks, {"FLOW-20261208-003": 1})
+
+        # Recovery minute (urgent absent) clears streak
+        out_ok = flow_monitor.filter_flow_mark_discord_events([], {"FLOW-20261208-003"}, streaks)
+        self.assertEqual(out_ok, [])
+        self.assertEqual(streaks, {})
+
+        # Two consecutive misses emit SHADOW_URGENT_REVIEW on the 2nd minute
+        self.assertEqual(flow_monitor.filter_flow_mark_discord_events([urgent], {"FLOW-20261208-003"}, streaks), [])
+        out2 = flow_monitor.filter_flow_mark_discord_events([urgent], {"FLOW-20261208-003"}, streaks)
+        self.assertEqual(out2, [urgent])
+
 
 if __name__ == "__main__":
     unittest.main()

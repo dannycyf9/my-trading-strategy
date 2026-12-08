@@ -873,6 +873,26 @@ def _safe_deliver(event: dict) -> None:
         print(json.dumps({"discord": "FAILED", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
 
 
+def filter_shadow_discord_event(
+    shadow_result: dict | None,
+    miss_streaks: dict[str, int],
+    *,
+    min_fault_streak: int = 2,
+) -> dict | None:
+    """Suppress transient single-minute SHADOW_URGENT_REVIEW Discord alerts until persistent."""
+    if not isinstance(shadow_result, dict):
+        return None
+    st = shadow_result.get("status")
+    if st == "SHADOW_URGENT_REVIEW":
+        key = str(shadow_result.get("simulation_id") or "spx-open-position")
+        miss_streaks[key] = miss_streaks.get(key, 0) + 1
+        return shadow_result if miss_streaks[key] >= max(1, min_fault_streak) else None
+    if st in ("SHADOW_HOLD", "SHADOW_OPEN", "SHADOW_CLOSE", "NO_SHADOW_POSITION"):
+        miss_streaks.clear()
+        return shadow_result if st in ("SHADOW_OPEN", "SHADOW_CLOSE") else None
+    return None
+
+
 def next_tick(now: datetime) -> datetime:
     et = now.astimezone(ET)
     start = et.replace(hour=9, minute=35, second=25, microsecond=0)
@@ -1019,6 +1039,7 @@ def main() -> int:
 
             _check_quota(remaining)
             last_spot_usd: float | None = None
+            miss_streaks: dict[str, int] = {}
             try:
                 while True:
                     now = datetime.now(timezone.utc)
@@ -1116,39 +1137,44 @@ def main() -> int:
                             delivery = publish_observation(result, now)
                             if delivery:
                                 print(json.dumps({"discord": delivery}), flush=True)
-                            if shadow_result and shadow_result["status"] in ("SHADOW_OPEN", "SHADOW_CLOSE", "SHADOW_URGENT_REVIEW"):
-                                st = shadow_result["status"]
-                                shadow_side = shadow_result.get("side", "PUT_CREDIT")
+                            discord_shadow = filter_shadow_discord_event(
+                                shadow_result,
+                                miss_streaks,
+                                min_fault_streak=2 if args.watch else 1,
+                            )
+                            if discord_shadow:
+                                st = discord_shadow["status"]
+                                shadow_side = discord_shadow.get("side", "PUT_CREDIT")
                                 leg_type = "Put" if shadow_side == "PUT_CREDIT" else "Call"
                                 side_cn = "Put 贷方价差" if shadow_side == "PUT_CREDIT" else "Call 贷方价差"
                                 default_fault_id = f"shadow-data-failure-{_five_min_bucket_iso(now)}"
-                                sig_id = shadow_result.get("simulation_id") or default_fault_id
-                                ev_reason = shadow_result.get("reason", shadow_result.get("note", "local hypothetical fill"))
+                                sig_id = discord_shadow.get("simulation_id") or default_fault_id
+                                ev_reason = discord_shadow.get("reason", discord_shadow.get("note", "local hypothetical fill"))
                                 event = {
                                     "event_type": "shadow_open" if st == "SHADOW_OPEN" else
                                     "shadow_close" if st == "SHADOW_CLOSE" else "fault",
                                     "signal_id": sig_id,
                                     "session_date_et": now.astimezone(ET).date().isoformat(),
                                     "direction": f"{shadow_side}_SHADOW_ONLY",
-                                    "expiration": shadow_result.get("expiration"),
-                                    "short_leg": f"SPXW {shadow_result['short_strike']} {leg_type}" if "short_strike" in shadow_result else None,
-                                    "long_leg": f"SPXW {shadow_result['long_strike']} {leg_type}" if "long_strike" in shadow_result else None,
-                                    "invalidation_spot": shadow_result.get("invalidation_spot"),
+                                    "expiration": discord_shadow.get("expiration"),
+                                    "short_leg": f"SPXW {discord_shadow['short_strike']} {leg_type}" if "short_strike" in discord_shadow else None,
+                                    "long_leg": f"SPXW {discord_shadow['long_strike']} {leg_type}" if "long_strike" in discord_shadow else None,
+                                    "invalidation_spot": discord_shadow.get("invalidation_spot"),
                                     "reason": ev_reason,
-                                    "credit_usd": shadow_result.get("credit_points"),
-                                    "debit_usd": shadow_result.get("debit_points"),
-                                    "max_loss_usd": shadow_result.get("max_loss_usd"),
-                                    "realized_pnl_usd": shadow_result.get("realized_pnl_usd"),
+                                    "credit_usd": discord_shadow.get("credit_points"),
+                                    "debit_usd": discord_shadow.get("debit_points"),
+                                    "max_loss_usd": discord_shadow.get("max_loss_usd"),
+                                    "realized_pnl_usd": discord_shadow.get("realized_pnl_usd"),
                                 }
-                                if st in ("SHADOW_OPEN", "SHADOW_CLOSE") and "short_strike" in shadow_result and "long_strike" in shadow_result:
-                                    sk = f"{float(shadow_result['short_strike']):g}"
-                                    lk = f"{float(shadow_result['long_strike']):g}"
-                                    cr = shadow_result.get("credit_points")
+                                if st in ("SHADOW_OPEN", "SHADOW_CLOSE") and "short_strike" in discord_shadow and "long_strike" in discord_shadow:
+                                    sk = f"{float(discord_shadow['short_strike']):g}"
+                                    lk = f"{float(discord_shadow['long_strike']):g}"
+                                    cr = discord_shadow.get("credit_points")
                                     cr_txt = f"${float(cr):.2f}" if cr is not None else "N/A"
-                                    ml = shadow_result.get("max_loss_usd")
+                                    ml = discord_shadow.get("max_loss_usd")
                                     ml_txt = f"${float(ml):.2f}" if ml is not None else "N/A"
                                     if st == "SHADOW_OPEN":
-                                        inv = shadow_result.get("invalidation_spot")
+                                        inv = discord_shadow.get("invalidation_spot")
                                         event["embed_title"] = f"🟢 开仓 SPXW｜{side_cn} {sk}/{lk}{leg_type}"
                                         event["embed_fields"] = [
                                             {"name": "策略方向", "value": side_cn, "inline": True},
@@ -1157,16 +1183,16 @@ def main() -> int:
                                             {"name": "净权利金", "value": cr_txt, "inline": True},
                                             {"name": "最大理论亏损", "value": ml_txt, "inline": True},
                                             {"name": "现货失效价", "value": f"{float(inv):.2f}" if inv is not None else "N/A", "inline": True},
-                                            {"name": "到期日", "value": str(shadow_result.get("expiration") or "N/A"), "inline": True},
+                                            {"name": "到期日", "value": str(discord_shadow.get("expiration") or "N/A"), "inline": True},
                                             {"name": "张数", "value": "1 组", "inline": True},
                                             {"name": "开仓说明", "value": str(ev_reason), "inline": False},
                                         ]
                                         event["embed_footer"] = f"{sig_id} · 本地模拟盘（假设成交，非券商订单）"
                                     else:
-                                        pnl = float(shadow_result.get("realized_pnl_usd") or 0.0)
+                                        pnl = float(discord_shadow.get("realized_pnl_usd") or 0.0)
                                         pnl_s = f"{'+' if pnl >= 0 else '-'}${abs(pnl):,.2f}"
                                         icon = "✅" if pnl >= 0 else "❌"
-                                        db = shadow_result.get("debit_points")
+                                        db = discord_shadow.get("debit_points")
                                         db_txt = f"${float(db):.2f}" if db is not None else "N/A"
                                         event["embed_title"] = f"{icon} 平仓 SPXW {side_cn} {sk}/{lk}{leg_type}｜{pnl_s}"
                                         event["embed_fields"] = [

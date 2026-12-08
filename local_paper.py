@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import math
 import sqlite3
+import time as wall_time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -134,24 +136,45 @@ class ShadowBook:
                 "expiration": session,
                 "note": "local hypothetical fill; no Nightwatch or broker order"}
 
-    def evaluate_open(self, client, spot: float | None, now: datetime) -> dict:
+    def evaluate_open(
+        self,
+        client,
+        spot: float | None,
+        now: datetime,
+        *,
+        retry_delay_sec: float = 1.5,
+        sleep_fn: Callable[[float], None] = wall_time.sleep,
+    ) -> dict:
         position = self.open_position()
         if position is None:
             return {"status": "NO_SHADOW_POSITION"}
         if spot is not None and (isinstance(spot, bool) or not math.isfinite(spot) or spot < 0):
             raise ShadowError("closing spot invalid")
         symbols = [position["short_symbol"], position["long_symbol"]]
-        response = client.option_quotes(symbols)
-        if not isinstance(response, dict) or response.get("_meta", {}).get("stale"):
-            raise ShadowError("closing quote response stale")
-        data = response.get("data")
-        if not isinstance(data, dict) or not isinstance(data.get("quotes"), list) or data.get("unavailable"):
-            raise ShadowError("closing quote unavailable")
-        quotes = {q.get("contract_symbol"): q for q in data["quotes"] if isinstance(q, dict)}
-        if set(symbols) != set(quotes):
-            raise ShadowError("closing leg quote missing")
+        quotes: dict = {}
+        attempt_used = 0
+        for attempt in range(2):
+            attempt_used = attempt
+            try:
+                response = client.option_quotes(symbols)
+                if not isinstance(response, dict) or response.get("_meta", {}).get("stale"):
+                    raise ShadowError("closing quote response stale")
+                data = response.get("data")
+                if not isinstance(data, dict) or not isinstance(data.get("quotes"), list) or data.get("unavailable"):
+                    raise ShadowError("closing quote unavailable")
+                quotes = {q.get("contract_symbol"): q for q in data["quotes"] if isinstance(q, dict)}
+                if set(symbols) != set(quotes):
+                    raise ShadowError("closing leg quote missing")
+                break
+            except ShadowError:
+                if attempt == 0:
+                    if retry_delay_sec > 0:
+                        sleep_fn(retry_delay_sec)
+                    continue
+                raise
         stamps = [ts(quotes[s]["quoted_at"]) for s in symbols]
-        if any(not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2) for stamp in stamps):
+        max_future_skew = 2.0 + (retry_delay_sec if attempt_used > 0 else 0.0)
+        if any(not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=max_future_skew) for stamp in stamps):
             raise ShadowError("closing leg quote stale")
         try:
             short_ask = float(quotes[symbols[0]]["ask_usd"])

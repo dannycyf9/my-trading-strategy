@@ -11,10 +11,11 @@ from local_paper import ShadowBook
 from market_monitor import (DataUnavailable, Store, _aggregate_ticks_to_5m_bar,
                             assert_discover, compute_invalidation_spot,
                             extract_spx_gex_king, fetch_spx_spot_now,
-                            flush_king_followups, mark_open_position_1m,
-                            next_mark_tick, next_tick, normalize_bars, osi_put,
-                            publish_daily_report, record_king_close,
-                            record_king_open, run_once, select_strikes)
+                            filter_shadow_discord_event, flush_king_followups,
+                            mark_open_position_1m, next_mark_tick, next_tick,
+                            normalize_bars, osi_put, publish_daily_report,
+                            record_king_close, record_king_open, run_once,
+                            select_strikes)
 from nightwatch_client import NightwatchClient, NightwatchError
 from test_strategy import ET, bearish_fixture, fixture
 
@@ -594,6 +595,27 @@ class MonitorTests(unittest.TestCase):
             {"open": 7314.0, "high": 7320.0, "low": 7310.0, "close": 7318.0},
         ]
         self.assertEqual(compute_invalidation_spot(bars_put, 7295.0, 8.0, "PUT_CREDIT"), 7305.0)
+
+    def test_filter_shadow_discord_event_debounces_single_miss_and_resets_on_hold(self):
+        streaks = {}
+        urgent = {"status": "SHADOW_URGENT_REVIEW", "reason": "closing quote unavailable"}
+        # Single transient miss is suppressed from Discord fault alert
+        self.assertIsNone(filter_shadow_discord_event(urgent, streaks))
+        self.assertEqual(streaks, {"spx-open-position": 1})
+
+        # Recovery on next minute resets miss streak
+        self.assertIsNone(filter_shadow_discord_event({"status": "SHADOW_HOLD", "simulation_id": "s1"}, streaks))
+        self.assertEqual(streaks, {})
+
+        # Two consecutive misses trigger Discord fault alert
+        self.assertIsNone(filter_shadow_discord_event(urgent, streaks))
+        emitted = filter_shadow_discord_event(urgent, streaks)
+        self.assertEqual(emitted, urgent)
+
+        # Open/close events pass immediately and reset streaks
+        opened = {"status": "SHADOW_OPEN", "simulation_id": "s2"}
+        self.assertEqual(filter_shadow_discord_event(opened, streaks), opened)
+        self.assertEqual(streaks, {})
 
 
 if __name__ == "__main__":

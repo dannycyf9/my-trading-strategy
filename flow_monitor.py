@@ -145,7 +145,13 @@ class HeatmapCache:
         return None
 
 
-def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str, dict[str, Any]]:
+def _fetch_quotes_map(
+    client: NightwatchClient,
+    symbols: list[str],
+    *,
+    retry_delay_sec: float = 1.0,
+    sleep_fn: Callable[[float], None] = wall_time.sleep,
+) -> dict[str, dict[str, Any]]:
     unique = list(dict.fromkeys(str(s).strip().upper().split(":")[-1] for s in symbols if s))
     out: dict[str, dict[str, Any]] = {}
     for idx in range(0, len(unique), 50):
@@ -162,6 +168,8 @@ def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str,
                 out[sym] = quote
         missing = [s for s in chunk if s not in out]
         if missing:
+            if retry_delay_sec > 0:
+                sleep_fn(retry_delay_sec)
             retry_resp = client.option_quotes_batch(missing)
             if isinstance(retry_resp, dict) and not retry_resp.get("_meta", {}).get("stale"):
                 retry_data = retry_resp.get("data")
@@ -619,6 +627,40 @@ def _safe_deliver(event: dict[str, Any], *, channel: str | None = None) -> None:
         )
 
 
+def filter_flow_mark_discord_events(
+    events: list[dict[str, Any]],
+    marked_main_ids: set[str],
+    miss_streaks: dict[str, int],
+    *,
+    min_fault_streak: int = 2,
+) -> list[dict[str, Any]]:
+    """Suppress transient single-minute SHADOW_URGENT_REVIEW Discord alerts for MAIN Flow positions."""
+    urgent_ids: set[str] = set()
+    for ev in events:
+        if ev.get("status") == "SHADOW_URGENT_REVIEW":
+            urgent_ids.add(str(ev.get("position_id") or ev.get("contract_symbol") or ev.get("ticker") or "unknown"))
+
+    for pid in marked_main_ids - urgent_ids:
+        miss_streaks.pop(pid, None)
+    for stale_key in list(miss_streaks):
+        if stale_key not in marked_main_ids and stale_key not in urgent_ids:
+            miss_streaks.pop(stale_key, None)
+
+    filtered: list[dict[str, Any]] = []
+    for ev in events:
+        if ev.get("status") == "SHADOW_URGENT_REVIEW":
+            key = str(ev.get("position_id") or ev.get("contract_symbol") or ev.get("ticker") or "unknown")
+            miss_streaks[key] = miss_streaks.get(key, 0) + 1
+            if miss_streaks[key] >= max(1, min_fault_streak):
+                filtered.append(ev)
+        else:
+            pid = ev.get("position_id")
+            if pid is not None:
+                miss_streaks.pop(str(pid), None)
+            filtered.append(ev)
+    return filtered
+
+
 def _flow_exit_reason_cn(reason: str | None) -> str:
     mapping = {
         "HARD_STOP_20PCT": "双 Tick 触及 -20% 硬止损",
@@ -895,6 +937,7 @@ def main() -> int:
 
             _check_quota(remaining)
             last_f1_mark_at: datetime | None = None
+            miss_streaks: dict[str, int] = {}
             try:
                 while True:
                     et = datetime.now(ET)
@@ -971,8 +1014,19 @@ def main() -> int:
                         if "F1_SHADOW" in ledgers_to_mark:
                             last_f1_mark_at = et
                         print(json.dumps(mark_out, ensure_ascii=False), flush=True)
-                        if args.discord and mark_out.get("shadow_events"):
-                            publish_shadow_events(mark_out["shadow_events"], et)
+                        marked_main_ids = (
+                            {str(r["position_id"]) for r in open_all if r["ledger"] == "MAIN"}
+                            if "MAIN" in ledgers_to_mark
+                            else set()
+                        )
+                        events_to_send = filter_flow_mark_discord_events(
+                            mark_out.get("shadow_events") or [],
+                            marked_main_ids,
+                            miss_streaks,
+                            min_fault_streak=2 if args.watch else 1,
+                        )
+                        if args.discord and events_to_send:
+                            publish_shadow_events(events_to_send, et)
 
                     should_poll_flow = (not args.watch) or (et.minute % 2 == 1) or (main_open == 0)
                     cutoff_h, cutoff_m = entry_cutoff_hm(et.date())
