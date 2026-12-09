@@ -293,6 +293,76 @@ class TestDeskOverlays(unittest.TestCase):
         self.assertEqual(res["by_time"][base + 17 * 60]["bull_cisd_status"], "PENDING")
         self.assertEqual(res["latest"]["bull_cisd_status"], "SINGLE_ONLY_TRAP")
 
+    def test_8_dual_index_opening_pool_dual_sweep_vs_single_sweep_reversal(self) -> None:
+        from desk_overlays import compute_dual_index_opening_sweep
+
+        t_0930 = _et_ts("2026-12-03", "09:30")
+        p_bars: list[dict] = []
+        s_bars: list[dict] = []
+        # Build OPEN_IB (09:30-09:44 ET): primary [7348..7355], sibling [500..503]
+        for m in range(15):
+            t = t_0930 + m * 60
+            p_bars.append({"time": t, "open": 7350.0, "high": 7355.0 if m == 5 else 7352.0, "low": 7348.0 if m == 10 else 7349.5, "close": 7351.0, "volume": 100.0})
+            s_bars.append({"time": t, "open": 501.0, "high": 503.0 if m == 5 else 502.0, "low": 500.0 if m == 10 else 500.5, "close": 501.2, "volume": 100.0})
+
+        # 09:45: bar 15 -> Primary sweeps below OPEN_IB low (7348 -> 7345) while Sibling holds >= 500.2
+        t_45 = t_0930 + 15 * 60
+        p_bars.append({"time": t_45, "open": 7349.0, "high": 7349.2, "low": 7345.0, "close": 7346.5, "volume": 100.0})
+        s_bars.append({"time": t_45, "open": 500.8, "high": 501.0, "low": 500.2, "close": 500.6, "volume": 100.0})
+
+        # 09:46: bar 16 -> Reclaim back above 7348 + Sibling bullish close above 500.0 + displacement (>=0.35*ATR from 7345 low) -> SINGLE_SWEEP_REVERSAL BULL
+        t_46 = t_0930 + 16 * 60
+        p_bars.append({"time": t_46, "open": 7346.5, "high": 7350.5, "low": 7346.0, "close": 7350.2, "volume": 100.0})
+        s_bars.append({"time": t_46, "open": 500.6, "high": 501.8, "low": 500.5, "close": 501.6, "volume": 100.0})
+
+        # 09:47: bar 17 -> Both break & close strongly above OPEN_IB high (7355 / 503) -> DUAL_SWEEP_CONT BULL
+        t_47 = t_0930 + 17 * 60
+        p_bars.append({"time": t_47, "open": 7350.5, "high": 7358.0, "low": 7350.2, "close": 7357.2, "volume": 100.0})
+        s_bars.append({"time": t_47, "open": 501.6, "high": 504.2, "low": 501.5, "close": 504.0, "volume": 100.0})
+
+        res = compute_dual_index_opening_sweep(p_bars, s_bars)
+        self.assertTrue(res["pools"]["OPEN_IB"]["ready"])
+        evs = res["events"]
+        self.assertTrue(any(e["kind"] == "SINGLE_SWEEP_REVERSAL" and e["direction"] == "BULL" and e["solo_sweeper"] == "PRIMARY" for e in evs), evs)
+        self.assertTrue(any(e["kind"] == "DUAL_SWEEP_CONT" and e["direction"] == "BULL" and e["pool"] == "OPEN_IB" for e in evs), evs)
+
+    def test_9_qt_sequence_369_t90mo_and_q4_climax_lock(self) -> None:
+        from desk_overlays import compute_qt_and_climax_state
+
+        # Build 09:30..10:55 ET bars on 2026-12-03: calm ~3pt 15m ranges from 09:30..10:44, then Q4 climax breakout at 10:45..10:53
+        t_0930 = _et_ts("2026-12-03", "09:30")
+        bars: list[dict] = []
+        for m in range(85):  # 09:30 .. 10:54 ET
+            t = t_0930 + m * 60
+            if m < 30:  # 09:30..09:59 calm base
+                px = 7350.0 + (m % 3) * 0.8
+                bars.append({"time": t, "open": px, "high": px + 0.6, "low": px - 0.6, "close": px + 0.2, "volume": 100.0})
+            elif m < 75:  # 10:00..10:44 steady rally from 7350 to 7360 (~3pt per 15m bucket)
+                px = 7350.0 + (m - 30) * (10.0 / 45.0)
+                bars.append({"time": t, "open": px, "high": px + 0.5, "low": px - 0.5, "close": px + 0.2, "volume": 100.0})
+            else:  # 10:45..10:54 Q4 climax expansion >= 1.85*ATR15m (~12pt range) & close > 10:45 open
+                op = 7360.0 + (m - 75) * 1.2
+                cl = op + 1.4
+                bars.append({"time": t, "open": op, "high": cl + 0.3, "low": op - 0.2, "close": cl, "volume": 100.0})
+
+        # Also add 12:15 ET on normal session and early-close Dec 24 session
+        t_lunch = _et_ts("2026-12-03", "12:15")
+        bars.append({"time": t_lunch, "open": 7370.0, "high": 7371.0, "low": 7369.0, "close": 7370.5, "volume": 100.0})
+        t_early_lunch = _et_ts("2026-12-24", "12:15")
+        bars.append({"time": t_early_lunch, "open": 7370.0, "high": 7371.0, "low": 7369.0, "close": 7370.5, "volume": 100.0})
+
+        qt = compute_qt_and_climax_state(bars)
+        r_0953 = qt["by_time"][_et_ts("2026-12-03", "09:53")]
+        self.assertEqual(r_0953["qt_seq"], "3-3-3")
+        self.assertTrue(r_0953["is_369"])
+
+        r_1053 = qt["by_time"][_et_ts("2026-12-03", "10:53")]
+        self.assertIsNotNone(r_1053["t90_open"])
+        self.assertEqual(r_1053["q4_climax_lock_dir"], "BULL")
+
+        self.assertTrue(qt["by_time"][t_lunch]["ny_lunch_chop"])
+        self.assertFalse(qt["by_time"][t_early_lunch]["ny_lunch_chop"])
+
 
 if __name__ == "__main__":
     unittest.main()

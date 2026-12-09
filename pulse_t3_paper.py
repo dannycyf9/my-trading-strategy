@@ -179,6 +179,10 @@ class PulseT3Book:
         tier = int(signal.get("tier") or 0)
         if tier < 3:
             raise PulseT3BookError("requires T3+ resonance signal")
+        if signal.get("q4_climax_locked"):
+            raise PulseT3BookError("Q4 climax anti-chase lock active")
+        if signal.get("ny_lunch_chop") and tier < 4:
+            raise PulseT3BookError("NY lunch chop window (11:45-13:15 ET) requires T4+ conviction")
         direction = str(signal.get("direction") or "").strip().upper()
         if direction not in ("BULL", "BEAR"):
             raise PulseT3BookError("direction must be BULL or BEAR")

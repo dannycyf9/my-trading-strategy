@@ -15,8 +15,8 @@
    - 同时维护 `MAIN` 主影子账本与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模，持仓按实时 Bid 执行 `-20%` 双确认硬止损（宽点差 >15% 触发 `Stops-on-Hold` 暂停止损）、`+50%` 回吐 `20pp`（底线 `+30%`）移动止盈及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），缺失合约报价自动退避 `1.0s` 重试一次且连续 2 分钟缺失再推送 Discord 故障告警，推送至 `#flow异常大单归因`。
 4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
    - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。
-   - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt`，单指超 4 分钟未跟进触发 `SINGLE_ONLY_TRAP` 限制升档至 T3+）与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`** 与 **25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
-   - **Pulse T3+ 0DTE 本地影子模拟 (`pulse_t3_paper.py` / `--t3-shadow`)**：美东 `09:40–15:20 ET` 内监测到 `SPX` 出现 **T3+** 强共振且当前空仓时，自动在本地 `state/pulse_t3_book.sqlite3` 模拟买入 1 张平值 0DTE `SPXW` Call/Put（实时 Ask 入场、Bid 出场、往返 `$2` 手续费），沿用升级后的 GEX 0DTE 退出引擎（`1.3 × ATR_5m` 标端初始保护 + Delta 自适应吊灯 + `-22%` 2-tick 确认硬止损 + 宽点差 >15% `Stops-on-Hold` + `25m` 钝化截断 + `15:40 ET` / 半日市 `12:40 ET` 强平），可通过 `GET /api/t3-shadow` 与 `pulse_t3_paper.py --summary` 查看胜率与资金收益率，并将开平仓与收盘汇总推送至 `#pulse观察台`（**严格本地模拟，不发送券商订单**）。
+   - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离、开盘池双扫顺势 (`DUAL_SWEEP_CONT`) / 单扫反转 (`SINGLE_SWEEP_REVERSAL`) 与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt` / `compute_dual_index_opening_sweep`，单指陷阱或逆双扫触发升档限制 ≤ T2）、**Daye QT 季度序列 (`3-6-9` / `T90mO`) 与每小时 Q4 末端衰竭防追锁 (`q4_climax_locked`)** 与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`** 与 **25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
+   - **Pulse T3+ 0DTE 本地影子模拟 (`pulse_t3_paper.py` / `--t3-shadow`)**：美东 `09:40–15:20 ET` 内监测到 `SPX` 出现 **T3+** 强共振（且未命中 `Q4` 衰竭禁追锁；`11:45–13:15 ET` 午间震荡窗要求 `T4+` 确信度）且当前空仓时，自动在本地 `state/pulse_t3_book.sqlite3` 模拟买入 1 张平值 0DTE `SPXW` Call/Put（实时 Ask 入场、Bid 出场、往返 `$2` 手续费），沿用升级后的 GEX 0DTE 退出引擎（`1.3 × ATR_5m` 标端初始保护 + Delta 自适应吊灯 + `-22%` 2-tick 确认硬止损 + 宽点差 >15% `Stops-on-Hold` + `25m` 钝化截断 + `15:40 ET` / 半日市 `12:40 ET` 强平），可通过 `GET /api/t3-shadow` 与 `pulse_t3_paper.py --summary` 查看胜率与资金收益率，并将开平仓与收盘汇总推送至 `#pulse观察台`（**严格本地模拟，不发送券商订单**）。
    - **全景叠加指标与底部面板**：VWAP `±1σ / ±2σ`（个股成交量加权、SPX 期权流加权或 TWAP，绝不以 SPY 替代 SPX）、GEX 磁吸/三维墙体诊断、GEX/VEX 二维热力图（`/api/heatmap`）、波动率/IV Rank 与期限结构（`/api/volatility`）、完整 **RTH 全时段 ICT Macro 窗口（含 `09:30 1st P.FVG` / 因果 `IFVG` 反转、`CISD` + `50% C.E` 识别、`15:30 预谋 CM-1` / `MOC 海龟汤 CM-3` 与 `CBP/SRP` 前兆评分）**、因果 ICT 结构（`IBH/IBL`、`Gap Mid`、`FVG` 失衡区回补追踪、`BSL/SSL` 扫流动性），支持 `state/spx_pulse_desk.sqlite3` 本地缓存免配额快速复盘与 `--reconstruct` 当日历史点火还原。
 
 ```bash
@@ -53,7 +53,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ## 运行测试
 
 ```bash
-# 运行全部 134 项单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、ICT+双指SMT叠加层、报价重试/告警防抖与防过拟合晋级门禁）
+# 运行全部 137 项单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、ICT/双指开盘扫池/QT-Q4锁、报价重试/告警防抖与防过拟合晋级门禁）
 python3 -m unittest discover -v
 
 # 离线查看 4 套影子账本的日频 DSR / CPCV / CVaR95 统计诊断

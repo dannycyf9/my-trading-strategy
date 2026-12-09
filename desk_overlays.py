@@ -14,9 +14,11 @@ Safety: OBSERVATION_ONLY — strictly causal (no future bars used).
 from __future__ import annotations
 
 import math
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from market_calendar import is_nyse_early_close
 
 ET = ZoneInfo("America/New_York")
 
@@ -372,6 +374,298 @@ def _compute_latest_precursors(
     return {"cbp_bull": cbp_bull, "cbp_bear": cbp_bear, "srp_latest": srp_latest}
 
 
+def compute_dual_index_opening_sweep(
+    primary_bars_1m: list[dict[str, Any]],
+    sibling_bars_1m: list[dict[str, Any]],
+    *,
+    eval_end_hm: tuple[int, int] = (11, 30),
+    obs_bars: int = 8,
+) -> dict[str, Any]:
+    """Causal Dual-Index opening pool Dual-Sweep vs Single-Sweep Reversal detector."""
+    if not primary_bars_1m or not sibling_bars_1m:
+        return {"pools": {}, "events": [], "by_time": {}, "latest": None}
+
+    p_map = {int(b["time"]): b for b in primary_bars_1m}
+    s_map = {int(b["time"]): b for b in sibling_bars_1m}
+    common_t = sorted(p_map.keys() & s_map.keys())
+    if len(common_t) < 5:
+        return {"pools": {}, "events": [], "by_time": {}, "latest": None}
+
+    p_ord = [p_map[t] for t in common_t]
+    s_ord = [s_map[t] for t in common_t]
+    p_bull_cisd, p_bear_cisd = _compute_causal_cisd_flags(p_ord)
+
+    # Causal ATR14 on primary 1m
+    atr14: list[float] = []
+    for i, b in enumerate(p_ord):
+        h, lo = float(b["high"]), float(b["low"])
+        prev_c = float(p_ord[i - 1]["close"]) if i > 0 else float(b["close"])
+        tr = (h - lo) if i == 0 else max(h - lo, abs(h - prev_c), abs(lo - prev_c))
+        atr14.append(tr if i == 0 else (atr14[-1] * 13.0 + tr) / 14.0)
+
+    def _new_pools() -> dict[str, dict[str, Any]]:
+        def _side() -> dict[str, Any]:
+            return {"first_idx": None, "p_hit": False, "s_hit": False, "p_ext": None, "done": False}
+        return {
+            "PRE_MARKET": {"p_hi": None, "p_lo": None, "s_hi": None, "s_lo": None, "ready": False, "HIGH": _side(), "LOW": _side()},
+            "OPEN_IB": {"p_hi": None, "p_lo": None, "s_hi": None, "s_lo": None, "ready": False, "HIGH": _side(), "LOW": _side()},
+        }
+
+    pools = _new_pools()
+    cur_sess: str | None = None
+    eval_end_clock = time(eval_end_hm[0], eval_end_hm[1])
+    events: list[dict[str, Any]] = []
+    by_time: dict[int, list[dict[str, Any]]] = {}
+
+    for i, t in enumerate(common_t):
+        dt = datetime.fromtimestamp(t, tz=timezone.utc).astimezone(ET)
+        sess = dt.date().isoformat()
+        if sess != cur_sess:
+            cur_sess = sess
+            pools = _new_pools()
+
+        clk = dt.time()
+        pb, sb = p_ord[i], s_ord[i]
+        p_o, p_h, p_l, p_c = float(pb["open"]), float(pb["high"]), float(pb["low"]), float(pb["close"])
+        s_o, s_h, s_l, s_c = float(sb["open"]), float(sb["high"]), float(sb["low"]), float(sb["close"])
+        atr = max(1e-4, atr14[i])
+
+        # Accumulate PRE_MARKET (08:00-09:29 ET) and OPEN_IB (09:30-09:44 ET)
+        pre = pools["PRE_MARKET"]
+        if time(8, 0) <= clk < time(9, 30):
+            pre["p_hi"] = p_h if pre["p_hi"] is None else max(pre["p_hi"], p_h)
+            pre["p_lo"] = p_l if pre["p_lo"] is None else min(pre["p_lo"], p_l)
+            pre["s_hi"] = s_h if pre["s_hi"] is None else max(pre["s_hi"], s_h)
+            pre["s_lo"] = s_l if pre["s_lo"] is None else min(pre["s_lo"], s_l)
+        elif clk >= time(9, 30) and pre["p_hi"] is not None and pre["s_hi"] is not None:
+            pre["ready"] = True
+
+        ib = pools["OPEN_IB"]
+        if time(9, 30) <= clk < time(9, 45):
+            ib["p_hi"] = p_h if ib["p_hi"] is None else max(ib["p_hi"], p_h)
+            ib["p_lo"] = p_l if ib["p_lo"] is None else min(ib["p_lo"], p_l)
+            ib["s_hi"] = s_h if ib["s_hi"] is None else max(ib["s_hi"], s_h)
+            ib["s_lo"] = s_l if ib["s_lo"] is None else min(ib["s_lo"], s_l)
+        elif clk >= time(9, 45) and ib["p_hi"] is not None and ib["s_hi"] is not None:
+            ib["ready"] = True
+
+        if not (time(9, 30) <= clk <= eval_end_clock):
+            continue
+
+        for p_name, pool in pools.items():
+            if not pool["ready"]:
+                continue
+            for side_key, c_dir in (("HIGH", 1), ("LOW", -1)):
+                st = pool[side_key]
+                if st["done"]:
+                    continue
+                p_ref = float(pool["p_hi"] if c_dir == 1 else pool["p_lo"])
+                s_ref = float(pool["s_hi"] if c_dir == 1 else pool["s_lo"])
+                p_hit = (p_h > p_ref) if c_dir == 1 else (p_l < p_ref)
+                s_hit = (s_h > s_ref) if c_dir == 1 else (s_l < s_ref)
+                cur_ext = p_h if c_dir == 1 else p_l
+
+                if st["first_idx"] is None:
+                    if p_hit or s_hit:
+                        st["first_idx"] = i
+                        st["p_hit"] = p_hit
+                        st["s_hit"] = s_hit
+                        st["p_ext"] = cur_ext
+                    else:
+                        continue
+                else:
+                    st["p_hit"] = st["p_hit"] or p_hit
+                    st["s_hit"] = st["s_hit"] or s_hit
+                    if st["p_ext"] is None or (cur_ext >= st["p_ext"] if c_dir == 1 else cur_ext <= st["p_ext"]):
+                        st["p_ext"] = cur_ext
+
+                age = i - int(st["first_idx"])
+                both_sw = bool(st["p_hit"] and st["s_hit"])
+                one_sw = bool(st["p_hit"] != st["s_hit"])
+                dm = (p_c - p_ref) * c_dir
+                dp_c = (s_c - s_ref) * c_dir
+                mb = (p_c - p_o) * c_dir
+                pb_b = (s_c - s_o) * c_dir
+
+                co_out = dm > 0.10 * atr and dp_c > 0.0 and mb > 0.0 and pb_b >= 0.0
+                rej_in = dm < 0.0 and dp_c < 0.0 and mb < 0.0 and pb_b < 0.0
+                deep_rej = dm < -0.15 * atr
+                rev_cisd = p_bear_cisd[i] if c_dir == 1 else p_bull_cisd[i]
+                p_ext = float(st["p_ext"])
+
+                kind: str | None = None
+                direction: str | None = None
+                solo_sweeper: str | None = None
+                if both_sw and co_out:
+                    kind = "DUAL_SWEEP_CONT"
+                    direction = "BULL" if c_dir == 1 else "BEAR"
+                elif both_sw and age >= 1 and rej_in and deep_rej:
+                    kind = "DUAL_SWEEP_RECLAIM"
+                    direction = "BEAR" if c_dir == 1 else "BULL"
+                elif one_sw and age >= 1 and rej_in and (rev_cisd or abs(p_ext - p_c) >= 0.35 * atr):
+                    kind = "SINGLE_SWEEP_REVERSAL"
+                    direction = "BEAR" if c_dir == 1 else "BULL"
+                    solo_sweeper = "PRIMARY" if st["p_hit"] else "SIBLING"
+
+                if kind is not None and direction is not None:
+                    st["done"] = True
+                    ev = {
+                        "time": t,
+                        "pool": p_name,
+                        "side": side_key,
+                        "kind": kind,
+                        "direction": direction,
+                        "solo_sweeper": solo_sweeper,
+                        "p_ref": round(p_ref, 4),
+                        "s_ref": round(s_ref, 4),
+                    }
+                    events.append(ev)
+                    by_time.setdefault(t, []).append(ev)
+                elif age > obs_bars + 4:
+                    st["done"] = True
+
+    pool_summary = {
+        nm: {
+            "ready": pl["ready"],
+            "p_hi": pl["p_hi"],
+            "p_lo": pl["p_lo"],
+            "s_hi": pl["s_hi"],
+            "s_lo": pl["s_lo"],
+        }
+        for nm, pl in pools.items()
+    }
+    return {
+        "pools": pool_summary,
+        "events": events[-20:],
+        "by_time": by_time,
+        "latest": events[-1] if events else None,
+    }
+
+
+def compute_qt_and_climax_state(bars_1m: list[dict[str, Any]]) -> dict[str, Any]:
+    """Strictly causal Daye QT Sequence (Daily/90m/Micro/3-6-9), T90mO, NY Lunch Chop, and Q4 Climax Lock."""
+    if not bars_1m:
+        return {"by_time": {}, "latest": None}
+
+    ordered = sorted(bars_1m, key=lambda b: int(b["time"]))
+    by_time: dict[int, dict[str, Any]] = {}
+    latest: dict[str, Any] | None = None
+
+    atr1_list: list[float] = []
+    completed_15m_trs: list[float] = []
+    prev_15m_close: float | None = None
+    cur_bucket_15: int | None = None
+    cur_15m_open = 0.0
+    cur_15m_high = 0.0
+    cur_15m_low = 0.0
+    cur_15m_close = 0.0
+
+    cur_hour_key: tuple[Any, int] | None = None
+    hour_open: float | None = None
+    q4_lock_dir: str | None = None
+    q4_lock_at: int | None = None
+
+    cur_m90_key: tuple[Any, int, int] | None = None
+    t90_open: float | None = None
+
+    for i, b in enumerate(ordered):
+        t = int(b["time"])
+        op, hi, lo, cl = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
+        prev_c = float(ordered[i - 1]["close"]) if i > 0 else cl
+        tr1 = (hi - lo) if i == 0 else max(hi - lo, abs(hi - prev_c), abs(lo - prev_c))
+        atr1 = tr1 if i == 0 else (atr1_list[-1] * 13.0 + tr1) / 14.0
+        atr1_list.append(atr1)
+
+        dt = datetime.fromtimestamp(t, tz=timezone.utc).astimezone(ET)
+        cme_sec = (dt.hour * 3600 + dt.minute * 60 + dt.second + 21600) % 86400
+        daily_q = cme_sec // 21600 + 1
+        m90_q = (cme_sec % 21600) // 5400 + 1
+        micro_q = (cme_sec % 5400) // 1350 + 1
+        qt_seq = f"{daily_q}-{m90_q}-{micro_q}"
+        is_369 = ((daily_q + m90_q + micro_q) % 3) == 0
+
+        # T90mO tracking within current 90m cycle
+        cme_day = (dt + timedelta(hours=6)).date()
+        m90_key = (cme_day, daily_q, m90_q)
+        if m90_key != cur_m90_key:
+            cur_m90_key = m90_key
+            t90_open = None
+        if micro_q == 2 and t90_open is None:
+            t90_open = round(op, 4)
+
+        ny_lunch_chop = (not is_nyse_early_close(dt.date())) and (time(11, 45) <= dt.time() < time(13, 15))
+
+        # Hourly open & Q4 anti-chase lock reset
+        h_key = (dt.date(), dt.hour)
+        if h_key != cur_hour_key:
+            cur_hour_key = h_key
+            hour_open = op
+            q4_lock_dir = None
+            q4_lock_at = None
+        elif q4_lock_at is not None and (t - q4_lock_at) > 960:
+            q4_lock_dir = None
+            q4_lock_at = None
+
+        # Causal 15m bar tracking
+        b15 = t // 900
+        if b15 != cur_bucket_15:
+            if cur_bucket_15 is not None:
+                tr15 = (
+                    cur_15m_high - cur_15m_low
+                    if prev_15m_close is None
+                    else max(
+                        cur_15m_high - cur_15m_low,
+                        abs(cur_15m_high - prev_15m_close),
+                        abs(cur_15m_low - prev_15m_close),
+                    )
+                )
+                completed_15m_trs.append(tr15)
+                if len(completed_15m_trs) > 14:
+                    completed_15m_trs.pop(0)
+                prev_15m_close = cur_15m_close
+            cur_bucket_15 = b15
+            cur_15m_open = op
+            cur_15m_high = hi
+            cur_15m_low = lo
+            cur_15m_close = cl
+        else:
+            cur_15m_high = max(cur_15m_high, hi)
+            cur_15m_low = min(cur_15m_low, lo)
+            cur_15m_close = cl
+
+        cur_15m_rng = max(0.0, cur_15m_high - cur_15m_low)
+        if len(completed_15m_trs) >= 2:
+            atr_15m = sum(completed_15m_trs) / len(completed_15m_trs)
+        else:
+            atr_15m = max(cur_15m_rng * 0.5, 3.8 * atr1)
+
+        if dt.minute >= 45 and q4_lock_dir is None and hour_open is not None and atr_15m > 0:
+            if cur_15m_rng >= 1.85 * atr_15m:
+                hr_move = cur_15m_open - hour_open
+                if hr_move >= 1.60 * atr_15m and cl > cur_15m_open:
+                    q4_lock_dir = "BULL"
+                    q4_lock_at = t
+                elif hr_move <= -1.60 * atr_15m and cl < cur_15m_open:
+                    q4_lock_dir = "BEAR"
+                    q4_lock_at = t
+
+        rec = {
+            "time": t,
+            "daily_q": daily_q,
+            "m90_q": m90_q,
+            "micro_q": micro_q,
+            "qt_seq": qt_seq,
+            "is_369": is_369,
+            "t90_open": t90_open,
+            "ny_lunch_chop": ny_lunch_chop,
+            "q4_climax_lock_dir": q4_lock_dir,
+        }
+        by_time[t] = rec
+        latest = rec
+
+    return {"by_time": by_time, "latest": latest}
+
+
 def compute_cross_index_smt(
     primary_bars_1m: list[dict[str, Any]],
     sibling_bars_1m: list[dict[str, Any]],
@@ -380,14 +674,15 @@ def compute_cross_index_smt(
     cisd_window_sec: int = 240,
 ) -> dict[str, Any]:
     """Strictly causal dual-index SMT divergence & 4-minute Dual-CISD closure evaluator."""
+    dual_sweep = compute_dual_index_opening_sweep(primary_bars_1m, sibling_bars_1m)
     if not primary_bars_1m or not sibling_bars_1m:
-        return {"events": [], "by_time": {}, "latest": None}
+        return {"events": [], "by_time": {}, "latest": None, "dual_sweep": dual_sweep}
 
     p_map = {int(b["time"]): b for b in primary_bars_1m}
     s_map = {int(b["time"]): b for b in sibling_bars_1m}
     common_t = sorted(p_map.keys() & s_map.keys())
     if len(common_t) < lookback + 2:
-        return {"events": [], "by_time": {}, "latest": None}
+        return {"events": [], "by_time": {}, "latest": None, "dual_sweep": dual_sweep}
 
     p_ord = [p_map[t] for t in common_t]
     s_ord = [s_map[t] for t in common_t]
@@ -467,7 +762,7 @@ def compute_cross_index_smt(
         by_time[t] = rec
 
     latest = by_time[common_t[-1]] if common_t else None
-    return {"events": events[-20:], "by_time": by_time, "latest": latest}
+    return {"events": events[-20:], "by_time": by_time, "latest": latest, "dual_sweep": dual_sweep}
 
 
 def compute_gex_diagnostics(gex_live: dict[str, Any] | None, spot: float | None) -> dict[str, Any]:
@@ -808,6 +1103,9 @@ def compute_resonance_signals(
     zero_f = {"cb": 0.0, "cs": 0.0, "pb": 0.0, "ps": 0.0}
     cross_smt = compute_cross_index_smt(ordered, sibling_bars_1m) if sibling_bars_1m else None
     cross_by_t = cross_smt["by_time"] if cross_smt else {}
+    dual_by_t = (cross_smt.get("dual_sweep") or {}).get("by_time") or {} if cross_smt else {}
+    qt_state = compute_qt_and_climax_state(ordered)
+    qt_by_t = qt_state["by_time"]
 
     for i, b in enumerate(ordered):
         t = int(b["time"])
@@ -973,6 +1271,8 @@ def compute_resonance_signals(
             side, tags = "BEAR", bear_tags
 
         single_cisd_trap = False
+        opposing_dual_sweep = False
+        dual_sweep_kind: str | None = None
         if side and cross_by_t:
             # Causal 4-minute cross-index SMT & Dual-CISD check
             win_smt = [cross_by_t[t - off] for off in (0, 60, 120, 180, 240) if (t - off) in cross_by_t]
@@ -988,8 +1288,32 @@ def compute_resonance_signals(
                 single_cisd_trap = True
                 tags.append("⚠单指CISD陷阱")
 
+        if side and dual_by_t:
+            win_dual = [ev for off in (0, 60, 120, 180, 240, 300) for ev in dual_by_t.get(t - off, [])]
+            match_cont = any(ev["kind"] == "DUAL_SWEEP_CONT" and ev["direction"] == side for ev in win_dual)
+            match_single = any(ev["kind"] == "SINGLE_SWEEP_REVERSAL" and ev["direction"] == side for ev in win_dual)
+            match_reclaim = any(ev["kind"] == "DUAL_SWEEP_RECLAIM" and ev["direction"] == side for ev in win_dual)
+            opp_cont = any(ev["kind"] == "DUAL_SWEEP_CONT" and ev["direction"] != side for ev in win_dual)
+            if match_cont:
+                dual_sweep_kind = "DUAL_SWEEP_CONT"
+                tags.append("⚡双扫顺势")
+            elif match_single:
+                dual_sweep_kind = "SINGLE_SWEEP_REVERSAL"
+                tags.append("★单扫反转")
+            elif match_reclaim:
+                dual_sweep_kind = "DUAL_SWEEP_RECLAIM"
+                tags.append("⚠双扫假破")
+            if opp_cont:
+                opposing_dual_sweep = True
+                tags.append("⚠逆双扫顺势")
+
+        qt_rec = qt_by_t.get(t) or {}
+        q4_climax_locked = bool(side and qt_rec.get("q4_climax_lock_dir") == side)
+        if q4_climax_locked:
+            tags.append("⚠Q4禁追锁")
+
         if side:
-            eff_tier = min(len(tags), 2) if single_cisd_trap else len(tags)
+            eff_tier = min(len(tags), 2) if (single_cisd_trap or opposing_dual_sweep or q4_climax_locked) else len(tags)
             cooldown = 120 if eff_tier >= 3 else 300
             if (t - last_dir_ts[side]) >= cooldown:
                 last_dir_ts[side] = t
@@ -1002,6 +1326,12 @@ def compute_resonance_signals(
                     "tier": eff_tier,
                     "tags": tags,
                     "single_cisd_trap": single_cisd_trap,
+                    "dual_sweep_kind": dual_sweep_kind,
+                    "qt_seq": qt_rec.get("qt_seq"),
+                    "qt_is_369": bool(qt_rec.get("is_369")),
+                    "t90_open": qt_rec.get("t90_open"),
+                    "ny_lunch_chop": bool(qt_rec.get("ny_lunch_chop")),
+                    "q4_climax_locked": q4_climax_locked,
                     "price": round(c, 4),
                     "high": round(h, 4),
                     "low": round(lo, 4),

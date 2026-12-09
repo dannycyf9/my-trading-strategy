@@ -302,6 +302,26 @@ class PulseT3PaperTests(unittest.TestCase):
                 svc.t3_book.close()
                 svc.store.close()
 
+    def test_q4_climax_lock_and_ny_lunch_chop_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = PulseT3Book(Path(tmp) / "t3.sqlite3")
+            try:
+                sig_q4 = dict(self._signal(self.t_entry, tier=4), q4_climax_locked=True)
+                with self.assertRaisesRegex(PulseT3BookError, "Q4 climax"):
+                    book.open_from_signal(sig_q4, self._quote(10.0, 10.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+
+                t_lunch = datetime(2026, 12, 3, 12, 15, tzinfo=ET)
+                sig_lunch_t3 = dict(self._signal(t_lunch, tier=3), ny_lunch_chop=True)
+                with self.assertRaisesRegex(PulseT3BookError, "T4\\+"):
+                    book.open_from_signal(sig_lunch_t3, self._quote(10.0, 10.4, t_lunch), t_lunch, session_date_et="2026-12-03")
+
+                sig_lunch_t4 = dict(self._signal(t_lunch, tier=4), ny_lunch_chop=True)
+                opened = book.open_from_signal(sig_lunch_t4, self._quote(10.0, 10.4, t_lunch), t_lunch, session_date_et="2026-12-03")
+                self.assertEqual(opened["status"], "SHADOW_OPEN")
+                self.assertEqual(opened["tier"], 4)
+            finally:
+                book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

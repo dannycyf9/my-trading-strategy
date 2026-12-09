@@ -35,6 +35,7 @@ from desk_overlays import (
     compute_cumulative_flow,
     compute_gex_diagnostics,
     compute_ict_overlays,
+    compute_qt_and_climax_state,
     compute_resonance_signals,
     compute_vwap_bands,
     format_heatmap_grid,
@@ -1883,7 +1884,8 @@ class PulseDeskService:
                 orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
             pulse_markers = list(self.tracker.markers)
             sib_bars = list(self.sibling_bars_1m[-390:]) if is_spx else []
-            cross_smt = compute_cross_index_smt(bars_1m, sib_bars) if (is_spx and sib_bars) else {"events": [], "latest": None}
+            cross_smt = compute_cross_index_smt(bars_1m, sib_bars) if (is_spx and sib_bars) else {"events": [], "latest": None, "dual_sweep": {"pools": {}, "events": [], "latest": None}}
+            qt_state = compute_qt_and_climax_state(bars_1m)
             resonance_signals = compute_resonance_signals(
                 bars_1m,
                 flow_orders=orders_for_res,
@@ -1921,6 +1923,12 @@ class PulseDeskService:
                     "latest": cross_smt.get("latest"),
                     "events": cross_smt.get("events") or [],
                 },
+                "dual_sweep": {
+                    "pools": ((cross_smt.get("dual_sweep") or {}).get("pools") or {}),
+                    "events": ((cross_smt.get("dual_sweep") or {}).get("events") or []),
+                    "latest": (cross_smt.get("dual_sweep") or {}).get("latest"),
+                },
+                "qt_context": qt_state.get("latest"),
                 "pulse": dict(self.latest_pulse),
                 "pulse_markers": pulse_markers,
                 "pulse_logs": list(self.tracker.logs),
