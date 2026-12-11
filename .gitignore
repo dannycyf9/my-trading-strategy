@@ -12,3 +12,5 @@ work/
 logs/
 discord_relay_extension/
 research_archive/
+knowledge_hub/
+.wrangler/

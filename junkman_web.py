@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Loopback-only HTTP server for the local Junkman Knowledge & RSI Workbench."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import sys
+import urllib.parse
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import junkman_distiller as jd
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+MAX_API_BYTES = 65_536
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+ET = ZoneInfo("America/New_York")
+
+
+def validate_loopback_host(host: str) -> str:
+    cleaned = (host or "").strip()
+    if cleaned not in LOOPBACK_HOSTS:
+        raise ValueError(f"只允许绑定本机回环地址 {sorted(LOOPBACK_HOSTS)}，拒绝绑定到 {cleaned!r}")
+    return cleaned
+
+
+def resolve_safe_media_path(hub_dir: Path | str, rel_path: str) -> Path | None:
+    """Resolve an image path strictly inside <hub_dir>/raw/images/, rejecting traversal or non-images."""
+    hub = Path(hub_dir)
+    images_root = (hub / "raw" / "images").resolve()
+    raw_clean = urllib.parse.unquote(str(rel_path or "")).lstrip("/").replace("\\", "/")
+    if not raw_clean or ".." in Path(raw_clean).parts:
+        return None
+    if raw_clean.startswith("raw/images/"):
+        sub_rel = raw_clean[len("raw/images/") :]
+    elif raw_clean.startswith("images/"):
+        sub_rel = raw_clean[len("images/") :]
+    else:
+        sub_rel = raw_clean
+    if not sub_rel or ".." in Path(sub_rel).parts:
+        return None
+    candidate = (images_root / sub_rel).resolve()
+    try:
+        candidate.relative_to(images_root)
+    except ValueError:
+        return None
+    if candidate.suffix.lower() not in ALLOWED_IMAGE_EXTS:
+        return None
+    if not candidate.exists() or not candidate.is_file():
+        return None
+    return candidate
+
+
+def make_handler(
+    hub_dir: Path | str,
+    ui_html_path: Path | str | None = None,
+):
+    hub = Path(hub_dir)
+    tpl_path = jd.DEFAULT_UI_TEMPLATE if ui_html_path is None else Path(ui_html_path)
+
+    class WorkbenchHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_bytes(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: HTTPStatus, obj: Any) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._send_bytes(status, raw, "application/json; charset=utf-8")
+
+        def _read_json_body(self) -> dict[str, Any]:
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError as exc:
+                raise ValueError("无效的 Content-Length") from exc
+            if length < 0 or length > MAX_API_BYTES:
+                raise ValueError("请求体超过限制")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("无效的 JSON 请求体") from exc
+            if not isinstance(obj, dict):
+                raise ValueError("JSON 根节点必须是对象")
+            return obj
+
+        def do_GET(self) -> None:
+            req_path = self.path.split("?", 1)[0]
+            if req_path == "/" or req_path == "/index.html":
+                if not tpl_path.exists():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "UI template missing"})
+                    return
+                self._send_bytes(HTTPStatus.OK, tpl_path.read_bytes(), "text/html; charset=utf-8")
+                return
+
+            if req_path == "/health":
+                self._send_json(HTTPStatus.OK, {"status": "ok", "profile": "local", "hub_dir": str(hub)})
+                return
+
+            if req_path == "/api/hub":
+                self._send_json(HTTPStatus.OK, jd.load_hub_snapshot(hub, profile="local"))
+                return
+
+            if req_path.startswith("/media/"):
+                rel = req_path[len("/media/") :]
+                safe_file = resolve_safe_media_path(hub, rel)
+                if safe_file is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "media not found or forbidden"})
+                    return
+                mime, _ = mimetypes.guess_type(str(safe_file))
+                self._send_bytes(HTTPStatus.OK, safe_file.read_bytes(), mime or "application/octet-stream")
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:
+            req_path = self.path.split("?", 1)[0]
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if req_path == "/api/distill":
+                date_et = str(body.get("date_et") or datetime.now(ET).date().isoformat()).strip()
+                mode = str(body.get("mode") or "auto").strip().lower()
+                try:
+                    rec = jd.distill_day(hub, date_et, mode=mode)
+                except (ValueError, jd.DistillationError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "record": rec, "snapshot": jd.load_hub_snapshot(hub, profile="local")})
+                return
+
+            if req_path == "/api/rsi/status":
+                pid = str(body.get("id") or "").strip()
+                status = str(body.get("status") or "").strip()
+                note = str(body.get("note") or "")
+                if not pid or not status:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "缺少 id 或 status"})
+                    return
+                try:
+                    updated = jd.update_rsi_proposal_status(hub, pid, status, note)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "proposal": updated})
+                return
+
+            if req_path == "/api/export":
+                with_gate = bool(body.get("with_password_gate", False))
+                out_dir = hub / "exports" / "share"
+                try:
+                    res = jd.export_static_site(
+                        hub,
+                        out_dir,
+                        profile="share",
+                        with_password_gate=with_gate,
+                        ui_template_path=tpl_path,
+                    )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
+            if req_path == "/api/deploy":
+                proj = str(body.get("project_name") or "").strip().lower()
+                br = str(body.get("branch") or "main").strip() or "main"
+                auto_dep = bool(body.get("auto_deploy", True))
+                with_gate = bool(body.get("with_password_gate", False))
+                save_only = bool(body.get("save_only", False))
+                try:
+                    cfg = jd.save_hub_config(
+                        hub,
+                        {
+                            "cf_project_name": proj,
+                            "cf_branch": br,
+                            "auto_deploy": auto_dep,
+                            "with_password_gate": with_gate,
+                        },
+                    )
+                    if save_only:
+                        self._send_json(HTTPStatus.OK, {"ok": True, "saved": True, "deploy_config": cfg})
+                        return
+                    if not proj:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请先填写 Cloudflare Pages 项目名（如 junkman-study-share）"})
+                        return
+                    out_dir = hub / "exports" / "share"
+                    exp = jd.export_static_site(
+                        hub,
+                        out_dir,
+                        profile="share",
+                        with_password_gate=with_gate,
+                        ui_template_path=tpl_path,
+                    )
+                    dep = jd.deploy_to_cloudflare_pages(out_dir, project_name=proj, branch=br, hub_dir=hub)
+                    cfg = jd.load_hub_config(hub)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    return
+                except jd.DistillationError as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "export": exp, "deploy": dep, "deploy_config": cfg})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+    return WorkbenchHandler
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Local loopback web UI for Junkman Knowledge Hub & RSI Workbench")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8788, help="Bind port (default: 8788)")
+    parser.add_argument("--hub-dir", default=str(jd.DEFAULT_HUB_DIR), help="Knowledge hub directory")
+    parser.add_argument("--seed-if-empty", action="store_true", help="Seed playbook & archive records if missing")
+    args = parser.parse_args()
+
+    host = validate_loopback_host(args.host)
+    hub = Path(args.hub_dir).expanduser()
+    if args.seed_if_empty and not (hub / "playbook.json").exists():
+        jd.seed_knowledge_hub(hub)
+
+    server = ThreadingHTTPServer((host, args.port), make_handler(hub))
+    print(f"Junkman Knowledge & RSI Workbench running at http://{host}:{args.port}/ (hub={hub})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

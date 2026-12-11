@@ -23,6 +23,7 @@
 # 管理四套无人值守 LaunchAgent（--service spx | gex-buyer | flow | pulse）
 python3 manage_schedule.py --service flow --install
 python3 manage_schedule.py --service pulse --install
+python3 manage_schedule.py --service distiller --install
 python3 manage_schedule.py --service pulse --status
 python3 flow_paper.py --summary
 python3 gex_buyer_paper.py --summary
@@ -50,10 +51,31 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 - 初始实盘设计上限：每次一组 5/10 点价差，整个策略同时只允许一组；净 credit 须 ≥ `$0.50` 且买卖摩擦可控，单组最大理论亏损不超过 `$500`，账户内至少保留 `$1,000` 的策略专用现金。日内亏损达到 `$250` 停止新仓；**同日止损或亏损后硬锁定禁止反手开反向 Spread 与同日再入场**（不补仓、不滚仓、不反手追损）。
 - 卖方价差使用实际可执行报价计算：开仓净 credit = 短腿 bid − 长腿 ask；平仓净 debit = 短腿 ask − 长腿 bid。退出规则含 **+50% 激活追踪棘轮 → 回撤至 +25% 锁利（`TRAILING_PROFIT_LOCK_25_PERCENT`）或 +75% 止盈（`TAKE_PROFIT_75_PERCENT_CREDIT`，若长腿 bid = `$0.00` 则标记 `close_short_only` 单平空头腿）**、**宽点差 `Stops-on-Hold` 暂停止损**（短腿 bid=0 或相对价差 >15% / 组合点差比 >35% 时挂起期权端止损）、**Clean-Mid 净止损 `min(1.0× credit, $125)`（`LOSS_LIMIT_1X_CLEAN_MID`，需连续 2 轮询确认）**、现货结构失效（最近两根 5m K 线极值叠加 `0.25 × ATR` 缓冲且限于短腿内侧 `2` 点、需连续 **2 分钟** 确认，过滤单根毛刺）或 `13:00 ET` 强平。持仓期间自动切换 **1 分钟** 盯盘，且在现货端点短暂不可用时仍继续用新鲜双腿期权报价执行止盈/止损/时间平仓兜底。滑点与跳价可能使实际亏损超过预设线。
 
+## 5. Junkman 知识蒸馏站与 RSI 演进台 (`junkman_distiller.py` / `junkman_web.py`)
+
+仅收录 `junk_man` 的盘中发言与永久本地截图（全部数据存放于 `.gitignore` 的 `knowledge_hub/`，绝不提交群聊原文或私有截图），支持 **API 多模态自动蒸馏 + 零费用离线包由 Antigravity 蒸馏** 双模式，并提供本地三栏学习站 + 可编辑 RSI 引擎看板，以及一键导出给朋友的**统一只读分享版**（含专题手册、每日复盘、原话图解与只读 RSI 看板，可选 `--with-password-gate` 开启 Cloudflare Pages 密码门）：
+
+```bash
+# 1. 初始化专题体系底座（从 research_archive/ 导入）并导出统一分享站
+python3 junkman_distiller.py --seed-archive --export-site knowledge_hub/exports/share
+
+# 2. 本地启动私密学习库 & 可编辑 RSI 引擎看板（http://127.0.0.1:8788）
+python3 junkman_web.py --seed-if-empty
+
+# 3. 可选：安全配置 Gemini / OpenAI API Key 实现盘后自动看图蒸馏（无 Key 时自动走离线基线并生成 bundles/）
+python3 junkman_distiller.py --setup-llm-key gemini
+python3 junkman_distiller.py --date 2026-12-10 --mode auto
+python3 manage_schedule.py --service distiller --install   # 每日 20:00 ET (17:00 PT) 自动蒸馏并更新分享站（无新消息自动跳过）
+
+# 4. Antigravity 离线精炼结果回写 & 一键导出并同步到 Cloudflare Pages（含只读 RSI 看板）
+python3 junkman_distiller.py --apply-distillation knowledge_hub/bundles/2026-12-10_antigravity.json --auto-deploy
+python3 junkman_distiller.py --export-site knowledge_hub/exports/share --deploy-cf-project junkman-study-share
+```
+
 ## 运行测试
 
 ```bash
-# 运行全部 137 项单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、ICT/双指开盘扫池/QT-Q4锁、报价重试/告警防抖与防过拟合晋级门禁）
+# 运行全部单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、Junkman蒸馏/RSI台、报价重试/告警防抖与防过拟合晋级门禁）
 python3 -m unittest discover -v
 
 # 离线查看 4 套影子账本的日频 DSR / CPCV / CVaR95 统计诊断
@@ -127,7 +149,8 @@ python3 discord_notifier.py --test-all-channels            # 逐一测试已配�
 ```bash
 python3 manage_schedule.py --preview                 # 预览生成的 launchd XML plist（不含任何密钥）
 python3 manage_schedule.py --service pulse --preview # 预览 Pulse 观察台（09:26 ET 自启 + ≥2柱共振推Discord + 收盘后5分钟自动退出）
-python3 manage_schedule.py --service pulse --install # 安装并启用观察台工作日自动任务
+python3 manage_schedule.py --service pulse --install
+python3 manage_schedule.py --service distiller --install # 安装并启用观察台工作日自动任务
 python3 manage_schedule.py --status                  # 查看运行与加载状态
 python3 manage_schedule.py --uninstall               # 停用并移除自动任务
 ```

@@ -32,6 +32,8 @@ MANAGED_KEYS = (
     "DISCORD_GEX_BUYER_WEBHOOK_URL",
     "DISCORD_FLOW_WEBHOOK_URL",
     "DISCORD_PULSE_WEBHOOK_URL",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
 )
 _KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 

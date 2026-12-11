@@ -55,6 +55,16 @@ SERVICES = {
         "stdout": "pulse_desk.stdout.log",
         "stderr": "pulse_desk.stderr.log",
     },
+    "distiller": {
+        "label": "com.mytradingstrategy.junkman-distiller",
+        "script": "junkman_distiller.py",
+        "args": ["--mode", "auto", "--skip-if-empty", "--export-site", "knowledge_hub/exports/share", "--auto-deploy"],
+        "et_hour": 20,
+        "et_minute": 0,
+        "everyday": True,
+        "stdout": "junkman_distiller.stdout.log",
+        "stderr": "junkman_distiller.stderr.log",
+    },
 }
 
 
@@ -82,6 +92,11 @@ def build_plist_dict(
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("hour must be 0..23 and minute must be 0..59")
     spec = SERVICES[service]
+    calendar_interval: Any = (
+        {"Hour": hour, "Minute": minute}
+        if spec.get("everyday")
+        else [{"Weekday": day, "Hour": hour, "Minute": minute} for day in range(1, 6)]
+    )
     return {
         "Label": spec["label"],
         "ProgramArguments": [
@@ -92,10 +107,7 @@ def build_plist_dict(
             *spec.get("args", ["--watch", "--shadow", "--discord"]),
         ],
         "WorkingDirectory": str(repo_dir),
-        "StartCalendarInterval": [
-            {"Weekday": day, "Hour": hour, "Minute": minute}
-            for day in range(1, 6)
-        ],
+        "StartCalendarInterval": calendar_interval,
         "StandardOutPath": str(repo_dir / "logs" / spec["stdout"]),
         "StandardErrorPath": str(repo_dir / "logs" / spec["stderr"]),
         "EnvironmentVariables": {

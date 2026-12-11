@@ -1,0 +1,500 @@
+import io
+import json
+import plistlib
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
+
+import junkman_distiller as jd
+import junkman_web
+from manage_schedule import SERVICES, build_plist_dict, default_local_start_hm
+
+
+class _FakeHttpResp:
+    def __init__(self, body: dict | bytes):
+        self._raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._raw
+
+
+class JunkmanHubTests(unittest.TestCase):
+    def _write_sample_raw_day(self, hub: Path, date_et: str = "2026-12-10") -> None:
+        raw_dir = hub / "raw"
+        img_dir = raw_dir / "images" / date_et
+        att_dir = raw_dir / "attachments" / date_et
+        img_dir.mkdir(parents=True, exist_ok=True)
+        att_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "m2_0.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+        (att_dir / "1001_gex-2026-12-10.md").write_text("# GEX 盘前作战卡\nSPXW 上墙 7355 下墙 7250", encoding="utf-8")
+
+        rows = [
+            {
+                "channel_id": "143496",
+                "channel_name": "日内交易专区",
+                "message_id": "1001",
+                "author": "junk_man [夜航社]",
+                "author_id": "111222333444555666",
+                "timestamp": "2026-12-10T14:48:00.000Z",
+                "text": "SPX 跌破大紫墙先别急着接刀，等 5m 实体收回站稳再看。",
+                "local_images": [],
+                "local_attachments": [f"raw/attachments/{date_et}/1001_gex-2026-12-10.md"],
+            },
+            {
+                "channel_id": "143496",
+                "channel_name": "日内交易专区",
+                "message_id": "1002",
+                "author": "junk_man [夜航社]",
+                "author_id": "111222333444555666",
+                "timestamp": "2026-12-10T15:05:00.000Z",
+                "text": "NVDA OPRA 大单 Ask Sweep 进场，注意看 25Δ Skew 是否同向。",
+                "local_images": [f"raw/images/{date_et}/m2_0.png"],
+            },
+        ]
+        (raw_dir / f"{date_et}.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            encoding="utf-8",
+        )
+
+    def test_1_offline_bundle_and_baseline_distillation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            self._write_sample_raw_day(hub, "2026-12-10")
+
+            with patch.object(jd.secrets_loader, "get_secret", return_value=None):
+                rec = jd.distill_day(hub, "2026-12-10", mode="auto")
+
+            self.assertEqual(rec["mode"], "offline_baseline")
+            self.assertEqual(rec["stats"]["raw_messages"], 2)
+            self.assertEqual(rec["stats"]["images"], 1)
+            self.assertGreaterEqual(rec["stats"]["knowledge_points"], 1)
+            self.assertTrue((hub / "distilled" / "2026-12-10.json").exists())
+            self.assertTrue((hub / "bundles" / "2026-12-10_bundle.json").exists())
+            bundle_md = hub / "bundles" / "2026-12-10_bundle.md"
+            self.assertTrue(bundle_md.exists())
+            md_text = bundle_md.read_text(encoding="utf-8")
+            self.assertIn("09:48 ET", md_text)
+            self.assertIn("m2_0.png", md_text)
+            self.assertIn("SPXW 上墙 7355 下墙 7250", md_text)
+
+    def test_2_apply_external_distillation_and_merge_rsi_preserving_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            self._write_sample_raw_day(hub, "2026-12-10")
+
+            jd.merge_rsi_proposals(hub, [
+                {
+                    "id": "rsi-custom-1",
+                    "source_date": "2026-12-09",
+                    "engine": "SPX_VERTICAL",
+                    "target_file": "spx_vertical.py",
+                    "title": "大紫破位后等待 5m 实体收回",
+                    "status": "WATCHING",
+                    "note": "人工观察中",
+                }
+            ])
+
+            ext_file = Path(tmp) / "ext_distilled.json"
+            ext_file.write_text(json.dumps({
+                "date_et": "2026-12-10",
+                "title": "2026-12-10｜破位紫墙收回与 NVDA Sweep",
+                "one_line_summary": "先等实体收回紫墙再随 OPRA Sweep。",
+                "knowledge_points": [
+                    {
+                        "title": "破位紫墙实体收回确认",
+                        "category": "GEX与紫墙",
+                        "tickers": ["SPX"],
+                        "evidence_tier": "图文已确认",
+                        "summary": "跌破大紫后不盲目抄底，等待 5m 实体收回。",
+                        "when_to_use": "SPX 触及负 GEX / 大紫边界时",
+                        "invalidation": "连续两根 5m 实体压在下方",
+                        "raw_quotes": [{"et_hhmm": "09:48", "text": "等 5m 实体收回站稳再看", "message_id": "1001"}],
+                        "local_images": ["raw/images/2026-12-10/m2_0.png"],
+                    }
+                ],
+                "rsi_proposals": [
+                    {
+                        "id": "rsi-custom-1",
+                        "engine": "SPX_VERTICAL",
+                        "target_file": "spx_vertical.py",
+                        "title": "大紫破位后等待 5m 实体收回",
+                        "hypothesis": "过滤假收回毛刺",
+                        "status": "CANDIDATE",
+                    },
+                    {
+                        "engine": "FLOW",
+                        "target_file": "flow_strategy.py",
+                        "title": "NVDA Skew 同向加分",
+                        "hypothesis": "Ask Sweep 叠加同向 Skew 提升胜率",
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            rec = jd.apply_distillation_file(hub, ext_file)
+            self.assertEqual(rec["mode"], "antigravity_applied")
+            all_rsi = json.loads((hub / "rsi_proposals.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(all_rsi), 2)
+            preserved = next(x for x in all_rsi if x["id"] == "rsi-custom-1")
+            self.assertEqual(preserved["status"], "WATCHING")
+            self.assertEqual(preserved["note"], "人工观察中")
+
+    def test_3_gemini_and_openai_multimodal_distillation_and_key_scrubbing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            self._write_sample_raw_day(hub, "2026-12-10")
+            msgs = jd.load_raw_messages(hub, "2026-12-10")
+
+            sample_llm_json = {
+                "title": "2026-12-10｜多模态精准蒸馏",
+                "one_line_summary": "结合截图确认大紫位与 OPRA Sweep。",
+                "knowledge_points": [
+                    {
+                        "title": "紫墙压制与 Sweep 共振",
+                        "category": "GEX与紫墙",
+                        "tickers": ["SPX", "NVDA"],
+                        "evidence_tier": "图文已确认",
+                        "summary": "截图显示大紫压制清晰。",
+                        "when_to_use": "开盘后半小时",
+                        "invalidation": "放量跌破日低",
+                        "raw_quotes": [{"et_hhmm": "09:48", "text": "等 5m 实体收回"}],
+                        "local_images": ["raw/images/2026-12-10/m2_0.png"],
+                    }
+                ],
+                "rsi_proposals": [],
+            }
+
+            captured_gemini = []
+
+            def fake_gemini_opener(req, timeout):
+                captured_gemini.append(req)
+                return _FakeHttpResp({
+                    "candidates": [{"content": {"parts": [{"text": "```json\n" + json.dumps(sample_llm_json, ensure_ascii=False) + "\n```"}]}}]
+                })
+
+            g_secret = "AIzaSecretGemini999"
+            rec_g = jd.distill_with_gemini("2026-12-10", msgs, hub, api_key=g_secret, opener=fake_gemini_opener)
+            self.assertEqual(rec_g["mode"], "gemini:gemini-2.5-flash")
+            self.assertEqual(rec_g["knowledge_points"][0]["evidence_tier"], "图文已确认")
+            g_body = json.loads(captured_gemini[0].data.decode("utf-8"))
+            parts = g_body["contents"][0]["parts"]
+            self.assertEqual(len(parts), 2)
+            self.assertIn("inline_data", parts[1])
+
+            captured_openai = []
+
+            def fake_openai_opener(req, timeout):
+                captured_openai.append(req)
+                return _FakeHttpResp({
+                    "choices": [{"message": {"content": json.dumps(sample_llm_json, ensure_ascii=False)}}]
+                })
+
+            o_secret = "sk-SecretOpenAI888"
+            rec_o = jd.distill_with_openai("2026-12-10", msgs, hub, api_key=o_secret, opener=fake_openai_opener)
+            self.assertEqual(rec_o["mode"], "openai:gpt-4o-mini")
+            o_body = json.loads(captured_openai[0].data.decode("utf-8"))
+            self.assertEqual(o_body["messages"][0]["content"][1]["type"], "image_url")
+
+            # Verify API secret is scrubbed on HTTP failure
+            def failing_opener(req, timeout):
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    401,
+                    "Unauthorized",
+                    {},
+                    io.BytesIO(f"invalid key {g_secret}".encode("utf-8")),
+                )
+
+            with self.assertRaises(jd.DistillationError) as ctx:
+                jd.distill_with_gemini("2026-12-10", msgs, hub, api_key=g_secret, opener=failing_opener)
+            self.assertNotIn(g_secret, str(ctx.exception))
+
+    def test_4_seed_knowledge_hub_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            res1 = jd.seed_knowledge_hub(hub)
+            self.assertIn("2026-12-04", res1["seeded_dates"])
+            self.assertIn("2026-12-06", res1["seeded_dates"])
+            self.assertTrue((hub / "playbook.json").exists())
+
+            jd.update_rsi_proposal_status(hub, "rsi-cand-spx-5pt-snap", "WATCHING", "已加入观察名单")
+            res2 = jd.seed_knowledge_hub(hub)
+            self.assertEqual(res2["seeded_dates"], [])
+            rsi_list = json.loads((hub / "rsi_proposals.json").read_text(encoding="utf-8"))
+            target = next(x for x in rsi_list if x["id"] == "rsi-cand-spx-5pt-snap")
+            self.assertEqual(target["status"], "WATCHING")
+            self.assertEqual(target["note"], "已加入观察名单")
+
+    def test_5_export_static_site_unified_share_includes_readonly_rsi_and_optional_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            self._write_sample_raw_day(hub, "2026-12-10")
+            with patch.object(jd.secrets_loader, "get_secret", return_value=None):
+                jd.distill_day(hub, "2026-12-10", mode="offline")
+
+            share_dir = Path(tmp) / "export_share"
+            share_res = jd.export_static_site(hub, share_dir)
+            self.assertEqual(share_res["profile"], "share")
+            self.assertFalse(share_res["with_password_gate"])
+            self.assertEqual(share_res["assets_copied"], 1)
+
+            share_data = json.loads((share_dir / "data.json").read_text(encoding="utf-8"))
+            self.assertEqual(share_data["meta"]["profile"], "share")
+            self.assertGreaterEqual(len(share_data["rsi_proposals"]), 4)
+            self.assertNotIn("llm_ready", share_data)
+
+            d10 = next(r for r in share_data["daily_records"] if r["date_et"] == "2026-12-10")
+            self.assertNotIn("bundle_path", d10)
+            all_quotes = [q for kp in d10["knowledge_points"] for q in kp["raw_quotes"]]
+            all_imgs = [im for kp in d10["knowledge_points"] for im in kp["local_images"]]
+            self.assertGreater(len(all_quotes), 0)
+            self.assertTrue(all(im.startswith("assets/2026-12-10_") for im in all_imgs))
+            self.assertTrue((share_dir / all_imgs[0]).exists())
+            self.assertFalse((share_dir / "functions" / "_middleware.js").exists())
+            self.assertTrue((share_dir / "DEPLOY_CLOUDFLARE.md").exists())
+            self.assertIn("__HUB_BOOTSTRAP__", (share_dir / "index.html").read_text(encoding="utf-8"))
+
+            # Optional password gate writes functions/_middleware.js, and disabling removes stale middleware
+            gated_res = jd.export_static_site(hub, share_dir, with_password_gate=True)
+            self.assertTrue(gated_res["with_password_gate"])
+            self.assertTrue((share_dir / "functions" / "_middleware.js").exists())
+
+            ungated_res = jd.export_static_site(hub, share_dir, with_password_gate=False)
+            self.assertFalse(ungated_res["with_password_gate"])
+            self.assertFalse((share_dir / "functions" / "_middleware.js").exists())
+
+    def test_6_workbench_loopback_traversal_and_http_endpoints(self):
+        with self.assertRaises(ValueError):
+            junkman_web.validate_loopback_host("0.0.0.0")
+        self.assertEqual(junkman_web.validate_loopback_host("127.0.0.1"), "127.0.0.1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            self._write_sample_raw_day(hub, "2026-12-10")
+            (hub / ".env_fake").write_text("SECRET=1", encoding="utf-8")
+
+            self.assertIsNone(junkman_web.resolve_safe_media_path(hub, "../../.env_fake"))
+            self.assertIsNone(junkman_web.resolve_safe_media_path(hub, "raw/2026-12-10.jsonl"))
+            good_img = junkman_web.resolve_safe_media_path(hub, "raw/images/2026-12-10/m2_0.png")
+            self.assertIsNotNone(good_img)
+
+            handler_cls = junkman_web.make_handler(hub)
+
+            def _invoke(method: str, path: str, body: dict | None = None) -> tuple[int, bytes]:
+                h = object.__new__(handler_cls)
+                h.path = path
+                h.request_version = "HTTP/1.1"
+                h.command = method
+                raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+                h.headers = {"Content-Length": str(len(raw_body))}
+                h.rfile = io.BytesIO(raw_body)
+                h.wfile = io.BytesIO()
+                status_box = {"code": 0}
+                h.send_response = lambda c, m=None: status_box.__setitem__("code", int(c))
+                h.send_header = lambda k, v: None
+                h.end_headers = lambda: None
+                getattr(h, f"do_{method}")()
+                return status_box["code"], h.wfile.getvalue()
+
+            code_ui, raw_ui = _invoke("GET", "/")
+            self.assertEqual(code_ui, 200)
+            self.assertIn("Junkman 蒸馏学习台", raw_ui.decode("utf-8"))
+
+            code_hub, raw_hub = _invoke("GET", "/api/hub")
+            self.assertEqual(code_hub, 200)
+            snap = json.loads(raw_hub.decode("utf-8"))
+            self.assertEqual(snap["meta"]["profile"], "local")
+            self.assertGreaterEqual(len(snap["rsi_proposals"]), 4)
+
+            code_img, raw_img = _invoke("GET", "/media/raw/images/2026-12-10/m2_0.png")
+            self.assertEqual(code_img, 200)
+            self.assertTrue(raw_img.startswith(b"\x89PNG"))
+
+            code_post, raw_post = _invoke(
+                "POST",
+                "/api/rsi/status",
+                {"id": "rsi-cand-spx-5pt-snap", "status": "IMPLEMENTED", "note": "已验收"},
+            )
+            self.assertEqual(code_post, 200)
+            res = json.loads(raw_post.decode("utf-8"))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["proposal"]["status"], "IMPLEMENTED")
+
+            code_exp, raw_exp = _invoke("POST", "/api/export", {})
+            self.assertEqual(code_exp, 200)
+            exp_obj = json.loads(raw_exp.decode("utf-8"))
+            self.assertTrue(exp_obj["ok"])
+            self.assertEqual(exp_obj["profile"], "share")
+            self.assertTrue(Path(exp_obj["out_dir"]).name == "share")
+
+            code_bad, _ = _invoke("GET", "/media/../../.env_fake")
+            self.assertEqual(code_bad, 404)
+
+    def test_7_manage_schedule_distiller_service_plist(self):
+        self.assertIn("distiller", SERVICES)
+        pt = ZoneInfo("America/Los_Angeles")
+        sample_now = datetime(2026, 11, 30, 8, 0, tzinfo=pt)
+        hour, minute = default_local_start_hm(sample_now, service="distiller")
+        self.assertEqual((hour, minute), (17, 0))
+
+        plist_data = build_plist_dict(Path("/tmp/repo"), "/usr/bin/python3", hour, minute, service="distiller")
+        xml_bytes = plistlib.dumps(plist_data)
+        parsed = plistlib.loads(xml_bytes)
+        self.assertEqual(parsed["Label"], "com.mytradingstrategy.junkman-distiller")
+        self.assertIn("/tmp/repo/junkman_distiller.py", parsed["ProgramArguments"])
+        self.assertIn("--skip-if-empty", parsed["ProgramArguments"])
+        self.assertIn("--auto-deploy", parsed["ProgramArguments"])
+        self.assertEqual(parsed["StartCalendarInterval"], {"Hour": 17, "Minute": 0})
+        self.assertTrue(parsed["StandardOutPath"].endswith("/logs/junkman_distiller.stdout.log"))
+
+    def test_8_cloudflare_config_and_auto_deploy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            with self.assertRaises(ValueError):
+                jd.save_hub_config(hub, {"cf_project_name": "Invalid_Project!"})
+
+            cfg = jd.save_hub_config(
+                hub,
+                {"cf_project_name": "junkman-study-share", "cf_branch": "main", "auto_deploy": True},
+            )
+            self.assertEqual(cfg["cf_project_name"], "junkman-study-share")
+            self.assertTrue(cfg["auto_deploy"])
+
+            share_snap = jd.load_hub_snapshot(hub, profile="share")
+            self.assertNotIn("deploy_config", share_snap)
+            local_snap = jd.load_hub_snapshot(hub, profile="local")
+            self.assertEqual(local_snap["deploy_config"]["cf_project_name"], "junkman-study-share")
+
+            share_dir = Path(tmp) / "share_out"
+            jd.export_static_site(hub, share_dir)
+
+            calls = []
+
+            class _Proc:
+                def __init__(self, code: int, out: str = "", err: str = ""):
+                    self.returncode = code
+                    self.stdout = out
+                    self.stderr = err
+
+            def fake_runner(cmd, capture_output=True, text=True, timeout=120, env=None):
+                calls.append((cmd, env))
+                return _Proc(
+                    0,
+                    out="Deploying...\nDeployment complete! Take a peek over at https://abc123.junkman-study-share.pages.dev\nhttps://junkman-study-share.pages.dev\n",
+                )
+
+            with patch.object(jd, "find_wrangler_bin", return_value="/opt/homebrew/bin/wrangler"):
+                dep = jd.deploy_to_cloudflare_pages(
+                    share_dir,
+                    project_name="junkman-study-share",
+                    branch="main",
+                    hub_dir=hub,
+                    runner=fake_runner,
+                )
+            self.assertEqual(dep["url"], "https://junkman-study-share.pages.dev")
+            self.assertEqual(
+                calls[0][0],
+                [
+                    "/opt/homebrew/bin/wrangler",
+                    "pages",
+                    "deploy",
+                    str(share_dir),
+                    "--project-name",
+                    "junkman-study-share",
+                    "--branch",
+                    "main",
+                    "--commit-dirty=true",
+                ],
+            )
+            self.assertEqual(calls[0][1]["WRANGLER_HIDE_BANNER"], "true")
+            updated_cfg = jd.load_hub_config(hub)
+            self.assertEqual(updated_cfg["last_deployed_url"], "https://junkman-study-share.pages.dev")
+
+            # Non-zero exit raises DistillationError with auth hint when auth/login mentioned
+            def fail_runner(cmd, **kwargs):
+                return _Proc(1, err="Authentication error: Please run wrangler login")
+
+            with patch.object(jd, "find_wrangler_bin", return_value="/opt/homebrew/bin/wrangler"):
+                with self.assertRaisesRegex(jd.DistillationError, "wrangler login"):
+                    jd.deploy_to_cloudflare_pages(share_dir, project_name="junkman-study-share", runner=fail_runner)
+
+            # Non-interactive missing-project prompt triggers `wrangler pages project create` then retries deploy
+            auto_calls = []
+
+            def create_then_deploy_runner(cmd, **kwargs):
+                auto_calls.append(cmd)
+                if len(auto_calls) == 1:
+                    return _Proc(1, err="✘ [ERROR] This command cannot be run in a non-interactive context")
+                if len(auto_calls) == 2:
+                    return _Proc(0, out="Created project junkman-study-share")
+                return _Proc(0, out="https://junkman-study-share.pages.dev")
+
+            with patch.object(jd, "find_wrangler_bin", return_value="/opt/homebrew/bin/wrangler"):
+                dep_retry = jd.deploy_to_cloudflare_pages(
+                    share_dir,
+                    project_name="junkman-study-share",
+                    branch="main",
+                    hub_dir=hub,
+                    runner=create_then_deploy_runner,
+                )
+            self.assertEqual(dep_retry["url"], "https://junkman-study-share.pages.dev")
+            self.assertEqual(len(auto_calls), 3)
+            self.assertEqual(
+                auto_calls[1],
+                ["/opt/homebrew/bin/wrangler", "pages", "project", "create", "junkman-study-share", "--production-branch", "main"],
+            )
+
+            # Test POST /api/deploy save_only and mocked deploy via in-memory handler
+            handler_cls = junkman_web.make_handler(hub)
+
+            def _invoke_post(path: str, body: dict) -> tuple[int, dict]:
+                h = object.__new__(handler_cls)
+                h.path = path
+                h.request_version = "HTTP/1.1"
+                h.command = "POST"
+                raw_body = json.dumps(body).encode("utf-8")
+                h.headers = {"Content-Length": str(len(raw_body))}
+                h.rfile = io.BytesIO(raw_body)
+                h.wfile = io.BytesIO()
+                status_box = {"code": 0}
+                h.send_response = lambda c, m=None: status_box.__setitem__("code", int(c))
+                h.send_header = lambda k, v: None
+                h.end_headers = lambda: None
+                h.do_POST()
+                return status_box["code"], json.loads(h.wfile.getvalue().decode("utf-8"))
+
+            code_save, res_save = _invoke_post(
+                "/api/deploy",
+                {"project_name": "my-study", "branch": "main", "auto_deploy": True, "save_only": True},
+            )
+            self.assertEqual(code_save, 200)
+            self.assertTrue(res_save["saved"])
+            self.assertEqual(res_save["deploy_config"]["cf_project_name"], "my-study")
+
+            with patch.object(
+                jd,
+                "deploy_to_cloudflare_pages",
+                return_value={"project_name": "my-study", "branch": "main", "url": "https://my-study.pages.dev", "deployed_at": "2026-12-10T00:00:00Z"},
+            ):
+                code_dep, res_dep = _invoke_post("/api/deploy", {"project_name": "my-study", "auto_deploy": True})
+            self.assertEqual(code_dep, 200)
+            self.assertTrue(res_dep["ok"])
+            self.assertEqual(res_dep["deploy"]["url"], "https://my-study.pages.dev")
+
+
+if __name__ == "__main__":
+    unittest.main()
