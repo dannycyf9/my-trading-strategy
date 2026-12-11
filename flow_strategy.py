@@ -2,7 +2,7 @@
 
 Layers:
   1. Hard alert filter (single-leg Ask/AA aggressive buys, notional >= $200k,
-     avg_price >= $2.00, 2 <= DTE <= 120, alert age <= 300s, non-index ticker).
+     avg_price >= $2.00, 2 <= DTE <= 45, alert age <= 300s, non-index ticker).
   2. 3D Dealer GEX Heatmap classification (跳板/悬崖/无序, 主导墙+/-上/下,
      路径厚/薄) + ANCHOR spatial/time room attribution.
   3. Execution reality gate (fresh <= 15s quote, bid > 0, spread <= 10%,
@@ -41,7 +41,7 @@ class FlowConfig:
     blacklist: tuple[str, ...] = ("SPX", "SPXW", "NDX", "VIX", "XSP", "RUT")
     min_avg_price: float = 2.0
     min_dte: int = 2
-    max_dte: int = 120
+    max_dte: int = 45
     min_premium_usd: float = 200_000.0
     max_alert_age_sec: float = 300.0
     session_start: str = "09:31"

@@ -139,9 +139,13 @@ class FlowEngineTests(unittest.TestCase):
         # Low avg price
         cheap = FlowAlert(**{**alert.__dict__, "avg_price_usd": 1.75})
         self.assertIn("单价", hard_filter(cheap, self.cfg, self.now_et) or "")
-        # DTE < 2 or > 120
+        # DTE < 2 or > 45
         dte0 = FlowAlert(**{**alert.__dict__, "dte": 1})
         self.assertIn("DTE", hard_filter(dte0, self.cfg, self.now_et) or "")
+        dte46 = FlowAlert(**{**alert.__dict__, "dte": 46})
+        self.assertEqual(hard_filter(dte46, self.cfg, self.now_et), "DTE不在2-45")
+        dte45 = FlowAlert(**{**alert.__dict__, "dte": 45})
+        self.assertIsNone(hard_filter(dte45, self.cfg, self.now_et))
         # Premium < 200k
         small = FlowAlert(**{**alert.__dict__, "premium_usd": 180_000.0})
         self.assertIn("权利金", hard_filter(small, self.cfg, self.now_et) or "")
@@ -455,7 +459,7 @@ class FlowEngineTests(unittest.TestCase):
             flow_db = tmp_dir / "flow_book.sqlite3"
             decision_log = tmp_dir / "flow_decisions.jsonl"
             discord_db = tmp_dir / "discord_events.sqlite3"
-            sym = "GRRR270319P00022500"
+            sym = "GRRR261218P00022500"
             row = _sample_flow_row(
                 self.now_et,
                 aggregate_id="agg-grrr-1",
