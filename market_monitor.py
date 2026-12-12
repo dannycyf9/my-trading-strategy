@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 import fcntl
+import inspect
 import json
 import math
 import sqlite3
@@ -909,29 +910,62 @@ def handle_session_end_open_position(
     if open_pos is None:
         return {"status": "NO_SHADOW_POSITION"}
 
-    started_mono = wall_time.monotonic()
+    deadline_mono = wall_time.monotonic() + max(0.5, float(max_total_seconds))
     last_err = "exit quotes unavailable at session end"
     for attempt in range(max(1, int(max_retries))):
+        if wall_time.monotonic() >= deadline_mono:
+            last_err = "session-end wall-clock budget reached"
+            break
         eval_now = now_fn() if now_fn is not None else now
-        spot_now: float | None = None
-        spot_ts: datetime | None = None
         try:
-            spot_now, spot_ts = fetch_spx_spot_record_now(client, eval_now)
-        except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
-            spot_now = None
-            spot_ts = None
-        try:
-            res = book.evaluate_open(client, spot_now, eval_now, spot_at=spot_ts, now_fn=now_fn)
+            # Query dual-leg closing option quotes first without blocking on spot.
+            res = book.evaluate_open(
+                client,
+                None,
+                eval_now,
+                spot_at=None,
+                now_fn=now_fn,
+                deadline_mono=deadline_mono,
+            )
             if res.get("status") == "SHADOW_CLOSE" or book.open_position() is None:
                 return res
+            if res.get("status") == "SHADOW_HOLD" and wall_time.monotonic() < deadline_mono:
+                spot_now: float | None = None
+                spot_ts: datetime | None = None
+                try:
+                    rem_spot = deadline_mono - wall_time.monotonic()
+                    if rem_spot > 0.0:
+                        client_clock = getattr(client, "_time", wall_time.time)
+                        spot_deadline = float(client_clock()) + rem_spot
+                        spot_now, spot_ts = fetch_spx_spot_record_now(
+                            client,
+                            eval_now,
+                            deadline_ts=spot_deadline,
+                            max_attempts=1,
+                        )
+                except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
+                    spot_now = None
+                    spot_ts = None
+                if spot_now is not None and wall_time.monotonic() < deadline_mono:
+                    res = book.evaluate_open(
+                        client,
+                        spot_now,
+                        eval_now,
+                        spot_at=spot_ts,
+                        now_fn=now_fn,
+                        deadline_mono=deadline_mono,
+                    )
+                    if res.get("status") == "SHADOW_CLOSE" or book.open_position() is None:
+                        return res
             last_err = str(res.get("reason") or res.get("status") or last_err)
         except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
             last_err = str(exc)
         if attempt + 1 < max(1, int(max_retries)):
-            if (wall_time.monotonic() - started_mono) >= max_total_seconds:
+            rem = deadline_mono - wall_time.monotonic()
+            if rem <= 0.0:
                 break
             if sleep_fn is not None:
-                sleep_fn(1.0)
+                sleep_fn(min(1.0, rem))
 
     unresolved = {
         "status": "UNRESOLVED_OPEN_POSITION",
@@ -954,6 +988,40 @@ def handle_session_end_open_position(
     return unresolved
 
 
+def _finalize_session_end_exit(
+    store: Store,
+    res_end: dict,
+    *,
+    last_spot_usd: float | None,
+    now: datetime,
+    discord_enabled: bool,
+    session_et: str,
+    deliver_fn=deliver,
+) -> int:
+    """Persist King follow-up, deliver shadow_close Discord alert, and return process exit_code increment."""
+    print(json.dumps(res_end, ensure_ascii=False), flush=True)
+    if res_end.get("status") == "SHADOW_CLOSE":
+        try:
+            record_king_close(store, res_end, last_spot_usd, now)
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+            pass
+        if discord_enabled:
+            try:
+                deliver_fn({
+                    "event_type": "shadow_close",
+                    "signal_id": res_end.get("simulation_id") or "session-end-close",
+                    "session_date_et": session_et,
+                    "reason": res_end.get("reason", "TIME_EXIT_13_ET"),
+                    "realized_pnl_usd": res_end.get("realized_pnl_usd"),
+                })
+            except (DeliveryError, ValueError):
+                pass
+        return 0
+    if res_end.get("status") == "UNRESOLVED_OPEN_POSITION":
+        return 2
+    return 0
+
+
 def next_tick(now: datetime) -> datetime:
     et = now.astimezone(ET)
     start = et.replace(hour=9, minute=35, second=25, microsecond=0)
@@ -972,8 +1040,24 @@ def next_mark_tick(now: datetime) -> datetime:
     return start + timedelta(minutes=math.floor(elapsed / 60) + 1)
 
 
-def fetch_spx_spot_record_now(client: NightwatchClient, now: datetime) -> tuple[float, datetime]:
-    data = _market_data(client.index_price_now("SPX"))
+def fetch_spx_spot_record_now(
+    client: NightwatchClient,
+    now: datetime,
+    *,
+    deadline_ts: float | None = None,
+    max_attempts: int = 4,
+) -> tuple[float, datetime]:
+    ip_fn = client.index_price_now
+    try:
+        ip_params = inspect.signature(ip_fn).parameters
+    except (TypeError, ValueError):
+        ip_params = {}
+    kwargs: dict = {}
+    if deadline_ts is not None and "deadline_ts" in ip_params:
+        kwargs["deadline_ts"] = deadline_ts
+    if max_attempts != 4 and "max_attempts" in ip_params:
+        kwargs["max_attempts"] = max_attempts
+    data = _market_data(ip_fn("SPX", **kwargs))
     if not isinstance(data, dict) or data.get("ticker") != "SPX":
         raise DataUnavailable("SPX spot response is not SPX")
     if "as_of" not in data or "index_points" not in data:
@@ -1125,25 +1209,16 @@ def main() -> int:
                                 deliver_fn=(deliver if args.discord else None),
                                 now_fn=lambda: datetime.now(timezone.utc),
                             )
-                            print(json.dumps(res_end, ensure_ascii=False), flush=True)
-                            if res_end.get("status") == "SHADOW_CLOSE":
-                                try:
-                                    record_king_close(store, res_end, last_spot_usd, now)
-                                except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
-                                    pass
-                                if args.discord:
-                                    try:
-                                        deliver({
-                                            "event_type": "shadow_close",
-                                            "signal_id": res_end.get("simulation_id") or "session-end-close",
-                                            "session_date_et": et.date().isoformat(),
-                                            "reason": res_end.get("reason", "TIME_EXIT_13_ET"),
-                                            "realized_pnl_usd": res_end.get("realized_pnl_usd"),
-                                        })
-                                    except (DeliveryError, ValueError):
-                                        pass
-                            elif res_end.get("status") == "UNRESOLVED_OPEN_POSITION":
-                                exit_code = 2
+                            rc = _finalize_session_end_exit(
+                                store,
+                                res_end,
+                                last_spot_usd=last_spot_usd,
+                                now=now,
+                                discord_enabled=args.discord,
+                                session_et=et.date().isoformat(),
+                            )
+                            if rc:
+                                exit_code = rc
                         break
                     due = None
                     if args.watch:
@@ -1163,9 +1238,16 @@ def main() -> int:
                                     deliver_fn=(deliver if args.discord else None),
                                     now_fn=lambda: datetime.now(timezone.utc),
                                 )
-                                print(json.dumps(res_end, ensure_ascii=False), flush=True)
-                                if res_end.get("status") == "UNRESOLVED_OPEN_POSITION":
-                                    exit_code = 2
+                                rc = _finalize_session_end_exit(
+                                    store,
+                                    res_end,
+                                    last_spot_usd=last_spot_usd,
+                                    now=end_now,
+                                    discord_enabled=args.discord,
+                                    session_et=end_now.astimezone(ET).date().isoformat(),
+                                )
+                                if rc:
+                                    exit_code = rc
                             break
                         wall_time.sleep(max(0, (due - et).total_seconds()))
                         now = datetime.now(timezone.utc)
@@ -1179,9 +1261,16 @@ def main() -> int:
                                 deliver_fn=(deliver if args.discord else None),
                                 now_fn=lambda: datetime.now(timezone.utc),
                             )
-                            print(json.dumps(res_end, ensure_ascii=False), flush=True)
-                            if res_end.get("status") == "UNRESOLVED_OPEN_POSITION":
-                                exit_code = 2
+                            rc = _finalize_session_end_exit(
+                                store,
+                                res_end,
+                                last_spot_usd=last_spot_usd,
+                                now=now,
+                                discord_enabled=args.discord,
+                                session_et=et.date().isoformat(),
+                            )
+                            if rc:
+                                exit_code = rc
                             if et.time() >= cutoff_t or res_end.get("status") == "SHADOW_CLOSE":
                                 break
                             continue

@@ -683,6 +683,40 @@ class GexBuyerTests(unittest.TestCase):
             finally:
                 book.close()
 
+    def test_t0_02_out_of_order_quote_does_not_mutate_peak_or_fire_trailing_stop(self):
+        hist = _springboard_history(self.now)
+        cand, _ = evaluate_gex_buyer("NVDA", hist, self.now)
+        assert cand is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            book = GexBuyerBook(Path(tmp) / "gex_ooo.sqlite3")
+            try:
+                book.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": self.now.isoformat()}, self.now)
+                t_peak = self.now + timedelta(minutes=2)
+                # +35% arms trailing stop level
+                h_peak = book.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 4.32, "ask_usd": 4.50, "quoted_at": t_peak.isoformat()}},
+                    {"NVDA": cand.spot_usd},
+                    t_peak,
+                    fallback_spot_times={"NVDA": t_peak},
+                )
+                self.assertEqual(h_peak[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(book.open_positions()[0]["peak_roi_pct"], 35.0)
+
+                # Out-of-order quote with low bid (2.00) timestamped before t_peak must stay idempotent SHADOW_HOLD
+                t_ooo = t_peak - timedelta(seconds=30)
+                h_ooo = book.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 2.00, "ask_usd": 2.15, "quoted_at": t_ooo.isoformat()}},
+                    {"NVDA": cand.spot_usd},
+                    t_peak + timedelta(seconds=10),
+                    fallback_spot_times={"NVDA": t_peak + timedelta(seconds=10)},
+                )
+                self.assertEqual(h_ooo[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(h_ooo[0]["hold_reason"], "out_of_order_or_duplicate_quote")
+                self.assertEqual(book.open_positions()[0]["peak_roi_pct"], 35.0)
+                self.assertEqual(book.open_positions()[0]["stop_confirm_hits"], 0)
+            finally:
+                book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -792,6 +792,89 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(d_flat.close)
         self.assertEqual(d_flat.reason, "TIME_EXIT_EARLY_CLOSE_ET")
 
+    def test_t1_04_and_t2_02_session_end_priority_deadline_and_finalize(self):
+        import io
+        from email.message import Message
+        from nightwatch_client import RateLimitCoordinator
+        from market_monitor import Store, _finalize_session_end_exit
+
+        t_open = datetime(2026, 12, 3, 10, 35, 0, tzinfo=ET)
+        t_end = datetime(2026, 12, 3, 13, 0, 25, tzinfo=ET)
+        cand = {
+            "status": "RESEARCH_CANDIDATE",
+            "new_observation": True,
+            "side": "PUT_CREDIT",
+            "spot_usd": 6010.0,
+            "invalidation_spot": 5985.0,
+            "bucket_at": t_open.isoformat(),
+            "structures": ["B"],
+            "quote": {
+                "root": "SPXW", "right": "P", "short_strike": 5990.0, "long_strike": 5985.0,
+                "short_bid": 1.40, "short_ask": 1.50, "long_bid": 0.45, "long_ask": 0.50,
+                "quoted_at": t_open.isoformat(),
+            },
+        }
+
+        class SlowSpotGoodQuotesClient:
+            def __init__(self):
+                self.spot_calls = 0
+                self.quote_calls = 0
+
+            def index_price_now(self, ticker="SPX", **kw):
+                self.spot_calls += 1
+                raise NightwatchError("spot timed out")
+
+            def option_quotes(self, symbols, **kw):
+                self.quote_calls += 1
+                return {"_meta": {"stale": False}, "data": {"quotes": [
+                    {"contract_symbol": symbols[0], "ask_usd": 0.40, "bid_usd": 0.30, "quoted_at": t_end.isoformat()},
+                    {"contract_symbol": symbols[1], "bid_usd": 0.0, "ask_usd": 0.10, "quoted_at": t_end.isoformat()},
+                ], "unavailable": []}}
+
+        with tempfile.TemporaryDirectory() as td:
+            book = ShadowBook(Path(td) / "s_prio.sqlite3")
+            store = Store(Path(td) / "m_prio.sqlite3")
+            try:
+                book.open_from_candidate(cand, t_open)
+                c = SlowSpotGoodQuotesClient()
+                res = handle_session_end_open_position(c, book, t_end, max_retries=2, max_total_seconds=5.0, sleep_fn=lambda _: None)
+                self.assertEqual(res["status"], "SHADOW_CLOSE")
+                self.assertEqual(res["reason"], "TIME_EXIT_13_ET")
+                self.assertEqual(c.quote_calls, 1)
+                self.assertEqual(c.spot_calls, 0)  # never blocked on spot first
+
+                # T2-02: _finalize_session_end_exit delivers shadow_close alert and maps UNRESOLVED -> exit_code 2
+                delivered = []
+                rc_ok = _finalize_session_end_exit(
+                    store, res, last_spot_usd=6010.0, now=t_end,
+                    discord_enabled=True, session_et="2026-12-03",
+                    deliver_fn=lambda ev: delivered.append(ev) or "sent",
+                )
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(len(delivered), 1)
+                self.assertEqual(delivered[0]["event_type"], "shadow_close")
+                rc_err = _finalize_session_end_exit(
+                    store, {"status": "UNRESOLVED_OPEN_POSITION", "reason": "fail"},
+                    last_spot_usd=6010.0, now=t_end, discord_enabled=True, session_et="2026-12-03",
+                    deliver_fn=lambda ev: delivered.append(ev) or "sent",
+                )
+                self.assertEqual(rc_err, 2)
+
+                # T1-04: NightwatchClient with deadline_ts aborts fast when 429 cooldown > budget
+                clock = [1000.0]
+                sleeps = []
+                coord = RateLimitCoordinator(Path(td) / "rl.json", time_fn=lambda: clock[0], sleep_fn=lambda s: sleeps.append(s))
+                coord.record_rate_limit(30.0)
+                def _unused_opener(req, timeout=15):
+                    return io.BytesIO(b"{}")
+                nc = NightwatchClient(key="k", opener=_unused_opener, coordinator=coord, time_fn=lambda: clock[0], sleep_fn=lambda s: sleeps.append(s))
+                with self.assertRaisesRegex(NightwatchError, "deadline"):
+                    nc.option_quotes(["SPXW261203P05990000"], max_attempts=1, deadline_ts=clock[0] + 5.0)
+                self.assertEqual(sleeps, [])
+            finally:
+                book.close()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

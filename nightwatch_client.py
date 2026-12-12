@@ -138,11 +138,21 @@ class RateLimitCoordinator:
             self._write_state(state)
             return 0.0
 
-    def acquire(self, *, is_snapshot: bool = False) -> None:
+    def cooldown_remaining(self) -> float:
+        now = float(self._time())
+        state = self._read_state()
+        cooldown = float(state.get("cooldown_until") or 0.0)
+        return max(0.0, cooldown - now)
+
+    def acquire(self, *, is_snapshot: bool = False, deadline_ts: float | None = None) -> None:
         for _ in range(240):
             wait = self._try_acquire_once(is_snapshot=is_snapshot)
             if wait <= 0.0:
                 return
+            if deadline_ts is not None:
+                rem = float(deadline_ts) - float(self._time())
+                if rem <= 0.0 or wait > rem:
+                    raise NightwatchError("Nightwatch rate-limit wait would exceed deadline")
             self._sleep(wait)
         raise NightwatchError("Nightwatch rate-limit coordinator wait timeout")
 
@@ -209,30 +219,42 @@ class NightwatchClient:
         else:
             self._coordinator = None
 
-    def get(self, path: str, max_attempts: int = 4) -> dict:
+    def get(self, path: str, max_attempts: int = 4, *, deadline_ts: float | None = None) -> dict:
         if not path.startswith("/v1/"):
             raise ValueError("unexpected API path")
         is_snapshot = "/snapshot" in path
         for attempt in range(max_attempts):
+            if deadline_ts is not None and float(self._time()) >= float(deadline_ts):
+                raise NightwatchError("Nightwatch request deadline reached")
             # Account is shared; enforce shared RPM, snapshot (>=1s), and 429 cooldowns.
             if self._coordinator is not None:
-                self._coordinator.acquire(is_snapshot=is_snapshot)
+                self._coordinator.acquire(is_snapshot=is_snapshot, deadline_ts=deadline_ts)
             else:
                 now_t = float(self._time())
                 delay = self._min_interval - (now_t - self._last_request)
                 if delay > 0 and self._last_request > 0.0:
+                    if deadline_ts is not None and delay > (float(deadline_ts) - now_t):
+                        raise NightwatchError("Nightwatch min-interval wait would exceed deadline")
                     self._sleep(delay)
                 self._last_request = float(self._time())
+            req_timeout = 15
+            if deadline_ts is not None:
+                rem = float(deadline_ts) - float(self._time())
+                if rem <= 0.0:
+                    raise NightwatchError("Nightwatch request deadline reached")
+                req_timeout = max(0.5, min(15.0, rem))
             req = Request("https://api.yehangshe.com" + path,
                           headers={"Authorization": "Bearer " + self._key,
                                    "Accept": "application/json"})
             try:
-                with self._opener(req, timeout=15) as response:
+                with self._opener(req, timeout=req_timeout) as response:
                     body = json.load(response)
                     if getattr(response, "status", 200) == 202:
                         if attempt + 1 < max_attempts:
-                            wait = body.get("_meta", {}).get("retry_after_seconds", 5)
-                            self._sleep(max(1.0, min(30.0, float(wait))))
+                            wait = max(1.0, min(30.0, float(body.get("_meta", {}).get("retry_after_seconds", 5))))
+                            if deadline_ts is not None and (float(self._time()) + wait) >= float(deadline_ts):
+                                raise NightwatchError("Nightwatch 202 retry would exceed deadline")
+                            self._sleep(wait)
                             continue
                         raise NightwatchError("Nightwatch data still materializing")
                     remaining = response.headers.get("X-Quota-Remaining")
@@ -258,7 +280,13 @@ class NightwatchClient:
                                 retry_after_seconds=wait,
                             ) from None
                         if attempt + 1 < max_attempts:
-                            self._sleep(max(1.0, min(30.0, wait)))
+                            sleep_sec = max(1.0, min(30.0, wait))
+                            if deadline_ts is not None and (float(self._time()) + sleep_sec) >= float(deadline_ts):
+                                raise NightwatchError(
+                                    "Nightwatch 503 retry would exceed deadline",
+                                    retry_after_seconds=wait,
+                                ) from None
+                            self._sleep(sleep_sec)
                             continue
                         raise NightwatchError(
                             "Nightwatch read model unavailable",
@@ -284,6 +312,11 @@ class NightwatchClient:
                                 retry_after_seconds=wait,
                             ) from None
                         if attempt + 1 < max_attempts:
+                            if deadline_ts is not None and (float(self._time()) + wait) >= float(deadline_ts):
+                                raise NightwatchError(
+                                    f"Nightwatch rate limited (retry_after={int(round(wait))}s)",
+                                    retry_after_seconds=wait,
+                                ) from None
                             self._sleep(wait)
                             continue
                         raise NightwatchError(
@@ -379,9 +412,13 @@ class NightwatchClient:
         self._validate_ticker(ticker)
         return self.get("/v1/stocks/index-ohlc/" + quote(ticker))
 
-    def index_price_now(self, ticker: str = "SPX") -> dict:
+    def index_price_now(self, ticker: str = "SPX", *, max_attempts: int = 4, deadline_ts: float | None = None) -> dict:
         self._validate_ticker(ticker)
-        return self.get("/v1/stocks/index-price-now/" + quote(ticker))
+        return self.get(
+            "/v1/stocks/index-price-now/" + quote(ticker),
+            max_attempts=max_attempts,
+            deadline_ts=deadline_ts,
+        )
 
     def index_price_ticks(self, ticker: str = "SPX", params: dict | None = None) -> dict:
         self._validate_ticker(ticker)
@@ -447,12 +484,16 @@ class NightwatchClient:
         self._validate_ticker(ticker)
         return self.get("/v1/stocks/bars/" + quote(ticker) + self._query_suffix(params))
 
-    def option_quotes(self, contracts: list[str]) -> dict:
+    def option_quotes(self, contracts: list[str], *, max_attempts: int = 4, deadline_ts: float | None = None) -> dict:
         if not contracts or len(contracts) > 50:
             raise ValueError("request 1-50 option contracts")
         if any(not c.startswith("SPXW") or not c.isalnum() for c in contracts):
             raise ValueError("only SPXW option contracts are accepted")
-        return self.get("/v1/options/quotes?" + urlencode({"contracts": ",".join(contracts)}))
+        return self.get(
+            "/v1/options/quotes?" + urlencode({"contracts": ",".join(contracts)}),
+            max_attempts=max_attempts,
+            deadline_ts=deadline_ts,
+        )
 
     def option_quotes_batch(self, contracts: list[str]) -> dict:
         if not contracts or len(contracts) > 50:

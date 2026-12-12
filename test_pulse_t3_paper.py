@@ -754,6 +754,49 @@ class PulseT3PaperTests(unittest.TestCase):
                 svc.t3_book.close()
                 svc.store.close()
 
+    def test_t0_02_out_of_order_and_pre_open_quotes_do_not_trigger_trailing_or_eod_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = PulseT3Book(Path(tmp) / "t3_ooo.sqlite3")
+            try:
+                t0 = datetime(2026, 12, 3, 10, 0, tzinfo=ET)
+                book.open_from_signal(self._signal(t0, tier=3), self._quote(9.6, 10.0, t0), t0, session_date_et="2026-12-03")
+                t1 = t0 + timedelta(minutes=2)
+                # +30% arms trailing stop level above +15%
+                h_peak = book.mark_open_position(self._quote(13.0, 13.4, t1), 7390.0, t1, spot_at=t1)
+                self.assertEqual(h_peak["status"], "SHADOW_HOLD")
+                self.assertEqual(h_peak["peak_roi_pct"], 30.0)
+
+                # Out-of-order lower quote (11.50) timestamped earlier than prev_q_at -> stays HOLD, no TRAILING_STOP
+                t_ooo = t1 - timedelta(seconds=30)
+                h_ooo = book.mark_open_position(self._quote(11.5, 11.9, t_ooo), 7385.0, t1 + timedelta(seconds=10), spot_at=t1)
+                self.assertEqual(h_ooo["status"], "SHADOW_HOLD")
+                self.assertEqual(h_ooo["hold_reason"], "out_of_order_or_duplicate_quote")
+                self.assertEqual(book.open_position()["peak_roi_pct"], 30.0)
+                # Close position via real chronological dip so we can test EOD on a fresh 15:10 position
+                book.mark_open_position(self._quote(11.5, 11.9, t1 + timedelta(seconds=20)), 7385.0, t1 + timedelta(seconds=20), spot_at=t1 + timedelta(seconds=20))
+                self.assertIsNone(book.open_position())
+
+                # During EOD close window (15:40 ET), out-of-order quote (< prev_q_at) returns SHADOW_URGENT_REVIEW and keeps OPEN
+                t_open_eod = datetime(2026, 12, 3, 15, 10, tzinfo=ET)
+                t_eod = datetime(2026, 12, 3, 15, 40, tzinfo=ET)
+                book.open_from_signal(self._signal(t_open_eod, tier=4), self._quote(9.6, 10.0, t_open_eod), t_open_eod, session_date_et="2026-12-03")
+                book.mark_open_position(
+                    self._quote(10.5, 10.9, t_eod - timedelta(seconds=10)),
+                    7385.0,
+                    t_eod - timedelta(seconds=10),
+                    spot_at=t_eod - timedelta(seconds=10),
+                )
+                h_eod_urgent = book.mark_open_position(
+                    self._quote(10.0, 10.4, t_eod - timedelta(seconds=45)),
+                    7385.0,
+                    t_eod,
+                    spot_at=t_eod,
+                )
+                self.assertEqual(h_eod_urgent["status"], "SHADOW_URGENT_REVIEW")
+                self.assertIsNotNone(book.open_position())
+            finally:
+                book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

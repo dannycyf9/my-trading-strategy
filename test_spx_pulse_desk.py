@@ -685,6 +685,99 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_15_t0_03_and_t1_03_t3_gates_post_fetch_drift_bar_freshness_and_cooldown_skip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(
+                db_path=Path(tmpdir) / "t03.sqlite3",
+                enable_discord=False,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmpdir) / "t3_t03.sqlite3",
+            )
+            try:
+                t_open = datetime(2026, 12, 3, 15, 19, 55, tzinfo=ET).astimezone(timezone.utc)
+                t_after_cutoff = datetime(2026, 12, 3, 15, 20, 5, tzinfo=ET).astimezone(timezone.utc)
+
+                class _FakeCoord:
+                    def __init__(self, rem=0.0):
+                        self._rem = rem
+                    def cooldown_remaining(self):
+                        return self._rem
+
+                class _Client:
+                    def __init__(self, rem_quota=5000, cd=0.0):
+                        self.monthly_remaining = rem_quota
+                        self._coordinator = _FakeCoord(cd)
+                        self.quote_calls = 0
+                        self.bar_calls = 0
+                    def option_quotes(self, symbols):
+                        self.quote_calls += 1
+                        return {"_meta": {"stale": False}, "data": {"quotes": [
+                            {"contract_symbol": symbols[0], "bid_usd": 10.0, "ask_usd": 10.4, "quoted_at": t_open.isoformat()}
+                        ], "unavailable": []}}
+                    def stock_bars(self, *a, **kw):
+                        self.bar_calls += 1
+                        return {"data": {"bars": []}}
+
+                sig = {
+                    "time": int(t_open.timestamp()),
+                    "ts_ms": int(t_open.timestamp() * 1000),
+                    "price": 7380.0,
+                    "direction": "BULL",
+                    "tier": 4,
+                    "z_vwap": 0.2,
+                    "label": "T4",
+                }
+                # 1) Runtime quota < 3000 (even >= 1000) blocks T3 open
+                svc.client = _Client(rem_quota=1500)
+                svc.quota_remaining = 1500
+                self.assertIsNone(svc._maybe_open_t3_shadow(sig, session_date_et="2026-12-03", now=t_open))
+
+                # 2) Post-fetch now_fn drifting past 15:20 ET cutoff blocks T3 open
+                svc.entries_allowed_by_quota = True
+                svc.quota_remaining = 5000
+                svc.startup_quota_error = None
+                svc.client = _Client(rem_quota=5000)
+                res_drift = svc._maybe_open_t3_shadow(
+                    sig,
+                    session_date_et="2026-12-03",
+                    now=t_open,
+                    now_fn=lambda: t_after_cutoff,
+                )
+                self.assertIsNone(res_drift)
+                self.assertIsNone(svc.t3_book.open_position())
+
+                # 3) Missing latest completed 1m bar (stale 2m-old bar) skips T3 open in live resonance
+                base_sec = int(datetime(2026, 12, 3, 10, 30, 0, tzinfo=ET).timestamp())
+                bars = []
+                orders = []
+                for i in range(11):
+                    t = base_sec + i * 60
+                    px = 7400.0 - i * 1.5 if i < 10 else 7384.8
+                    bars.append({"time": t, "open": px + 0.5, "high": px + 1.0, "low": px - 1.0, "close": px, "volume": 0.0})
+                    orders.append({"occurred_at": datetime.fromtimestamp(t + 5, tz=timezone.utc).isoformat(), "right": "C" if i == 10 else "P", "side": "at_ask" if i == 10 else "at_bid", "premium_usd": 900_000.0})
+                with patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-03"):
+                    with svc._lock:
+                        svc.session_date_et = "2026-12-03"
+                        svc.bars_1m = bars
+                        svc.cached_flow_orders = orders
+                    svc._seed_resonance_cursor()
+                    # Advance now by +125s from bars[-1] so cutoff_t > bars[-1]["time"]
+                    t_stale_bar = datetime.fromtimestamp(base_sec + 10 * 60 + 125, tz=timezone.utc)
+                    svc.ingest_index_price("SPX", 7384.8, t_stale_bar.isoformat(), now_utc=t_stale_bar)
+                    svc.step_5s_frame(t_stale_bar)
+                    self.assertIsNone(svc.t3_book.open_position())
+
+                # 4) Active coordinator 429 cooldown skips QQQ sibling REST refresh
+                c_cd = _Client(rem_quota=5000, cd=45.0)
+                svc.client = c_cd
+                svc._last_sibling_fetch_at = 0.0
+                svc._last_sibling_ws_at = 0.0
+                svc._maybe_refresh_sibling_bars(t_stale_bar)
+                self.assertEqual(c_cd.bar_calls, 0)
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

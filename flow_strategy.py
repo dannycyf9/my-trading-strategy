@@ -422,6 +422,13 @@ def validate_completed_heatmap_payload(
     sess = session_date_et or now_ref.date().isoformat()
     if b_et.date().isoformat() != sess:
         return False, f"heatmap_wrong_session:{b_et.date().isoformat()}", str(bucket_raw)
+    explicit_sess_raw = data.get("session_date_et")
+    if explicit_sess_raw is None:
+        explicit_sess_raw = payload.get("session_date_et")
+    if explicit_sess_raw is not None:
+        explicit_sess = str(explicit_sess_raw).strip()
+        if explicit_sess and (explicit_sess != sess or explicit_sess != b_et.date().isoformat()):
+            return False, f"heatmap_session_mismatch:{explicit_sess}", str(bucket_raw)
     if b_et > now_ref or b_et + timedelta(minutes=5) > now_ref:
         return False, "heatmap_incomplete_bucket", str(bucket_raw)
     lag_min = (now_ref - b_et).total_seconds() / 60.0

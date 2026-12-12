@@ -11,7 +11,7 @@ import argparse
 import json
 import math
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -27,6 +27,7 @@ from gex_buyer_strategy import (
     parse_ts,
     validate_buyer_quote,
 )
+from market_calendar import nyse_flat_by_hm
 
 ET = ZoneInfo("America/New_York")
 STATE = Path("state/gex_buyer_book.sqlite3")
@@ -282,24 +283,71 @@ class GexBuyerBook:
                     spot_at = fallback_spot_times.get(row["ticker"])
 
             row_dict = dict(row)
+            q_utc = q_stamp.astimezone(timezone.utc)
+            opened_utc = parse_ts(str(row["opened_at"])).astimezone(timezone.utc)
+            open_q_utc = (
+                parse_ts(str(row_dict["open_quote_at"])).astimezone(timezone.utc)
+                if row_dict.get("open_quote_at")
+                else opened_utc
+            )
             prev_q_at: datetime | None = None
             if row_dict.get("last_mark_quote_at"):
                 try:
-                    prev_q_at = parse_ts(str(row_dict["last_mark_quote_at"]))
+                    prev_q_at = parse_ts(str(row_dict["last_mark_quote_at"])).astimezone(timezone.utc)
                 except ValueError:
                     prev_q_at = None
+
+            eod_flat_hm = nyse_flat_by_hm(
+                now_et.date(),
+                default_hm=self.ew.eod_0dte_force_close_hhmm,
+                lead_minutes=20,
+            )
+            is_eod_window = bool(row["is_0dte"]) and et_hhmm >= eod_flat_hm
+            if q_utc < opened_utc or q_utc <= open_q_utc or (prev_q_at is not None and q_utc <= prev_q_at):
+                if is_eod_window:
+                    results.append({
+                        "status": "SHADOW_URGENT_REVIEW",
+                        "simulation_id": row["id"],
+                        "ticker": row["ticker"],
+                        "contract_symbol": sym,
+                        "reason": "out-of-order or duplicate closing bid quote at EOD window",
+                    })
+                    continue
+                entry_px = float(row["entry_option_price"])
+                hold_roi_pct = round(((float(row["peak_option_price"]) - entry_px) / entry_px) * 100.0, 2)
+                results.append({
+                    "status": "SHADOW_HOLD",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "remaining_qty": int(row["remaining_qty"]),
+                    "roi_pct": hold_roi_pct,
+                    "peak_roi_pct": float(row["peak_roi_pct"]),
+                    "stop_confirm_hits": int(row["stop_confirm_hits"] or 0),
+                    "spot_stop_hits": int(row["spot_stop_hits"] or 0),
+                    "hold_reason": "out_of_order_or_duplicate_quote",
+                    "spot_verified": False,
+                })
+                continue
+
             prev_s_at: datetime | None = None
             if row_dict.get("last_mark_spot_at"):
                 try:
-                    prev_s_at = parse_ts(str(row_dict["last_mark_spot_at"]))
+                    prev_s_at = parse_ts(str(row_dict["last_mark_spot_at"])).astimezone(timezone.utc)
                 except ValueError:
                     prev_s_at = None
-            allow_opt_stop = (prev_q_at is None or q_stamp > prev_q_at)
-            allow_spot_stop = (spot_at is not None and (prev_s_at is None or spot_at > prev_s_at))
-            next_q_iso = q_stamp.isoformat() if (prev_q_at is None or q_stamp > prev_q_at) else row_dict.get("last_mark_quote_at")
+            spot_utc = spot_at.astimezone(timezone.utc) if spot_at is not None else None
+            allow_opt_stop = True
+            allow_spot_stop = (
+                spot is not None
+                and spot_utc is not None
+                and spot_utc >= opened_utc
+                and (prev_s_at is None or spot_utc > prev_s_at)
+            )
+            next_q_iso = q_utc.isoformat()
             next_s_iso = (
-                spot_at.isoformat()
-                if (spot_at is not None and (prev_s_at is None or spot_at > prev_s_at))
+                (max(prev_s_at, spot_utc) if prev_s_at is not None else spot_utc).isoformat()
+                if (spot is not None and spot_utc is not None)
                 else row_dict.get("last_mark_spot_at")
             )
 

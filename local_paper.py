@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+import inspect
 import json
 import math
 import sqlite3
 import time as wall_time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -96,7 +97,8 @@ class ShadowBook:
             trailing_armed INTEGER NOT NULL DEFAULT 0, fees_usd REAL NOT NULL DEFAULT 0.0,
             spot_breach_hits INTEGER NOT NULL DEFAULT 0, loss_breach_hits INTEGER NOT NULL DEFAULT 0,
             decision_cot_json TEXT, loss_reflection TEXT,
-            last_mark_quote_key TEXT, last_mark_spot_at TEXT, exit_diagnostics_json TEXT)""")
+            last_mark_quote_key TEXT, last_mark_short_quote_at TEXT, last_mark_long_quote_at TEXT,
+            last_mark_spot_at TEXT, exit_diagnostics_json TEXT)""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "side" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
@@ -114,6 +116,10 @@ class ShadowBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN loss_reflection TEXT")
         if "last_mark_quote_key" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_quote_key TEXT")
+        if "last_mark_short_quote_at" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_short_quote_at TEXT")
+        if "last_mark_long_quote_at" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_long_quote_at TEXT")
         if "last_mark_spot_at" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_spot_at TEXT")
         if "exit_diagnostics_json" not in cols:
@@ -235,6 +241,7 @@ class ShadowBook:
         now_fn: Callable[[], datetime] | None = None,
         retry_delay_sec: float = 1.5,
         sleep_fn: Callable[[float], None] = wall_time.sleep,
+        deadline_mono: float | None = None,
     ) -> dict:
         position = self.open_position()
         if position is None:
@@ -244,10 +251,26 @@ class ShadowBook:
         symbols = [position["short_symbol"], position["long_symbol"]]
         quotes: dict = {}
         attempt_used = 0
+        oq_fn = client.option_quotes
+        try:
+            oq_params = inspect.signature(oq_fn).parameters
+        except (TypeError, ValueError):
+            oq_params = {}
         for attempt in range(2):
+            if deadline_mono is not None and wall_time.monotonic() >= deadline_mono:
+                raise ShadowError("closing quote deadline reached")
             attempt_used = attempt
             try:
-                response = client.option_quotes(symbols)
+                kwargs: dict = {}
+                if deadline_mono is not None and "deadline_ts" in oq_params:
+                    rem_sec = deadline_mono - wall_time.monotonic()
+                    if rem_sec <= 0.0:
+                        raise ShadowError("closing quote deadline reached")
+                    client_clock = getattr(client, "_time", wall_time.time)
+                    kwargs["deadline_ts"] = float(client_clock()) + rem_sec
+                if deadline_mono is not None and "max_attempts" in oq_params:
+                    kwargs["max_attempts"] = 1
+                response = oq_fn(symbols, **kwargs)
                 if not isinstance(response, dict) or response.get("_meta", {}).get("stale"):
                     raise ShadowError("closing quote response stale")
                 data = response.get("data")
@@ -259,14 +282,17 @@ class ShadowBook:
                 break
             except ShadowError:
                 if attempt == 0:
+                    if deadline_mono is not None and (wall_time.monotonic() + max(0.0, retry_delay_sec)) >= deadline_mono:
+                        raise
                     if retry_delay_sec > 0:
                         sleep_fn(retry_delay_sec)
                     continue
                 raise
         eval_now = now_fn() if now_fn is not None else now
-        stamps = [ts(quotes[s]["quoted_at"]) for s in symbols]
+        eval_utc = eval_now.astimezone(timezone.utc)
+        stamps = [ts(quotes[s]["quoted_at"]).astimezone(timezone.utc) for s in symbols]
         max_future_skew = 2.0 + (retry_delay_sec if attempt_used > 0 else 0.0)
-        if any(not eval_now - timedelta(seconds=15) <= stamp <= eval_now + timedelta(seconds=max_future_skew) for stamp in stamps):
+        if any(not eval_utc - timedelta(seconds=15) <= stamp <= eval_utc + timedelta(seconds=max_future_skew) for stamp in stamps):
             raise ShadowError("closing leg quote stale")
         try:
             short_ask = float(quotes[symbols[0]]["ask_usd"])
@@ -289,16 +315,41 @@ class ShadowBook:
             except (TypeError, ValueError):
                 pass
         debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
-        q_key = f"{stamps[0].isoformat()}|{stamps[1].isoformat()}"
+        short_q_utc, long_q_utc = stamps[0], stamps[1]
+        open_q_raw = position.get("open_quote_at") or position["opened_at"]
+        open_q_utc = ts(str(open_q_raw)).astimezone(timezone.utc)
+
         prev_q_key = position.get("last_mark_quote_key")
-        prev_s_raw = position.get("last_mark_spot_at")
-        prev_s_at: datetime | None = ts(prev_s_raw) if prev_s_raw else None
-        allow_loss_inc = (prev_q_key is None or q_key != prev_q_key)
-        if spot_at is not None:
-            allow_spot_inc = (prev_s_at is None or spot_at > prev_s_at)
-            next_s_iso = spot_at.isoformat() if allow_spot_inc else prev_s_raw
+        prev_sq_raw = position.get("last_mark_short_quote_at")
+        prev_lq_raw = position.get("last_mark_long_quote_at")
+        if (not prev_sq_raw or not prev_lq_raw) and prev_q_key and "|" in str(prev_q_key):
+            p0, p1 = str(prev_q_key).split("|", 1)
+            prev_sq_raw = prev_sq_raw or p0
+            prev_lq_raw = prev_lq_raw or p1
+        prev_sq_utc = ts(str(prev_sq_raw)).astimezone(timezone.utc) if prev_sq_raw else None
+        prev_lq_utc = ts(str(prev_lq_raw)).astimezone(timezone.utc) if prev_lq_raw else None
+
+        not_before_open = (short_q_utc >= open_q_utc and long_q_utc >= open_q_utc)
+        if prev_sq_utc is None or prev_lq_utc is None:
+            allow_loss_inc = not_before_open
         else:
-            allow_spot_inc = allow_loss_inc
+            allow_loss_inc = (not_before_open and short_q_utc > prev_sq_utc and long_q_utc >= prev_lq_utc)
+
+        next_sq_utc = max(prev_sq_utc, short_q_utc) if prev_sq_utc is not None else short_q_utc
+        next_lq_utc = max(prev_lq_utc, long_q_utc) if prev_lq_utc is not None else long_q_utc
+        next_sq_iso = next_sq_utc.isoformat()
+        next_lq_iso = next_lq_utc.isoformat()
+        q_key = f"{next_sq_iso}|{next_lq_iso}"
+
+        prev_s_raw = position.get("last_mark_spot_at")
+        prev_s_utc: datetime | None = ts(str(prev_s_raw)).astimezone(timezone.utc) if prev_s_raw else None
+        if spot is not None and spot_at is not None:
+            spot_utc = spot_at.astimezone(timezone.utc)
+            allow_spot_inc = (spot_utc >= open_q_utc and (prev_s_utc is None or spot_utc > prev_s_utc))
+            next_s_iso = (max(prev_s_utc, spot_utc) if prev_s_utc is not None else spot_utc).isoformat()
+        else:
+            # Never borrow option quote timestamps for spot invalidation counting.
+            allow_spot_inc = False
             next_s_iso = prev_s_raw
 
         trailing_armed = bool(position["trailing_armed"])
@@ -311,7 +362,7 @@ class ShadowBook:
                                 spot_breach_hits=spot_breach_hits,
                                 loss_breach_hits=loss_breach_hits)
         decision = evaluate_exit(spread, short_ask=short_ask, long_bid=long_bid, spot=spot,
-                                 quote_age_seconds=max(0.0, (eval_now - min(stamps)).total_seconds()), now=eval_now,
+                                 quote_age_seconds=max(0.0, (eval_utc - min(stamps)).total_seconds()), now=eval_now,
                                  round_trip_fee_usd=ROUND_TRIP_FEE_USD,
                                  short_bid=short_bid, long_ask=long_ask,
                                  slippage_points=SLIPPAGE_POINTS,
@@ -336,7 +387,10 @@ class ShadowBook:
             "loss_threshold": decision.loss_threshold,
             "fees_usd": ROUND_TRIP_FEE_USD,
         })
-        if decision.loss_breach_hits == 1 and "first_breach_clean_mid_debit" not in diag:
+        if decision.loss_breach_hits == 0:
+            for k in ("first_breach_clean_mid_debit", "first_breach_executable_debit", "first_breach_at"):
+                diag.pop(k, None)
+        elif decision.loss_breach_hits == 1 and "first_breach_clean_mid_debit" not in diag:
             diag["first_breach_clean_mid_debit"] = decision.clean_mid_debit
             diag["first_breach_executable_debit"] = debit
             diag["first_breach_at"] = min(stamps).isoformat()
@@ -350,13 +404,19 @@ class ShadowBook:
                 or new_hits != spot_breach_hits
                 or new_loss_hits != loss_breach_hits
                 or q_key != prev_q_key
+                or next_sq_iso != prev_sq_raw
+                or next_lq_iso != prev_lq_raw
                 or next_s_iso != prev_s_raw
             ):
                 self.db.execute(
                     """UPDATE positions SET trailing_armed=?, spot_breach_hits=?, loss_breach_hits=?,
-                       last_mark_quote_key=?, last_mark_spot_at=?, exit_diagnostics_json=?
+                       last_mark_quote_key=?, last_mark_short_quote_at=?, last_mark_long_quote_at=?,
+                       last_mark_spot_at=?, exit_diagnostics_json=?
                        WHERE id=? AND status='OPEN'""",
-                    (int(new_armed), int(new_hits), int(new_loss_hits), q_key, next_s_iso, diag_json, position["id"]),
+                    (
+                        int(new_armed), int(new_hits), int(new_loss_hits),
+                        q_key, next_sq_iso, next_lq_iso, next_s_iso, diag_json, position["id"],
+                    ),
                 )
                 self.db.commit()
                 trailing_armed = new_armed
@@ -388,11 +448,14 @@ class ShadowBook:
             self.db.execute("BEGIN IMMEDIATE")
             updated = self.db.execute("""UPDATE positions SET status='CLOSED', closed_at=?,
                 close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?, fees_usd=?,
-                decision_cot_json=?, loss_reflection=?, last_mark_quote_key=?, last_mark_spot_at=?, exit_diagnostics_json=?
+                decision_cot_json=?, loss_reflection=?, last_mark_quote_key=?,
+                last_mark_short_quote_at=?, last_mark_long_quote_at=?,
+                last_mark_spot_at=?, exit_diagnostics_json=?
                 WHERE id=? AND status='OPEN'""",
                 (eval_now.isoformat(), min(stamps).isoformat(), debit,
                  decision.estimated_pnl_usd, decision.reason, ROUND_TRIP_FEE_USD,
-                 updated_cot_json, loss_refl, q_key, next_s_iso, diag_json, position["id"]))
+                 updated_cot_json, loss_refl, q_key, next_sq_iso, next_lq_iso,
+                 next_s_iso, diag_json, position["id"]))
             if updated.rowcount != 1:
                 raise ShadowError("shadow position changed during close")
             self.db.commit()

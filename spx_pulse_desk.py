@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -445,6 +446,7 @@ class PulseDeskService:
         discord_min_tier: int = 2,
         enable_t3_shadow: bool = False,
         t3_book_path: Path | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = DeskStore(db_path)
         self.enable_discord = enable_discord
@@ -454,7 +456,9 @@ class PulseDeskService:
             PulseT3Book(t3_book_path or DEFAULT_T3_DB_PATH) if self.enable_t3_shadow else None
         )
         self.client: NightwatchClient | None = None
+        self.now_fn = now_fn
         self._lock = threading.RLock()
+        self._t3_mark_lock = threading.Lock()
         self._sse_clients: list[queue.Queue[str]] = []
 
         self.mode: str = "LIVE"  # "LIVE" or "DEMO"
@@ -528,7 +532,9 @@ class PulseDeskService:
         age = (now - self._last_spot_ts).total_seconds()
         return -5.0 <= age <= max_age_sec
 
-    def verify_startup_quota(self, client: NightwatchClient, *, min_remaining: int = 3000) -> bool:
+    PULSE_MIN_QUOTA_REMAINING = 3000
+
+    def verify_startup_quota(self, client: NightwatchClient, *, min_remaining: int = PULSE_MIN_QUOTA_REMAINING) -> bool:
         """Verify Nightwatch discover() permissions and quota; disable new entries if unverified or low."""
         try:
             disc = client.discover()
@@ -1280,6 +1286,9 @@ class PulseDeskService:
                 self.gex_etag = new_etag
                 if rem is not None:
                     self.quota_remaining = rem
+                    if rem < self.PULSE_MIN_QUOTA_REMAINING:
+                        self.entries_allowed_by_quota = False
+                        self.startup_quota_error = f"monthly quota {rem} below minimum {self.PULSE_MIN_QUOTA_REMAINING}"
                 if isinstance(body, dict) and isinstance(body.get("data"), dict):
                     self.gex_live = body["data"]
                     if self.mode == "LIVE":
@@ -1503,10 +1512,21 @@ class PulseDeskService:
         """Maintain QQQ 1m bars via WS ticks (0 REST quota); only backfill once or fallback when WS silent >=180s."""
         now_sec = now.timestamp()
         with self._lock:
-            if self.mode != "LIVE" or self.ticker != "SPX" or self._manual_historical or not self.bars_1m:
+            if (
+                self.mode != "LIVE"
+                or self.ticker != "SPX"
+                or self._manual_historical
+                or not self.bars_1m
+                or not self.entries_allowed_by_quota
+            ):
                 return
             if self.client is None:
                 return
+            coordinator = getattr(self.client, "_coordinator", None)
+            if coordinator is not None and hasattr(coordinator, "cooldown_remaining"):
+                cd_rem = coordinator.cooldown_remaining()
+                if isinstance(cd_rem, (int, float)) and not isinstance(cd_rem, bool) and cd_rem > 0.0:
+                    return
             has_bars = bool(self.sibling_bars_1m)
             ws_fresh = has_bars and self._last_sibling_ws_at > 0.0 and (now_sec - self._last_sibling_ws_at) < 180.0
             if ws_fresh:
@@ -1699,7 +1719,7 @@ class PulseDeskService:
             if self.t3_book is not None and tk == "SPX" and int(r.get("tier") or 0) >= 3:
                 with self._lock:
                     spot_fresh_now = self._spot_is_fresh_locked(now)
-                    latest_bar_ok = bool(bars_done) and (cutoff_t - int(bars_done[-1]["time"])) <= 120
+                    latest_bar_ok = bool(bars_done) and int(bars_done[-1]["time"]) >= cutoff_t
                     micro_ok = (
                         spot_fresh_now
                         and latest_bar_ok
@@ -1720,7 +1740,12 @@ class PulseDeskService:
                     "liq_withdrawal_shock": liq_shock,
                     "liq_snapshot_available": micro_ok,
                 }
-                self._maybe_open_t3_shadow(sig_for_t3, session_date_et=sess, now=now)
+                self._maybe_open_t3_shadow(
+                    sig_for_t3,
+                    session_date_et=sess,
+                    now=now,
+                    verify_live_freshness=True,
+                )
         return pending
 
     def _fetch_single_option_quote(self, symbol: str) -> dict[str, Any] | None:
@@ -1775,21 +1800,34 @@ class PulseDeskService:
             return round(ranges[mid], 4)
         return round(0.5 * (ranges[mid - 1] + ranges[mid]), 4)
 
+    def _sync_runtime_quota_locked(self) -> int | None:
+        client_rem = getattr(self.client, "monthly_remaining", None) if self.client is not None else None
+        if isinstance(client_rem, int) and not isinstance(client_rem, bool):
+            self.quota_remaining = min(self.quota_remaining, client_rem) if self.quota_remaining is not None else client_rem
+        if self.quota_remaining is not None and self.quota_remaining < self.PULSE_MIN_QUOTA_REMAINING:
+            self.entries_allowed_by_quota = False
+            self.startup_quota_error = f"monthly quota {self.quota_remaining} below minimum {self.PULSE_MIN_QUOTA_REMAINING}"
+        return self.quota_remaining
+
     def _maybe_open_t3_shadow(
         self,
         res: dict[str, Any],
         *,
         session_date_et: str,
         now: datetime,
+        now_fn: Callable[[], datetime] | None = None,
+        verify_live_freshness: bool = False,
     ) -> dict[str, Any] | None:
         if self.t3_book is None or int(res.get("tier") or 0) < 3:
             return None
-        if not self.entries_allowed_by_quota or (self.quota_remaining is not None and self.quota_remaining < 1000):
-            print(
-                json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": self.startup_quota_error or "quota/discover guard active"}, ensure_ascii=False),
-                flush=True,
-            )
-            return None
+        with self._lock:
+            rem = self._sync_runtime_quota_locked()
+            if not self.entries_allowed_by_quota or (rem is not None and rem < self.PULSE_MIN_QUOTA_REMAINING):
+                print(
+                    json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": self.startup_quota_error or "quota/discover guard active"}, ensure_ascii=False),
+                    flush=True,
+                )
+                return None
         if self.t3_book.open_position() is not None:
             return None
         clock = now.astimezone(ET).time()
@@ -1803,6 +1841,7 @@ class PulseDeskService:
         end_h, end_m = bounds["entry_end_hm"]
         if clock < T3_ENTRY_START_ET or clock > dt_time(end_h, end_m):
             return None
+        effective_now_fn = now_fn if now_fn is not None else self.now_fn
         try:
             symbol, _strike, _right = select_atm_spxw_contract(
                 float(res.get("price") or 0.0),
@@ -1810,10 +1849,42 @@ class PulseDeskService:
                 str(res.get("direction") or ""),
             )
             quote = self._fetch_single_option_quote(symbol)
+            post_now = effective_now_fn() if effective_now_fn is not None else now
+            post_et = post_now.astimezone(ET)
+            post_bounds = nyse_session_boundaries(
+                post_et.date(),
+                entry_end_default=(T3_ENTRY_END_ET.hour, T3_ENTRY_END_ET.minute),
+                entry_lead_minutes=40,
+                flat_default=(15, 40),
+                flat_lead_minutes=20,
+            )
+            p_end_h, p_end_m = post_bounds["entry_end_hm"]
+            if post_et.date().isoformat() != session_date_et or post_et.time() < T3_ENTRY_START_ET or post_et.time() > dt_time(p_end_h, p_end_m):
+                print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": "post-fetch entry window closed"}, ensure_ascii=False), flush=True)
+                return None
+            with self._lock:
+                post_rem = self._sync_runtime_quota_locked()
+                if not self.entries_allowed_by_quota or (post_rem is not None and post_rem < self.PULSE_MIN_QUOTA_REMAINING):
+                    print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": self.startup_quota_error or "post-fetch quota guard active"}, ensure_ascii=False), flush=True)
+                    return None
+                if verify_live_freshness:
+                    post_sec = int(post_now.timestamp())
+                    post_cutoff_t = (post_sec - (post_sec % 60)) - 60
+                    post_spot_ok = self._spot_is_fresh_locked(post_now)
+                    post_bar_ok = any(int(b["time"]) == post_cutoff_t for b in self.bars_1m)
+                    post_micro_ok = (
+                        bool(self.latest_micro_frame.get("available"))
+                        and self._latest_micro_session == session_date_et
+                        and self._latest_micro_at is not None
+                        and (post_now - self._latest_micro_at).total_seconds() <= 15.0
+                    )
+                    if not (post_spot_ok and post_bar_ok and post_micro_ok):
+                        print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": "post-fetch spot/bar/micro stale"}, ensure_ascii=False), flush=True)
+                        return None
             opened = self.t3_book.open_from_signal(
                 res,
                 quote,
-                now,
+                post_now,
                 session_date_et=session_date_et,
                 ticker="SPX",
                 atr_5m=self._current_atr_5m(),
@@ -1821,7 +1892,7 @@ class PulseDeskService:
         except (PulseT3BookError, ValueError, KeyError, TypeError) as exc:
             print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": str(exc)}, ensure_ascii=False), flush=True)
             return None
-        self._last_t3_mark_at = now
+        self._last_t3_mark_at = post_now
         print(json.dumps(opened, ensure_ascii=False), flush=True)
         if self.enable_discord:
             right_cn = "Call" if opened["right"] == "C" else "Put"
@@ -1831,7 +1902,7 @@ class PulseDeskService:
                 "title_prefix": f"Pulse T{opened['tier']} 0DTE 买方",
                 "signal_id": f"{opened['simulation_id']}-t3-open",
                 "session_date_et": session_date_et,
-                "data_at": now.isoformat(),
+                "data_at": post_now.isoformat(),
                 "ticker": "SPX",
                 "direction": f"{opened['direction']}（买 {right_cn}）",
                 "contract": f"{opened['contract_symbol']} × {opened['quantity']}",
@@ -1850,33 +1921,42 @@ class PulseDeskService:
                 pass
         return opened
 
-    def maybe_mark_t3_shadow(self, now: datetime) -> dict[str, Any] | None:
+    def maybe_mark_t3_shadow(
+        self,
+        now: datetime,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> dict[str, Any] | None:
         if self.t3_book is None:
             return None
-        open_pos = self.t3_book.open_position()
-        if open_pos is None:
-            return None
-        if self._last_t3_mark_at is not None and (now - self._last_t3_mark_at).total_seconds() < 15.0:
-            return None
-        self._last_t3_mark_at = now
-        sym = str(open_pos["contract_symbol"])
-        quote = self._get_live_option_quote_for_mark(sym, now)
-        with self._lock:
-            ctx_ok = (
-                self.ticker == str(open_pos["ticker"]).strip().upper()
-                and self.session_date_et == str(open_pos["session_date_et"]).strip()
+        with self._t3_mark_lock:
+            open_pos = self.t3_book.open_position()
+            if open_pos is None:
+                return None
+            if self._last_t3_mark_at is not None and (now - self._last_t3_mark_at).total_seconds() < 15.0:
+                return None
+            self._last_t3_mark_at = now
+            sym = str(open_pos["contract_symbol"])
+            quote = self._get_live_option_quote_for_mark(sym, now)
+            effective_now_fn = now_fn if now_fn is not None else self.now_fn
+            mark_now = effective_now_fn() if effective_now_fn is not None else now
+            self._last_t3_mark_at = mark_now
+            with self._lock:
+                ctx_ok = (
+                    self.ticker == str(open_pos["ticker"]).strip().upper()
+                    and self.session_date_et == str(open_pos["session_date_et"]).strip()
+                )
+                spot_fresh = self._spot_is_fresh_locked(mark_now, max_age_sec=60.0)
+                spot_for_mark = self.spot if (ctx_ok and spot_fresh) else None
+                atr_for_mark = self._current_atr_5m() if (ctx_ok and spot_fresh) else 0.0
+                spot_ts_for_mark = self._last_spot_ts if (ctx_ok and spot_fresh) else None
+            ev = self.t3_book.mark_open_position(
+                quote,
+                spot_for_mark,
+                mark_now,
+                atr_5m=atr_for_mark,
+                spot_at=spot_ts_for_mark,
             )
-            spot_fresh = self._spot_is_fresh_locked(now, max_age_sec=60.0)
-            spot_for_mark = self.spot if (ctx_ok and spot_fresh) else None
-            atr_for_mark = self._current_atr_5m() if (ctx_ok and spot_fresh) else 0.0
-            spot_ts_for_mark = self._last_spot_ts if (ctx_ok and spot_fresh) else None
-        ev = self.t3_book.mark_open_position(
-            quote,
-            spot_for_mark,
-            now,
-            atr_5m=atr_for_mark,
-            spot_at=spot_ts_for_mark,
-        )
         if ev is None:
             return None
         status = ev.get("status")
@@ -2504,11 +2584,13 @@ def main() -> int:
         enable_discord=args.discord,
         discord_min_tier=args.discord_min_tier,
         enable_t3_shadow=args.t3_shadow,
+        now_fn=lambda: datetime.now(timezone.utc),
     )
     ws_manager: NightwatchStreamManager | None = None
     client: NightwatchClient | None = None
     stop_ev = threading.Event()
     server_box: list[ThreadingHTTPServer] = []
+    preflight_ok = True
 
     if not args.no_stream:
         try:
@@ -2516,27 +2598,32 @@ def main() -> int:
             service.client = client
             bf = service.backfill_session(client)
             print(json.dumps({"startup_backfill": bf}, ensure_ascii=False), flush=True)
-            if args.reconstruct:
-                rec = service.reconstruct_real_session_pulse(
-                    client,
-                    min_premium_usd=args.min_premium,
-                    max_flow_pages=args.max_flow_pages,
+            if bf.get("discover_error"):
+                preflight_ok = False
+                print(json.dumps({"startup_preflight_blocked": bf["discover_error"]}, ensure_ascii=False), file=sys.stderr, flush=True)
+            else:
+                if args.reconstruct:
+                    rec = service.reconstruct_real_session_pulse(
+                        client,
+                        min_premium_usd=args.min_premium,
+                        max_flow_pages=args.max_flow_pages,
+                    )
+                    print(json.dumps({"historical_reconstruct": rec}, ensure_ascii=False), flush=True)
+                ws_manager = NightwatchStreamManager(
+                    api_key=client._key,
+                    session_date_et=service.session_date_et,
+                    active_ticker=service.ticker,
+                    initial_spot=service.spot or 7400.0,
+                    on_index_price=service.ingest_index_price,
+                    on_option_quote=service.ingest_option_quote,
+                    on_flow_trade=service.ingest_flow_trade,
+                    on_status=lambda st: setattr(service, "ws_status", st),
+                    coordinator=getattr(client, "_coordinator", None),
                 )
-                print(json.dumps({"historical_reconstruct": rec}, ensure_ascii=False), flush=True)
-            ws_manager = NightwatchStreamManager(
-                api_key=client._key,
-                session_date_et=service.session_date_et,
-                active_ticker=service.ticker,
-                initial_spot=service.spot or 7400.0,
-                on_index_price=service.ingest_index_price,
-                on_option_quote=service.ingest_option_quote,
-                on_flow_trade=service.ingest_flow_trade,
-                on_status=lambda st: setattr(service, "ws_status", st),
-                coordinator=getattr(client, "_coordinator", None),
-            )
-            service.ws_manager = ws_manager
-            ws_manager.start()
+                service.ws_manager = ws_manager
+                ws_manager.start()
         except Exception as exc:
+            preflight_ok = False
             print(json.dumps({"stream_warning": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
 
     if args.demo:
@@ -2564,6 +2651,7 @@ def main() -> int:
                     service.mode == "LIVE"
                     and not service._manual_historical
                     and client is not None
+                    and preflight_ok
                     and not args.no_stream
                     and service.session_date_et != latest_sess
                 ):
@@ -2574,17 +2662,23 @@ def main() -> int:
                 with service._lock:
                     service.ws_status["last_error"] = err_txt
                 print(json.dumps({"pulse_loop_error": err_txt}, ensure_ascii=False), file=sys.stderr, flush=True)
-                if service.t3_book is not None and service.t3_book.open_position() is not None:
-                    try:
-                        service.maybe_mark_t3_shadow(datetime.now(timezone.utc))
-                    except Exception as exc_m:
-                        print(json.dumps({"t3_fallback_mark_error": str(exc_m)}, ensure_ascii=False), file=sys.stderr, flush=True)
+
+    def _bg_t3_mark_loop() -> None:
+        while not stop_ev.is_set():
+            if stop_ev.wait(timeout=5.0):
+                break
+            if service.t3_book is None or service.t3_book.open_position() is None:
+                continue
+            try:
+                service.maybe_mark_t3_shadow(datetime.now(timezone.utc))
+            except Exception as exc_m:
+                print(json.dumps({"t3_mark_loop_error": str(exc_m)}, ensure_ascii=False), file=sys.stderr, flush=True)
 
     def _bg_gex_loop() -> None:
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=30.0):
                 break
-            if client is None or args.no_stream:
+            if client is None or args.no_stream or not preflight_ok:
                 continue
             try:
                 service.poll_gex_once(client._key)
@@ -2595,8 +2689,12 @@ def main() -> int:
 
     t_eval = threading.Thread(target=_bg_5s_loop, name="pulse-5s-eval", daemon=True)
     t_eval.start()
-    t_gex = threading.Thread(target=_bg_gex_loop, name="pulse-30s-gex", daemon=True)
-    t_gex.start()
+    if service.t3_book is not None:
+        t_t3 = threading.Thread(target=_bg_t3_mark_loop, name="pulse-t3-mark", daemon=True)
+        t_t3.start()
+    if preflight_ok and not args.no_stream:
+        t_gex = threading.Thread(target=_bg_gex_loop, name="pulse-30s-gex", daemon=True)
+        t_gex.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_http_handler(service))
     server_box.append(server)

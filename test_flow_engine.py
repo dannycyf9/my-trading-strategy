@@ -1061,6 +1061,19 @@ class FlowEngineTests(unittest.TestCase):
             finally:
                 book3.close()
 
+    def test_t0_04_explicit_heatmap_session_date_mismatch_rejected(self):
+        from flow_strategy import validate_completed_heatmap_payload
+
+        t_bucket = datetime(2026, 12, 1, 10, 30, 0, tzinfo=ET)
+        t_now = datetime(2026, 12, 1, 10, 36, 0, tzinfo=ET)
+        hm = _sample_heatmap(t_now, ticker="NVDA", spot=100.0, bucket_at=t_bucket)
+        hm["data"]["session_date_et"] = "2026-11-30"
+        ok, reason, _ = validate_completed_heatmap_payload(
+            hm, expected_ticker="NVDA", session_date_et="2026-12-01", now_et=t_now, max_lag_min=13.0
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "heatmap_session_mismatch:2026-11-30")
+
 
 if __name__ == "__main__":
     unittest.main()
