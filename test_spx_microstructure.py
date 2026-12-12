@@ -268,6 +268,49 @@ class TestMicrostructure(unittest.TestCase):
             eng_bull.update(7400.0, _make_chain(7400.0, t, call_skew=c_sk, put_skew=p_sk), t)
         self.assertIn("call_skew_inversion_bull", {s["id"] for s in eng_bull.signals})
 
+    def test_7_liq_bilateral_withdrawal_shock_and_ep4_pullback_fsm(self) -> None:
+        eng = MicrostructureEngine(is_index=True)
+        t0 = datetime(2026, 12, 3, 10, 30, tzinfo=ET).astimezone(timezone.utc)
+        # Warm baseline depth (bid_size=ask_size=20 -> avg=20)
+        for i in range(10):
+            t = t0 + timedelta(seconds=10 * i)
+            eng.update(7400.0, _make_chain(7400.0, t, include_sizes=True, bid_size=20, ask_size=20), t)
+
+        # 1) Bilateral liquidity withdrawal >= 65% drop (20 -> 3 = -85%) triggers red card & resets Ep.4 FSM
+        t_drop = t0 + timedelta(seconds=110)
+        res_drop = eng.update(7400.0, _make_chain(7400.0, t_drop, include_sizes=True, bid_size=3, ask_size=3), t_drop)
+        self.assertTrue(res_drop["liq_withdrawal_shock"])
+        self.assertLessEqual(res_drop["call_liq_drop_pct"], -65.0)
+        self.assertLessEqual(res_drop["put_liq_drop_pct"], -65.0)
+        self.assertIn("liq_bilateral_withdrawal_shock", {s["id"] for s in res_drop["emitted_signals"]})
+        self.assertEqual(res_drop["ep4_fsm"]["stage"], "IDLE")
+
+        # 2) Ep.4 5-step pullback confirmation FSM on fresh engine
+        eng_ep4 = MicrostructureEngine(is_index=True)
+        t_ep = datetime(2026, 12, 3, 11, 0, tzinfo=ET).astimezone(timezone.utc)
+        for i in range(12):
+            t = t_ep + timedelta(seconds=30 * i)
+            eng_ep4.update(7400.0, _make_chain(7400.0, t, include_sizes=True, spread_mult=1.0), t)
+        # Ring touch: OTM Call spread surge >= 1.55x -> 1_RING_TOUCH
+        t1 = t_ep + timedelta(seconds=370)
+        res1 = eng_ep4.update(7400.0, _make_chain(7400.0, t1, include_sizes=True, call_spread_mult=2.2, put_spread_mult=1.0), t1)
+        self.assertEqual(res1["ep4_fsm"]["stage"], "1_RING_TOUCH")
+        # Active Call txn spike -> 2_TXN_SIDE (BULL) without chasing
+        t2 = t1 + timedelta(seconds=5)
+        chain2 = _make_chain(7403.0, t2, include_sizes=True)
+        res2 = eng_ep4.update(7403.0, chain2, t2, trades=[{"right": "C", "strike": 7415.0, "side": "A", "iv": 0.45, "premium_usd": 50_000.0}])
+        self.assertEqual(res2["ep4_fsm"]["stage"], "2_TXN_SIDE")
+        self.assertEqual(res2["ep4_fsm"]["direction"], "BULL")
+        # Wait frame with slight higher spot -> 3_WAIT_PULLBACK
+        t3 = t2 + timedelta(seconds=5)
+        res3 = eng_ep4.update(7404.0, _make_chain(7404.0, t3, include_sizes=True), t3)
+        self.assertEqual(res3["ep4_fsm"]["stage"], "3_WAIT_PULLBACK")
+        # Pullback from 7404.0 -> 7402.0 (>= 0.8pt pullback, above touch invalidation) -> 4_READY
+        t4 = t3 + timedelta(seconds=5)
+        res4 = eng_ep4.update(7402.0, _make_chain(7402.0, t4, include_sizes=True), t4)
+        self.assertEqual(res4["ep4_fsm"]["stage"], "4_READY")
+        self.assertIn("ep4_pullback_ready_bull", {s["id"] for s in res4["emitted_signals"]})
+
 
 if __name__ == "__main__":
     unittest.main()

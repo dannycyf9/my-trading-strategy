@@ -440,6 +440,29 @@ class PulseT3PaperTests(unittest.TestCase):
                 svc.t3_book.close()
                 svc.store.close()
 
+    def test_cot_loss_reflection_and_liq_red_card_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = PulseT3Book(Path(tmp) / "t3.sqlite3")
+            try:
+                sig_liq = dict(self._signal(self.t_entry, tier=4), liq_withdrawal_shock=True)
+                with self.assertRaisesRegex(PulseT3BookError, "Liq red card"):
+                    book.open_from_signal(sig_liq, self._quote(10.0, 10.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+
+                opened = book.open_from_signal(self._signal(self.t_entry, tier=4), self._quote(10.0, 10.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+                self.assertIn("1_macro_sector", opened["decision_cot"])
+                self.assertIn("4_invalidation_risk", opened["decision_cot"])
+
+                # Trigger 2-tick INITIAL_STOP_LOSS -> generates loss_reflection
+                t1 = self.t_entry + timedelta(minutes=2)
+                book.mark_open_position(self._quote(7.5, 7.9, t1), 7370.0, t1)
+                t2 = self.t_entry + timedelta(minutes=3)
+                closed = book.mark_open_position(self._quote(7.5, 7.9, t2), 7370.0, t2)
+                self.assertEqual(closed["status"], "SHADOW_CLOSE")
+                self.assertIn("EXECUTION_SLIPPAGE", closed["loss_reflection"])
+                self.assertEqual(closed["decision_cot"]["5_review_reflection"], closed["loss_reflection"])
+            finally:
+                book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,3 +11,4 @@
 - Publish source only after secret scan. Cloning this repository never grants API or brokerage credentials.
 - Discord delivery is opt-in through `DISCORD_SPX_WEBHOOK_URL` and `discord_notifier.py --send`. Never label a signal as a fill without a broker order ID. Keep the ignored `state/discord_events.sqlite3` when running to prevent duplicate messages.
 - On any code, CLI, endpoint, UI, or workflow update, review `README.md` and update it in the same change whenever user-facing behavior, commands, modules, or tests change.
+- Read `TRADING_SYSTEM_DESIGN.md` before performing strategy design, post-trade review, or RSI optimization. Evaluate changes by positive after-cost expectancy and `strategy_eval_gate.py` anti-overfitting gates (never single-day curve fitting), and append an ADR entry to `TRADING_SYSTEM_DESIGN.md` whenever strategy, risk, or RSI architecture changes.

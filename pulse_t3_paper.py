@@ -45,6 +45,57 @@ class PulseT3BookError(ValueError):
     pass
 
 
+def build_pulse_decision_cot(
+    *,
+    signal: dict[str, Any],
+    ticker: str,
+    direction: str,
+    symbol: str,
+    strike: float,
+    ask: float,
+    bid: float,
+    spot: float,
+    init_stop_spot: float,
+    init_stop_roi_pct: float,
+    hard_tp_roi_pct: float,
+    review_reflection: str = "持仓观察中：待平仓后归因生成。",
+) -> dict[str, str]:
+    """Build standardized 5-step Chain-of-Thought (Junkman CoT schema)."""
+    z_vwap = float(signal.get("z_vwap") or 0.0)
+    tier = int(signal.get("tier") or 3)
+    tags_label = str(signal.get("label") or "")
+    right_cn = "Call" if direction == "BULL" else "Put"
+    stop_spot_str = f"{init_stop_spot:.2f}" if init_stop_spot > 0 else "ATR待标定"
+    return {
+        "1_macro_sector": f"SPX 日内 0DTE｜VWAP z={z_vwap:+.2f}σ（防追/防接飞刀带 <=±1.0σ），双指/微结构流放行",
+        "2_structure_trigger": f"T{tier} 共振点火（{direction}）· 信号={tags_label} · 触发现价 {spot:.2f}",
+        "3_contract_leg": f"单腿买权 · 0DTE {symbol} ({strike:g} {right_cn}) @ Ask ${ask:.2f} (Bid ${bid:.2f})",
+        "4_invalidation_risk": f"标的保护 {stop_spot_str} · 期权硬止损 {init_stop_roi_pct:+.0f}% · 封顶止盈 {hard_tp_roi_pct:+.0f}% · 单日单仓 1 张",
+        "5_review_reflection": review_reflection,
+    }
+
+
+def build_pulse_loss_reflection(
+    *,
+    reason: str,
+    roi_pct: float,
+    peak_roi_pct: float,
+    net_pnl_usd: float,
+    z_vwap: float,
+) -> str:
+    """Generate structured post-close reflection & loss_reflection guardrail string."""
+    r_up = str(reason or "").upper()
+    if net_pnl_usd > 0.0:
+        return f"顺势兑现盈利 ${net_pnl_usd:+.2f}（ROI {roi_pct:+.1f}% / 峰值 {peak_roi_pct:+.1f}%，{r_up}）；保留共振信号入场特征。"
+    if peak_roi_pct >= 10.0 or "TRAILING" in r_up or "BREAKEVEN" in r_up:
+        return f"亏损反思[PROFIT_GIVEBACK]：盘中曾达峰值 +{peak_roi_pct:.1f}%，但触发 {r_up} 后平在 {roi_pct:+.1f}%（${net_pnl_usd:+.2f}）；复盘核查追踪锁利与滑点耗时。"
+    if roi_pct <= -25.0 and "STOP" in r_up:
+        return f"亏损反思[EXECUTION_SLIPPAGE]：止损 {r_up} 实际滑移至 {roi_pct:+.1f}%（${net_pnl_usd:+.2f}）；复盘检查 15s WS 报价即时性与点差扩宽。"
+    if abs(z_vwap) > 1.0 or "STAGNATION" in r_up or "DEAD_MOMENTUM" in r_up:
+        return f"亏损反思[BAD_REGIME_ENTRY]：入场 z_vwap={z_vwap:+.2f}σ 或触发钝化拦截（{r_up}，${net_pnl_usd:+.2f}）；计入震荡/偏离门控复盘。"
+    return f"亏损反思[DIRECTION_WRONG]：入场后标的走势与预期共振背离触发 {r_up}（ROI {roi_pct:+.1f}%，${net_pnl_usd:+.2f}）；复盘已计入方向命中率与权重校准。"
+
+
 def select_atm_spxw_contract(
     spot_usd: float,
     session_date_et: str,
@@ -142,7 +193,9 @@ class PulseT3Book:
             roi_pct REAL,
             realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
             fees_usd REAL NOT NULL DEFAULT 0.0,
-            close_reason TEXT
+            close_reason TEXT,
+            decision_cot_json TEXT,
+            loss_reflection TEXT
         )""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         for col_def in (
@@ -151,6 +204,8 @@ class PulseT3Book:
             ("entry_atr_5m", "REAL NOT NULL DEFAULT 0.0"),
             ("stop_confirm_hits", "INTEGER NOT NULL DEFAULT 0"),
             ("spot_stop_hits", "INTEGER NOT NULL DEFAULT 0"),
+            ("decision_cot_json", "TEXT"),
+            ("loss_reflection", "TEXT"),
         ):
             if col_def[0] not in cols:
                 self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -183,6 +238,8 @@ class PulseT3Book:
             raise PulseT3BookError("requires T3+ resonance signal")
         if signal.get("q4_climax_locked"):
             raise PulseT3BookError("Q4 climax anti-chase lock active")
+        if signal.get("liq_withdrawal_shock"):
+            raise PulseT3BookError("bilateral liquidity withdrawal shock active (Liq red card)")
         if signal.get("ny_lunch_chop") and tier < 4:
             raise PulseT3BookError("NY lunch chop window (11:45-13:15 ET) requires T4+ conviction")
         direction = str(signal.get("direction") or "").strip().upper()
@@ -224,6 +281,20 @@ class PulseT3Book:
                 if direction == "BULL"
                 else spot + self.ew.atr_initial_stop_mult * clean_atr
             )
+        cot = build_pulse_decision_cot(
+            signal=signal,
+            ticker=clean_ticker,
+            direction=direction,
+            symbol=symbol,
+            strike=strike,
+            ask=ask,
+            bid=bid,
+            spot=spot,
+            init_stop_spot=init_stop_spot,
+            init_stop_roi_pct=self.ew.initial_stop_loss_roi_pct,
+            hard_tp_roi_pct=self.ew.hard_take_profit_roi_pct,
+        )
+        cot_json = json.dumps(cot, ensure_ascii=False)
 
         try:
             self.db.execute("BEGIN IMMEDIATE")
@@ -242,8 +313,8 @@ class PulseT3Book:
                     contract_symbol, quantity, entry_spot, entry_option_price,
                     opened_at, open_quote_at, peak_spot, peak_option_price,
                     soft_stop_level_pct, stop_loss_spot, initial_stop_loss_spot,
-                    entry_atr_5m, fees_usd
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    entry_atr_5m, fees_usd, decision_cot_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     sim_id,
                     session_date_et,
@@ -269,6 +340,7 @@ class PulseT3Book:
                     init_stop_spot,
                     clean_atr,
                     open_fee,
+                    cot_json,
                 ),
             )
             self.db.commit()
@@ -296,6 +368,7 @@ class PulseT3Book:
             "entry_spot": spot,
             "open_fee_usd": open_fee,
             "opened_at_et": now_et.strftime("%H:%M"),
+            "decision_cot": cot,
             "note": "local hypothetical buy at real ask; no broker order",
         }
 
@@ -442,6 +515,21 @@ class PulseT3Book:
         round_trip_fee = round(qty * 2.0 * SPXW_FEE_PER_CONTRACT_SIDE_USD, 2)
         net_pnl = round((exit_px - pos.entry_option_price) * 100.0 * qty - round_trip_fee, 2)
         total_fees = round(float(row["fees_usd"]) + close_fee, 2)
+        loss_refl = build_pulse_loss_reflection(
+            reason=reason or "CLOSED",
+            roi_pct=roi_pct,
+            peak_roi_pct=pos.peak_roi_pct,
+            net_pnl_usd=net_pnl,
+            z_vwap=float(row["z_vwap"] or 0.0),
+        )
+        try:
+            existing_cot = json.loads(row["decision_cot_json"]) if row["decision_cot_json"] else {}
+        except Exception:
+            existing_cot = {}
+        if not isinstance(existing_cot, dict):
+            existing_cot = {}
+        existing_cot["5_review_reflection"] = loss_refl
+        updated_cot_json = json.dumps(existing_cot, ensure_ascii=False)
 
         try:
             self.db.execute("BEGIN IMMEDIATE")
@@ -453,7 +541,7 @@ class PulseT3Book:
                     breakeven_locked=?, trailing_active=?,
                     closed_at=?, close_quote_at=?, exit_spot=?,
                     exit_option_price=?, roi_pct=?, realized_pnl_usd=?,
-                    fees_usd=?, close_reason=?
+                    fees_usd=?, close_reason=?, decision_cot_json=?, loss_reflection=?
                    WHERE id=? AND status='OPEN'""",
                 (
                     pos.peak_spot,
@@ -471,6 +559,8 @@ class PulseT3Book:
                     net_pnl,
                     total_fees,
                     reason or "CLOSED",
+                    updated_cot_json,
+                    loss_refl,
                     row["id"],
                 ),
             )
@@ -507,6 +597,8 @@ class PulseT3Book:
             "fees_usd": total_fees,
             "reason": reason or "CLOSED",
             "spot_verified": spot_clean is not None,
+            "decision_cot": existing_cot,
+            "loss_reflection": loss_refl if net_pnl <= 0 else "",
             "note": "local hypothetical close at real bid; no broker order",
         }
 

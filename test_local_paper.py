@@ -275,6 +275,20 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(client_fail.calls, 2)
         self.assertEqual(sleeps2, [1.5])
 
+    def test_shadow_open_and_close_record_5step_cot_and_loss_reflection(self):
+        opened = self.book.open_from_candidate(self.obs, self.now)
+        self.assertIn("1_macro_sector", opened["decision_cot"])
+        self.assertIn("3_contract_leg", opened["decision_cot"])
+        t1 = self.now + timedelta(minutes=5)
+        closed = self.book.evaluate_open(
+            Quotes(t1, short_ask=0.1, long_bid=0.0),
+            6005.0,
+            t1,
+        )
+        self.assertEqual(closed["status"], "SHADOW_CLOSE")
+        self.assertEqual(closed["loss_reflection"], "")
+        self.assertIn("顺势收租盈利", closed["decision_cot"]["5_review_reflection"])
+
 
 if __name__ == "__main__":
     unittest.main()

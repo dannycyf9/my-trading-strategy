@@ -81,6 +81,8 @@ VERIFIED_MICRO_SIGNALS = frozenset({
     "spot_up_vol_up_resid",
     "skew_steepening_bear",
     "call_skew_inversion_bull",
+    "ep4_pullback_ready_bull",
+    "ep4_pullback_ready_bear",
 })
 
 SIGNAL_META: dict[str, dict[str, str]] = {
@@ -92,6 +94,9 @@ SIGNAL_META: dict[str, dict[str, str]] = {
     "spot_up_vol_up_resid": {"label": "急拉升波残差滞涨", "short": "★Call多竭", "direction": "BEAR", "priority": "NORMAL"},
     "skew_steepening_bear": {"label": "25Δ Put偏度急陡(看空预警)", "short": "▼Skew急陡空", "direction": "BEAR", "priority": "HIGH"},
     "call_skew_inversion_bull": {"label": "25Δ Call偏度倒挂(看多追价)", "short": "▲Call偏度倒挂多", "direction": "BULL", "priority": "HIGH"},
+    "liq_bilateral_withdrawal_shock": {"label": "双边撤单冲击红牌(禁接飞刀)", "short": "⛔Liq双边撤单", "direction": "WATCH", "priority": "WARN"},
+    "ep4_pullback_ready_bull": {"label": "Ep.4五步回踩就绪(BULL)", "short": "🔔Ep4回踩BULL", "direction": "BULL", "priority": "HIGH"},
+    "ep4_pullback_ready_bear": {"label": "Ep.4五步回踩就绪(BEAR)", "short": "🔔Ep4回踩BEAR", "direction": "BEAR", "priority": "HIGH"},
     "call_liq_repel": {"label": "Call L1撤单排斥", "short": "L1 Call排斥", "direction": "BEAR", "priority": "NORMAL"},
     "put_liq_repel": {"label": "Put L1撤单托底", "short": "L1 Put排斥", "direction": "BULL", "priority": "NORMAL"},
     "put_liq_vacuum_watch": {"label": "下行流动性真空(慎接飞刀)", "short": "⚠Put真空警示", "direction": "WATCH", "priority": "WARN"},
@@ -303,9 +308,23 @@ class MicrostructureEngine:
     _armed: dict[str, bool] = field(default_factory=dict, init=False)
     _txn_history: deque[tuple[float, str, float]] = field(default_factory=deque, init=False)
     _pending_txn: _PendingTxnSpike | None = field(default=None, init=False)
+    _call_depth_hist: deque[float] = field(default_factory=deque, init=False)
+    _put_depth_hist: deque[float] = field(default_factory=deque, init=False)
+    _ep4_state: dict[str, Any] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         self.reset()
+
+    @staticmethod
+    def _idle_ep4_state() -> dict[str, Any]:
+        return {
+            "stage": "IDLE",
+            "direction": None,
+            "stage_ts": 0.0,
+            "touch_spot": None,
+            "extreme_spot": None,
+            "detail": "等待触位/成交确认",
+        }
 
     def reset(self, session_date_et: str | None = None) -> None:
         self.session_date_et = session_date_et
@@ -325,6 +344,9 @@ class MicrostructureEngine:
         }
         self._txn_history = deque(maxlen=2000)
         self._pending_txn = None
+        self._call_depth_hist = deque(maxlen=60)
+        self._put_depth_hist = deque(maxlen=60)
+        self._ep4_state = self._idle_ep4_state()
 
     def _can_fire(self, sig_id: str, ts_sec: float, cooldown: float) -> bool:
         if not self._armed.get(sig_id, True):
@@ -491,6 +513,8 @@ class MicrostructureEngine:
         size_backed = sized_count >= max(2, len(valid_contracts) // 3)
         call_scores: list[float] = []
         put_scores: list[float] = []
+        call_depths: list[float] = []
+        put_depths: list[float] = []
         call_delta_pts: list[tuple[float, float]] = []
         put_delta_pts: list[tuple[float, float]] = []
         quote_iv_by_key: dict[tuple[str, float], float] = {}
@@ -517,6 +541,10 @@ class MicrostructureEngine:
                 asz = x["ask_size"] if x["ask_size"] is not None else DEFAULT_MISSING_SIZE
                 avg_sz = 0.5 * (bsz + asz)
                 sc = min(LIQ_SCORE_CAP, iv_spread / (math.sqrt(max(0.0, avg_sz)) + 0.5))
+                if r == "C":
+                    call_depths.append(avg_sz)
+                else:
+                    put_depths.append(avg_sz)
             else:
                 sc = min(LIQ_SCORE_CAP, iv_spread)
             if r == "C":
@@ -552,6 +580,31 @@ class MicrostructureEngine:
                 call_liq_surge / max(put_liq_surge, 1e-6),
                 put_liq_surge / max(call_liq_surge, 1e-6),
             ) < 1.35
+        )
+        call_liq_drop_pct: float | None = None
+        put_liq_drop_pct: float | None = None
+        if size_backed and call_depths and put_depths:
+            cur_c_depth = sum(call_depths) / len(call_depths)
+            cur_p_depth = sum(put_depths) / len(put_depths)
+            if len(self._call_depth_hist) >= 6:
+                med_c_dep = statistics.median(self._call_depth_hist)
+                if med_c_dep > 0:
+                    call_liq_drop_pct = round((cur_c_depth - med_c_dep) / med_c_dep * 100.0, 2)
+            if len(self._put_depth_hist) >= 6:
+                med_p_dep = statistics.median(self._put_depth_hist)
+                if med_p_dep > 0:
+                    put_liq_drop_pct = round((cur_p_depth - med_p_dep) / med_p_dep * 100.0, 2)
+            self._call_depth_hist.append(cur_c_depth)
+            self._put_depth_hist.append(cur_p_depth)
+        liq_withdrawal_shock = bool(
+            is_bilateral_shock
+            or (
+                size_backed
+                and call_liq_drop_pct is not None
+                and put_liq_drop_pct is not None
+                and call_liq_drop_pct <= -65.0
+                and put_liq_drop_pct <= -65.0
+            )
         )
 
         # Quote Flex
@@ -663,6 +716,11 @@ class MicrostructureEngine:
             "liq_asym": round(liq_asym, 4),
             "put_liq_asym": round(put_liq_asym, 4),
             "is_bilateral_shock": is_bilateral_shock,
+            "liq_withdrawal_shock": liq_withdrawal_shock,
+            "call_liq_drop_pct": call_liq_drop_pct,
+            "put_liq_drop_pct": put_liq_drop_pct,
+            "iv25c": round(iv25c, 6),
+            "iv25p": round(iv25p, 6),
             "call_flex_15d": round(call_flex_15d, 6),
             "put_flex_15d": round(put_flex_15d, 6),
             "rr25": round(rr25, 6),
@@ -701,6 +759,7 @@ class MicrostructureEngine:
             )
 
         point["emitted_signals"] = emitted
+        point["ep4_fsm"] = dict(self._ep4_state)
         return {**point, "active_signals": list(self.signals)[-12:]}
 
     def _unavailable(
@@ -1127,7 +1186,128 @@ class MicrostructureEngine:
                 spot_at_spike=spot,
             )
 
+        # 9. Liq bilateral withdrawal shock red card & Ep.4 5-step pullback FSM
+        if point.get("liq_withdrawal_shock"):
+            self._ep4_state = self._idle_ep4_state()
+            if self._can_fire("liq_bilateral_withdrawal_shock", ts_sec, 180.0):
+                out.append(self._emit_signal(
+                    "liq_bilateral_withdrawal_shock",
+                    ts_utc,
+                    ts_sec,
+                    spot,
+                    f"双边深度骤降/点差扩散 red card (call_drop={point.get('call_liq_drop_pct')}, put_drop={point.get('put_liq_drop_pct')})",
+                ))
+        else:
+            ep4_sig = self._step_ep4_fsm(point=point, ts_utc=ts_utc, ts_sec=ts_sec, txn_best=txn_best)
+            if ep4_sig is not None:
+                out.append(ep4_sig)
+
         return out
+
+    def _step_ep4_fsm(
+        self,
+        *,
+        point: dict[str, Any],
+        ts_utc: datetime,
+        ts_sec: float,
+        txn_best: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Causal 5-step Ep.4 Pullback Bell FSM: IDLE -> 1_RING_TOUCH -> 2_TXN_SIDE -> 3_WAIT_PULLBACK -> 4_READY."""
+        st = self._ep4_state
+        stage = str(st.get("stage") or "IDLE")
+        spot = float(point["spot"])
+        stage_ts = float(st.get("stage_ts") or 0.0)
+
+        if stage != "IDLE":
+            max_age = 120.0 if stage == "4_READY" else 600.0
+            if (ts_sec - stage_ts) > max_age:
+                self._ep4_state = self._idle_ep4_state()
+                stage = "IDLE"
+                st = self._ep4_state
+
+        z60 = point.get("bs_cp_z60")
+        ring_touch = (
+            (z60 is not None and abs(float(z60)) >= 1.5)
+            or (point.get("size_backed") and (float(point["call_liq_surge"]) >= 1.55 or float(point["put_liq_surge"]) >= 1.55))
+        )
+
+        txn_dir: str | None = None
+        if txn_best is not None:
+            txn_dir = "BULL" if txn_best["side"] == "C" else "BEAR"
+        elif point.get("txn_call_excess") is not None and float(point["txn_call_excess"]) >= 0.025:
+            txn_dir = "BULL"
+        elif point.get("txn_put_excess") is not None and float(point["txn_put_excess"]) >= 0.025:
+            txn_dir = "BEAR"
+
+        if stage == "IDLE":
+            if ring_touch:
+                self._ep4_state = {
+                    "stage": "1_RING_TOUCH",
+                    "direction": None,
+                    "stage_ts": ts_sec,
+                    "touch_spot": spot,
+                    "extreme_spot": spot,
+                    "detail": f"铃触位 @ {spot:.2f}，等待 Txn 定边",
+                }
+            return None
+
+        if stage == "1_RING_TOUCH":
+            if txn_dir is not None:
+                self._ep4_state = {
+                    "stage": "2_TXN_SIDE",
+                    "direction": txn_dir,
+                    "stage_ts": ts_sec,
+                    "touch_spot": float(st.get("touch_spot") or spot),
+                    "extreme_spot": spot,
+                    "detail": f"Txn 定边 {txn_dir} @ {spot:.2f}，严格不追脉冲",
+                }
+            return None
+
+        direction = str(st.get("direction") or "")
+        touch_spot = float(st.get("touch_spot") or spot)
+        extreme_spot = float(st.get("extreme_spot") or spot)
+        if direction == "BULL":
+            extreme_spot = max(extreme_spot, spot)
+        elif direction == "BEAR":
+            extreme_spot = min(extreme_spot, spot)
+
+        pb_req = max(0.5, spot * 0.0001)
+        inv_buf = max(2.0, spot * 0.0004)
+        if stage in ("2_TXN_SIDE", "3_WAIT_PULLBACK"):
+            inval = (spot < touch_spot - inv_buf) if direction == "BULL" else (spot > touch_spot + inv_buf)
+            if inval:
+                self._ep4_state = self._idle_ep4_state()
+                return None
+            pulled_back = (
+                (spot <= extreme_spot - pb_req) if direction == "BULL" else (spot >= extreme_spot + pb_req)
+            )
+            if pulled_back:
+                self._ep4_state = {
+                    "stage": "4_READY",
+                    "direction": direction,
+                    "stage_ts": ts_sec,
+                    "touch_spot": touch_spot,
+                    "extreme_spot": extreme_spot,
+                    "detail": f"4.READY {direction} 回踩就绪 @ {spot:.2f}（极值 {extreme_spot:.2f}）",
+                }
+                sig_id = "ep4_pullback_ready_bull" if direction == "BULL" else "ep4_pullback_ready_bear"
+                if self._can_fire(sig_id, ts_sec, 240.0):
+                    return self._emit_signal(sig_id, ts_utc, ts_sec, spot, self._ep4_state["detail"])
+                return None
+            if stage == "2_TXN_SIDE" and ts_sec > stage_ts:
+                self._ep4_state = {
+                    "stage": "3_WAIT_PULLBACK",
+                    "direction": direction,
+                    "stage_ts": ts_sec,
+                    "touch_spot": touch_spot,
+                    "extreme_spot": extreme_spot,
+                    "detail": f"3.等回踩 {direction}（不追高，当前极值 {extreme_spot:.2f}）",
+                }
+            else:
+                st["extreme_spot"] = extreme_spot
+            return None
+
+        return None
 
     def snapshot(self) -> dict[str, Any]:
         """Return JSON-serializable state for UI & resonance consumers."""
@@ -1153,10 +1333,15 @@ class MicrostructureEngine:
                     "txn_call_flex": p["txn_call_flex"],
                     "txn_put_flex": p["txn_put_flex"],
                     "size_backed": p["size_backed"],
+                    "liq_withdrawal_shock": p.get("liq_withdrawal_shock", False),
+                    "iv25c": p.get("iv25c"),
+                    "iv25p": p.get("iv25p"),
+                    "rr25": p.get("rr25"),
                 }
                 for p in list(self.points)[-400:]
                 if p.get("available")
             ],
+            "ep4_fsm": dict(self._ep4_state),
             "signals": list(self.signals),
             "point_count": len(self.points),
             "safety": SAFETY_TEXT,

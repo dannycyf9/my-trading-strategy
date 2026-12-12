@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""Zero-API daily closed-loop RSI reviewer across all four shadow books & Junkman hub.
+
+Reads local shadow SQLite ledgers (read-only), computes after-cost Expectancy
+(E = p*W - (1-p)*L) and Profit Factor, classifies losing/giveback trades into
+5 canonical `loss_reflection` buckets, cross-matches against same-day Junkman
+distilled insights/screenshots, enforces anti-overfitting sample thresholds before
+emitting RSI candidate proposals, and renders daily Markdown + JSON reports.
+
+Strictly offline & read-only on ledgers; never submits broker orders.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import junkman_distiller as jd
+import strategy_eval_gate as seg
+
+ET = ZoneInfo("America/New_York")
+REPO_ROOT = Path(__file__).resolve().parent
+
+CANONICAL_LOSS_BUCKETS = (
+    "DATA_FAULT",
+    "PROFIT_GIVEBACK",
+    "EXECUTION_SLIPPAGE",
+    "BAD_REGIME_ENTRY",
+    "DIRECTION_WRONG",
+)
+
+ENGINE_DB_FILES: dict[str, tuple[str, str]] = {
+    "spx_vertical": ("shadow_book.sqlite3", "SPX 0DTE 垂直价差"),
+    "pulse_t3": ("pulse_t3_book.sqlite3", "Pulse T3+ 0DTE 买方"),
+    "gex_buyer": ("gex_buyer_book.sqlite3", "GEX 0DTE/1DTE 买方"),
+    "flow": ("flow_book.sqlite3", "Flow 异常大单主账本"),
+}
+
+
+def _safe_float(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        val = float(v)
+        return val if val == val else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _et_hhmm_from_iso(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ET).strftime("%H:%M")
+    except ValueError:
+        return ""
+
+
+def load_detailed_closed_trades(
+    engine: str,
+    db_path: Path,
+) -> list[dict[str, Any]]:
+    """Load closed trades with rich diagnostics for loss_reflection classification."""
+    if not db_path.exists():
+        return []
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+        if not cols:
+            return []
+        where = "status = 'CLOSED' AND ledger = 'MAIN'" if engine == "flow" else "status = 'CLOSED'"
+        order_col = "COALESCE(closed_at, opened_at)" if "closed_at" in cols else "opened_at"
+        rows = conn.execute(f"SELECT * FROM positions WHERE {where} ORDER BY session_date_et ASC, {order_col} ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if engine == "flow":
+                pnl = float(d.get("net_pnl_usd") or 0.0)
+                fees = float(d.get("entry_fee_usd") or 0.0) + float(d.get("exit_fee_usd") or 0.0)
+                reason = str(d.get("exit_reason") or "")
+                ent = _safe_float(d.get("entry_ask_usd"))
+                ex = _safe_float(d.get("exit_bid_usd"))
+                pk_b = _safe_float(d.get("peak_bid_usd"))
+                peak_roi = ((pk_b - ent) / ent * 100.0) if (ent and ent > 0 and pk_b is not None) else None
+                roi = _safe_float(d.get("roi_pct"))
+                ticker = str(d.get("ticker") or "")
+                direction = "BULL" if str(d.get("right") or "").upper() == "C" else "BEAR"
+                tid = str(d.get("position_id") or "")
+            else:
+                pnl = float(d.get("realized_pnl_usd") or 0.0)
+                fees = float(d.get("fees_usd") or 0.0)
+                reason = str(d.get("close_reason") or "")
+                ticker = str(d.get("ticker") or ("SPX" if engine in ("spx_vertical", "pulse_t3") else ""))
+                direction = str(d.get("direction") or d.get("side") or "")
+                tid = str(d.get("id") or "")
+                if engine == "spx_vertical":
+                    ent = _safe_float(d.get("credit_points"))
+                    ex = _safe_float(d.get("debit_points"))
+                    roi = ((ent - ex) / ent * 100.0) if (ent and ent > 0 and ex is not None) else None
+                    peak_roi = None
+                else:
+                    ent = _safe_float(d.get("entry_option_price"))
+                    ex = _safe_float(d.get("exit_option_price"))
+                    roi = _safe_float(d.get("roi_pct"))
+                    if roi is None and ent and ent > 0 and ex is not None:
+                        roi = (ex - ent) / ent * 100.0
+                    peak_roi = _safe_float(d.get("peak_roi_pct"))
+            out.append({
+                "engine": engine,
+                "trade_id": tid,
+                "session_date_et": str(d.get("session_date_et") or ""),
+                "ticker": ticker,
+                "direction": direction,
+                "opened_at_et": _et_hhmm_from_iso(d.get("opened_at")),
+                "closed_at_et": _et_hhmm_from_iso(d.get("closed_at")),
+                "entry_price": ent,
+                "exit_price": ex,
+                "roi_pct": round(roi, 2) if roi is not None else None,
+                "peak_roi_pct": round(peak_roi, 2) if peak_roi is not None else None,
+                "pnl_usd": round(pnl, 2),
+                "fees_usd": round(fees, 2),
+                "close_reason": reason,
+                "z_vwap": _safe_float(d.get("z_vwap")),
+                "tier": d.get("tier"),
+                "score": _safe_float(d.get("score")),
+                "is_0dte": d.get("is_0dte"),
+                "dte_at_open": d.get("dte_at_open"),
+                "structure_type": d.get("structure_type") or d.get("gex_structure") or "",
+                "trailing_stop_level_pct": _safe_float(d.get("trailing_stop_level_pct")),
+                "stored_loss_reflection": str(d.get("loss_reflection") or "").strip(),
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def classify_loss_reflection(engine: str, trade: dict[str, Any]) -> tuple[str, str]:
+    """Classify a losing/giveback trade into one of the 5 canonical buckets."""
+    reason = str(trade.get("close_reason") or "").upper()
+    pnl = float(trade.get("pnl_usd") or 0.0)
+    roi = _safe_float(trade.get("roi_pct"))
+    peak_roi = _safe_float(trade.get("peak_roi_pct"))
+    trail_lvl = _safe_float(trade.get("trailing_stop_level_pct"))
+    ent = _safe_float(trade.get("entry_price"))
+    z_vwap = _safe_float(trade.get("z_vwap"))
+    opened_hhmm = str(trade.get("opened_at_et") or "")
+    dte = trade.get("dte_at_open")
+    score = _safe_float(trade.get("score"))
+    is_0dte = trade.get("is_0dte")
+    struct = str(trade.get("structure_type") or "").upper()
+
+    if any(k in reason for k in ("URGENT", "DATA_FAILURE", "BAD_QUOTE", "NO_QUOTE")):
+        return "DATA_FAULT", f"行情/报价异常导致非正常退出（{reason}）"
+
+    if (
+        any(k in reason for k in ("TRAILING", "BREAKEVEN", "SPOT_PROFIT_STOP"))
+        and pnl <= 0.0
+    ):
+        msg = (
+            f"曾触及移动锁利（峰值 {peak_roi:+.1f}% / 锁利线 {trail_lvl or 0.0:+.1f}%），确认/回落延迟吐回至 {roi or 0.0:+.1f}%"
+            if peak_roi is not None
+            else f"锁利/保本线触发后仍净亏 ${pnl:.2f}"
+        )
+        return ("PROFIT_GIVEBACK", msg)
+
+    if peak_roi is not None and peak_roi >= 10.0 and pnl <= 0.0:
+        return (
+            "PROFIT_GIVEBACK",
+            f"盘中最高浮盈 +{peak_roi:.1f}% 未及时锁利，最终转亏（{reason or 'EXIT'}，ROI {roi or 0.0:+.1f}%）",
+        )
+
+    if any(k in reason for k in ("INITIAL_STOP", "HARD_STOP", "SPOT_STOP", "RATCHET_SOFT_STOP", "LOSS_LIMIT")):
+        if roi is not None and roi <= -25.0:
+            return (
+                "EXECUTION_SLIPPAGE",
+                f"止损穿仓滑移（预期约 -20%~-22%，实际平在 {roi:+.1f}%，净亏 ${pnl:.2f}）",
+            )
+
+    if "STAGNATION" in reason or "DEAD_MOMENTUM" in reason:
+        return (
+            "BAD_REGIME_ENTRY",
+            f"入场后行情钝化/无跟进（{reason}），属于震荡或低动能环境入场",
+        )
+
+    if engine == "pulse_t3":
+        if z_vwap is not None and abs(z_vwap) > 1.0:
+            return (
+                "BAD_REGIME_ENTRY",
+                f"偏离 VWAP 过远（z_vwap={z_vwap:+.2f}σ）逆势摸顶或追涨杀跌",
+            )
+        if ent is not None and ent >= 20.0:
+            return (
+                "BAD_REGIME_ENTRY",
+                f"早盘高权利金/高 IV 合约（Ask ${ent:.2f} >= $20）导致单笔敞口过高",
+            )
+    elif engine == "flow":
+        if opened_hhmm and "09:30" <= opened_hhmm <= "09:44":
+            return (
+                "BAD_REGIME_ENTRY",
+                f"开盘 {opened_hhmm} ET 噪音窗口扫单抢跑，未等 09:45 后稳定大单",
+            )
+        if dte is not None and int(dte) <= 2:
+            return (
+                "BAD_REGIME_ENTRY",
+                f"极短到期 0-2 DTE（dte={int(dte)}）Theta 衰减过快",
+            )
+    elif engine == "gex_buyer":
+        if struct == "SHORT_GAMMA_VACUUM_SQUEEZE" or (score is not None and score < 80.0) or is_0dte == 1:
+            return (
+                "BAD_REGIME_ENTRY",
+                f"低质量买方环境（struct={struct or 'N/A'}, score={score or 0:.0f}, 0dte={is_0dte}）",
+            )
+
+    return "DIRECTION_WRONG", f"常规规则止损/失效（{reason or 'CLOSED'}），属信号方向判断偏差样本"
+
+
+def compute_engine_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute Expectancy (E), Profit Factor, MFE leakage, and loss buckets."""
+    n = len(trades)
+    if n == 0:
+        return {
+            "count": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate_pct": 0.0,
+            "total_pnl_usd": 0.0,
+            "total_fees_usd": 0.0,
+            "avg_win_usd": 0.0,
+            "avg_loss_usd": 0.0,
+            "payoff_ratio": 0.0,
+            "expectancy_usd": 0.0,
+            "profit_factor": 0.0,
+            "giveback_losses": 0,
+            "distinct_days": 0,
+            "loss_buckets": {},
+        }
+
+    wins = [t for t in trades if float(t.get("pnl_usd") or 0.0) > 0.0]
+    losses = [t for t in trades if float(t.get("pnl_usd") or 0.0) <= 0.0]
+    tot_pnl = round(sum(float(t.get("pnl_usd") or 0.0) for t in trades), 2)
+    tot_fees = round(sum(float(t.get("fees_usd") or 0.0) for t in trades), 2)
+    gross_w = sum(float(t.get("pnl_usd") or 0.0) for t in wins)
+    gross_l = abs(sum(float(t.get("pnl_usd") or 0.0) for t in losses))
+    avg_w = (gross_w / len(wins)) if wins else 0.0
+    avg_l = (gross_l / len(losses)) if losses else 0.0
+    p_win = len(wins) / n
+    expectancy = p_win * avg_w - (1.0 - p_win) * avg_l
+    pf = (gross_w / gross_l) if gross_l > 0 else (99.9 if gross_w > 0 else 0.0)
+    payoff = (avg_w / avg_l) if avg_l > 0 else (99.9 if avg_w > 0 else 0.0)
+
+    bucket_counts: Counter[str] = Counter()
+    bucket_days: dict[str, set[str]] = defaultdict(set)
+    bucket_pnl: dict[str, float] = defaultdict(float)
+    givebacks = 0
+    for t in losses:
+        bkt, _ = classify_loss_reflection(str(t.get("engine") or ""), t)
+        bucket_counts[bkt] += 1
+        bucket_days[bkt].add(str(t.get("session_date_et") or ""))
+        bucket_pnl[bkt] += float(t.get("pnl_usd") or 0.0)
+        pk = _safe_float(t.get("peak_roi_pct"))
+        if pk is not None and pk >= 10.0:
+            givebacks += 1
+
+    loss_buckets = {
+        bkt: {
+            "count": cnt,
+            "distinct_days": len(bucket_days[bkt]),
+            "total_pnl_usd": round(bucket_pnl[bkt], 2),
+        }
+        for bkt, cnt in bucket_counts.most_common()
+    }
+    return {
+        "count": n,
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate_pct": round(p_win * 100.0, 2),
+        "total_pnl_usd": tot_pnl,
+        "total_fees_usd": tot_fees,
+        "avg_win_usd": round(avg_w, 2),
+        "avg_loss_usd": round(-avg_l, 2) if losses else 0.0,
+        "payoff_ratio": round(payoff, 2),
+        "expectancy_usd": round(expectancy, 2),
+        "profit_factor": round(pf, 2),
+        "giveback_losses": givebacks,
+        "distinct_days": len({str(t.get("session_date_et") or "") for t in trades if t.get("session_date_et")}),
+        "loss_buckets": loss_buckets,
+    }
+
+
+def _load_distilled_day(hub_dir: Path, date_et: str) -> dict[str, Any] | None:
+    p = hub_dir / "distilled" / f"{date_et}.json"
+    if not p.exists():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def cross_match_junkman(
+    day_distilled: dict[str, Any] | None,
+    day_reflections: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Cross-reference day's losing trades against Junkman's same-day distilled rules."""
+    if not day_distilled or not day_reflections:
+        return []
+    kps = day_distilled.get("knowledge_points") or []
+    matches: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for tr in day_reflections:
+        tk = str(tr.get("ticker") or "").upper()
+        bucket = str(tr.get("loss_bucket") or "")
+        hhmm = str(tr.get("opened_at_et") or "")
+        for kp in kps:
+            if not isinstance(kp, dict):
+                continue
+            kp_tks = {str(x).upper() for x in (kp.get("tickers") or [])}
+            kp_text = " ".join([
+                str(kp.get("title") or ""),
+                str(kp.get("summary") or ""),
+                str(kp.get("invalidation") or ""),
+                str(kp.get("when_to_use") or ""),
+            ]).lower()
+            reasons: list[str] = []
+            if tk and (tk in kp_tks or (tk == "SPX" and ("SPXW" in kp_tks or "ES" in kp_tks))):
+                reasons.append(f"同标的 {tk}")
+            if bucket == "BAD_REGIME_ENTRY" and any(w in kp_text for w in ("vwap", "均值回归", "12:00", "前高", "接飞刀", "put-ask", "高iv", "震荡")):
+                reasons.append("Junkman 当日提示过入场环境/反例约束")
+            if bucket == "PROFIT_GIVEBACK" and any(w in kp_text for w in ("锁利", "立刻", "回吐", "tp", "反抽")):
+                reasons.append("Junkman 当日强调快速锁利/拒回立刻离场")
+            if hhmm >= "11:45" and ("12:00" in kp_text or "12点" in kp_text or "午" in kp_text):
+                reasons.append("午盘时段契合 12:00 ET 破前高分水岭")
+            if len(reasons) >= 2:
+                pair = (str(tr.get("trade_id") or ""), str(kp.get("id") or kp.get("title") or ""))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                matches.append({
+                    "engine": tr.get("engine"),
+                    "trade_id": tr.get("trade_id"),
+                    "ticker": tk,
+                    "opened_at_et": hhmm,
+                    "pnl_usd": tr.get("pnl_usd"),
+                    "loss_bucket": bucket,
+                    "kp_id": str(kp.get("id") or ""),
+                    "kp_title": str(kp.get("title") or ""),
+                    "match_reasons": reasons,
+                })
+    return matches[:12]
+
+
+_BUCKET_PROPOSAL_TEMPLATES: dict[tuple[str, str], dict[str, str]] = {
+    ("pulse_t3", "PROFIT_GIVEBACK"): {
+        "target_file": "gex_buyer_strategy.py / pulse_t3_paper.py",
+        "title": "Pulse 移动锁利回吐治理（已部署 1-tick + 15s WS 盯市，持续观察）",
+        "hypothesis": "追踪止损 2-tick 确认 + 60s 轮询将盈利单拖成亏损；1-tick 锁利与 15s 盯市可提升 MFE 留存率。",
+        "suggested_change": "维持 trailing_stop_confirm_ticks=1 与 15s WS 优先盯市，观察 5-10 个交易日是否将 PROFIT_GIVEBACK 降至 <= 1 笔。",
+    },
+    ("pulse_t3", "BAD_REGIME_ENTRY"): {
+        "target_file": "pulse_t3_paper.py",
+        "title": "Pulse T3+ 偏离 VWAP 与高权利金逆风区间门控（|z_vwap|<=1.0 & Ask<=$20）",
+        "hypothesis": "远离 VWAP 追涨/摸顶及早盘 >= $20 贵合约为主要负期望来源，限制在 VWAP 附近与中等权利金可显著改善单笔期望。",
+        "suggested_change": "保持 MAX_ENTRY_ABS_Z_VWAP=1.0 与 MAX_ENTRY_OPTION_ASK_USD=20.0，配合 Ep.4 回踩确认观察效果。",
+    },
+    ("pulse_t3", "EXECUTION_SLIPPAGE"): {
+        "target_file": "spx_pulse_desk.py / pulse_t3_paper.py",
+        "title": "Pulse 硬止损穿仓压缩（WS 15s 报价优先与点差风控）",
+        "hypothesis": "60s REST 轮询延误触发导致 -22% 硬止损常滑穿至 -30%~-57%；15s WS 盯市可将滑移压缩至可控范围。",
+        "suggested_change": "检查 15s WS 优先盯市上线后的 EXECUTION_SLIPPAGE 占比，若仍穿仓则考虑点位 ATR/时间动态收紧。",
+    },
+    ("spx_vertical", "BAD_REGIME_ENTRY"): {
+        "target_file": "spx_vertical.py / market_monitor.py",
+        "title": "SPX 垂直价差 12:00 ET 破前高分水岭与 1.25×ATR 安全缓冲校验",
+        "hypothesis": "在午盘未能延续破前高或结构缓冲不足 1.25×ATR 时开垂直价差容易被反抽洗盘扫损。",
+        "suggested_change": "对比 1.25×ATR 选腿与 0.50×ATR 失效缓冲上线后的 SPX 期望曲线，积累 15+ 交易日后过 strategy_eval_gate.py。",
+    },
+    ("gex_buyer", "BAD_REGIME_ENTRY"): {
+        "target_file": "gex_buyer_strategy.py",
+        "title": "GEX 买方聚焦 score>=80 与 1DTE+（限制低胜率个股 0DTE 与真空挤压）",
+        "hypothesis": "累计账本中个股 0DTE 胜率仅 30%、score<80 胜率 37.5%、VACUUM_SQUEEZE 仅 16.7%，而 1DTE+ 达 60%。",
+        "suggested_change": "待用户确认后回测 min_score=80 与屏蔽个股 0DTE VACUUM_SQUEEZE，需过 strategy_eval_gate.py。",
+    },
+    ("flow", "BAD_REGIME_ENTRY"): {
+        "target_file": "flow_strategy.py / flow_monitor.py",
+        "title": "Flow 大单增加 09:45 ET 开盘冷静期、开仓节流与 15-45 DTE 权重倾斜",
+        "hypothesis": "09:35-09:39 数分钟打满 5 个名额吃进大量隔夜噪音单，屏蔽开盘 15 分钟并限制 0-2 DTE 可提升主账本期望。",
+        "suggested_change": "增加 09:45 ET 开盘冷静期与每 30 分钟开仓节流，并对 +25%/+35% 中段增加保本锁利（需用户审批）。",
+    },
+    ("flow", "PROFIT_GIVEBACK"): {
+        "target_file": "flow_strategy.py",
+        "title": "Flow 大单增加中段移动保本阶梯（+25% 锁本/+35% 锁 +15%）",
+        "hypothesis": "主账本 16 笔峰值 +15%~+50% 的持仓因必须到 +50% 才武装追踪止盈，平均吐回至 +3% 甚至倒亏。",
+        "suggested_change": "降低移动锁利启动阈值（+25% 提至保本），并过样本外检查。",
+    },
+}
+
+
+def generate_auto_rsi_proposals(
+    date_et: str,
+    engine_reports: dict[str, Any],
+    cross_matches: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Generate CANDIDATE RSI proposals only when anti-overfitting counts are met."""
+    out: list[dict[str, Any]] = []
+    match_note_by_eng: dict[str, list[str]] = defaultdict(list)
+    for m in cross_matches:
+        match_note_by_eng[str(m.get("engine") or "")].append(f"{m.get('kp_title')}({m.get('opened_at_et')})")
+
+    for eng, rep in engine_reports.items():
+        cum = rep.get("cumulative") or {}
+        loss_buckets = cum.get("loss_buckets") or {}
+        for bkt, info in loss_buckets.items():
+            cnt = int(info.get("count") or 0)
+            days = int(info.get("distinct_days") or 0)
+            # Anti-overfitting gate: NEVER emit from 1-2 single-day losses
+            if not ((cnt >= 3 and days >= 2) or cnt >= 5):
+                continue
+            tpl = _BUCKET_PROPOSAL_TEMPLATES.get((eng, bkt))
+            if tpl is None:
+                title = f"{rep.get('label', eng)} 重复根因 {bkt} 治理（累计 {cnt} 笔 / 跨 {days} 天）"
+                target_file = f"{eng}.py"
+                hypothesis = (
+                    f"{bkt} 已在 {days} 个交易日累计发生 {cnt} 笔，合计影响 ${float(info.get('total_pnl_usd') or 0.0):+.2f}。"
+                )
+                suggested = "收集结构与盘口特征样本并构造对比回放后，通过 strategy_eval_gate.py 验证再改动。"
+            else:
+                title = tpl["title"]
+                target_file = tpl["target_file"]
+                hypothesis = tpl["hypothesis"] + f"（实测累计 {cnt} 笔 / 跨 {days} 日，净影响 ${float(info.get('total_pnl_usd') or 0.0):+.2f}）"
+                suggested = tpl["suggested_change"]
+
+            if match_note_by_eng.get(eng):
+                suggested += f" 当日 Junkman 交叉印证：{'; '.join(match_note_by_eng[eng][:2])}。"
+
+            digest = hashlib.sha1(f"{eng}:{bkt}:{title}".encode("utf-8")).hexdigest()[:10]
+            out.append({
+                "id": f"rsi-auto-{eng}-{bkt.lower()}-{digest[:6]}",
+                "date_et": date_et,
+                "engine": eng.upper(),
+                "target_file": target_file,
+                "title": title,
+                "coverage": "PARAM_TUNE" if bkt in ("BAD_REGIME_ENTRY", "PROFIT_GIVEBACK") else "NEW_GAP",
+                "status": "CANDIDATE",
+                "evidence_tier": "图文已确认" if match_note_by_eng.get(eng) else "研究假设",
+                "hypothesis": hypothesis,
+                "suggested_change": suggested,
+                "verification_plan": "运行本地账本回测与 strategy_eval_gate.py（交易日粒度 DSR + Purged CPCV + 压力滑点），确认正期望后由人工批准升级。",
+                "source": "daily_rsi_review",
+                "stats": {"count": cnt, "distinct_days": days, "total_pnl_usd": info.get("total_pnl_usd")},
+            })
+    return out
+
+
+def _render_markdown_report(report: dict[str, Any]) -> str:
+    date_et = report["date_et"]
+    lines: list[str] = [
+        f"# 每日闭环 RSI 复盘报告 · {date_et}",
+        "",
+        f"> 生成时间：{report['generated_at']} ｜ 严格只读离线归因（0 API 消耗 · 不下券商单）",
+        "",
+        "## 一、四引擎期望全景（Expectancy First）",
+        "",
+        "| 引擎 | 当日笔数 / 胜率 / 净盈亏 | 当日期望 E | 累计笔数 / 胜率 / 净盈亏 | 累计期望 E | 盈亏因子 PF | 样本天数 | Gate 状态 |",
+        "|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for eng in ("spx_vertical", "pulse_t3", "gex_buyer", "flow"):
+        er = report["engines"][eng]
+        d = er["daily"]
+        c = er["cumulative"]
+        gate = er.get("eval_gate") or {}
+        gate_str = f"{gate.get('status', 'INSUFFICIENT_SAMPLE')}"
+        lines.append(
+            f"| {er['label']} | {d['count']} / {d['win_rate_pct']:.1f}% / ${d['total_pnl_usd']:+.2f} | "
+            f"${d['expectancy_usd']:+.2f} | {c['count']} / {c['win_rate_pct']:.1f}% / ${c['total_pnl_usd']:+.2f} | "
+            f"${c['expectancy_usd']:+.2f} | {c['profit_factor']:.2f} | {c['distinct_days']}d | {gate_str} |"
+        )
+
+    lines.extend(["", "## 二、当日亏损 / 回吐 `loss_reflection` 根因拆解", ""])
+    refs = report.get("daily_loss_reflections") or []
+    if not refs:
+        lines.append("- 当日无已平仓亏损单。")
+    else:
+        for r in refs:
+            pk = f"{r['peak_roi_pct']:+.1f}%" if r.get("peak_roi_pct") is not None else "N/A"
+            roi = f"{r['roi_pct']:+.1f}%" if r.get("roi_pct") is not None else "N/A"
+            lines.append(
+                f"- **[{r['loss_bucket']}]** `{r['engine']}` `{r['ticker']}` ({r['opened_at_et']}→{r['closed_at_et']} ET) "
+                f"PnL `${r['pnl_usd']:+.2f}` (ROI `{roi}`, Peak `{pk}`, `{r['close_reason']}`): {r['reflection']}"
+            )
+
+    lines.extend(["", "## 三、当日 Junkman 发言/截图交叉印证", ""])
+    matches = report.get("junkman_cross_matches") or []
+    if not matches:
+        dist = report.get("junkman_day_summary")
+        if dist:
+            lines.append(f"- 当日 Junkman 摘要：{dist}")
+            lines.append("- 未命中需要告警的结构反例重合。")
+        else:
+            lines.append("- 当日暂无已蒸馏 Junkman 记录（`knowledge_hub/distilled/` 未找到当日 JSON）。")
+    else:
+        for m in matches:
+            lines.append(
+                f"- `{m['engine']}` `{m['ticker']}` `{m['opened_at_et']} ET` (`${m['pnl_usd']:+.2f}`, `{m['loss_bucket']}`) "
+                f"↔ **{m['kp_title']}**（{'；'.join(m['match_reasons'])}）"
+            )
+
+    lines.extend(["", "## 四、防过拟合校验通过的自动 RSI 候选提案", ""])
+    props = report.get("auto_proposals") or []
+    if not props:
+        lines.append("- 本日无新增或达标候选提案（防过拟合门禁要求同类根因累计 `>=3 笔且跨 >=2 日` 或 `>=5 笔`）。")
+    else:
+        for p in props:
+            lines.append(f"- **`{p['id']}`** [`{p['engine']}`] {p['title']} → `{p['target_file']}`")
+            lines.append(f"  - 假设：{p['hypothesis']}")
+            lines.append(f"  - 建议：{p['suggested_change']}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_daily_rsi_review(
+    date_et: str | None = None,
+    *,
+    state_dir: Path | str = REPO_ROOT / "state",
+    hub_dir: Path | str = REPO_ROOT / "knowledge_hub",
+    merge_proposals: bool = True,
+) -> dict[str, Any]:
+    """Run full offline closed-loop daily RSI review for `date_et`."""
+    target_date = date_et or datetime.now(ET).date().isoformat()
+    st_dir = Path(state_dir)
+    hub = Path(hub_dir)
+    engine_reports: dict[str, Any] = {}
+    daily_reflections: list[dict[str, Any]] = []
+    day_trades_total = 0
+
+    for eng, (db_name, label) in ENGINE_DB_FILES.items():
+        db_path = st_dir / db_name
+        all_trades = load_detailed_closed_trades(eng, db_path)
+        day_trades = [t for t in all_trades if t["session_date_et"] == target_date]
+        day_trades_total += len(day_trades)
+
+        for t in day_trades:
+            if float(t.get("pnl_usd") or 0.0) <= 0.0:
+                bkt, refl = classify_loss_reflection(eng, t)
+                daily_reflections.append({
+                    **t,
+                    "loss_bucket": bkt,
+                    "reflection": refl,
+                })
+
+        try:
+            seg_trades = seg.load_ledger_trades(eng, db_path=db_path)
+            cap = float(seg.LEDGER_SPECS[eng]["capital_usd"])
+            gate_out = seg.evaluate_promotion_gate(eng, seg_trades, capital_usd=cap)
+        except Exception as exc:
+            gate_out = {"verdict": "ERROR", "error": str(exc)}
+
+        verdict = str(gate_out.get("verdict") or gate_out.get("status") or "INSUFFICIENT_SAMPLE")
+        engine_reports[eng] = {
+            "label": label,
+            "daily": compute_engine_metrics(day_trades),
+            "cumulative": compute_engine_metrics(all_trades),
+            "eval_gate": {
+                "status": verdict,
+                "promotion_ready": verdict == "PROMOTE_READY",
+                "gates": gate_out.get("gates") or {},
+            },
+        }
+
+    distilled = _load_distilled_day(hub, target_date)
+    cross_matches = cross_match_junkman(distilled, daily_reflections)
+    auto_proposals = generate_auto_rsi_proposals(target_date, engine_reports, cross_matches)
+
+    if merge_proposals and auto_proposals:
+        jd.merge_rsi_proposals(hub, auto_proposals)
+
+    report = {
+        "date_et": target_date,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "day_trades_count": day_trades_total,
+        "engines": engine_reports,
+        "daily_loss_reflections": daily_reflections,
+        "junkman_day_summary": (distilled or {}).get("one_line_summary", ""),
+        "junkman_cross_matches": cross_matches,
+        "auto_proposals": auto_proposals,
+    }
+
+    reviews_dir = hub / "rsi_reviews"
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    json_path = reviews_dir / f"{target_date}.json"
+    md_path = reviews_dir / f"{target_date}.md"
+    json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(_render_markdown_report(report), encoding="utf-8")
+
+    return {
+        **report,
+        "json_path": str(json_path),
+        "md_path": str(md_path),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Offline daily RSI review & expectancy gate checker")
+    parser.add_argument("--date", default="", help="US Eastern trading date YYYY-MM-DD (default: today ET)")
+    parser.add_argument("--state-dir", default=str(REPO_ROOT / "state"), help="State SQLite directory")
+    parser.add_argument("--hub-dir", default=str(REPO_ROOT / "knowledge_hub"), help="Knowledge hub directory")
+    parser.add_argument("--no-merge", action="store_true", help="Do not merge auto proposals into rsi_proposals.json")
+    args = parser.parse_args(argv)
+
+    res = run_daily_rsi_review(
+        args.date.strip() or None,
+        state_dir=Path(args.state_dir).expanduser(),
+        hub_dir=Path(args.hub_dir).expanduser(),
+        merge_proposals=not args.no_merge,
+    )
+    print(json.dumps({
+        "action": "daily_rsi_review",
+        "date_et": res["date_et"],
+        "day_trades_count": res["day_trades_count"],
+        "loss_reflections": len(res["daily_loss_reflections"]),
+        "cross_matches": len(res["junkman_cross_matches"]),
+        "auto_proposals": len(res["auto_proposals"]),
+        "md_path": res["md_path"],
+        "json_path": res["json_path"],
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

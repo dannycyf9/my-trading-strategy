@@ -17,6 +17,7 @@ import queue
 import re
 import signal
 import sqlite3
+import statistics
 import sys
 import threading
 import time
@@ -181,6 +182,13 @@ class DeskStore:
             "ticker TEXT NOT NULL, session_date_et TEXT NOT NULL, payload TEXT NOT NULL, "
             "PRIMARY KEY (ticker, session_date_et))"
         )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS skew_history ("
+            "ticker TEXT NOT NULL, session_date_et TEXT NOT NULL, et_minute TEXT NOT NULL, "
+            "spot REAL, atm_iv REAL, iv25c REAL, iv25p REAL, rr25 REAL, bfly25 REAL, "
+            "bs_cp_ema REAL, otm_call_liq REAL, otm_put_liq REAL, "
+            "PRIMARY KEY (ticker, session_date_et, et_minute))"
+        )
         self.conn.commit()
 
     def save_bars_1m(self, session_date_et: str, bars: list[dict[str, Any]], *, ticker: str = "SPX") -> None:
@@ -242,6 +250,78 @@ class DeskStore:
             {"time": str(r["bar_date"]), "open": float(r["open"]), "high": float(r["high"]), "low": float(r["low"]), "close": float(r["close"]), "volume": float(r["volume"] or 0.0)}
             for r in rows
         ]
+
+    def save_skew_minute(
+        self,
+        *,
+        ticker: str,
+        session_date_et: str,
+        et_minute: str,
+        point: dict[str, Any],
+    ) -> None:
+        """Persist 1-minute 0DTE Skew & Liq baseline row (0 API cost)."""
+        tk = str(ticker or "SPX").upper()
+        if not et_minute or not session_date_et:
+            return
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO skew_history ("
+                "ticker, session_date_et, et_minute, spot, atm_iv, iv25c, iv25p, rr25, bfly25, "
+                "bs_cp_ema, otm_call_liq, otm_put_liq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tk,
+                    session_date_et,
+                    et_minute,
+                    point.get("spot"),
+                    point.get("atm_iv"),
+                    point.get("iv25c"),
+                    point.get("iv25p"),
+                    point.get("rr25"),
+                    point.get("bfly25"),
+                    point.get("bs_cp_ema"),
+                    point.get("otm_call_liq"),
+                    point.get("otm_put_liq"),
+                ),
+            )
+            self.conn.commit()
+
+    def get_skew_nday_baseline(
+        self,
+        ticker: str,
+        et_minute: str,
+        *,
+        exclude_session: str | None = None,
+        max_days: int = 30,
+    ) -> dict[str, Any]:
+        """Compute historical same-minute N-day Skew baseline (requires >=5 prior sessions for z)."""
+        tk = str(ticker or "SPX").upper()
+        with self._lock:
+            if exclude_session:
+                rows = self.conn.execute(
+                    "SELECT rr25, atm_iv, bs_cp_ema FROM skew_history "
+                    "WHERE ticker = ? AND et_minute = ? AND session_date_et < ? "
+                    "ORDER BY session_date_et DESC LIMIT ?",
+                    (tk, et_minute, exclude_session, int(max_days)),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT rr25, atm_iv, bs_cp_ema FROM skew_history "
+                    "WHERE ticker = ? AND et_minute = ? ORDER BY session_date_et DESC LIMIT ?",
+                    (tk, et_minute, int(max_days)),
+                ).fetchall()
+        rr_vals = [float(r["rr25"]) for r in rows if r["rr25"] is not None]
+        iv_vals = [float(r["atm_iv"]) for r in rows if r["atm_iv"] is not None]
+        bs_vals = [float(r["bs_cp_ema"]) for r in rows if r["bs_cp_ema"] is not None]
+        n = len(rr_vals)
+        if n < 5:
+            return {"nday_samples": n, "rr25_mean": None, "rr25_sd": None, "atm_iv_mean": None, "bs_cp_mean": None}
+        return {
+            "nday_samples": n,
+            "rr25_mean": round(statistics.mean(rr_vals), 6),
+            "rr25_sd": round(max(statistics.pstdev(rr_vals), 0.005), 6),
+            "atm_iv_mean": round(statistics.mean(iv_vals), 6) if iv_vals else None,
+            "bs_cp_mean": round(statistics.mean(bs_vals), 6) if bs_vals else None,
+        }
 
     def save_hist_gex_1m(self, session_date_et: str, rows: list[dict[str, Any]], *, ticker: str = "SPX") -> None:
         if not rows:
@@ -425,6 +505,7 @@ class PulseDeskService:
         self._last_notified_res_time: int = 0
         self._last_t3_mark_at: datetime | None = None
         self._last_t3_urgent_at: datetime | None = None
+        self._last_skew_saved_minute: str = ""
 
     # ---------- Backfill & Context Switching ----------
 
@@ -634,6 +715,7 @@ class PulseDeskService:
             self.sibling_bars_1m = []
             self._last_sibling_fetch_at = 0.0
             self._last_sibling_ws_at = 0.0
+            self._last_skew_saved_minute = ""
             self.flow_bars_1m = []
             self.gex_live = {}
             self.gex_etag = None
@@ -1329,6 +1411,11 @@ class PulseDeskService:
             self.pending_trades.clear()
 
             micro_snap = self.micro.update(spot, contracts, now, trades=trades_5s)
+            et_min = str(micro_snap.get("et_time") or "")[:5]
+            skew_to_save: tuple[str, str, str, dict[str, Any]] | None = None
+            if micro_snap.get("available") and self.ticker == "SPX" and len(et_min) == 5 and et_min != self._last_skew_saved_minute:
+                self._last_skew_saved_minute = et_min
+                skew_to_save = (self.ticker, self.session_date_et, et_min, dict(micro_snap))
             self.latest_micro_frame = micro_snap
             gen = {
                 "ts_utc": now.isoformat(),
@@ -1343,6 +1430,15 @@ class PulseDeskService:
             pulse = calculate_flow_pulse(list(self.generations), analytics, micro_state=self.micro)
             self.latest_pulse = pulse
             recorded = self.tracker.record(pulse)
+
+        if skew_to_save is not None:
+            tk_s, sess_s, min_s, snap_s = skew_to_save
+            self.store.save_skew_minute(ticker=tk_s, session_date_et=sess_s, et_minute=min_s, point=snap_s)
+            baseline = self.store.get_skew_nday_baseline(tk_s, min_s, exclude_session=sess_s)
+            if baseline.get("rr25_mean") is not None and baseline.get("rr25_sd") and snap_s.get("rr25") is not None:
+                baseline["rr25_nday_z"] = round((float(snap_s["rr25"]) - float(baseline["rr25_mean"])) / float(baseline["rr25_sd"]), 2)
+            with self._lock:
+                self.latest_micro_frame["nday_skew_baseline"] = baseline
 
         if recorded is not None:
             self.store.save_event(recorded["event_id"], recorded["session_date_et"], "PULSE", recorded["ts_ms"], recorded)
@@ -1420,7 +1516,10 @@ class PulseDeskService:
             if self.enable_discord:
                 self._deliver_resonance_discord(r, ticker=tk, session_date_et=sess, gex_diag=gex_diag)
             if self.t3_book is not None and tk == "SPX" and int(r.get("tier") or 0) >= 3:
-                self._maybe_open_t3_shadow(r, session_date_et=sess, now=now)
+                with self._lock:
+                    liq_shock = bool(self.latest_micro_frame.get("liq_withdrawal_shock"))
+                sig_for_t3 = {**r, "liq_withdrawal_shock": liq_shock} if liq_shock else r
+                self._maybe_open_t3_shadow(sig_for_t3, session_date_et=sess, now=now)
         return pending
 
     def _fetch_single_option_quote(self, symbol: str) -> dict[str, Any] | None:

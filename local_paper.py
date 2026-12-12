@@ -26,6 +26,50 @@ class ShadowError(ValueError):
     pass
 
 
+def build_vertical_decision_cot(
+    *,
+    observation: dict,
+    side: str,
+    short_symbol: str,
+    long_symbol: str,
+    short_strike: float,
+    long_strike: float,
+    credit: float,
+    max_loss: float,
+    invalidation_spot: float,
+    review_reflection: str = "持仓观察中：待平仓后归因生成。",
+) -> dict[str, str]:
+    """Build standardized 5-step Chain-of-Thought for SPX vertical credit spreads."""
+    structs = ", ".join(str(s) for s in (observation.get("structures") or [])) or "A-G"
+    spot = observation.get("spot_usd")
+    spot_str = f"{float(spot):.2f}" if spot is not None else "N/A"
+    return {
+        "1_macro_sector": f"SPX 0DTE 10:00-12:30 ET 窗口｜现货 {spot_str}（高波动/双向冲突门控放行）",
+        "2_structure_trigger": f"结构 {structs} 触发 {side} · bucket {observation.get('bucket_at')}",
+        "3_contract_leg": f"SPXW {side} 卖 {short_symbol}({short_strike:g}) / 买 {long_symbol}({long_strike:g}) · 净权利金 ${credit:.2f}",
+        "4_invalidation_risk": f"现货失效 {invalidation_spot:.2f} · 最大风险 ${max_loss:.2f} · 50%锁利/+75%止盈 · 13:00 ET 强平",
+        "5_review_reflection": review_reflection,
+    }
+
+
+def build_vertical_loss_reflection(
+    *,
+    reason: str,
+    pnl_usd: float,
+    credit_points: float,
+    debit_points: float,
+    side: str,
+) -> str:
+    r_up = str(reason or "").upper()
+    if pnl_usd > 0.0:
+        return f"顺势收租盈利 ${pnl_usd:+.2f}（净权利金 ${credit_points:.2f} → 平仓借方 ${debit_points:.2f}，{r_up}）。"
+    if "TRAILING" in r_up:
+        return f"亏损反思[PROFIT_GIVEBACK]：{side} 曾触发 +50% 锁利但回落平在 ${pnl_usd:+.2f}（{r_up}）。"
+    if "LOSS_LIMIT" in r_up:
+        return f"亏损反思[EXECUTION_SLIPPAGE]：{side} 触及净损失上限（平仓借方 ${debit_points:.2f}，${pnl_usd:+.2f}，{r_up}）。"
+    return f"亏损反思[DIRECTION_WRONG]：{side} 现货击穿失效线或逆向走强（{r_up}，${pnl_usd:+.2f}）；计入结构缓冲与 12:00 ET 破前高复盘。"
+
+
 class ShadowBook:
     def __init__(self, path: Path = STATE):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,7 +86,8 @@ class ShadowBook:
             open_quote_at TEXT NOT NULL, closed_at TEXT, close_quote_at TEXT,
             debit_points REAL, realized_pnl_usd REAL, close_reason TEXT,
             trailing_armed INTEGER NOT NULL DEFAULT 0, fees_usd REAL NOT NULL DEFAULT 0.0,
-            spot_breach_hits INTEGER NOT NULL DEFAULT 0, loss_breach_hits INTEGER NOT NULL DEFAULT 0)""")
+            spot_breach_hits INTEGER NOT NULL DEFAULT 0, loss_breach_hits INTEGER NOT NULL DEFAULT 0,
+            decision_cot_json TEXT, loss_reflection TEXT)""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "side" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
@@ -54,6 +99,10 @@ class ShadowBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN spot_breach_hits INTEGER NOT NULL DEFAULT 0")
         if "loss_breach_hits" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN loss_breach_hits INTEGER NOT NULL DEFAULT 0")
+        if "decision_cot_json" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN decision_cot_json TEXT")
+        if "loss_reflection" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN loss_reflection TEXT")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_open_shadow ON positions(status) WHERE status = 'OPEN'")
         self.db.commit()
 
@@ -95,6 +144,18 @@ class ShadowBook:
         signal_id = str(observation["bucket_at"])
         short_symbol = _osi_option(session, right, float(q["short_strike"]))
         long_symbol = _osi_option(session, right, float(q["long_strike"]))
+        cot = build_vertical_decision_cot(
+            observation=observation,
+            side=side,
+            short_symbol=short_symbol,
+            long_symbol=long_symbol,
+            short_strike=float(q["short_strike"]),
+            long_strike=float(q["long_strike"]),
+            credit=credit,
+            max_loss=max_loss,
+            invalidation_spot=float(observation["invalidation_spot"]),
+        )
+        cot_json = json.dumps(cot, ensure_ascii=False)
         try:
             self.db.execute("BEGIN IMMEDIATE")
             if self.db.execute("SELECT 1 FROM positions WHERE status = 'OPEN'").fetchone():
@@ -116,11 +177,11 @@ class ShadowBook:
                 raise ShadowError("same-day re-entry blocked after stop-out")
             self.db.execute("""INSERT INTO positions
                 (id,session_date_et,status,side,short_symbol,long_symbol,short_strike,long_strike,
-                 credit_points,width_points,invalidation_spot,opened_at,open_quote_at,trailing_armed,fees_usd)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 credit_points,width_points,invalidation_spot,opened_at,open_quote_at,trailing_armed,fees_usd,decision_cot_json)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (signal_id, session, "OPEN", side, short_symbol, long_symbol,
                  float(q["short_strike"]), float(q["long_strike"]), credit, width,
-                 float(observation["invalidation_spot"]), now.isoformat(), stamp.isoformat(), 0, OPEN_FEE_USD))
+                 float(observation["invalidation_spot"]), now.isoformat(), stamp.isoformat(), 0, OPEN_FEE_USD, cot_json))
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -134,6 +195,7 @@ class ShadowBook:
                 "long_strike": float(q["long_strike"]),
                 "invalidation_spot": float(observation["invalidation_spot"]),
                 "expiration": session,
+                "decision_cot": cot,
                 "note": "local hypothetical fill; no Nightwatch or broker order"}
 
     def evaluate_open(
@@ -231,13 +293,30 @@ class ShadowBook:
                     "spot_verified": spot is not None}
         if decision.estimated_pnl_usd is None:
             raise ShadowError(decision.reason)
+        loss_refl = build_vertical_loss_reflection(
+            reason=decision.reason,
+            pnl_usd=float(decision.estimated_pnl_usd),
+            credit_points=float(position["credit_points"]),
+            debit_points=debit,
+            side=position["side"],
+        )
+        try:
+            existing_cot = json.loads(position["decision_cot_json"]) if position.get("decision_cot_json") else {}
+        except Exception:
+            existing_cot = {}
+        if not isinstance(existing_cot, dict):
+            existing_cot = {}
+        existing_cot["5_review_reflection"] = loss_refl
+        updated_cot_json = json.dumps(existing_cot, ensure_ascii=False)
         try:
             self.db.execute("BEGIN IMMEDIATE")
             updated = self.db.execute("""UPDATE positions SET status='CLOSED', closed_at=?,
-                close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?, fees_usd=?
+                close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?, fees_usd=?,
+                decision_cot_json=?, loss_reflection=?
                 WHERE id=? AND status='OPEN'""",
                 (now.isoformat(), min(stamps).isoformat(), debit,
-                 decision.estimated_pnl_usd, decision.reason, ROUND_TRIP_FEE_USD, position["id"]))
+                 decision.estimated_pnl_usd, decision.reason, ROUND_TRIP_FEE_USD,
+                 updated_cot_json, loss_refl, position["id"]))
             if updated.rowcount != 1:
                 raise ShadowError("shadow position changed during close")
             self.db.commit()
@@ -255,6 +334,8 @@ class ShadowBook:
                 "short_symbol": position["short_symbol"],
                 "long_symbol": position["long_symbol"],
                 "reason": decision.reason,
+                "decision_cot": existing_cot,
+                "loss_reflection": loss_refl if float(decision.estimated_pnl_usd) <= 0 else "",
                 "note": "local hypothetical fill; no Nightwatch or broker order"}
 
     def summary(self, session: str | None = None) -> dict:

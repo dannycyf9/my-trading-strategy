@@ -477,6 +477,35 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_11_skew_history_persistence_and_nday_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "skew_hist.sqlite3")
+            try:
+                days = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-07"]
+                for i, d in enumerate(days):
+                    svc.store.save_skew_minute(
+                        ticker="SPX",
+                        session_date_et=d,
+                        et_minute="10:30",
+                        point={
+                            "spot": 7400.0,
+                            "atm_iv": 0.16,
+                            "iv25c": 0.15,
+                            "iv25p": 0.18 + i * 0.002,
+                            "rr25": -0.04 - i * 0.002,
+                            "bfly25": 0.01,
+                            "bs_cp_ema": 0.95,
+                            "otm_call_liq": 1.2,
+                            "otm_put_liq": 1.4,
+                        },
+                    )
+                base = svc.store.get_skew_nday_baseline("SPX", "10:30", exclude_session="2026-12-08")
+                self.assertEqual(base["nday_samples"], 5)
+                self.assertAlmostEqual(base["rr25_mean"], -0.044, places=4)
+                self.assertIsNotNone(base["rr25_sd"])
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

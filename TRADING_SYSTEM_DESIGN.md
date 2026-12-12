@@ -1,0 +1,145 @@
+# 交易系统架构设计、每日 RSI 方法论与跨会话记忆档案
+
+> **定位**：本仓库的核心设计蓝图、正数学期望门禁规范、Junkman 系统逆向拆解路线图，以及跨会话结构化记忆与决策日志（ADR）。
+> **安全边界**：本项目当前仅用于本地只读研究与本地影子模拟账本（`state/*.sqlite3`），不连接真实券商下单。严禁在本文件写入任何 API Key、Webhook、账号、资金明细或含敏感凭证的日志。
+
+---
+
+## 1. 北极星指标与正数学期望门禁（Expectancy First）
+
+单笔交易不可能 100% 盈利，一个合格交易系统的核心判据不是“单日盈亏”，而是**在扣除保守手续费与真实滑点后具备统计显著的正数学期望**：
+
+$$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
+
+其中 $p$ 为胜率，$\overline{W}$ 为扣除费用与滑点后的平均净盈利，$\overline{L}$ 为平均净亏损绝对值。
+
+### 1.1 核心评估维度（每日复盘 & 晋级必看）
+
+| 指标 | 定义与合格目标 | 对应的代码/工具 |
+|---|---|---|
+| **单笔净期望 $E$** | 扣费与滑点后 $E > 0$（理想目标 $\ge +0.15\overline{L}$） | `state/*.sqlite3` 日终聚合 |
+| **盈亏因子 $\text{PF}$** | $\text{PF} = \frac{\sum W}{\sum \lvert L \rvert} \ge 1.25$ | `daily_rsi_review.py`（规划） |
+| **MFE / MAE 利润留存率** | 已浮盈（如峰值 $\ge +10\%$）却最终亏平的比例应持续下降 | `peak_roi_pct` vs 实际 `roi_pct` |
+| **止损穿仓滑移** | 实际出场 ROI 与预设止损线的偏离均值（压缩至 $\le 3\text{pp}$） | 15s WS 优先盯市 + 1-tick 锁利 |
+| **日级非过拟合门禁** | 真实样本自由度为**交易日数** $T_{\text{eff}}$，而非 K 线帧数；需过 $\text{PSR} / \text{DSR}$、分段 Purged CPCV 样本外检验与尾部 $\text{CVaR}_{95}$ | [`strategy_eval_gate.py`](strategy_eval_gate.py) |
+| **压力测试滑点** | 模拟盘假设成交之上额外加扣双边压力滑点后，期待仍为正 | [`strategy_eval_gate.py`](strategy_eval_gate.py) |
+
+### 1.2 2026-12-11 基准快照（改造前真实影子账本基线）
+
+用于衡量后续每日 RSI 改进是否真正有效（数据来自截至 2026-12-11 收盘的本地只读 SQLite 账本）：
+
+| 引擎 | 账本文件 | 样本笔数 | 胜率 | 累计净盈亏（含费） | 盈亏比 | 基线核心病灶 |
+|---|---|---:|---:|---:|---:|---|
+| **SPX 垂直价差** | `state/shadow_book.sqlite3` | 4 | 50.0% | `-$86.00` | `0.61x` | `0.25×ATR` 失效缓冲偏紧，12/04 未触短腿即被扫损（已微调至 `1.25×ATR` 选腿 + `0.50×ATR` 失效缓冲） |
+| **Pulse T3+** | `state/pulse_t3_book.sqlite3` | 45 | 31.1% | `-$3,210.00` | `1.46x` | 60s 轮询 + `TRAILING_STOP` 2-tick 拖延导致 8 笔盈利单拖亏 `-$786`；早盘 `Ask >= $20` 亏损 `-$3,338`；偏离 VWAP 追单/接刀大亏（已改造 WS 15s + 1-tick + 门控） |
+| **GEX 买方** | `state/gex_buyer_book.sqlite3` | 30 | 40.0% | `-$991.56` | `0.80x` | 5 笔 `TRAILING_STOP` 被 2-tick 拖亏 `-$379`；0DTE 个股与 `score < 80` 胜率低（`0DTE` 30% vs `1DTE+` 60%） |
+| **Flow 主账本** | `state/flow_book.sqlite3` | 45 | 33.3% | `-$1,702.80` | `1.48x` | 每日 `09:35 ET` 数分钟内打满 5 个名额；`+50%` 才武装移动止盈导致 16 笔 `+15%~+50%` 浮盈回吐；`0-14 DTE` 拖累 |
+
+---
+
+## 2. 每日闭环 RSI（递归自我优化）方法论
+
+核心原则：**“多做『如果 $\rightarrow$ 就』，而不是『怎么 $\rightarrow$ 又』；先靠数据与样本外纪律验证正期望，再改代码，绝不拍脑袋。”**
+
+每日美东收盘后（配合 `20:00 ET` 的 `junkman_distiller.py` 定时任务），执行以下四阶段闭环：
+
+```text
+[1] 盘后账本量化体检 ──▶ [2] Junkman 图文交叉归因 ──▶ [3] 自动提案与样本门禁 ──▶ [4] 人工确认上线 & 跟踪回滚
+ (state/*.sqlite3)       (distilled/YYYY-MM-DD.json)    (rsi_proposals.json)      (Git commit + 5~10日观察)
+```
+
+### 阶段一：每日账本自动量化体检
+1. 汇总当日及累计成交：净期望 $E$、$\text{PF}$、胜率、盈亏比、MFE 留存率、滑点与费用占比。
+2. 对每一笔**亏损单**或**大幅回吐单**（如 `peak_roi_pct >= +10%` 但最终净亏），强制归类到 5 个标准化 `loss_reflection` 根因标签之一：
+   - `EXECUTION_SLIPPAGE`：止损线已触发，因轮询慢或点差跳空导致实际出场远差于规则价；
+   - `PROFIT_GIVEBACK`：曾达到保护阈值或显著浮盈，因止盈规则太迟/确认延迟吐回成亏损；
+   - `BAD_REGIME_ENTRY`：入场时段、IV 成本、VWAP 偏离或波动率环境本就处于负期望禁区；
+   - `DIRECTION_WRONG`：执行与环境均无硬伤，纯粹信号判断错误（衡量信号真实 Alpha 的基准）；
+   - `DATA_FAULT`：报价缺失、时间戳过期或上游中断导致的异常/紧急复核。
+3. 为每笔模拟单记录标准化的 **5 步决策思维链（CoT）** 与反思字段（见第 3 节）。
+
+### 阶段二：结合 Junkman 发言与截图交叉归因
+将当日实际亏损单/踏空大行情单，与 `knowledge_hub/distilled/YYYY-MM-DD.json`（含多模态截图解析，如 GEX 紫/黄墙、15m 平顶排队 K、HTF CISD、12:00 ET 破前高、Skew 三轴格局）按时间轴交叉比对：
+- 亏损单当时是否撞上了 Junkman 明确警示的**结构反例**（如 12:00 未破前高却追多、上破 Call Wall 立刻被拒却死扛、把尾盘 Put-Ask 对冲流误判成看空、在 Put Wall 无意图流支持下裸接飞刀）？
+- 哪些结构是咱们现有代码尚未观测到的盲区（`NEW_GAP`）？
+
+### 阶段三：自动生成提案与防过拟合纪律（反微调护栏）
+**禁止根据 1–2 天的个别止损就盲目修改参数！** 仅当满足以下三条件之一时，才允许向 `knowledge_hub/rsi_proposals.json` 写入或升级提案状态：
+1. **明确工程/执行缺陷**：直接暴露轮询延迟、配额泄漏或滑点穿仓 Bug（如 60s + 2-tick 拖亏移动止盈）；
+2. **跨日高频共性归因**：同一类 `loss_reflection` 根因在至少 `>= 3–5` 笔交易且跨多日重复出现，或分桶样本呈现明显单调性差异；
+3. **跨样本实证规则 + 本地回放可证**：Junkman 给出的量化规律具有明确因果机制（如 `1DTE->0DTE` `intent_imbal` 与两大纠偏），且能在本地历史数据（`market_monitor.sqlite3` / `spx_pulse_desk.sqlite3` / `gex_buyer_snapshots.sqlite3`）复现或验证。
+
+### 阶段四：6 阶段安全晋级与回滚漏斗（Human-in-the-Loop）
+
+| 状态 | 含义与准入条件 |
+|---|---|
+| `OBSERVED` | 仅记录当日现象或 Junkman 单日观点，不动参数 |
+| `HYPOTHESIS` | 形成「如果 [条件] $\rightarrow$ 就 [动作]」的可证伪假设，写明预期改善指标与失效边界 |
+| `BACKTEST_CHECK` | 通过单测与历史数据/回放检验（样本量足够时过 `strategy_eval_gate.py` 的 DSR/CPCV/压力滑点门禁） |
+| `HUMAN_APPROVED` | 由用户审阅提案、收益风险权衡与代码改动后确认实施 |
+| `DEPLOYED` | 代码合入并部署运行；在本文档 Section 5 记录 ADR 变更与基线对照锚点 |
+| `POST_MONITOR` | 上线后持续跟踪 **5–10 个交易日**的增量净期望；若新版本期待劣于上线前或引入新回撤，立即回滚或修正 |
+
+---
+
+## 3. Junkman 系统逆向拆解与「可复制 vs 边界」路线图
+
+基于截至 `2026-12-11` 已归档的 Junkman 文字、策略代码/研究报告截图（如 `1581092342579069120_0.png`、`1581094336106471576_0.png`、`1581094909224685650_0.png`、`1581045962175152140_0.png`、`1581076050723602482_0.png`）与蒸馏记录，对其系统做可复制性拆解：
+
+| Junkman 系统模块 | 观察到的核心机制与界面要素 | 我们现有能力基础 | 可复制性 & 优先级 |
+|---|---|---|---|
+| **1. 模拟账本 5 步思维链（CoT）与 `loss_reflection`** | 每笔开平仓固定记录 `1.宏观与板块 -> 2.结构触发 -> 3.合约与腿型 -> 4.失效与风控 -> 5.复盘与反思` + 红色 `loss_reflection` 护栏提示 | 已有 `local_paper.py`、`pulse_t3_paper.py`、`gex_buyer_paper.py`、`flow_paper.py` | **100% 可立即可复现（P0）**<br>直接喂给每日 RSI 复盘脚本做自动化根因聚类 |
+| **2. SPX 0DTE Skew 三轴罗盘 & Ep.4 回踩门铃状态机** | 左侧 3D 波动率微笑 + 中间 0D Call/Put 相对 N 日均值偏移（`±1σ/±2σ` 极贵回落拐点）+ 右侧重定价脉冲 & 主动净流；顶部三大总览罗盘：**① Tilt 定价偏见**、**② Flex 曲率与成交确认**（仅看主动买入净流）、**③ Liq 双边流动性撤单红牌**（如 C -80% / P -87% 双边撤单警报禁止逆势接飞刀）；以及 **Ep.4 五步回踩状态机**：`IDLE -> 1.铃触位 -> 2.Txn定边 -> 3.等回踩 -> 4.READY`（不追脉冲等回踩） | 已有 `spx_microstructure.py`、WS `option-quotes` 与 `flow` 流 | **高可复制性（P0–P1）**<br>• `Liq` 双边买一/卖一挂单量骤降红牌、**Ep.4 回踩门铃状态机**可立刻开发；<br>• `±1σ/±2σ` 历史 N 日 Skew 均值带需从现在起每天落盘积累 15–30 天本地基线 |
+| **3. ICT/SMC 多周期触发与盘中分水岭** | ① `15m` 连续平顶排队 K + 跨指 SMT 单扫诱导 $\rightarrow$ `1m` 见 `M5/M15 HTF CISD Confirm` 反转；<br>② **中午 12:00 ET 破前高分水岭**（破前高延续强势；未破围绕 VWAP/上半区震荡，适合卖方或回撤）；<br>③ 上破 Call Wall 未被立刻砸回 $\rightarrow$ 慢爬楼梯 | 已有 `desk_overlays.py`（含 HTF CISD、双指 SMT、Dual-CISD）及 `spx_vertical.py` | **100% 可复现（P1）**<br>可直接加入 `15m 平顶排队 + HTF CISD` 与 `12:00 ET 破前高` 状态标签，辅助 Pulse 顺势与 SPX 垂直选边 |
+| **4. 1DTE $\rightarrow$ 0DTE 尾盘意图流 & 两大反例护栏** | `n=548` 实证方法论：**① Put-Ask 陷阱纠偏**：`15:00–16:00 Put Ask >= 0.60` 裸空胜率仅 `38.1%`（机构对冲盘），必须叠加 `Spot < Zero Gamma (-GEX)` + `Close < VWAP` + 指数协同；<br>**② Put Wall 接飞刀纠偏**：仅守住 Put Wall 裸多胜率仅 `31.0%`，叠加 `intent_imbal >= +0.15` 后升至 `75.0%`；<br>**③ 周四 $\rightarrow$ 周五科技 1DTE->0DTE** + VIX `16–22%` 黄金带 | 已有 Nightwatch `flow_trades`、`heatmap_snapshot` 与 `gex_buyer` 框架 | **可复现（P1）**<br>先将两大纠偏直接转化为规则护栏，并用本地样本持续积累验证 |
+| **5. 盘前 GEX 作战卡与 5 维雷达** | 34–35 标的盘前 GEX 墙与 1DTE IV 分类 + 5 维实时雷达/埋伏计划/隔夜波段 | 已有 `gex_buyer_monitor.py`（15 标的）与 `flow_monitor.py` | **部分可复现（P2）**<br>全市场 35 标的盘前扫描会显著增耗 REST 配额；建议聚焦 SPX + 核心指数优先 |
+| **6. 15:59 秒级尾盘彩票** | 最后 1 分钟 `$0.05–$0.10` 极限低价挂单 + IB 盘口微操提前挂止盈 | 本项目无实盘券商 L2 毫秒级通道 | **不予自动复制（禁止）**<br>纯依赖真实低延迟挂撤单与手工盘口微操，影子模拟无意义且极易失真 |
+
+---
+
+## 4. 三层跨会话记忆与跟踪体系（Memory Architecture）
+
+单纯靠一个越来越长的 Markdown 文件既容易过时，也容易与代码/账本脱节。本仓库采用**三层分工记忆机制**，兼顾“新对话不失忆”、“规则可审计”、“每天自动更新”：
+
+1. **第一层 · 对话启动自动装载入口：[`AGENTS.md`](AGENTS.md)**
+   - **作用**：每次启动新对话都会被助手自动强制读取的最高优先级规则文件。
+   - **职责**：约束助手在设计策略、盘后复盘或提出 RSI 改动前，**必须先读取本文件 `TRADING_SYSTEM_DESIGN.md`**，并在每次策略/风控架构变更后同步追加 ADR 记录。
+2. **第二层 · 活的系统设计蓝图与架构决策日志（Git 追踪）：`TRADING_SYSTEM_DESIGN.md`（本文件）**
+   - **作用**：沉淀正期望门禁、RSI 方法论、Junkman 系统拆解映射、历史基线数据、以及不可再犯的“反例护栏 + ADR 变更历史”。
+   - **原则**：只写结构化结论、规则边界与不含任何凭证的基线指标，随代码一起提交 Git，永不丢失。
+3. **第三层 · 每日动态数据与提案状态机（本地归档 + 网页看板，`knowledge_hub/`）**
+   - `knowledge_hub/distilled/YYYY-MM-DD.json`：每日 Junkman 发言 + 截图多模态蒸馏。
+   - `knowledge_hub/rsi_proposals.json`：所有 RSI 改进提案的生命周期状态机（`OBSERVED` / `HYPOTHESIS` / `BACKTEST_CHECK` / `HUMAN_APPROVED` / `DEPLOYED` / `REJECTED`）。
+   - `knowledge_hub/rsi_reviews/YYYY-MM-DD.md` & `.json`（后续接入）：每日盘后由脚本自动结合 `state/*.sqlite3` 交易复盘 + 当日 Junkman 蒸馏生成的复盘报告，并同步推送至 Cloudflare Pages 学习与 RSI 看板。
+
+---
+
+## 5. 系统架构变更与反例护栏日志（ADR Changelog）
+
+### 2026-12-11 · Commit `c83003d`（Pulse 省流提频与退出升级 + SPX 垂直缓冲微调）
+- **背景与复盘发现**：
+  - 全天配额实测日耗 `~7,236 units`（12/10 `77,927 ->` 12/11 `70,691`），其中 Pulse 每 60s 全量拉取当天 `QQQ 1m` K 线约占 `~4,000 units/天`。
+  - Pulse（45 笔 31.1% WR，`-$3,210`）与 GEX 买方（30 笔 40.0% WR，`-$992`）在 `60s` 轮询下套用 `TRAILING_STOP` 2-tick 确认，导致大量盈利单被 2 分钟延迟拖成亏损（Pulse 8 笔拖亏 `-$786`，GEX 5 笔拖亏 `-$379`），硬止损滑穿至 `-29%~-57%`。
+  - Pulse 早盘 `Ask >= $20` 合约亏 `-$3,338`；偏离 VWAP `|z_vwap| > 0.8` 追单/逆势摸顶大亏；近 VWAP（`|z| <= 0.8`）净赚 `+$862`。
+  - SPX 垂直价差 12/04 交易因 `0.25×ATR` 失效缓冲过窄，现货最高仅 `7334.93`（未触 `7335` 短腿）却提前止损 `-$114`。
+- **已落地变更**：
+  1. `nightwatch_stream.py` + `spx_pulse_desk.py`：观察 `SPX` 时由 WS `stock-trades` 实时拼装 `QQQ 1m` K线（盘中 0 REST 配额）；`maybe_mark_t3_shadow` 提频至 `15s` 并优先使用 WS `quotes_by_symbol`（`<= 25s` 0 REST 配额）。
+  2. `gex_buyer_strategy.py`：`ExitWeights.trailing_stop_confirm_ticks = 1`，`TRAILING_STOP` / `BREAKEVEN_STOP` 改为 **1-tick 立即锁利**（保留 `INITIAL_STOP_LOSS` 2-tick 防毛刺）。
+  3. `pulse_t3_paper.py`：新增 `MAX_ENTRY_ABS_Z_VWAP = 1.0` 与 `MAX_ENTRY_OPTION_ASK_USD = 20.0` 门控。
+  4. `market_monitor.py`：SPX 垂直价差 `select_strikes` 至少距现价 `1.25×ATR`，`compute_invalidation_spot` 缓冲由 `0.25×ATR` 放宽至 `0.50×ATR`。
+- **后续观察窗口（POST_MONITOR）**：接下来 **5–10 个交易日**对比验证：日耗是否降至 `~500–750 units`（SPX + Pulse 两套）及 Pulse `TRAILING_STOP` 亏损单与总期望是否显著转正。
+
+### 2026-12-12 · 每日闭环 RSI 复盘引擎与 Junkman 核心实战模块复制落地
+- **背景与目标**：在确定「正数学期望 $E > 0$ 为唯一准绳」与三层跨会话记忆体系后，正式落地离线闭环复盘引擎与 Junkman 高 ROI 微结构/反思模块。
+- **已落地变更**：
+  1. `daily_rsi_review.py` + `junkman_distiller.py --run-rsi-review` + `manage_schedule.py`：每日 `20:00 ET` 自动对 4 本本地影子账本做 0 API 消耗 Expectancy 体检、5 类 `loss_reflection` 归因、与 Junkman 当日图文交叉比对，并受「累计 `>=3 笔且跨 >=2 日` 或 `>=5 笔`」防过拟合门禁约束生成 `rsi_reviews/YYYY-MM-DD.md/.json` 与 `rsi_proposals.json`。
+  2. `pulse_t3_paper.py` & `local_paper.py`：数据库兼容升级增加 `decision_cot_json` 与 `loss_reflection`，开平仓均生成标准化 **5 步决策思维链（CoT）** 与平仓结构化反思；`PulseT3Book` 新增 `liq_withdrawal_shock`（`Liq` 双边撤单红牌）拒单保护。
+  3. `spx_microstructure.py`：新增 `Liq` 双边近 ATM 深度骤降 `>= 65%` 撤单冲击红牌（`liq_bilateral_withdrawal_shock`）及因果 **Ep.4 五步回踩门铃状态机**（`IDLE -> 1_RING_TOUCH -> 2_TXN_SIDE -> 3_WAIT_PULLBACK -> 4_READY`），严格不追脉冲等回踩。
+  4. `spx_pulse_desk.py`：`DeskStore` 新增 `skew_history` 表，每分钟 0 API 成本落盘 SPX 0DTE Skew 基线并计算同分钟 N 日均值/`rr25_nday_z`（满 5 天自动激活）。
+- **后续观察窗口（POST_MONITOR）**：未来 15–30 个交易日自然积累 `skew_history` N 日带，并跟踪每日 `rsi_reviews/*.md` 中 Pulse 与 SPX 垂直价差期望变化。
+
+### 已知不可再犯的反例护栏（Anti-Patterns）
+1. **切勿在高频价格触发后叠加长周期多帧确认用于移动止盈**：60s 轮询 + 2-tick 确认等于强迫盈利单倒亏。
+2. **切勿按固定名额在 `09:35 ET` 无节流秒光日内预算**：开盘 5 分钟隔夜积压噪音会把 Flow 全天 5 个名额全部浪费在低质量合约上。
+3. **切勿把单边 Put-Ask 放量或纯 Put Wall 触及直接当开仓信号**：必须交叉验证 `-GEX` / `VWAP` / 正向意图流 `intent_imbal`。
+4. **切勿全量轮询历史 REST 接口充当盘中更新**：所有盘中高频更新优先复用 0 配额 WebSocket，REST 仅用于启动一次性回补与断流兜底。

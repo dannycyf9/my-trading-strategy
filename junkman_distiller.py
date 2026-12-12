@@ -1734,12 +1734,15 @@ def main() -> int:
     parser.add_argument("--skip-if-empty", action="store_true", help="Skip distilling/export/deploy cleanly when raw messages for date_et are empty")
     parser.add_argument("--setup-llm-key", choices=("gemini", "openai"), default="", help="Store GEMINI_API_KEY or OPENAI_API_KEY safely in 0600 .env")
     parser.add_argument("--notify-discord", action="store_true", help="Send a concise distillation summary to DISCORD_REPORT_WEBHOOK_URL if configured")
+    parser.add_argument("--run-rsi-review", action="store_true", help="Also run zero-API post-close ledger RSI review (daily_rsi_review.py)")
     args = parser.parse_args()
 
     if args.setup_llm_key:
         return _setup_llm_key_interactive(args.setup_llm_key)
 
     hub = Path(args.hub_dir).expanduser()
+    target_date = args.date or _et_today()
+    raw_empty = not load_raw_messages(hub, target_date)
 
     if args.seed_archive:
         res = seed_knowledge_hub(hub)
@@ -1754,40 +1757,56 @@ def main() -> int:
             "knowledge_points": rec["stats"]["knowledge_points"],
             "rsi_proposals": rec["stats"]["rsi_proposals"],
         }, ensure_ascii=False, indent=2))
-    elif args.date or args.distill_today or args.skip_if_empty or not (args.seed_archive or args.export_site or args.deploy_cf_project):
-        target_date = args.date or _et_today()
-        if args.skip_if_empty and not load_raw_messages(hub, target_date):
+    elif args.date or args.distill_today or args.skip_if_empty or not (args.seed_archive or args.export_site or args.deploy_cf_project or args.run_rsi_review):
+        if args.skip_if_empty and raw_empty and not args.run_rsi_review:
             print(json.dumps({"action": "distill_day", "date_et": target_date, "status": "skipped_empty"}, ensure_ascii=False, indent=2))
             return 0
-        rec = distill_day(hub, target_date, mode=args.mode)
+        if not (args.skip_if_empty and raw_empty):
+            rec = distill_day(hub, target_date, mode=args.mode)
+            print(json.dumps({
+                "action": "distill_day",
+                "date_et": rec["date_et"],
+                "mode": rec["mode"],
+                "raw_messages": rec["stats"]["raw_messages"],
+                "knowledge_points": rec["stats"]["knowledge_points"],
+                "rsi_proposals": rec["stats"]["rsi_proposals"],
+                "bundle_path": rec.get("bundle_path", ""),
+            }, ensure_ascii=False, indent=2))
+            if args.notify_discord:
+                webhook = secrets_loader.get_secret("DISCORD_REPORT_WEBHOOK_URL") or secrets_loader.get_secret("DISCORD_SPX_WEBHOOK_URL")
+                if webhook:
+                    msg = (
+                        f"[Junkman 每日蒸馏] {rec['date_et']} ({rec['mode']})\n"
+                        f"原文 {rec['stats']['raw_messages']} 条 · 截图 {rec['stats']['images']} 张 · "
+                        f"知识点 {rec['stats']['knowledge_points']} 条 · RSI提案 {rec['stats']['rsi_proposals']} 条\n"
+                        f"{rec['one_line_summary']}"
+                    )
+                    req = urllib.request.Request(
+                        webhook,
+                        data=json.dumps({"content": msg[:1900], "allowed_mentions": {"parse": []}}).encode("utf-8"),
+                        headers={"Content-Type": "application/json; charset=utf-8"},
+                        method="POST",
+                    )
+                    try:
+                        urllib.request.urlopen(req, timeout=10).close()
+                    except Exception as exc:
+                        print(f"[警告] Discord 通知失败: {exc}", file=sys.stderr)
+
+    if args.run_rsi_review:
+        import daily_rsi_review
+
+        rsi_res = daily_rsi_review.run_daily_rsi_review(target_date, hub_dir=hub)
         print(json.dumps({
-            "action": "distill_day",
-            "date_et": rec["date_et"],
-            "mode": rec["mode"],
-            "raw_messages": rec["stats"]["raw_messages"],
-            "knowledge_points": rec["stats"]["knowledge_points"],
-            "rsi_proposals": rec["stats"]["rsi_proposals"],
-            "bundle_path": rec.get("bundle_path", ""),
+            "action": "daily_rsi_review",
+            "date_et": rsi_res["date_et"],
+            "day_trades_count": rsi_res["day_trades_count"],
+            "loss_reflections": len(rsi_res["daily_loss_reflections"]),
+            "auto_proposals": len(rsi_res["auto_proposals"]),
+            "md_path": rsi_res["md_path"],
         }, ensure_ascii=False, indent=2))
-        if args.notify_discord:
-            webhook = secrets_loader.get_secret("DISCORD_REPORT_WEBHOOK_URL") or secrets_loader.get_secret("DISCORD_SPX_WEBHOOK_URL")
-            if webhook:
-                msg = (
-                    f"[Junkman 每日蒸馏] {rec['date_et']} ({rec['mode']})\n"
-                    f"原文 {rec['stats']['raw_messages']} 条 · 截图 {rec['stats']['images']} 张 · "
-                    f"知识点 {rec['stats']['knowledge_points']} 条 · RSI提案 {rec['stats']['rsi_proposals']} 条\n"
-                    f"{rec['one_line_summary']}"
-                )
-                req = urllib.request.Request(
-                    webhook,
-                    data=json.dumps({"content": msg[:1900], "allowed_mentions": {"parse": []}}).encode("utf-8"),
-                    headers={"Content-Type": "application/json; charset=utf-8"},
-                    method="POST",
-                )
-                try:
-                    urllib.request.urlopen(req, timeout=10).close()
-                except Exception as exc:
-                    print(f"[警告] Discord 通知失败: {exc}", file=sys.stderr)
+        if args.skip_if_empty and raw_empty and int(rsi_res.get("day_trades_count") or 0) == 0:
+            print(json.dumps({"action": "distill_day", "date_et": target_date, "status": "skipped_empty"}, ensure_ascii=False, indent=2))
+            return 0
 
     exported_dir: Path | None = None
     if args.export_site:
