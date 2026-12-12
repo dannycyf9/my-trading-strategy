@@ -315,7 +315,8 @@ def _normalize_rsi_fp_text(text: Any) -> str:
     s = re.sub(r"[\[【(（]\s*(?:事前|事后|盘前|盘后|修订|更新|v\d+(?:\.\d+)?)\s*[\]】)）]", "", s)
     s = re.sub(r"（实测累计[^）]*）", "", s)
     s = re.sub(r"已在\s*\d+\s*个交易日累计发生\s*\d+\s*笔[^。；;\n]*", "", s)
-    s = re.sub(r"\s*当日\s*junkman\s*交叉印证：.*$", "", s)
+    s = re.sub(r"\s*(?:当日|事前)\s*junkman\s*交叉印证：.*$", "", s)
+    s = re.sub(r"\s*事后复盘参考：.*$", "", s)
     s = re.sub(r"[（(]\s*(?:修改|修订|补充|备注)[^)）]*[)）]", "", s)
     s = re.sub(r"[\s\u3000·•|,，。；;:：\-_/]+", "", s)
     return s
@@ -974,7 +975,15 @@ def merge_rsi_proposals(
                     and new_fp != old_fp
                 )
                 if diff_id_on_curated or substantive_change_post_approval or substantive_change_in_backtest:
-                    should_fork_new = True
+                    existing_rev = by_fp.get(new_fp)
+                    if existing_rev is not None and existing_rev is not match:
+                        match = existing_rev
+                        cur_stage = _to_lifecycle_stage(str(match.get("lifecycle_stage") or match.get("status") or "HYPOTHESIS"))
+                        should_fork_new = False
+                    else:
+                        should_fork_new = True
+                if should_fork_new:
+                    pass
                 elif cur_stage in ("HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR"):
                     # Approved/deployed versions stay frozen; only update stats, observation date & upgrade tier
                     if np.get("as_of_date_et"):
@@ -1031,6 +1040,7 @@ def merge_rsi_proposals(
                     by_rc_key[rc_key] = clean
                 if k[1] and not should_fork_new:
                     by_key[k] = clean
+                by_fp.setdefault(clean["content_fingerprint"], clean)
                 if not should_fork_new:
                     by_fp.setdefault(clean["content_fingerprint"], clean)
 

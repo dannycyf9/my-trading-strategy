@@ -232,6 +232,182 @@ class StrategyEvalGateTests(unittest.TestCase):
             )
             self.assertEqual(res_mut["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
 
+    def test_t1_01_and_t1_02_pooled_oos_expectation_disjoint_windows_realized_dates_and_cohort(self) -> None:
+        base_good = [
+            {"session_date_et": (date(2026, 1, 2) + timedelta(days=i)).isoformat(), "pnl_usd": 75.0 if i % 4 != 0 else -20.0, "fees_usd": 2.0, "quantity": 1}
+            for i in range(60)
+        ]
+
+        # T1-01: Simpson's paradox — 2 folds slightly positive (+70 each), 1 fold deep negative (-500)
+        # Pooled net = -360 (< 0) and stressed = -420 (< 0) -> MUST REJECT despite positive median fold Sharpe!
+        paradox_folds = [
+            {
+                "fold": 1,
+                "train_start_date": "2026-03-01",
+                "train_end_date": "2026-04-05",
+                "test_start_date": "2026-04-06",
+                "test_end_date": "2026-04-07",
+                "strategy_version": "spx_v2.3",
+                "params_id": "frozen_default",
+                "test_trades": [
+                    {"id": "p1", "session_date_et": "2026-04-06", "closed_at": "2026-04-06T12:00:00-04:00", "pnl_usd": 30.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "p2", "session_date_et": "2026-04-07", "closed_at": "2026-04-07T12:00:00-04:00", "pnl_usd": 40.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                "fold": 2,
+                "train_start_date": "2026-03-01",
+                "train_end_date": "2026-04-12",
+                "test_start_date": "2026-04-13",
+                "test_end_date": "2026-04-14",
+                "strategy_version": "spx_v2.3",
+                "params_id": "frozen_default",
+                "test_trades": [
+                    {"id": "p3", "session_date_et": "2026-04-13", "closed_at": "2026-04-13T12:00:00-04:00", "pnl_usd": 30.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "p4", "session_date_et": "2026-04-14", "closed_at": "2026-04-14T12:00:00-04:00", "pnl_usd": 40.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                "fold": 3,
+                "train_start_date": "2026-03-01",
+                "train_end_date": "2026-04-19",
+                "test_start_date": "2026-04-20",
+                "test_end_date": "2026-04-21",
+                "strategy_version": "spx_v2.3",
+                "params_id": "frozen_default",
+                "test_trades": [
+                    {"id": "p5", "session_date_et": "2026-04-20", "closed_at": "2026-04-20T12:00:00-04:00", "pnl_usd": -200.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "p6", "session_date_et": "2026-04-21", "closed_at": "2026-04-21T12:00:00-04:00", "pnl_usd": -300.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+        ]
+        res_paradox = evaluate_promotion_gate(
+            "spx_vertical", base_good, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=paradox_folds
+        )
+        self.assertFalse(res_paradox["true_oos"]["passed"])
+        self.assertEqual(res_paradox["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+        self.assertLess(res_paradox["true_oos"]["pooled_oos"]["total_net_pnl_usd"], 0.0)
+
+        # Exact zero pooled stressed PnL must reject as well
+        zero_stressed = [
+            {
+                **paradox_folds[0],
+                "test_trades": [
+                    {"id": "z1", "session_date_et": "2026-04-06", "closed_at": "2026-04-06T12:00:00-04:00", "pnl_usd": 50.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "z2", "session_date_et": "2026-04-07", "closed_at": "2026-04-07T12:00:00-04:00", "pnl_usd": 60.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                **paradox_folds[1],
+                "test_trades": [
+                    {"id": "z3", "session_date_et": "2026-04-13", "closed_at": "2026-04-13T12:00:00-04:00", "pnl_usd": 50.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "z4", "session_date_et": "2026-04-14", "closed_at": "2026-04-14T12:00:00-04:00", "pnl_usd": 60.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                **paradox_folds[2],
+                "test_trades": [
+                    {"id": "z5", "session_date_et": "2026-04-20", "closed_at": "2026-04-20T12:00:00-04:00", "pnl_usd": -70.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "z6", "session_date_et": "2026-04-21", "closed_at": "2026-04-21T12:00:00-04:00", "pnl_usd": -90.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+        ]
+        # sum(pnls) = 220 - 160 = +60, extra slippage 6*10 = 60 -> stressed_net_pnl_usd = 0.0 -> rejected
+        wf_zero = evaluate_walkforward_folds(zero_stressed, capital_usd=5000.0)
+        self.assertFalse(wf_zero["passed"])
+        self.assertEqual(wf_zero["pooled_oos"]["stressed_net_pnl_usd"], 0.0)
+
+        # T1-02a: Realized closed_at outside fold test window must reject
+        bad_close_window = [
+            {
+                **paradox_folds[0],
+                "test_trades": [
+                    {"id": "wc1", "session_date_et": "2026-04-06", "closed_at": "2026-05-04T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "wc2", "session_date_et": "2026-04-07", "closed_at": "2026-05-05T12:00:00-04:00", "pnl_usd": 90.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {**paradox_folds[1], "test_trades": [
+                {"id": "wc3", "session_date_et": "2026-04-13", "closed_at": "2026-04-13T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                {"id": "wc4", "session_date_et": "2026-04-14", "closed_at": "2026-04-14T12:00:00-04:00", "pnl_usd": 90.0, "fees_usd": 2.0, "quantity": 1},
+            ]},
+            {**paradox_folds[2], "test_trades": [
+                {"id": "wc5", "session_date_et": "2026-04-20", "closed_at": "2026-04-20T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                {"id": "wc6", "session_date_et": "2026-04-21", "closed_at": "2026-04-21T12:00:00-04:00", "pnl_usd": 90.0, "fees_usd": 2.0, "quantity": 1},
+            ]},
+        ]
+        self.assertIn("outside_test_window", evaluate_walkforward_folds(bad_close_window).get("error", ""))
+
+        # T1-02b: Overlapping test intervals even with disjoint sampled days must reject
+        overlap_folds = [
+            {
+                "fold": 1, "train_start_date": "2026-03-01", "train_end_date": "2026-04-05",
+                "test_start_date": "2026-04-06", "test_end_date": "2026-04-21",
+                "strategy_version": "spx_v2.3", "params_id": "p1",
+                "test_trades": [
+                    {"id": "o1", "session_date_et": "2026-04-06", "closed_at": "2026-04-06T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "o2", "session_date_et": "2026-04-07", "closed_at": "2026-04-07T12:00:00-04:00", "pnl_usd": 90.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                "fold": 2, "train_start_date": "2026-03-01", "train_end_date": "2026-04-05",
+                "test_start_date": "2026-04-06", "test_end_date": "2026-04-21",
+                "strategy_version": "spx_v2.3", "params_id": "p1",
+                "test_trades": [
+                    {"id": "o3", "session_date_et": "2026-04-13", "closed_at": "2026-04-13T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "o4", "session_date_et": "2026-04-14", "closed_at": "2026-04-14T12:00:00-04:00", "pnl_usd": 90.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                "fold": 3, "train_start_date": "2026-03-01", "train_end_date": "2026-04-05",
+                "test_start_date": "2026-04-06", "test_end_date": "2026-04-21",
+                "strategy_version": "spx_v2.3", "params_id": "p1",
+                "test_trades": [
+                    {"id": "o5", "session_date_et": "2026-04-20", "closed_at": "2026-04-20T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "o6", "session_date_et": "2026-04-21", "closed_at": "2026-04-21T12:00:00-04:00", "pnl_usd": 90.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+        ]
+        self.assertEqual(evaluate_walkforward_folds(overlap_folds).get("error"), "fold_2_overlapping_test_windows")
+
+        # T1-02c: Mixed strategy_version or mixed params_id without selection_rationale rejects;
+        # valid overnight trade closing inside test window with uniform version + rationale passes
+        good_disjoint = [
+            {
+                **paradox_folds[0],
+                "test_trades": [
+                    {"id": "g1", "session_date_et": "2026-04-05", "closed_at": "2026-04-06T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "g2", "session_date_et": "2026-04-07", "closed_at": "2026-04-07T12:00:00-04:00", "pnl_usd": 95.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                **paradox_folds[1],
+                "test_trades": [
+                    {"id": "g3", "session_date_et": "2026-04-13", "closed_at": "2026-04-13T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "g4", "session_date_et": "2026-04-14", "closed_at": "2026-04-14T12:00:00-04:00", "pnl_usd": 95.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+            {
+                **paradox_folds[2],
+                "test_trades": [
+                    {"id": "g5", "session_date_et": "2026-04-20", "closed_at": "2026-04-20T12:00:00-04:00", "pnl_usd": 80.0, "fees_usd": 2.0, "quantity": 1},
+                    {"id": "g6", "session_date_et": "2026-04-21", "closed_at": "2026-04-21T12:00:00-04:00", "pnl_usd": 95.0, "fees_usd": 2.0, "quantity": 1},
+                ],
+            },
+        ]
+        mixed_ver = [dict(good_disjoint[0]), dict(good_disjoint[1], strategy_version="spx_v2.4"), dict(good_disjoint[2])]
+        self.assertEqual(evaluate_walkforward_folds(mixed_ver).get("error"), "mixed_strategy_version_in_cohort")
+
+        mixed_params_no_rat = [dict(good_disjoint[0]), dict(good_disjoint[1], params_id="alt_p"), dict(good_disjoint[2])]
+        self.assertEqual(evaluate_walkforward_folds(mixed_params_no_rat).get("error"), "mixed_params_id_without_selection_rationale")
+
+        mixed_params_with_rat = [
+            dict(f, selection_rationale=f"train_fold_{i + 1}_highest_dsr")
+            for i, f in enumerate(mixed_params_no_rat)
+        ]
+        wf_ok = evaluate_walkforward_folds(mixed_params_with_rat, capital_usd=5000.0)
+        self.assertTrue(wf_ok["passed"])
+        self.assertEqual(wf_ok["pooled_oos"]["total_net_pnl_usd"], 525.0)
+
 
 if __name__ == "__main__":
     unittest.main()

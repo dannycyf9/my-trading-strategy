@@ -152,6 +152,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
   2. **实时行情时间因果、半日市与限流协同（R0-01..03, R0-06..07, R1-01, R1-05, R2-01）**：Flow `validate_completed_heatmap_payload` 强制存在有效 `bucket_at` 且禁止未来 `generated_at`；`flow_monitor.py` 丢弃早于入场或早于已处理时间戳的倒序报价（EOD 仍独立触发告警），并在取价完成后以 `quote_now` 二次复核 cutoff/hard_filter/Heatmap；`spx_pulse_desk.py` 强制核对 `self._last_spot_ts` 鲜度与权限/3000 配额阈值，将 `poll_gex_once` 拆入独立 30s 后台线程防止限流拖累 15s WS 盯仓，并将 `stream_token` 接入共享 `RateLimitCoordinator`；SPX 垂直价差联动 `market_calendar.py` 半日市 `12:10 / 12:40 ET`、唤醒优先检查强平与双腿/现货时间戳去重。
   3. **真实样本外晋级与精准归因（R1-02..R1-04）**：`strategy_eval_gate.py` 拒绝布尔摘要或仅含收益数组的假 OOS，强制校验证明含不重叠测试日期、训练前序边界、策略版本号与逐笔费用/滑点的 `test_trades`；`daily_rsi_review.py` 复用 `min(2*credit, credit+1.25)` 真实止损线并区分事前提示/事后复盘，仅当引用本地实际存在的图片文件且为事前规则时才允许升为 `图文已确认`。
 
+### 2026-12-12 · 三轮复审 15 项时序单调、预算控制与统计纯度闭环加固（`review-2026-12-12-151959-bef05c6.md`）
+- **背景与复盘结论**：三轮独立对抗复审重点核查时间乱序、跨线程阻塞与汇总层统计学陷阱（辛普森悖论、非互斥测试窗、带符号金额脱敏漏网与非图文混淆），在**保持所有策略 Alpha 参数与四引擎独立账本架构完全冻结不变**的前提下，分三批闭环修复全部 15 项（`T0-01..06`、`T1-01..06`、`T2-01..03`）。
+- **已落地变更**：
+  1. **UTC 时间单调与实时入退场物理防线（T0-01..T0-04, T1-03..T1-04, T2-02）**：`local_paper.py` 规范化双腿与现货时间戳为 `timezone.utc`，要求双腿单调前进且严禁 `spot_at=None` 借用期权戳推进 `spot_breach_hits`，并在回落清零时清除 `first_breach_*` 诊断；`pulse_t3_paper.py` 与 `gex_buyer_paper.py` 在 `evaluate_exit_tick` 前拦截 `q_stamp < opened_at` 或 `<= prev_q_at` 的乱序/重复行情（EOD 返回 `SHADOW_URGENT_REVIEW` 而非误触止损）；`flow_strategy.py` 校对 Heatmap 显式 `session_date_et` 与 `bucket_at` 一致性；`spx_pulse_desk.py` 统一启动/运行期 `PULSE_MIN_QUOTA_REMAINING = 3000` 阈值、收紧 1m K 线鲜度为最新已完结柱（`bars_done[-1]["time"] >= cutoff_t`）、取价后用 `now_fn` 二次重检入场窗与鲜度、预检失败拦截非必要流式/重构任务并独立 5s `_bg_t3_mark_loop` 线程（429 冷却跳过 sibling 回补）；`nightwatch_client.py` + `market_monitor.py` 贯穿 `deadline_ts` 预算并优先直接拉双腿强平、统一 3 条 `--watch` 末轮退出至 `_finalize_session_end_exit`。
+  2. **分享站零泄漏、资产原子发布与版本去重（T0-05..T0-06, T2-01, T2-03）**：`junkman_distiller.py` 与 `junkman_web.py` 共享按真实图片魔数头与根路径约束的 `resolve_safe_image_path`；`export_static_site` 切换干净临时目录原子替换并清除失效资源；`_scrub_share_rsi_text` 全面抹除正负货币、`USD/美元`、权益/胜率指标；`deploy_to_cloudflare_pages` 核对 `functions/_middleware.js` 与完整模板一致后才允许发布；`merge_rsi_proposals` 通过规范化正文指纹复用已存在修订（剥离 `[事前/事后]` 注释，消除重复 `-2/-3` 分叉）。
+  3. **真实 OOS 聚合检验与归因严谨化（T1-01..T1-02, T1-05..T1-06）**：`strategy_eval_gate.py` 强制全折互不重叠测试区间、实际 `closed_at` 落于测试窗内、统一版本/参数及 `selection_rationale` 溯源，并校验去重聚合 OOS 净期望与压力滑点后期望均严格 `> 0`（阻断辛普森悖论）；`daily_rsi_review.py` 准确分离 `LOSS_LIMIT_125_PER_CONTRACT` 与 clean-mid 止损容差，将 `UNVERIFIED` 样本从 `loss_buckets` 剥离单列统计，并按单条引文完整 ET 时间戳与 `resolve_safe_image_path` 严格区分盘前/盘后/同分未知及真实图片证据。
+
 ### 已知不可再犯的反例护栏（Anti-Patterns）
 1. **切勿在高频价格触发后叠加长周期多帧确认用于移动止盈**：60s 轮询 + 2-tick 确认等于强迫盈利单倒亏。
 2. **切勿按固定名额在 `09:35 ET` 无节流秒光日内预算**：开盘 5 分钟隔夜积压噪音会把 Flow 全天 5 个名额全部浪费在低质量合约上。

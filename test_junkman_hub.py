@@ -869,6 +869,32 @@ class JunkmanHubTests(unittest.TestCase):
             after_rev = jd.merge_rsi_proposals(hub, [r1_rev])
             self.assertEqual(len(after_rev), count_before)
 
+            # T2-01b: Approved v1 with id="same", revised 3x with identical new content under same id -> only 1 forked candidate (no -2/-3)
+            p_same = {
+                "id": "same",
+                "engine": "FLOW",
+                "title": "同一 ID 修订去重测试",
+                "hypothesis": "假设 A",
+                "suggested_change": "t1",
+            }
+            jd.merge_rsi_proposals(hub, [p_same])
+            jd.update_rsi_proposal_status(hub, "same", "BACKTEST_CHECK", "回测通过")
+            jd.update_rsi_proposal_status(hub, "same", "HUMAN_APPROVED", "通过", approver="yifan")
+            cnt_after_v1 = len(json.loads((hub / "rsi_proposals.json").read_text(encoding="utf-8")))
+            p_same_rev = {
+                "id": "same",
+                "engine": "FLOW",
+                "title": "同一 ID 修订去重测试",
+                "hypothesis": "假设 A",
+                "suggested_change": "t2",
+            }
+            for _ in range(3):
+                merged = jd.merge_rsi_proposals(hub, [p_same_rev])
+            self.assertEqual(len(merged), cnt_after_v1 + 1)
+            v1_kept = next(x for x in merged if x["id"] == "same")
+            self.assertEqual(v1_kept["lifecycle_stage"], "HUMAN_APPROVED")
+            self.assertEqual(v1_kept["suggested_change"], "t1")
+
 
 if __name__ == "__main__":
     unittest.main()

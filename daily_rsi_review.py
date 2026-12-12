@@ -145,12 +145,20 @@ def load_detailed_closed_trades(
                     if roi is None and ent and ent > 0 and ex is not None:
                         roi = (ex - ent) / ent * 100.0
                     peak_roi = _safe_float(d.get("peak_roi_pct"))
+            opened_raw = d.get("opened_at")
+            opened_iso = ""
+            if opened_raw:
+                try:
+                    opened_iso = seg.parse_ts_tz_strict(opened_raw).astimezone(ET).isoformat()
+                except ValueError:
+                    opened_iso = ""
             out.append({
                 "engine": engine,
                 "trade_id": tid,
                 "session_date_et": str(d.get("session_date_et") or ""),
                 "closed_date_et": closed_date_et,
                 "closed_at": closed_et.isoformat(),
+                "opened_at": opened_iso,
                 "ticker": ticker,
                 "direction": direction,
                 "opened_at_et": _et_hhmm_from_iso(d.get("opened_at")),
@@ -218,23 +226,30 @@ def classify_loss_reflection(engine: str, trade: dict[str, Any]) -> tuple[str, s
             diag = trade.get("exit_diagnostics") if isinstance(trade.get("exit_diagnostics"), dict) else {}
             if "LOSS_LIMIT" in reason:
                 thresh = _safe_float(diag.get("loss_threshold"))
-                if thresh is None and ent is not None and ent > 0:
-                    thresh = min(ent * 2.0, ent + 1.25)
-                if ent is not None and ent > 0 and debit is not None and thresh is not None:
-                    expected_debit = thresh + 0.10
-                    excess = debit - expected_debit
-                    if excess >= max(0.35, 0.20 * ent):
-                        return (
-                            "EXECUTION_SLIPPAGE",
-                            f"信用价差止损穿仓滑移（真实阈值 {thresh:.2f} +0.10滑点={expected_debit:.2f}，实际平在 {debit:.2f}，净亏 ${pnl:.2f}）",
-                        )
+                if ent is None or ent <= 0 or debit is None:
                     return (
-                        "DIRECTION_WRONG",
-                        f"信用价差按规则止损退出（阈值 {thresh:.2f}，实际平在 {debit:.2f}，属正常触发未超滑移容差）",
+                        "UNVERIFIED",
+                        f"待核实：缺少完整信用/平仓借方记录，无法判定是否穿仓滑移（{reason}，净亏 ${pnl:.2f}）",
+                    )
+                if thresh is not None:
+                    expected_debit = thresh + 0.10
+                    thresh_desc = f"真实阈值 {thresh:.2f} +0.10滑点={expected_debit:.2f}"
+                elif "LOSS_LIMIT_125_PER_CONTRACT" in reason:
+                    expected_debit = ent + 1.25
+                    thresh_desc = f"固定损失上限信用 {ent:.2f}+1.25={expected_debit:.2f}"
+                else:
+                    clean_thresh = min(ent * 2.0, ent + 1.25)
+                    expected_debit = clean_thresh + 0.10
+                    thresh_desc = f"clean-mid 阈值 {clean_thresh:.2f} +0.10滑点={expected_debit:.2f}"
+                excess = debit - expected_debit
+                if excess >= max(0.35, 0.20 * ent):
+                    return (
+                        "EXECUTION_SLIPPAGE",
+                        f"信用价差止损穿仓滑移（{thresh_desc}，实际平在 {debit:.2f}，净亏 ${pnl:.2f}）",
                     )
                 return (
                     "DIRECTION_WRONG",
-                    f"待核实：缺少完整信用/平仓借方记录，无法判定是否穿仓滑移（{reason}，净亏 ${pnl:.2f}）",
+                    f"信用价差按规则止损退出（{thresh_desc}，实际平在 {debit:.2f}，属正常触发未超滑移容差）",
                 )
             if roi is not None and roi <= -125.0 and ent is not None and debit is not None:
                 return (
@@ -323,12 +338,23 @@ def compute_engine_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     bucket_counts: Counter[str] = Counter()
     bucket_days: dict[str, set[str]] = defaultdict(set)
     bucket_pnl: dict[str, float] = defaultdict(float)
+    unverified_cnt = 0
+    unverified_days: set[str] = set()
+    unverified_pnl = 0.0
     givebacks = 0
     for t in losses:
         bkt, _ = classify_loss_reflection(str(t.get("engine") or ""), t)
-        bucket_counts[bkt] += 1
-        bucket_days[bkt].add(str(t.get("closed_date_et") or t.get("session_date_et") or ""))
-        bucket_pnl[bkt] += float(t.get("pnl_usd") or 0.0)
+        d_str = str(t.get("closed_date_et") or t.get("session_date_et") or "")
+        pnl_v = float(t.get("pnl_usd") or 0.0)
+        if bkt == "UNVERIFIED":
+            unverified_cnt += 1
+            if d_str:
+                unverified_days.add(d_str)
+            unverified_pnl += pnl_v
+        else:
+            bucket_counts[bkt] += 1
+            bucket_days[bkt].add(d_str)
+            bucket_pnl[bkt] += pnl_v
         pk = _safe_float(t.get("peak_roi_pct"))
         if pk is not None and pk >= 10.0:
             givebacks += 1
@@ -356,6 +382,11 @@ def compute_engine_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "giveback_losses": givebacks,
         "distinct_days": len({str(t.get("closed_date_et") or t.get("session_date_et") or "") for t in trades if (t.get("closed_date_et") or t.get("session_date_et"))}),
         "loss_buckets": loss_buckets,
+        "unverified_losses": {
+            "count": unverified_cnt,
+            "distinct_days": len(unverified_days),
+            "total_pnl_usd": round(unverified_pnl, 2),
+        },
     }
 
 
@@ -401,19 +432,103 @@ def _kp_has_verified_image(kp: dict[str, Any], hub_dir: Path | None) -> bool:
             imgs.extend(str(x).strip() for x in raw if str(x).strip())
     if not imgs or hub_dir is None:
         return False
-    hub_resolved = Path(hub_dir).resolve()
     for rel in imgs:
-        p = Path(rel)
-        cand = p if p.is_absolute() else (hub_resolved / p)
-        try:
-            cand_res = cand.resolve()
-        except OSError:
-            continue
-        if not cand_res.is_relative_to(hub_resolved):
-            continue
-        if cand_res.is_file() and cand_res.stat().st_size > 0:
+        if jd.resolve_safe_image_path(hub_dir, rel) is not None:
             return True
     return False
+
+
+def _match_root_cause_reasons(text_lower: str, bucket: str, opened_hhmm: str) -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    root_matched = False
+    if bucket == "BAD_REGIME_ENTRY" and _contains_token(
+        text_lower, ("vwap", "均值回归", "12:00", "破前高", "接飞刀", "put-ask", "高iv", "高波动", "箱体震荡")
+    ):
+        reasons.append("Junkman 当日提示过入场环境/反例约束")
+        root_matched = True
+    elif bucket == "PROFIT_GIVEBACK" and _contains_token(
+        text_lower, ("锁利", "回吐", "保本", "移动止盈", "止盈", "反抽", "trailing")
+    ):
+        reasons.append("Junkman 当日强调快速锁利/拒回立刻离场")
+        root_matched = True
+    elif bucket == "EXECUTION_SLIPPAGE" and _contains_token(
+        text_lower, ("流动性", "点差", "滑点", "假突破")
+    ):
+        reasons.append("Junkman 当日提示点差/流动性滑点风险")
+        root_matched = True
+    elif bucket == "DIRECTION_WRONG" and _contains_token(
+        text_lower, ("gamma flip", "king strike", "gex", "大紫", "破位回收", "假跌破")
+    ):
+        reasons.append("Junkman 当日分析结构位/方向关键阈值")
+        root_matched = True
+
+    if opened_hhmm >= "11:45" and _contains_token(text_lower, ("12:00", "12点", "午盘分水岭", "未破前高", "破前高")):
+        reasons.append("午盘时段契合 12:00 ET 破前高分水岭")
+    return root_matched, reasons
+
+
+def _parse_et_datetime_and_precision(
+    *,
+    iso_raw: Any = None,
+    date_et: str = "",
+    hhmm_raw: Any = None,
+) -> tuple[datetime | None, bool]:
+    s_iso = str(iso_raw or "").strip()
+    if s_iso:
+        try:
+            dt = seg.parse_ts_tz_strict(s_iso).astimezone(ET)
+            return dt, True
+        except ValueError:
+            pass
+    d_str = str(date_et or "").strip()
+    hh = str(hhmm_raw or "").strip()
+    if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", d_str) and re.fullmatch(r"\d{2}:\d{2}", hh):
+        try:
+            dt = datetime.fromisoformat(f"{d_str}T{hh}:00").replace(tzinfo=ET)
+            return dt, False
+        except ValueError:
+            pass
+    return None, False
+
+
+def _extract_kp_evidence_dt(
+    kp: dict[str, Any],
+    *,
+    day_date_et: str,
+    bucket: str,
+    opened_hhmm: str,
+) -> tuple[datetime | None, bool, str]:
+    raw_quotes = kp.get("raw_quotes") or []
+    matching_dts: list[tuple[datetime, bool]] = []
+    all_dts: list[tuple[datetime, bool]] = []
+    for rq in raw_quotes:
+        if not isinstance(rq, dict):
+            continue
+        q_dt, q_submin = _parse_et_datetime_and_precision(
+            iso_raw=rq.get("timestamp") or rq.get("created_at") or rq.get("ts"),
+            date_et=str(rq.get("date_et") or day_date_et),
+            hhmm_raw=rq.get("et_hhmm"),
+        )
+        if q_dt is not None:
+            all_dts.append((q_dt, q_submin))
+            q_text = str(rq.get("text") or "").lower()
+            if q_text:
+                q_matched, _ = _match_root_cause_reasons(q_text, bucket, opened_hhmm)
+                if q_matched:
+                    matching_dts.append((q_dt, q_submin))
+    if matching_dts:
+        chosen_dt, chosen_submin = min(matching_dts, key=lambda x: x[0])
+        return chosen_dt, chosen_submin, chosen_dt.strftime("%H:%M")
+    if all_dts:
+        # Summary blended across quotes without per-quote attribution -> conservatively bind to latest quote
+        chosen_dt, chosen_submin = max(all_dts, key=lambda x: x[0])
+        return chosen_dt, chosen_submin, chosen_dt.strftime("%H:%M")
+    direct_dt, direct_submin = _parse_et_datetime_and_precision(
+        iso_raw=kp.get("timestamp") or kp.get("created_at"),
+        date_et=str(kp.get("date_et") or day_date_et),
+        hhmm_raw=_extract_kp_et_hhmm(kp),
+    )
+    return direct_dt, direct_submin, (direct_dt.strftime("%H:%M") if direct_dt is not None else "")
 
 
 def cross_match_junkman(
@@ -426,6 +541,7 @@ def cross_match_junkman(
     if not day_distilled or not day_reflections:
         return []
     kps = day_distilled.get("knowledge_points") or []
+    day_date_et = str(day_distilled.get("date_et") or "").strip()
     hub_p = Path(hub_dir) if hub_dir is not None else None
     matches: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
@@ -433,6 +549,11 @@ def cross_match_junkman(
         tk = str(tr.get("ticker") or "").upper()
         bucket = str(tr.get("loss_bucket") or "")
         hhmm = str(tr.get("opened_at_et") or "")
+        trade_open_dt, trade_submin = _parse_et_datetime_and_precision(
+            iso_raw=tr.get("opened_at"),
+            date_et=str(tr.get("session_date_et") or day_date_et),
+            hhmm_raw=hhmm,
+        )
         for kp in kps:
             if not isinstance(kp, dict):
                 continue
@@ -448,34 +569,31 @@ def cross_match_junkman(
             if ticker_matched:
                 reasons.append(f"同标的 {tk}")
 
-            root_matched = False
-            if bucket == "BAD_REGIME_ENTRY" and _contains_token(
-                kp_text, ("vwap", "均值回归", "12:00", "破前高", "接飞刀", "put-ask", "高iv", "高波动", "箱体震荡")
-            ):
-                reasons.append("Junkman 当日提示过入场环境/反例约束")
-                root_matched = True
-            elif bucket == "PROFIT_GIVEBACK" and _contains_token(
-                kp_text, ("锁利", "回吐", "保本", "移动止盈", "止盈", "反抽", "trailing")
-            ):
-                reasons.append("Junkman 当日强调快速锁利/拒回立刻离场")
-                root_matched = True
-            elif bucket == "EXECUTION_SLIPPAGE" and _contains_token(
-                kp_text, ("流动性", "点差", "滑点", "假突破")
-            ):
-                reasons.append("Junkman 当日提示点差/流动性滑点风险")
-                root_matched = True
-            elif bucket == "DIRECTION_WRONG" and _contains_token(
-                kp_text, ("gamma flip", "king strike", "gex", "大紫", "破位回收", "假跌破")
-            ):
-                reasons.append("Junkman 当日分析结构位/方向关键阈值")
-                root_matched = True
+            root_matched, root_reasons = _match_root_cause_reasons(kp_text, bucket, hhmm)
+            reasons.extend(root_reasons)
 
-            if hhmm >= "11:45" and _contains_token(kp_text, ("12:00", "12点", "午盘分水岭", "未破前高", "破前高")):
-                reasons.append("午盘时段契合 12:00 ET 破前高分水岭")
-
-            kp_hhmm = _extract_kp_et_hhmm(kp)
-            if kp_hhmm and hhmm:
-                timing_rel = "PRE_TRADE" if kp_hhmm <= hhmm else "POST_TRADE"
+            kp_dt, kp_submin, kp_hhmm = _extract_kp_evidence_dt(
+                kp,
+                day_date_et=day_date_et,
+                bucket=bucket,
+                opened_hhmm=hhmm,
+            )
+            if kp_dt is not None and trade_open_dt is not None:
+                same_min = (
+                    kp_dt.year == trade_open_dt.year
+                    and kp_dt.month == trade_open_dt.month
+                    and kp_dt.day == trade_open_dt.day
+                    and kp_dt.hour == trade_open_dt.hour
+                    and kp_dt.minute == trade_open_dt.minute
+                )
+                if same_min and not (kp_submin and trade_submin):
+                    timing_rel = "UNKNOWN_TIME"
+                elif kp_dt < trade_open_dt:
+                    timing_rel = "PRE_TRADE"
+                elif kp_dt > trade_open_dt:
+                    timing_rel = "POST_TRADE"
+                else:
+                    timing_rel = "UNKNOWN_TIME"
             else:
                 timing_rel = "UNKNOWN_TIME"
 

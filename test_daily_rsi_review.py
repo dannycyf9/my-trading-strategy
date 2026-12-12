@@ -199,9 +199,9 @@ class DailyRsiReviewTests(unittest.TestCase):
         )
         self.assertEqual(v_slip_bkt, "EXECUTION_SLIPPAGE")
         self.assertIn("3.75", v_slip_msg)
-        # Missing credit/debit -> marked unverified (never guesses slippage from ROI)
+        # Missing credit/debit -> marked UNVERIFIED and excluded from root-cause loss_buckets
         b_miss, m_miss = drr.classify_loss_reflection("spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "roi_pct": -150.0, "pnl_usd": -165.0})
-        self.assertEqual(b_miss, "DIRECTION_WRONG")
+        self.assertEqual(b_miss, "UNVERIFIED")
         self.assertIn("待核实", m_miss)
 
         # R1-04: Post-trade 15:30 text + missing.png for 09:50 trade does NOT set has_image_evidence or upgrade tier;
@@ -282,6 +282,77 @@ class DailyRsiReviewTests(unittest.TestCase):
             )
             self.assertEqual(props2[0]["id"], "rsi-auto-pulse_t3-profit_giveback-v1")
             self.assertEqual(props2[0]["title"], by_id["rsi-auto-pulse_t3-profit_giveback-v1"]["title"])
+
+    def test_t1_05_and_t1_06_loss_limit_125_unverified_isolation_and_mixed_time_evidence(self):
+        # T1-05a: Historical LOSS_LIMIT_125_PER_CONTRACT without diagnostics JSON uses ent+1.25 (1.85), NOT 2*ent (1.20)
+        b_125_norm, m_125_norm = drr.classify_loss_reflection(
+            "spx_vertical",
+            {"close_reason": "LOSS_LIMIT_125_PER_CONTRACT", "entry_price": 0.60, "exit_price": 1.88, "pnl_usd": -132.0},
+        )
+        self.assertEqual(b_125_norm, "DIRECTION_WRONG")
+        self.assertIn("1.85", m_125_norm)
+
+        # T1-05b: True large excess above 1.85 still flags EXECUTION_SLIPPAGE
+        b_125_slip, _ = drr.classify_loss_reflection(
+            "spx_vertical",
+            {"close_reason": "LOSS_LIMIT_125_PER_CONTRACT", "entry_price": 0.60, "exit_price": 2.40, "pnl_usd": -184.0},
+        )
+        self.assertEqual(b_125_slip, "EXECUTION_SLIPPAGE")
+
+        # T1-05c: UNVERIFIED losses stay in overall total_pnl_usd/count but are EXCLUDED from loss_buckets
+        metrics = drr.compute_engine_metrics([
+            {"engine": "spx_vertical", "closed_date_et": "2026-12-10", "close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "pnl_usd": -150.0, "fees_usd": 4.0},
+            {"engine": "spx_vertical", "closed_date_et": "2026-12-11", "close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "pnl_usd": -140.0, "fees_usd": 4.0},
+            {"engine": "spx_vertical", "closed_date_et": "2026-12-12", "close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "pnl_usd": -160.0, "fees_usd": 4.0},
+        ])
+        self.assertEqual(metrics["losses"], 3)
+        self.assertEqual(metrics["total_pnl_usd"], -450.0)
+        self.assertEqual(metrics["loss_buckets"], {})
+        self.assertEqual(metrics["unverified_losses"]["count"], 3)
+
+        # T1-06: Mixed-time knowledge point (09:31 noise + 15:30 VWAP rule) + .txt attachment for 09:50 trade
+        # must bind to 15:30 POST_TRADE and reject non-image attachment!
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            att_dir = hub / "raw" / "images" / "2026-12-11"
+            att_dir.mkdir(parents=True, exist_ok=True)
+            (att_dir / "note.txt").write_text("not an image", encoding="utf-8")
+            day_dist = {
+                "date_et": "2026-12-11",
+                "knowledge_points": [
+                    {
+                        "id": "kp_mix",
+                        "title": "混合时段 VWAP 总结",
+                        "tickers": ["SPX"],
+                        "summary": "日内 VWAP 均值回归约束",
+                        "raw_quotes": [
+                            {"et_hhmm": "09:31", "text": "开盘了先观察盘口"},
+                            {"et_hhmm": "15:30", "text": "复盘看 VWAP 均值回归不宜接飞刀"},
+                        ],
+                        "local_images": ["raw/images/2026-12-11/note.txt"],
+                    },
+                    {
+                        "id": "kp_same_min",
+                        "title": "同分钟测试 VWAP",
+                        "tickers": ["SPX"],
+                        "summary": "VWAP 均值回归",
+                        "raw_quotes": [{"et_hhmm": "09:50", "text": "VWAP 均值回归"}],
+                    },
+                ],
+            }
+            refls = [
+                {"engine": "pulse_t3", "trade_id": "t_0950", "ticker": "SPX", "session_date_et": "2026-12-11", "opened_at_et": "09:50", "pnl_usd": -80.0, "loss_bucket": "BAD_REGIME_ENTRY"},
+                {"engine": "pulse_t3", "trade_id": "t_overnight", "ticker": "SPX", "session_date_et": "2026-12-10", "opened_at_et": "15:45", "pnl_usd": -90.0, "loss_bucket": "BAD_REGIME_ENTRY"},
+            ]
+            matches = drr.cross_match_junkman(day_dist, refls, hub_dir=hub)
+            m_mix = next(m for m in matches if m["trade_id"] == "t_0950" and m["kp_id"] == "kp_mix")
+            self.assertEqual(m_mix["timing_relation"], "POST_TRADE")
+            self.assertFalse(m_mix["has_image_evidence"])
+            m_same = next(m for m in matches if m["trade_id"] == "t_0950" and m["kp_id"] == "kp_same_min")
+            self.assertEqual(m_same["timing_relation"], "UNKNOWN_TIME")
+            # Overnight trade opened 12-10 matched against 12-11 KP at 09:31 must be POST_TRADE
+            m_overnight = next(m for m in matches if m["trade_id"] == "t_overnight" and m["kp_id"] == "kp_same_min")
+            self.assertEqual(m_overnight["timing_relation"], "POST_TRADE")
 
 
 if __name__ == "__main__":
