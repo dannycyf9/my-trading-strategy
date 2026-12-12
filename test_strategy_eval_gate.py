@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import io
+import json
 import math
+import random
 import sqlite3
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
+import strategy_eval_gate as seg
 from strategy_eval_gate import (
+    DEFAULT_PROMOTION_TRIALS,
     aggregate_daily_pnl,
     cpcv_contiguous_oos,
     deflated_sharpe_ratio,
     evaluate_promotion_gate,
+    evaluate_walkforward_folds,
     load_ledger_trades,
     trade_tail_and_cost_metrics,
 )
@@ -47,9 +57,31 @@ class StrategyEvalGateTests(unittest.TestCase):
             {"session_date_et": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}", "pnl_usd": 75.0 if i % 4 != 0 else -35.0, "fees_usd": 4.0, "quantity": 1}
             for i in range(60)
         ]
-        res_good = evaluate_promotion_gate("spx_vertical", good_trades, capital_usd=5000.0, n_trials=4, min_days=60)
+        res_diag = evaluate_promotion_gate("spx_vertical", good_trades, capital_usd=5000.0, n_trials=4, min_days=60)
+        self.assertEqual(res_diag["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+        self.assertEqual(res_diag["block_stability"]["mode"], "FIXED_CURVE_BLOCK_STABILITY")
+        self.assertGreater(res_diag["cpcv_oos"]["positive_oos_ratio"], 0.8)
+        self.assertFalse(res_diag["gates"]["G6_TRUE_OOS_EVIDENCE"])
+
+        # True walk-forward OOS proof upgrades verdict to PROMOTE_READY
+        wf_folds = [
+            {
+                "fold": idx + 1,
+                "test_trades": good_trades[idx * 20:(idx + 1) * 20],
+            }
+            for idx in range(3)
+        ]
+        res_good = evaluate_promotion_gate(
+            "spx_vertical",
+            good_trades,
+            capital_usd=5000.0,
+            n_trials=4,
+            min_days=60,
+            oos_fold_results=wf_folds,
+        )
         self.assertEqual(res_good["verdict"], "PROMOTE_READY")
-        self.assertGreater(res_good["cpcv_oos"]["positive_oos_ratio"], 0.8)
+        self.assertTrue(res_good["gates"]["G6_TRUE_OOS_EVIDENCE"])
+        self.assertEqual(res_good["true_oos"]["mode"], "TRUE_WALKFORWARD_OOS")
 
         # Insufficient sample (< min_days) reports INSUFFICIENT_SAMPLE
         res_short = evaluate_promotion_gate("spx_vertical", good_trades[:20], capital_usd=5000.0, n_trials=4, min_days=60)
@@ -115,6 +147,54 @@ class StrategyEvalGateTests(unittest.TestCase):
             bconn.close()
             with self.assertRaises(ValueError):
                 load_ledger_trades("spx_vertical", bad_db)
+
+    def test_default_trials_parity_and_walkforward_test_mutation_rejection(self) -> None:
+        rng = random.Random(0)
+        base_d = date(2026, 1, 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "shadow.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE positions (id TEXT PRIMARY KEY, session_date_et TEXT, status TEXT, opened_at TEXT, closed_at TEXT, realized_pnl_usd REAL, fees_usd REAL)"
+            )
+            trades = []
+            for i in range(60):
+                d_str = (base_d + timedelta(days=i)).isoformat()
+                pnl = round(45.0 + rng.uniform(-15.0, 25.0), 2) if rng.random() > 0.25 else -32.0
+                closed_at = f"{d_str}T10:30:00-05:00"
+                opened_at = f"{d_str}T09:45:00-05:00"
+                conn.execute(
+                    "INSERT INTO positions VALUES (?, ?, 'CLOSED', ?, ?, ?, 4.0)",
+                    (f"t-{i}", d_str, opened_at, closed_at, pnl),
+                )
+                trades.append({"session_date_et": d_str, "closed_at": closed_at, "pnl_usd": pnl, "fees_usd": 4.0, "quantity": 1})
+            conn.commit()
+            conn.close()
+
+            py_out = evaluate_promotion_gate("spx_vertical", trades, capital_usd=5000.0, min_days=60)
+            self.assertEqual(py_out["daily_stats"]["n_trials"], DEFAULT_PROMOTION_TRIALS)
+
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["strategy_eval_gate.py", "--ledger", "spx_vertical", "--db", str(db_path), "--json"]):
+                with redirect_stdout(buf):
+                    self.assertEqual(seg.main(), 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertEqual(cli_out["daily_stats"]["n_trials"], py_out["daily_stats"]["n_trials"])
+            self.assertEqual(cli_out["daily_stats"]["dsr"], py_out["daily_stats"]["dsr"])
+            self.assertEqual(cli_out["verdict"], py_out["verdict"])
+
+            # Mutating test fold returns negative must reject walk-forward promotion
+            mutated_folds = [
+                {"fold": 1, "test_returns": [-0.01, -0.02, -0.015, 0.002]},
+                {"fold": 2, "test_returns": [-0.01, -0.012, 0.001, -0.009]},
+                {"fold": 3, "test_returns": [0.005, -0.02, -0.01, -0.005]},
+            ]
+            wf_bad = evaluate_walkforward_folds(mutated_folds, capital_usd=5000.0)
+            self.assertFalse(wf_bad["passed"])
+            res_mut = evaluate_promotion_gate(
+                "spx_vertical", trades, capital_usd=5000.0, min_days=60, oos_fold_results=mutated_folds
+            )
+            self.assertEqual(res_mut["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
 
 
 if __name__ == "__main__":

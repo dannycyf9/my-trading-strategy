@@ -574,6 +574,68 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_13_nday_skew_baseline_exposed_retried_and_cleared_on_switch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "skew_sync.sqlite3")
+            try:
+                svc.session_date_et = "2026-12-03"
+                svc.ticker = "SPX"
+                svc.spot = 7400.0
+                # Seed 10:30 historical baseline from prior day
+                svc.store.save_skew_minute(
+                    ticker="SPX",
+                    session_date_et="2026-12-02",
+                    et_minute="10:30",
+                    point={"rr25": -3.0, "atm_iv": 15.0},
+                )
+                t0 = datetime(2026, 12, 3, 10, 30, 5, tzinfo=ET)
+                svc.ingest_index_price("SPX", 7400.0, t0.isoformat(), now_utc=t0)
+                svc.ingest_option_quote({"contract_symbol": "SPXW261203C07400000", "bid_usd": 12.0, "ask_usd": 12.4, "iv": 0.14, "delta": 0.50, "quoted_at": t0.isoformat()}, now_utc=t0)
+                svc.ingest_option_quote({"contract_symbol": "SPXW261203C07425000", "bid_usd": 4.0, "ask_usd": 4.3, "iv": 0.13, "delta": 0.25, "quoted_at": t0.isoformat()}, now_utc=t0)
+                svc.ingest_option_quote({"contract_symbol": "SPXW261203P07375000", "bid_usd": 5.0, "ask_usd": 5.4, "iv": 0.16, "delta": -0.25, "quoted_at": t0.isoformat()}, now_utc=t0)
+
+                orig_save = svc.store.save_skew_minute
+                calls = {"n": 0}
+
+                def flaky_save(**kwargs):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise RuntimeError("transient sqlite lock")
+                    return orig_save(**kwargs)
+
+                with patch.object(svc.store, "save_skew_minute", side_effect=flaky_save):
+                    svc.step_5s_frame(t0)
+                    # Transient DB failure must NOT mark 10:30 as already saved
+                    self.assertEqual(svc._last_skew_saved_minute, "")
+                    self.assertIsNone(svc._nday_skew_baseline)
+
+                    # Retry 5s later succeeds cleanly and exposes baseline in get_state()
+                    t1 = t0 + timedelta(seconds=5)
+                    svc.step_5s_frame(t1)
+                    self.assertEqual(svc._last_skew_saved_minute, "10:30")
+                    self.assertIsNotNone(svc._nday_skew_baseline)
+
+                st = svc.get_state()
+                self.assertIsNotNone(st["nday_skew_baseline"])
+                self.assertEqual(st["nday_skew_baseline"], st["micro"].get("nday_skew_baseline"))
+
+                # switch_context clears _nday_skew_baseline & _last_skew_saved_minute
+                class DummyClient:
+                    _key = "k"
+                    _coordinator = None
+                    def discover(self): return {"data": {"quota": {"monthly_remaining": 5000}}}
+                    def stock_bars(self, *a, **kw): return {"data": {"bars": []}}
+                    def spx_index_ticks_window(self, *a, **kw): return []
+                    def index_ohlc(self, *a, **kw): return {}
+                    def option_flow_recent(self, *a, **kw): return {}
+                with patch("spx_pulse_desk.dealer_gex_live", return_value=(None, None, None)):
+                    svc.switch_context(DummyClient(), "QQQ", "2026-12-03")
+                self.assertIsNone(svc._nday_skew_baseline)
+                self.assertEqual(svc._last_skew_saved_minute, "")
+                self.assertIsNone(svc.get_state()["nday_skew_baseline"])
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

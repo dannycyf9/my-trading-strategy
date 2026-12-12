@@ -27,7 +27,7 @@ from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from market_calendar import is_nyse_trading_day
-from nightwatch_client import NightwatchClient, NightwatchError
+from nightwatch_client import NightwatchClient, NightwatchError, parse_retry_after_seconds
 from secrets_loader import get_secret
 
 DAILY_EXPIRY_TICKERS = frozenset({"SPX", "SPY", "QQQ", "IWM"})
@@ -158,11 +158,14 @@ def dealer_gex_live(
     ticker: str = "SPX",
     etag: str | None = None,
     opener=urlopen,
+    coordinator=None,
 ) -> tuple[dict[str, Any] | None, str | None, int | None]:
     """Fetch `/v1/derived/dealer-gex/{ticker}/live` with ETag (`304` -> None, 0 quota)."""
     if not re.fullmatch(r"[A-Z]{1,5}", ticker):
         raise ValueError("invalid ticker")
     key = api_key or get_secret("YEHANGSHE_API_KEY")
+    if coordinator is not None:
+        coordinator.acquire(is_snapshot=False)
     headers = {
         "Authorization": "Bearer " + key,
         "Accept": "application/json",
@@ -182,6 +185,14 @@ def dealer_gex_live(
             if exc.code == 304:
                 new_etag = exc.headers.get("ETag") or etag
                 return None, new_etag, None
+            if exc.code == 429:
+                wait = parse_retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+                if coordinator is not None:
+                    coordinator.record_rate_limit(wait)
+                raise NightwatchError(
+                    f"Nightwatch GEX live rate limited (retry_after={int(round(wait))}s)",
+                    retry_after_seconds=wait,
+                ) from None
             raise NightwatchError(f"Nightwatch GEX live HTTP {exc.code}") from None
         finally:
             exc.close()

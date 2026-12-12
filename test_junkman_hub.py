@@ -324,15 +324,28 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertEqual(code_img, 200)
             self.assertTrue(raw_img.startswith(b"\x89PNG"))
 
-            code_post, raw_post = _invoke(
+            code_skip, _ = _invoke(
                 "POST",
                 "/api/rsi/status",
-                {"id": "rsi-cand-spx-5pt-snap", "status": "IMPLEMENTED", "note": "已验收"},
+                {"id": "rsi-cand-spx-5pt-snap", "status": "IMPLEMENTED", "note": "跳过门禁"},
             )
-            self.assertEqual(code_post, 200)
+            self.assertEqual(code_skip, 400)
+
+            for st_val, st_note in (
+                ("BACKTEST_CHECK", "开始样本外回测"),
+                ("HUMAN_APPROVED", "样本外门禁通过"),
+                ("IMPLEMENTED", "已验收"),
+            ):
+                code_post, raw_post = _invoke(
+                    "POST",
+                    "/api/rsi/status",
+                    {"id": "rsi-cand-spx-5pt-snap", "status": st_val, "note": st_note},
+                )
+                self.assertEqual(code_post, 200)
             res = json.loads(raw_post.decode("utf-8"))
             self.assertTrue(res["ok"])
             self.assertEqual(res["proposal"]["status"], "IMPLEMENTED")
+            self.assertEqual(res["proposal"]["lifecycle_stage"], "DEPLOYED")
 
             code_exp, raw_exp = _invoke("POST", "/api/export", {})
             self.assertEqual(code_exp, 200)
@@ -619,6 +632,46 @@ class JunkmanHubTests(unittest.TestCase):
                     project_name="my-study-share",
                     require_password_gate=True,
                 )
+
+    def test_11_rsi_corruption_protection_stats_refresh_and_six_stage_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            p1 = {
+                "id": "rsi-auto-pulse_t3-profit_giveback-v1",
+                "root_cause_key": "pulse_t3:PROFIT_GIVEBACK",
+                "engine": "PULSE_T3",
+                "title": "Pulse 移动锁利回吐治理",
+                "status": "CANDIDATE",
+                "as_of_date_et": "2026-12-10",
+                "stats": {"count": 3, "distinct_days": 2, "total_pnl_usd": -150.0},
+            }
+            jd.merge_rsi_proposals(hub, [p1])
+            # Walk through formal lifecycle: HYPOTHESIS -> BACKTEST_CHECK -> HUMAN_APPROVED -> DEPLOYED
+            # Skipping straight from HYPOTHESIS to DEPLOYED must fail loudly
+            with self.assertRaises(ValueError):
+                jd.update_rsi_proposal_status(hub, p1["id"], "DEPLOYED", "跳过回测")
+
+            jd.update_rsi_proposal_status(hub, p1["id"], "BACKTEST_CHECK", "开始回测")
+            # Merge updated stats/count for the SAME root cause -> keeps stage & updates stats cleanly
+            p1_next = dict(p1, as_of_date_et="2026-12-11", stats={"count": 5, "distinct_days": 3, "total_pnl_usd": -240.0})
+            merged = jd.merge_rsi_proposals(hub, [p1_next])
+            cur = next(x for x in merged if x["id"] == p1["id"])
+            self.assertEqual(cur["lifecycle_stage"], "BACKTEST_CHECK")
+            self.assertEqual(cur["note"], "开始回测")
+            self.assertEqual(cur["stats"]["count"], 5)
+            self.assertEqual(cur["as_of_date_et"], "2026-12-11")
+
+            jd.update_rsi_proposal_status(hub, p1["id"], "HUMAN_APPROVED", "样本外通过", approver="yifan", gate_verdict="PROMOTE_READY")
+            updated = jd.update_rsi_proposal_status(hub, p1["id"], "POST_MONITOR", "上线后观察") if False else jd.update_rsi_proposal_status(hub, p1["id"], "DEPLOYED", "已发布")
+            self.assertEqual(updated["lifecycle_stage"], "DEPLOYED")
+            self.assertEqual(len(updated["approval_history"]), 3)
+            self.assertTrue((hub / "rsi_proposals.json.bak").exists())
+
+            # Corrupt rsi_proposals.json must raise DistillationError instead of silently wiping
+            (hub / "rsi_proposals.json").write_text("{corrupt", encoding="utf-8")
+            with self.assertRaisesRegex(jd.DistillationError, "损坏"):
+                jd.merge_rsi_proposals(hub, [p1])
 
 
 if __name__ == "__main__":

@@ -138,6 +138,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
   4. `spx_pulse_desk.py`：`DeskStore` 新增 `skew_history` 表，每分钟 0 API 成本落盘 SPX 0DTE Skew 基线并计算同分钟 N 日均值/`rr25_nday_z`（满 5 天自动激活）。
 - **后续观察窗口（POST_MONITOR）**：未来 15–30 个交易日自然积累 `skew_history` N 日带，并跟踪每日 `rsi_reviews/*.md` 中 Pulse 与 SPX 垂直价差期望变化。
 
+### 2026-12-12 · 全仓库 26 项审计缺陷闭环修复（因果性、风控门禁、统计防过拟合与跨进程弹性）
+- **背景与已确认策略约束**：基于深度代码审计对全仓 4 套引擎及离线 RSI 工具链完成 26 项正确性与风控修复（不改动已冻结的策略 Alpha 阈值），并明确两项产品策略边界：**（1）外部分享站保留脱敏版只读 RSI 看板（剥离私人 `note`/`stats`/美元盈亏，并强制校验 `functions/_middleware.js` 密码门）；（2）四套引擎保持彼此资金独立的本地影子账本（`spx_vertical`/`pulse_t3`/`gex_buyer` 各 `$5,000`，`flow` MAIN `$7,500`）**。
+- **已落地变更**：
+  1. **严格时间因果与数据完整性（P0-01..P0-08）**：`market_calendar.py` 统一 NYSE 常规与半日市界限；WS 缺时间戳不再回退墙上时钟，条线/报价强校验严格递增与新鲜度；`micro.update` 先于 T3 共振评估且红牌/冷启动禁开 T3；`flow_strategy.py` 校验 `Heatmap` 完成状态与非对称结构门禁、分离盯市/平仓报价年龄；`gex_buyer_strategy.py` 默认开启 Heatmap `bucket_at + 5m <= now` 严格因果且禁止按未验证 `"NEW"` 状态绕过增长检验。
+  2. **可执行报价与独立账户风控（P0-09..P0-10, P1-01..P1-05, P1-10..P1-12）**：SPX 垂直价差开仓前校验未交叉合法双腿报价、`net_credit >= $0.50`、最大亏损 `<= $500`，日内任意实亏 `< $0` 后全面锁定同日再入场；所有引擎持久化盯市行情时间戳按时间戳去重防重复计数止损确认；Flow 移动止盈先于硬止损评估、`round(..., 4)` 并行事务级 `$7,500` 资金占用校验；SPX 收盘优先平仓与有界重试（失败保留 OPEN + 紧急 `fault` 告警 + exit code 2）；Pulse 接入启动 `/v1/discover` 配额预检与持仓盯市错误隔离。
+  3. **统计门禁、离线归因与跨进程弹性（P1-06..P1-09, P2-01..P2-04）**：`strategy_eval_gate.py` 统一默认 `DEFAULT_PROMOTION_TRIALS = 4`，区分固定曲线块稳定性（`FIXED_CURVE_BLOCK_STABILITY`）与真样本外 Walk-Forward（`evaluate_walkforward_folds` + `DIAGNOSTIC_ONLY_NO_OOS_PROOF`），并严格按 `closed_at < 次日 00:00 ET` 截止；`daily_rsi_review.py` 分化卖方/买方止损滑移归因、收紧 Junkman 词边界匹配并诚实标注证据等级；`nightwatch_client.py` + `nightwatch_stream.py` 新增跨进程 `fcntl.flock` `RateLimitCoordinator`（55 RPM / 快照 ≥1.05s / 完整 429 `Retry-After`）；`junkman_distiller.py` 引入稳定根因 ID、JSON 损坏阻断、原子备份写与 6 阶段生命周期状态机；`spx_pulse_desk.py` 暴露并重试同步 `nday_skew_baseline` 且在上下文切换时清零。
+
 ### 已知不可再犯的反例护栏（Anti-Patterns）
 1. **切勿在高频价格触发后叠加长周期多帧确认用于移动止盈**：60s 轮询 + 2-tick 确认等于强迫盈利单倒亏。
 2. **切勿按固定名额在 `09:35 ET` 无节流秒光日内预算**：开盘 5 分钟隔夜积压噪音会把 Flow 全天 5 个名额全部浪费在低质量合约上。

@@ -28,6 +28,7 @@ ET = ZoneInfo("America/New_York")
 
 EULER_GAMMA = 0.5772156649015329
 STANDARD_NORM_Z = 1.6448536269514722  # Phi^{-1}(0.95) for MinTRL
+DEFAULT_PROMOTION_TRIALS = 4
 
 
 LEDGER_SPECS: dict[str, dict[str, Any]] = {
@@ -335,10 +336,11 @@ def cpcv_contiguous_oos(
     k_test: int = 2,
     embargo_days: int = 1,
 ) -> dict[str, Any]:
-    """Contiguous-block Combinatorial Purged Cross-Validation OOS Sharpe audit."""
+    """Contiguous-block stability check over a fixed return stream (diagnostic only, not true parameter OOS)."""
     t_days = len(returns)
     if t_days < n_blocks * 2 or n_blocks <= k_test or k_test < 1:
         return {
+            "mode": "FIXED_CURVE_BLOCK_STABILITY",
             "n_splits": 0,
             "median_oos_sharpe_annual": None,
             "positive_oos_ratio": None,
@@ -370,6 +372,7 @@ def cpcv_contiguous_oos(
 
     if not oos_sharpes:
         return {
+            "mode": "FIXED_CURVE_BLOCK_STABILITY",
             "n_splits": 0,
             "median_oos_sharpe_annual": None,
             "positive_oos_ratio": None,
@@ -377,10 +380,111 @@ def cpcv_contiguous_oos(
         }
     pos_ratio = sum(1 for s in oos_sharpes if s > 0.0) / len(oos_sharpes)
     return {
+        "mode": "FIXED_CURVE_BLOCK_STABILITY",
         "n_splits": len(oos_sharpes),
         "median_oos_sharpe_annual": round(statistics.median(oos_sharpes), 3),
         "positive_oos_ratio": round(pos_ratio, 4),
         "pbo_proxy": round(1.0 - pos_ratio, 4),
+    }
+
+
+def evaluate_walkforward_folds(
+    folds: list[dict[str, Any]],
+    *,
+    capital_usd: float = 5000.0,
+    min_folds: int = 3,
+    min_positive_ratio: float = 0.60,
+    extra_slippage_per_contract_usd: float = 10.0,
+) -> dict[str, Any]:
+    """Validate genuine train->test walk-forward OOS folds where test-set degradation changes outcome."""
+    if not isinstance(folds, list) or len(folds) < min_folds:
+        return {
+            "mode": "TRUE_WALKFORWARD_OOS",
+            "n_folds": len(folds) if isinstance(folds, list) else 0,
+            "min_folds_required": int(min_folds),
+            "median_oos_sharpe_annual": None,
+            "positive_fold_ratio": 0.0,
+            "passed": False,
+            "folds": [],
+        }
+
+    fold_summaries: list[dict[str, Any]] = []
+    sharpes: list[float] = []
+    pos_count = 0
+
+    for idx, fold in enumerate(folds):
+        if not isinstance(fold, dict):
+            return {
+                "mode": "TRUE_WALKFORWARD_OOS",
+                "n_folds": len(folds),
+                "min_folds_required": int(min_folds),
+                "median_oos_sharpe_annual": None,
+                "positive_fold_ratio": 0.0,
+                "passed": False,
+                "folds": [],
+            }
+        sr_ann = 0.0
+        net_pnl = 0.0
+        stressed_pnl = 0.0
+        valid_fold = False
+
+        if "test_trades" in fold and isinstance(fold["test_trades"], list):
+            t_trades = fold["test_trades"]
+            daily = aggregate_daily_pnl(t_trades, capital_usd=capital_usd)
+            rets = [r for _, _, r in daily]
+            tail = trade_tail_and_cost_metrics(
+                t_trades, extra_slippage_per_contract_usd=extra_slippage_per_contract_usd
+            )
+            mom = compute_moments(rets)
+            sr_ann = float(mom["sr_annual"])
+            net_pnl = float(tail["total_net_pnl_usd"])
+            stressed_pnl = float(tail["stressed_net_pnl_usd"])
+            valid_fold = len(rets) >= 2 and len(t_trades) > 0
+        elif "test_returns" in fold and isinstance(fold["test_returns"], list):
+            rets = [float(x) for x in fold["test_returns"]]
+            mom = compute_moments(rets)
+            sr_ann = float(mom["sr_annual"])
+            net_pnl = round(sum(rets) * float(capital_usd), 2)
+            stressed_pnl = net_pnl
+            valid_fold = len(rets) >= 2
+        elif "test_sharpe_annual" in fold and "test_net_pnl_usd" in fold:
+            sr_ann = float(fold["test_sharpe_annual"])
+            net_pnl = float(fold["test_net_pnl_usd"])
+            stressed_pnl = float(fold.get("test_stressed_pnl_usd", net_pnl))
+            valid_fold = True
+
+        fold_ok = valid_fold and sr_ann > 0.0 and net_pnl > 0.0 and stressed_pnl > 0.0
+        if valid_fold:
+            sharpes.append(sr_ann)
+        if fold_ok:
+            pos_count += 1
+        fold_summaries.append({
+            "fold": fold.get("fold", idx + 1),
+            "valid": valid_fold,
+            "oos_sharpe_annual": round(sr_ann, 3),
+            "oos_net_pnl_usd": round(net_pnl, 2),
+            "oos_stressed_pnl_usd": round(stressed_pnl, 2),
+            "passed": fold_ok,
+        })
+
+    n_valid = len(sharpes)
+    med_sr = round(statistics.median(sharpes), 3) if sharpes else None
+    pos_ratio = round(pos_count / len(folds), 4) if folds else 0.0
+    passed = (
+        len(folds) >= min_folds
+        and n_valid == len(folds)
+        and med_sr is not None
+        and med_sr > 0.0
+        and pos_ratio >= min_positive_ratio
+    )
+    return {
+        "mode": "TRUE_WALKFORWARD_OOS",
+        "n_folds": len(folds),
+        "min_folds_required": int(min_folds),
+        "median_oos_sharpe_annual": med_sr,
+        "positive_fold_ratio": pos_ratio,
+        "passed": passed,
+        "folds": fold_summaries,
     }
 
 
@@ -447,18 +551,33 @@ def evaluate_promotion_gate(
     trades: list[dict[str, Any]],
     *,
     capital_usd: float = 5000.0,
-    n_trials: int = 1,
+    n_trials: int = DEFAULT_PROMOTION_TRIALS,
     min_days: int = 60,
     extra_slippage_per_contract_usd: float = 10.0,
+    oos_fold_results: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the 6-gate offline statistical audit (Doc 07 + Doc 09)."""
+    """Run offline diagnostic audit plus strict true-OOS promotion gate (Doc 07 + Doc 09)."""
+    eff_trials = max(1, int(n_trials))
     daily = aggregate_daily_pnl(trades, capital_usd=capital_usd)
     returns = [r for _, _, r in daily]
-    dsr_stats = deflated_sharpe_ratio(returns, n_trials=n_trials)
+    dsr_stats = deflated_sharpe_ratio(returns, n_trials=eff_trials)
     cpcv_stats = cpcv_contiguous_oos(returns)
     tail_stats = trade_tail_and_cost_metrics(
         trades, extra_slippage_per_contract_usd=extra_slippage_per_contract_usd
     )
+
+    if oos_fold_results is None:
+        oos_eval: dict[str, Any] | None = None
+    elif isinstance(oos_fold_results, list):
+        oos_eval = evaluate_walkforward_folds(
+            oos_fold_results,
+            capital_usd=capital_usd,
+            extra_slippage_per_contract_usd=extra_slippage_per_contract_usd,
+        )
+    elif isinstance(oos_fold_results, dict):
+        oos_eval = dict(oos_fold_results)
+    else:
+        oos_eval = {"passed": False, "error": "invalid_oos_fold_results"}
 
     t_days = int(dsr_stats["t_days"])
     pf = tail_stats["profit_factor"]
@@ -472,14 +591,27 @@ def evaluate_promotion_gate(
         ),
         "G2_PROFIT_FACTOR": pf is not None and pf >= 1.25,
         "G3_DSR": float(dsr_stats["dsr"]) >= 0.85,
-        "G4_CPCV_OOS": med_oos is not None and float(med_oos) > 0.0 and float(cpcv_stats["positive_oos_ratio"] or 0.0) >= 0.60,
+        "G4_BLOCK_STABILITY": med_oos is not None and float(med_oos) > 0.0 and float(cpcv_stats["positive_oos_ratio"] or 0.0) >= 0.60,
         "G5_TAIL_CVAR": cvar is not None and abs(float(cvar)) <= 0.15 * float(capital_usd),
+        "G6_TRUE_OOS_EVIDENCE": bool(oos_eval and oos_eval.get("passed") is True),
     }
 
+    diag_ok = (
+        gates["G0_MIN_DAYS"]
+        and gates["G1_POSITIVE_NET_AND_STRESSED"]
+        and gates["G2_PROFIT_FACTOR"]
+        and gates["G3_DSR"]
+        and gates["G4_BLOCK_STABILITY"]
+        and gates["G5_TAIL_CVAR"]
+    )
     if not gates["G0_MIN_DAYS"]:
         verdict = "INSUFFICIENT_SAMPLE"
-    elif all(gates.values()):
+    elif not diag_ok:
+        verdict = "REJECT_OVERFIT_OR_NEGATIVE"
+    elif gates["G6_TRUE_OOS_EVIDENCE"]:
         verdict = "PROMOTE_READY"
+    elif oos_eval is None:
+        verdict = "DIAGNOSTIC_ONLY_NO_OOS_PROOF"
     else:
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"
 
@@ -491,6 +623,8 @@ def evaluate_promotion_gate(
         "gates": gates,
         "daily_stats": dsr_stats,
         "cpcv_oos": cpcv_stats,
+        "block_stability": cpcv_stats,
+        "true_oos": oos_eval,
         "trade_tail_and_cost": tail_stats,
     }
 
@@ -500,7 +634,7 @@ def _format_report(results: list[dict[str, Any]]) -> str:
     for res in results:
         ds = res["daily_stats"]
         tc = res["trade_tail_and_cost"]
-        cp = res["cpcv_oos"]
+        cp = res.get("block_stability") or res["cpcv_oos"]
         lines.append(
             f"\n[{res['ledger']}] verdict={res['verdict']} "
             f"(days={ds['t_days']}/{res['min_days_required']}, t_eff={ds['t_eff']}, "
@@ -516,8 +650,8 @@ def _format_report(results: list[dict[str, Any]]) -> str:
             f"PSR={ds['psr']} | DSR={ds['dsr']} | MinTRL_days={ds['min_trl_days']}"
         )
         lines.append(
-            f"  CPCV(splits={cp['n_splits']}): med_OOS_SR={cp['median_oos_sharpe_annual']} | "
-            f"pos_OOS_ratio={cp['positive_oos_ratio']} | PBO_proxy={cp['pbo_proxy']}"
+            f"  BlockStability(splits={cp['n_splits']}): med_SR={cp['median_oos_sharpe_annual']} | "
+            f"pos_ratio={cp['positive_oos_ratio']} | PBO_proxy={cp['pbo_proxy']}"
         )
         failed = [k for k, ok in res["gates"].items() if not ok]
         lines.append(f"  Failed gates: {', '.join(failed) if failed else 'NONE'}")
@@ -529,7 +663,7 @@ def main() -> int:
     parser.add_argument("--ledger", choices=sorted(LEDGER_SPECS), help="single shadow ledger to audit")
     parser.add_argument("--all", action="store_true", help="audit all four shadow ledgers")
     parser.add_argument("--db", help="override SQLite DB path when auditing a single --ledger")
-    parser.add_argument("--trials", type=int, default=4, help="independent parameter trials tested (N)")
+    parser.add_argument("--trials", type=int, default=DEFAULT_PROMOTION_TRIALS, help="independent parameter trials tested (N)")
     parser.add_argument("--min-days", type=int, default=60, help="minimum trading days required")
     parser.add_argument("--extra-slippage", type=float, default=10.0, help="stressed slippage USD per contract")
     parser.add_argument("--json", action="store_true", help="output JSON instead of text report")

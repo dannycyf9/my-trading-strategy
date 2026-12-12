@@ -837,7 +837,7 @@
       function renderRsi() {
         var list = (STATE.hub.rsi_proposals || []).filter(function (p) {
           if (STATE.rsiEngine !== "ALL" && p.engine !== STATE.rsiEngine) return false;
-          if (STATE.rsiStatus !== "ALL" && p.status !== STATE.rsiStatus) return false;
+          if (STATE.rsiStatus !== "ALL" && p.status !== STATE.rsiStatus && p.lifecycle_stage !== STATE.rsiStatus) return false;
           if (STATE.searchQuery) {
             var q = STATE.searchQuery.toLowerCase();
             var blob = [p.title, p.engine, p.target_file, p.hypothesis, p.suggested_change, p.note].join(" ").toLowerCase();
@@ -846,8 +846,8 @@
           return true;
         });
 
-        var engines = ["ALL", "SPX_VERTICAL", "GEX_BUYER", "FLOW", "PULSE"];
-        var statuses = ["ALL", "CANDIDATE", "WATCHING", "IMPLEMENTED", "REJECTED"];
+        var engines = ["ALL", "SPX_VERTICAL", "GEX_BUYER", "FLOW", "PULSE", "PULSE_T3"];
+        var statuses = ["ALL", "OBSERVED", "HYPOTHESIS", "BACKTEST_CHECK", "HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "CANDIDATE", "WATCHING", "IMPLEMENTED", "REJECTED"];
 
         var subtitleHtml = isLocal()
           ? '把每日蒸馏提炼的新规则映射至 4 套量化引擎，所有状态变更需通过 <code>unittest + strategy_eval_gate.py</code> 样本外晋级门禁后才合入。'
@@ -868,8 +868,9 @@
             var actionsHtml = isLocal()
               ? '<div class="filter-bar" style="margin:10px 0 0;">' +
                   '<select class="rsi-status-dd" data-id="' + esc(p.id) + '">' +
-                    ["CANDIDATE", "WATCHING", "IMPLEMENTED", "REJECTED"].map(function (st) {
-                      return '<option value="' + st + '"' + (p.status === st ? " selected" : "") + ">" + st + "</option>";
+                    ["OBSERVED", "HYPOTHESIS", "BACKTEST_CHECK", "HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "CANDIDATE", "WATCHING", "IMPLEMENTED", "REJECTED"].map(function (st) {
+                      var activeSt = p.lifecycle_stage || p.status;
+                      return '<option value="' + st + '"' + (activeSt === st ? " selected" : "") + ">" + st + "</option>";
                     }).join("") +
                   "</select>" +
                   '<input class="note-input rsi-note-in" data-id="' + esc(p.id) + '" style="flex:1;min-width:180px;" placeholder="备注 / 样本外结论..." value="' + esc(p.note || "") + '" />' +

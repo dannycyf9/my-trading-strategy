@@ -687,6 +687,80 @@ class MonitorTests(unittest.TestCase):
             finally:
                 b2.close()
 
+    def test_p2_01_shared_rate_limit_coordinator_and_full_429_cooldown(self):
+        import io
+        from urllib.error import HTTPError
+        from email.message import Message
+        from nightwatch_client import NightwatchClient, NightwatchError, RateLimitCoordinator, parse_retry_after_seconds
+        from nightwatch_stream import dealer_gex_live
+
+        # Verify Retry-After is never truncated down to 60s
+        self.assertAlmostEqual(parse_retry_after_seconds("120"), 120.0)
+
+        clock = [1000.0]
+        sleeps = []
+
+        def fake_time():
+            return clock[0]
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            clock[0] += float(sec)
+
+        class _Resp:
+            def __init__(self, body_dict):
+                self._raw = json.dumps(body_dict).encode("utf-8")
+                self.headers = {}
+                self.status = 200
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def ok_opener(req, timeout=15):
+            if "discover" in req.full_url:
+                return _Resp({"data": {"quota": {"monthly_remaining": 5000}}})
+            if "dealer-gex" in req.full_url:
+                return _Resp({"data": {"ticker": "SPX", "strikes": []}})
+            return _Resp({"data": {"ok": True}})
+
+        def opener_429_120s(req, timeout=15):
+            hdrs = Message()
+            hdrs["Retry-After"] = "120"
+            raise HTTPError(req.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"{}"))
+
+        with tempfile.TemporaryDirectory() as td:
+            rl_path = Path(td) / "rate_limit.json"
+            coord1 = RateLimitCoordinator(rl_path, max_rpm=55, min_snapshot_interval_sec=1.05, min_interval_sec=0.25, time_fn=fake_time, sleep_fn=fake_sleep)
+            coord2 = RateLimitCoordinator(rl_path, max_rpm=55, min_snapshot_interval_sec=1.05, min_interval_sec=0.25, time_fn=fake_time, sleep_fn=fake_sleep)
+
+            c1 = NightwatchClient(key="k", opener=ok_opener, coordinator=coord1, time_fn=fake_time, sleep_fn=fake_sleep)
+            c2 = NightwatchClient(key="k", opener=ok_opener, coordinator=coord2, time_fn=fake_time, sleep_fn=fake_sleep)
+
+            # Snapshot requests from two separate clients share >= 1.05s cooldown
+            c1.heatmap_snapshot("SPX")
+            c2.heatmap_snapshot("SPX")
+            self.assertTrue(any(abs(s - 1.05) < 0.05 for s in sleeps))
+
+            # Long 429 Retry-After (120s) fails cleanly on c_429 and blocks c2 for full 120s (not 60s)
+            clock[0] += 1.0
+            sleeps.clear()
+            c_429 = NightwatchClient(key="k", opener=opener_429_120s, coordinator=coord1, time_fn=fake_time, sleep_fn=fake_sleep)
+            with self.assertRaises(NightwatchError) as ctx:
+                c_429.discover()
+            self.assertEqual(ctx.exception.retry_after_seconds, 120.0)
+            self.assertEqual(sleeps, [])  # raised without retrying early
+
+            # Second client (and dealer_gex_live) see full 120s cooldown
+            c2.discover()
+            self.assertTrue(any(s >= 119.0 for s in sleeps))
+            dealer_gex_live("k", ticker="SPX", opener=ok_opener, coordinator=coord2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,12 +12,12 @@
    - 扫描 15 只高流动性核心标的（5 分钟 Heatmap 快照 + 1 分钟批量报价与 Parity 现货校验），3 层评分≥55（含 **`SHORT_GAMMA_AVALANCHE` 下行紫→黄真空瀑布**与 **`10:30 ET` 负 GEX 增仓极性分水岭**防御），-22%/+150% 双轨棘轮管理（**2 次连续确认 + 宽点差 >15% `Stops-on-Hold` 暂停止损 + 标的端 ATR / Delta 自适应吊灯追踪**），`15:40 ET` 强平 0DTE（避开 MOC 尾盘跳空），推送至 `#gex-0dte方向买方`。
 3. **引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — `09:24 ET`（`06:24 AM PT`）启动
    - 每 2 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–45 DTE、告警年龄 ≤ 5 分钟），**前置过滤 OPRA 绑股多腿/对倒条件码**（`k/n-s/c/d/h/P/QCC`）并划分 **`ISO_OPENING / SWEEP / LOB_OPENING / AUCTION_SMALL / STANDARD`** 确信度层级；**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签、ANCHOR 空间余量、**非对称大紫规则**（区分下方紫→黄吸铁 `+2`、上方破位大紫 `ABOVE_BROKEN_PW` 禁追 Call 扣分与 `ABOVE_SQUEEZE_TRAP` 逼空警示）与执行价差/追高门禁（Ask 入场）。
-   - 同时维护 `MAIN` 主影子账本与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模，持仓按实时 Bid 执行 `-20%` 双确认硬止损（宽点差 >15% 触发 `Stops-on-Hold` 暂停止损）、`+50%` 回吐 `20pp`（底线 `+30%`）移动止盈及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），缺失合约报价自动退避 `1.0s` 重试一次且连续 2 分钟缺失再推送 Discord 故障告警，推送至 `#flow异常大单归因`。
+   - 同时维护 `MAIN`（**事务级 `$7,500` 资金占用上限 + 严格 Heatmap 完整性 / `ABOVE_BROKEN_PW` / ANCHOR 空间门禁**）与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模；盯市与可执行退出报价鲜度分离（安静持仓 `<= 1800s`、退出强平 `<= 120s` 且按行情时间戳去重防重复计入止损确认），按实时 Bid 执行 `-20%` 双确认硬止损（宽点差 >15% 触发 `Stops-on-Hold` 暂停止损）、`+50%` 回吐 `20pp`（底线 `+30%`）优先于未武装硬止损触发移动止盈（百分比严格 `round(..., 4)`）及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），缺失合约报价自动退避 `1.0s` 重试一次且连续 2 分钟缺失再推送 Discord 故障告警，推送至 `#flow异常大单归因`。
 4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
    - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。
    - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离、开盘池双扫顺势 (`DUAL_SWEEP_CONT`) / 单扫反转 (`SINGLE_SWEEP_REVERSAL`) 与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt` / `compute_dual_index_opening_sweep`，单指陷阱或逆双扫触发升档限制 ≤ T2）、**Daye QT 季度序列 (`3-6-9` / `T90mO`) 与每小时 Q4 末端衰竭防追锁 (`q4_climax_locked`)** 与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`**、**25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**、**`Liq` 双边撤单红牌 `liq_bilateral_withdrawal_shock`**、**Ep.4 五步回踩门铃状态机 `ep4_pullback_ready_bull/bear`** 与 1m `skew_history` N 日基线持久化），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
    - **Pulse T3+ 0DTE 本地影子模拟 (`pulse_t3_paper.py` / `--t3-shadow`)**：美东 `09:40–15:20 ET` 内监测到 `SPX` 出现 **T3+** 强共振（需满足 `|z_vwap| ≤ 1.0`、期权入场 `Ask ≤ $20`、未命中 `Q4` 衰竭禁追锁与 `Liq` 双边撤单红牌；`11:45–13:15 ET` 午间震荡窗要求 `T4+` 确信度）且当前空仓时，自动在本地 `state/pulse_t3_book.sqlite3` 模拟买入 1 张平值 0DTE `SPXW` Call/Put（实时 Ask 入场、Bid 出场、往返 `$2` 手续费，同步记录 **5 步决策思维链 CoT** 与平仓 **`loss_reflection`** 护栏），沿用升级后的 GEX 0DTE 退出引擎（`15s` WS 实时报价优先盯市 + `TRAILING_STOP` / `BREAKEVEN_STOP` 1-tick 立即锁利 + `1.3 × ATR_5m` 标端初始保护 + Delta 自适应吊灯 + `-22%` 2-tick 确认硬止损 + 宽点差 >15% `Stops-on-Hold` + `25m` 钝化截断 + `15:40 ET` / 半日市 `12:40 ET` 强平；盘中 `QQQ` 跨指数与期权报价均优先走 0 配额 WebSocket），并通过 `GET /api/t3-shadow` 与 `pulse_t3_paper.py --summary` 查看胜率与资金收益率，将开平仓信号推送至 `#pulse观察台`（`pulse`）、收盘汇总统一推送至每日复盘频道（`report`）、盯市异常故障告警推送至系统运维频道（`ops`）（**严格本地模拟，不发送券商订单**）。
-   - **每日闭环 RSI 复盘 (`daily_rsi_review.py`)**：0 API 消耗离线读取 4 本本地影子账本（同步记录 SPX 垂直价差 5 步 CoT 与 `loss_reflection`），计算 Expectancy 与 Profit Factor、打标 5 类 `loss_reflection` 根因并与当日 Junkman 蒸馏笔记交叉归因，受防过拟合样本门槛约束自动输出 `knowledge_hub/rsi_reviews/YYYY-MM-DD.md` 与 `rsi_proposals.json` 候选提案（已接入 `20:00 ET` 定时蒸馏任务 `--run-rsi-review`）。
+   - **每日闭环 RSI 复盘 (`daily_rsi_review.py`)**：0 API 消耗离线严格按成交平仓日（`closed_at < 次日 00:00 ET`）读取 4 本独立本地影子账本（同步记录 SPX 垂直价差 5 步 CoT 与引擎分化的 `loss_reflection` 归因），计算 Expectancy 与 Profit Factor、打标 5 类根因并与当日 Junkman 蒸馏笔记做词边界 + 同标的精确交叉归因（仅真实含图记录标为 `图文已确认`），受多日重复初筛阈值与真实 Walk-Forward 样本外晋级门禁约束输出 `knowledge_hub/rsi_reviews/YYYY-MM-DD.md` 与稳定根因 ID 的 `rsi_proposals.json`（历史日回放默认隔离不污染提案账本，已接入 `20:00 ET` 定时蒸馏任务 `--run-rsi-review`）。
    - **全景叠加指标与底部面板**：VWAP `±1σ / ±2σ`（个股成交量加权、SPX 期权流加权或 TWAP，绝不以 SPY 替代 SPX）、GEX 磁吸/三维墙体诊断、GEX/VEX 二维热力图（`/api/heatmap`）、波动率/IV Rank 与期限结构（`/api/volatility`）、完整 **RTH 全时段 ICT Macro 窗口（含 `09:30 1st P.FVG` / 因果 `IFVG` 反转、`CISD` + `50% C.E` 识别、`15:30 预谋 CM-1` / `MOC 海龟汤 CM-3` 与 `CBP/SRP` 前兆评分）**、因果 ICT 结构（`IBH/IBL`、`Gap Mid`、`FVG` 失衡区回补追踪、`BSL/SSL` 扫流动性），支持 `state/spx_pulse_desk.sqlite3` 本地缓存免配额快速复盘与 `--reconstruct` 当日历史点火还原。
 
 ```bash
@@ -38,11 +38,11 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --discord --discord-min-t
 python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ```
 
-三套引擎共享全局 60 RPM 节流与月度配额保护（`< 15,000` 预警、`< 3,000` 暂停开新仓），正常交易日合计月消耗约占 100,000 配额的 35%–40%。
+四套本地组件共享跨进程 Nightwatch 限流协调器（`state/nightwatch_rate_limit.json` 文件锁：全账户 60s 内 ≤55 RPM、Heatmap `/snapshot` ≥1.05s 间隔、429 `Retry-After` 完整跨进程冷却不截断）与月度配额保护（`/v1/discover` 启动预检 + `< 15,000` 预警、`< 3,000` 暂停开新仓），4 本本地影子账本彼此资金隔离（`spx_vertical` / `pulse_t3` / `gex_buyer` 各 `$5,000`，`flow` MAIN `$7,500`），正常交易日合计月消耗约占 100,000 配额的 35%–40%。
 
 ## 策略版本 2.3（SPX 0DTE 双向垂直价差）
 
-- 只研究 `SPX` 的当日到期 `SPXW`，美东 `10:00–12:30 ET` 入场（至少需要 6 根已完成 5 分钟 K 线），`13:00 ET` 强制平仓；内置 NYSE 交易日与美国法定假日日历（休市日自动退出）。
+- 只研究 `SPX` 的当日到期 `SPXW`，美东 `10:00–12:30 ET` 入场（至少需要 6 根已完成 5 分钟 K 线），常规市 `13:00 ET` / NYSE 半日市提前强制平仓；内置 NYSE 交易日、法定假日与半日市日历（`market_calendar.py`，休市日自动退出，收盘前优先完成持仓退场及有界重试，失败时保留 OPEN 并推送 `fault` 紧急告警及非零退出码）。
 - **双向对称结构（A–G）+ 分层环境门禁**：
   - 看涨结构（`PUT_CREDIT`）：`A–E` 顺势/重心结构需满足现价站在开盘价与日内均价代理（VWAP proxy）上方；若通过**正 Gamma 墙体防守/均值回归结构**（`G` 支撑防守或净 GEX ≥ 0 下的 `F` 正节点收回），不再硬卡开盘价/VWAP proxy。**`G` 墙体须通过 30 分钟持续性检验（较 30 分钟前未衰减 >35%，或净 GEX ≥ 25% 下占全盘 ≥ 25%）**。同时均需满足无负 Gamma 急跌加速、5 分钟回踩/支撑或节点收回确认，短腿在回踩低点与 1×5 分钟波幅以下；选腿若命中强负 GEX 节点（占比 ≥ 15%）自动外移 5 点避让，并记录正 GEX 防守墙。
   - 看跌结构（`CALL_CREDIT`）：对称看跌 `A–E` 需位于开盘价与 VWAP proxy 下方；正 Gamma 下的 `F_bear / G_bear` 阻力防守同样豁免开盘价/VWAP proxy 限制并受同款墙体持续性检验，均需满足无负 Gamma 逼空加速、5 分钟反抽受阻或节点跌破收回确认，短腿在反抽高点与 1×5 分钟波幅以上；同理避让强负 GEX 节点。
@@ -55,7 +55,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 
 ## 5. Junkman 知识蒸馏站与 RSI 演进台 (`junkman_distiller.py` / `junkman_web.py`)
 
-仅收录 `junk_man` 的盘中发言与永久本地截图（全部数据存放于 `.gitignore` 的 `knowledge_hub/`，绝不提交群聊原文或私有截图），支持 **API 多模态自动蒸馏 + 零费用离线包由 Antigravity 蒸馏** 双模式，并提供本地三栏学习站 + 可编辑 RSI 引擎看板，以及一键导出给朋友的**统一只读分享版**（含专题手册、每日复盘、原话图解与只读 RSI 看板，可选 `--with-password-gate` 开启 Cloudflare Pages 密码门）：
+仅收录 `junk_man` 的盘中发言与永久本地截图（全部数据存放于 `.gitignore` 的 `knowledge_hub/`，绝不提交群聊原文或私有截图），支持 **API 多模态自动蒸馏 + 零费用离线包由 Antigravity 蒸馏** 双模式，并提供本地三栏学习站 + 可编辑 **6 阶段生命周期（`OBSERVED -> HYPOTHESIS -> BACKTEST_CHECK -> HUMAN_APPROVED -> DEPLOYED -> POST_MONITOR`）** RSI 引擎看板（`fcntl.flock` 并发锁 + 原子备份写入 + 损坏阻断），以及一键导出给朋友的**统一只读分享版**（RSI 看板自动剥离私人笔记、`stats` 与美元 PnL 字段；开启 `with_password_gate` 时在自动部署前强制校验 `functions/_middleware.js` 密码门存在）：
 
 ```bash
 # 1. 初始化专题体系底座（从 research_archive/ 导入）并导出统一分享站
@@ -80,7 +80,7 @@ python3 junkman_distiller.py --export-site knowledge_hub/exports/share --deploy-
 # 运行全部单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、Junkman蒸馏/RSI台、报价重试/告警防抖与防过拟合晋级门禁）
 python3 -m unittest discover -v
 
-# 离线查看 4 套影子账本的日频 DSR / CPCV / CVaR95 统计诊断
+# 离线查看 4 套影子账本的日频 DSR / 固定曲线块稳定性 / CVaR95 诊断（无 Walk-Forward OOS 时返回 DIAGNOSTIC_ONLY_NO_OOS_PROOF）
 python3 strategy_eval_gate.py --all --trials 4
 
 # 单跑核心垂直价差研究测试与夹具评估

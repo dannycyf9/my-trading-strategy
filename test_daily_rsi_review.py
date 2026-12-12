@@ -180,6 +180,68 @@ class DailyRsiReviewTests(unittest.TestCase):
             # Historical replay default must not touch rsi_proposals.json
             self.assertEqual((hub / "rsi_proposals.json").read_text(encoding="utf-8"), initial_props)
 
+    def test_vertical_loss_limit_and_strict_junkman_cross_match(self):
+        # P1-08: spx_vertical -100% 1xCredit stop is planned DIRECTION_WRONG, not -20% buyer slippage
+        self.assertEqual(
+            drr.classify_loss_reflection("spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "roi_pct": -100.0, "pnl_usd": -110.0})[0],
+            "DIRECTION_WRONG",
+        )
+        # Extreme vertical slippage (-150%) IS EXECUTION_SLIPPAGE with credit wording
+        v_slip_bkt, v_slip_msg = drr.classify_loss_reflection(
+            "spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "roi_pct": -150.0, "pnl_usd": -165.0}
+        )
+        self.assertEqual(v_slip_bkt, "EXECUTION_SLIPPAGE")
+        self.assertIn("Credit", v_slip_msg)
+
+        # P1-09: Generic "午"/"tp" text without real bucket alignment must NOT match, and text-only != 图文已确认
+        day_distilled = {
+            "date_et": "2026-12-11",
+            "image_count": 0,
+            "knowledge_points": [
+                {"id": "kp_noise", "title": "下午市场闲聊", "tickers": ["SPX"], "summary": "中午吃个饭看看 tp"},
+                {"id": "kp_text_only", "title": "12:00 快速锁利", "tickers": ["SPX"], "summary": "反抽回吐极快"},
+            ],
+        }
+        refls = [
+            {"engine": "pulse_t3", "trade_id": "t1", "ticker": "SPX", "opened_at_et": "12:30", "pnl_usd": -60.0, "loss_bucket": "PROFIT_GIVEBACK"},
+        ]
+        matches = drr.cross_match_junkman(day_distilled, refls)
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["kp_id"], "kp_text_only")
+        self.assertFalse(matches[0]["has_image_evidence"])
+
+        props = drr.generate_auto_rsi_proposals(
+            "2026-12-11",
+            {
+                "pulse_t3": {
+                    "label": "Pulse",
+                    "cumulative": {
+                        "loss_buckets": {"PROFIT_GIVEBACK": {"count": 3, "distinct_days": 2, "total_pnl_usd": -180.0}},
+                    },
+                },
+            },
+            matches,
+        )
+        self.assertEqual(len(props), 1)
+        self.assertEqual(props[0]["evidence_tier"], "文字证据")
+        self.assertEqual(props[0]["id"], "rsi-auto-pulse_t3-profit_giveback-v1")
+
+        # Count growth (3 -> 4) keeps exact same root-cause ID (no duplicate proposal churn)
+        props2 = drr.generate_auto_rsi_proposals(
+            "2026-12-12",
+            {
+                "pulse_t3": {
+                    "label": "Pulse",
+                    "cumulative": {
+                        "loss_buckets": {"PROFIT_GIVEBACK": {"count": 4, "distinct_days": 3, "total_pnl_usd": -240.0}},
+                    },
+                },
+            },
+            [],
+        )
+        self.assertEqual(props2[0]["id"], props[0]["id"])
+        self.assertEqual(props2[0]["title"], props[0]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()

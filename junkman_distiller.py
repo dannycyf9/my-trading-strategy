@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import getpass
 import hashlib
 import json
@@ -14,8 +15,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -30,7 +33,44 @@ DEFAULT_ARCHIVE_DIR = REPO_ROOT / "research_archive"
 DEFAULT_UI_TEMPLATE = REPO_ROOT / "junkman_web_ui.html"
 
 VALID_EVIDENCE_TIERS = ("图文已确认", "文字证据", "待图验证", "研究假设")
-VALID_RSI_STATUSES = ("CANDIDATE", "WATCHING", "IMPLEMENTED", "REJECTED")
+LEGACY_RSI_STATUSES = ("CANDIDATE", "WATCHING", "IMPLEMENTED", "REJECTED")
+RSI_LIFECYCLE_STAGES = (
+    "OBSERVED",
+    "HYPOTHESIS",
+    "BACKTEST_CHECK",
+    "HUMAN_APPROVED",
+    "DEPLOYED",
+    "POST_MONITOR",
+    "REJECTED",
+)
+LEGACY_TO_LIFECYCLE_STAGE: dict[str, str] = {
+    "CANDIDATE": "HYPOTHESIS",
+    "WATCHING": "BACKTEST_CHECK",
+    "IMPLEMENTED": "DEPLOYED",
+    "REJECTED": "REJECTED",
+}
+RSI_STAGE_ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    "OBSERVED": {"OBSERVED", "HYPOTHESIS", "REJECTED"},
+    "HYPOTHESIS": {"HYPOTHESIS", "BACKTEST_CHECK", "REJECTED"},
+    "BACKTEST_CHECK": {"BACKTEST_CHECK", "HUMAN_APPROVED", "HYPOTHESIS", "REJECTED"},
+    "HUMAN_APPROVED": {"HUMAN_APPROVED", "DEPLOYED", "BACKTEST_CHECK", "REJECTED"},
+    "DEPLOYED": {"DEPLOYED", "POST_MONITOR", "BACKTEST_CHECK", "REJECTED"},
+    "POST_MONITOR": {"POST_MONITOR", "DEPLOYED", "REJECTED"},
+    "REJECTED": {"REJECTED", "OBSERVED", "HYPOTHESIS"},
+}
+VALID_RSI_STATUSES = (
+    "CANDIDATE",
+    "WATCHING",
+    "IMPLEMENTED",
+    "REJECTED",
+    "OBSERVED",
+    "HYPOTHESIS",
+    "BACKTEST_CHECK",
+    "HUMAN_APPROVED",
+    "DEPLOYED",
+    "POST_MONITOR",
+)
+_EVIDENCE_TIER_RANK = {"研究假设": 1, "待图验证": 2, "文字证据": 3, "图文已确认": 4}
 
 MAX_IMAGES_PER_PROMPT = 8
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -260,6 +300,15 @@ def _normalize_rsi_status(raw: str) -> str:
     return "CANDIDATE"
 
 
+def _to_lifecycle_stage(raw: str) -> str:
+    val = str(raw or "").strip().upper()
+    if val in LEGACY_TO_LIFECYCLE_STAGE:
+        return LEGACY_TO_LIFECYCLE_STAGE[val]
+    if val in RSI_LIFECYCLE_STAGES:
+        return val
+    return "HYPOTHESIS"
+
+
 def normalize_distilled_record(
     raw_obj: dict[str, Any],
     *,
@@ -344,6 +393,7 @@ def normalize_distilled_record(
             ).strip(),
             "evidence_tier": _normalize_evidence_tier(str(rp.get("evidence_tier") or "研究假设")),
             "status": _normalize_rsi_status(str(rp.get("status") or "CANDIDATE")),
+            "lifecycle_stage": _to_lifecycle_stage(str(rp.get("lifecycle_stage") or rp.get("status") or "CANDIDATE")),
             "note": str(rp.get("note") or "").strip(),
         })
 
@@ -754,52 +804,115 @@ def _read_json_list(path: Path) -> list[dict[str, Any]]:
         return []
 
 
-def _write_json(path: Path, obj: Any) -> None:
+def _read_rsi_proposals_strict(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DistillationError(f"RSI 提案账本损坏或不可读，拒绝覆盖: {path} ({exc})") from exc
+    if not isinstance(data, list):
+        raise DistillationError(f"RSI 提案账本格式非法（非 JSON 数组），拒绝覆盖: {path}")
+    return [x for x in data if isinstance(x, dict)]
+
+
+@contextmanager
+def _rsi_lock(hub: Path):
+    hub.mkdir(parents=True, exist_ok=True)
+    lock_path = hub / "rsi_proposals.json.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
+
+
+def _write_json(path: Path, obj: Any, *, backup: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    if backup and path.exists():
+        bak_path = path.with_suffix(path.suffix + ".bak")
+        bak_path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def merge_rsi_proposals(hub_dir: Path | str, new_proposals: list[dict[str, Any]]) -> list[dict[str, Any]]:
     hub = Path(hub_dir)
     rsi_path = hub / "rsi_proposals.json"
-    existing = _read_json_list(rsi_path)
+    with _rsi_lock(hub):
+        existing = _read_rsi_proposals_strict(rsi_path)
 
-    by_id: dict[str, dict[str, Any]] = {}
-    by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    ordered: list[dict[str, Any]] = []
-    for item in existing:
-        rid = str(item.get("id") or "").strip()
-        k = (str(item.get("engine") or "").upper(), str(item.get("title") or "").strip().lower())
-        if rid:
-            by_id[rid] = item
-        if k[1]:
-            by_key[k] = item
-        ordered.append(item)
-
-    for np in new_proposals:
-        if not isinstance(np, dict):
-            continue
-        rid = str(np.get("id") or "").strip()
-        k = (str(np.get("engine") or "").upper(), str(np.get("title") or "").strip().lower())
-        match = by_id.get(rid) or by_key.get(k)
-        if match is not None:
-            for fld in ("hypothesis", "suggested_change", "verification_plan", "target_file", "coverage", "evidence_tier"):
-                if np.get(fld) and not match.get(fld):
-                    match[fld] = np[fld]
-            # Preserve existing user-curated status & note
-        else:
-            clean = dict(np)
-            clean["status"] = _normalize_rsi_status(str(clean.get("status") or "CANDIDATE"))
-            clean.setdefault("note", "")
-            clean.setdefault("updated_at", datetime.now(timezone.utc).isoformat())
-            ordered.append(clean)
+        by_id: dict[str, dict[str, Any]] = {}
+        by_rc_key: dict[str, dict[str, Any]] = {}
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        ordered: list[dict[str, Any]] = []
+        for item in existing:
+            item.setdefault(
+                "lifecycle_stage",
+                _to_lifecycle_stage(str(item.get("lifecycle_stage") or item.get("status") or "CANDIDATE")),
+            )
+            rid = str(item.get("id") or "").strip()
+            rc_key = str(item.get("root_cause_key") or "").strip().lower()
+            k = (str(item.get("engine") or "").upper(), str(item.get("title") or "").strip().lower())
             if rid:
-                by_id[rid] = clean
+                by_id[rid] = item
+            if rc_key:
+                by_rc_key[rc_key] = item
             if k[1]:
-                by_key[k] = clean
+                by_key[k] = item
+            ordered.append(item)
 
-    _write_json(rsi_path, ordered)
-    return ordered
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for np in new_proposals:
+            if not isinstance(np, dict):
+                continue
+            rid = str(np.get("id") or "").strip()
+            rc_key = str(np.get("root_cause_key") or "").strip().lower()
+            k = (str(np.get("engine") or "").upper(), str(np.get("title") or "").strip().lower())
+            match = by_id.get(rid) or (by_rc_key.get(rc_key) if rc_key else None) or by_key.get(k)
+            if match is not None:
+                # Refresh evolving metrics/snapshots while preserving user-curated status, stage & notes
+                for fld in ("hypothesis", "suggested_change", "verification_plan", "target_file", "coverage", "as_of_date_et", "root_cause_key"):
+                    if np.get(fld):
+                        match[fld] = np[fld]
+                if isinstance(np.get("stats"), dict):
+                    match["stats"] = dict(np["stats"])
+                new_tier = str(np.get("evidence_tier") or "").strip()
+                if new_tier and _EVIDENCE_TIER_RANK.get(new_tier, 0) > _EVIDENCE_TIER_RANK.get(str(match.get("evidence_tier") or ""), 0):
+                    match["evidence_tier"] = new_tier
+                match["updated_at"] = now_iso
+            else:
+                clean = dict(np)
+                norm_st = _normalize_rsi_status(str(clean.get("status") or "CANDIDATE"))
+                clean["status"] = norm_st
+                clean["lifecycle_stage"] = _to_lifecycle_stage(str(clean.get("lifecycle_stage") or norm_st))
+                clean.setdefault("approval_history", [])
+                clean.setdefault("note", "")
+                clean.setdefault("updated_at", now_iso)
+                ordered.append(clean)
+                if rid:
+                    by_id[rid] = clean
+                if rc_key:
+                    by_rc_key[rc_key] = clean
+                if k[1]:
+                    by_key[k] = clean
+
+        _write_json(rsi_path, ordered, backup=True)
+        return ordered
 
 
 def update_rsi_proposal_status(
@@ -807,21 +920,45 @@ def update_rsi_proposal_status(
     proposal_id: str,
     status: str,
     note: str = "",
+    *,
+    approver: str = "",
+    gate_verdict: str = "",
 ) -> dict[str, Any]:
-    norm_status = status.strip().upper()
+    norm_status = str(status or "").strip().upper()
     if norm_status not in VALID_RSI_STATUSES:
         raise ValueError(f"无效状态 {status!r}，必须为 {VALID_RSI_STATUSES}")
+    next_stage = _to_lifecycle_stage(norm_status)
     hub = Path(hub_dir)
     rsi_path = hub / "rsi_proposals.json"
-    items = _read_json_list(rsi_path)
-    for item in items:
-        if str(item.get("id") or "").strip() == proposal_id:
-            item["status"] = norm_status
-            if note is not None:
-                item["note"] = str(note).strip()
-            item["updated_at"] = datetime.now(timezone.utc).isoformat()
-            _write_json(rsi_path, items)
-            return item
+    with _rsi_lock(hub):
+        items = _read_rsi_proposals_strict(rsi_path)
+        for item in items:
+            if str(item.get("id") or "").strip() == proposal_id:
+                cur_stage = _to_lifecycle_stage(str(item.get("lifecycle_stage") or item.get("status") or "HYPOTHESIS"))
+                allowed = RSI_STAGE_ALLOWED_TRANSITIONS.get(cur_stage, set())
+                if next_stage not in allowed:
+                    raise ValueError(
+                        f"禁止跳过生命周期阶段从 {cur_stage} 直接迁移到 {next_stage}（允许: {sorted(allowed)}）"
+                    )
+                now_iso = datetime.now(timezone.utc).isoformat()
+                item["status"] = norm_status
+                item["lifecycle_stage"] = next_stage
+                if note is not None:
+                    item["note"] = str(note).strip()
+                item["updated_at"] = now_iso
+                hist = item.setdefault("approval_history", [])
+                if isinstance(hist, list):
+                    hist.append({
+                        "ts": now_iso,
+                        "from_stage": cur_stage,
+                        "to_stage": next_stage,
+                        "status": norm_status,
+                        "note": str(note or "").strip(),
+                        "approver": str(approver or "").strip(),
+                        "gate_verdict": str(gate_verdict or "").strip(),
+                    })
+                _write_json(rsi_path, items, backup=True)
+                return item
     raise KeyError(f"未找到 RSI 提案 id={proposal_id}")
 
 

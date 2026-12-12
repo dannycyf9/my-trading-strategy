@@ -1,15 +1,160 @@
 """Read-only Nightwatch REST client; environment-based credentials only."""
 
+import fcntl
 import json
+import os
 import re
+import tempfile
 import time
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from secrets_loader import SecretError, get_secret
+
+DEFAULT_RATE_LIMIT_PATH = Path(__file__).resolve().parent / "state" / "nightwatch_rate_limit.json"
+
+
+def parse_retry_after_seconds(
+    header_val: str | None,
+    *,
+    default: float = 5.0,
+    now_ts: float | None = None,
+) -> float:
+    """Parse HTTP Retry-After (seconds or HTTP-date) without truncating long cooldowns."""
+    raw = str(header_val or "").strip()
+    if not raw:
+        return max(1.0, float(default))
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = float(now_ts) if now_ts is not None else time.time()
+        return max(1.0, dt.timestamp() - now)
+    except (TypeError, ValueError, OverflowError):
+        return max(1.0, float(default))
+
+
+class RateLimitCoordinator:
+    """Cross-process Nightwatch RPM (<60 RPM), snapshot (>=1s), and 429 cooldown coordinator."""
+
+    def __init__(
+        self,
+        path: Path | str = DEFAULT_RATE_LIMIT_PATH,
+        *,
+        max_rpm: int = 55,
+        min_snapshot_interval_sec: float = 1.05,
+        min_interval_sec: float = 0.25,
+        time_fn=time.time,
+        sleep_fn=time.sleep,
+    ):
+        self.path = Path(path)
+        self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        self.max_rpm = max(1, int(max_rpm))
+        self.min_snapshot_interval_sec = max(1.0, float(min_snapshot_interval_sec))
+        self.min_interval_sec = max(0.0, float(min_interval_sec))
+        self._time = time_fn
+        self._sleep = sleep_fn
+
+    @contextmanager
+    def _locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = self.lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+    def _read_state(self) -> dict:
+        if not self.path.exists():
+            return {"req_timestamps": [], "last_snapshot_at": 0.0, "last_request_at": 0.0, "cooldown_until": 0.0}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {"req_timestamps": [], "last_snapshot_at": 0.0, "last_request_at": 0.0, "cooldown_until": 0.0}
+
+    def _write_state(self, state: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(state))
+                fh.flush()
+            os.replace(tmp_path, self.path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _try_acquire_once(self, *, is_snapshot: bool) -> float:
+        with self._locked():
+            now = float(self._time())
+            state = self._read_state()
+            req_ts = sorted(
+                float(t)
+                for t in (state.get("req_timestamps") or [])
+                if isinstance(t, (int, float)) and (now - 60.0) < float(t) <= (now + 5.0)
+            )
+            last_snap = float(state.get("last_snapshot_at") or 0.0)
+            last_req = float(state.get("last_request_at") or 0.0)
+            cooldown = float(state.get("cooldown_until") or 0.0)
+
+            waits = [0.0]
+            if cooldown > now:
+                waits.append(cooldown - now)
+            if is_snapshot and last_snap > 0.0 and (last_snap + self.min_snapshot_interval_sec) > now:
+                waits.append((last_snap + self.min_snapshot_interval_sec) - now)
+            if last_req > 0.0 and (last_req + self.min_interval_sec) > now:
+                waits.append((last_req + self.min_interval_sec) - now)
+            if len(req_ts) >= self.max_rpm:
+                waits.append((req_ts[-self.max_rpm] + 60.0) - now)
+
+            wait = max(waits)
+            if wait > 1e-6:
+                return wait
+
+            req_ts.append(now)
+            state["req_timestamps"] = req_ts
+            state["last_request_at"] = now
+            if is_snapshot:
+                state["last_snapshot_at"] = now
+            state["cooldown_until"] = cooldown if cooldown > now else 0.0
+            self._write_state(state)
+            return 0.0
+
+    def acquire(self, *, is_snapshot: bool = False) -> None:
+        for _ in range(240):
+            wait = self._try_acquire_once(is_snapshot=is_snapshot)
+            if wait <= 0.0:
+                return
+            self._sleep(wait)
+        raise NightwatchError("Nightwatch rate-limit coordinator wait timeout")
+
+    def record_rate_limit(self, retry_after_sec: float) -> float:
+        wait = max(1.0, float(retry_after_sec))
+        with self._locked():
+            now = float(self._time())
+            state = self._read_state()
+            cur = float(state.get("cooldown_until") or 0.0)
+            state["cooldown_until"] = max(cur, now + wait)
+            self._write_state(state)
+        return wait
 
 
 class NightwatchError(RuntimeError):
@@ -19,7 +164,17 @@ class NightwatchError(RuntimeError):
 
 
 class NightwatchClient:
-    def __init__(self, key: str | None = None, opener=urlopen, *, min_interval_seconds: float = 1.2):
+    def __init__(
+        self,
+        key: str | None = None,
+        opener=urlopen,
+        *,
+        min_interval_seconds: float = 1.2,
+        coordinator: RateLimitCoordinator | None = None,
+        rate_limit_path: Path | str | None = None,
+        time_fn=time.time,
+        sleep_fn=time.sleep,
+    ):
         if key:
             self._key = key
         else:
@@ -31,18 +186,43 @@ class NightwatchClient:
             raise NightwatchError("YEHANGSHE_API_KEY is not set")
         self._opener = opener
         self._min_interval = max(0.0, float(min_interval_seconds))
+        self._time = time_fn
+        self._sleep = sleep_fn
         self._last_request = 0.0
         self.monthly_remaining = None
+        if coordinator is not None:
+            self._coordinator: RateLimitCoordinator | None = coordinator
+        elif rate_limit_path is not None:
+            self._coordinator = RateLimitCoordinator(
+                rate_limit_path,
+                min_interval_sec=self._min_interval,
+                time_fn=time_fn,
+                sleep_fn=sleep_fn,
+            )
+        elif opener is urlopen:
+            self._coordinator = RateLimitCoordinator(
+                DEFAULT_RATE_LIMIT_PATH,
+                min_interval_sec=self._min_interval,
+                time_fn=time_fn,
+                sleep_fn=sleep_fn,
+            )
+        else:
+            self._coordinator = None
 
     def get(self, path: str, max_attempts: int = 4) -> dict:
         if not path.startswith("/v1/"):
             raise ValueError("unexpected API path")
+        is_snapshot = "/snapshot" in path
         for attempt in range(max_attempts):
-            # Account is shared; this client stays below 50 RPM and <=1 snapshot/sec.
-            delay = self._min_interval - (time.monotonic() - self._last_request)
-            if delay > 0:
-                time.sleep(delay)
-            self._last_request = time.monotonic()
+            # Account is shared; enforce shared RPM, snapshot (>=1s), and 429 cooldowns.
+            if self._coordinator is not None:
+                self._coordinator.acquire(is_snapshot=is_snapshot)
+            else:
+                now_t = float(self._time())
+                delay = self._min_interval - (now_t - self._last_request)
+                if delay > 0 and self._last_request > 0.0:
+                    self._sleep(delay)
+                self._last_request = float(self._time())
             req = Request("https://api.yehangshe.com" + path,
                           headers={"Authorization": "Bearer " + self._key,
                                    "Accept": "application/json"})
@@ -52,7 +232,7 @@ class NightwatchClient:
                     if getattr(response, "status", 200) == 202:
                         if attempt + 1 < max_attempts:
                             wait = body.get("_meta", {}).get("retry_after_seconds", 5)
-                            time.sleep(max(1.0, min(30.0, float(wait))))
+                            self._sleep(max(1.0, min(30.0, float(wait))))
                             continue
                         raise NightwatchError("Nightwatch data still materializing")
                     remaining = response.headers.get("X-Quota-Remaining")
@@ -78,7 +258,7 @@ class NightwatchClient:
                                 retry_after_seconds=wait,
                             ) from None
                         if attempt + 1 < max_attempts:
-                            time.sleep(max(1.0, min(30.0, wait)))
+                            self._sleep(max(1.0, min(30.0, wait)))
                             continue
                         raise NightwatchError(
                             "Nightwatch read model unavailable",
@@ -92,9 +272,24 @@ class NightwatchClient:
                             exhausted = False
                         if exhausted:
                             raise NightwatchError("monthly quota exhausted") from None
+                        wait = parse_retry_after_seconds(
+                            exc.headers.get("Retry-After") if exc.headers else None,
+                            now_ts=float(self._time()),
+                        )
+                        if self._coordinator is not None:
+                            self._coordinator.record_rate_limit(wait)
+                        if wait > 90.0:
+                            raise NightwatchError(
+                                f"Nightwatch rate limited (retry_after={int(round(wait))}s)",
+                                retry_after_seconds=wait,
+                            ) from None
                         if attempt + 1 < max_attempts:
-                            time.sleep(max(1.0, min(60.0, float(exc.headers.get("Retry-After", "5")))))
+                            self._sleep(wait)
                             continue
+                        raise NightwatchError(
+                            f"Nightwatch rate limited (retry_after={int(round(wait))}s)",
+                            retry_after_seconds=wait,
+                        ) from None
                     if body is None and exc.code not in (503, 429):
                         try:
                             body = json.load(exc)

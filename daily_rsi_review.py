@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -201,11 +202,23 @@ def classify_loss_reflection(engine: str, trade: dict[str, Any]) -> tuple[str, s
         )
 
     if any(k in reason for k in ("INITIAL_STOP", "HARD_STOP", "SPOT_STOP", "RATCHET_SOFT_STOP", "LOSS_LIMIT")):
-        if roi is not None and roi <= -25.0:
-            return (
-                "EXECUTION_SLIPPAGE",
-                f"止损穿仓滑移（预期约 -20%~-22%，实际平在 {roi:+.1f}%，净亏 ${pnl:.2f}）",
-            )
+        if engine == "spx_vertical":
+            if "LOSS_LIMIT" in reason and roi is not None and roi <= -135.0:
+                return (
+                    "EXECUTION_SLIPPAGE",
+                    f"信用价差 1×Credit 止损穿仓滑移（预期约 -100%，实际平在 {roi:+.1f}%，净亏 ${pnl:.2f}）",
+                )
+            if "LOSS_LIMIT" not in reason and roi is not None and roi <= -125.0:
+                return (
+                    "EXECUTION_SLIPPAGE",
+                    f"信用价差止损超预期滑移（实际 ROI {roi:+.1f}%，净亏 ${pnl:.2f}）",
+                )
+        else:
+            if roi is not None and roi <= -25.0:
+                return (
+                    "EXECUTION_SLIPPAGE",
+                    f"买方止损穿仓滑移（预期约 -20%~-22%，实际平在 {roi:+.1f}%，净亏 ${pnl:.2f}）",
+                )
 
     if "STAGNATION" in reason or "DEAD_MOMENTUM" in reason:
         return (
@@ -329,6 +342,16 @@ def _load_distilled_day(hub_dir: Path, date_et: str) -> dict[str, Any] | None:
         return None
 
 
+def _contains_token(text: str, phrases: tuple[str, ...]) -> bool:
+    for p in phrases:
+        if p.isascii() and p.replace("-", "").replace(" ", "").isalnum():
+            if re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", text):
+                return True
+        elif p in text:
+            return True
+    return False
+
+
 def cross_match_junkman(
     day_distilled: dict[str, Any] | None,
     day_reflections: list[dict[str, Any]],
@@ -337,6 +360,7 @@ def cross_match_junkman(
     if not day_distilled or not day_reflections:
         return []
     kps = day_distilled.get("knowledge_points") or []
+    day_has_images = int(day_distilled.get("image_count") or 0) > 0
     matches: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     for tr in day_reflections:
@@ -354,15 +378,37 @@ def cross_match_junkman(
                 str(kp.get("when_to_use") or ""),
             ]).lower()
             reasons: list[str] = []
-            if tk and (tk in kp_tks or (tk == "SPX" and ("SPXW" in kp_tks or "ES" in kp_tks))):
+            ticker_matched = bool(tk and (tk in kp_tks or (tk == "SPX" and ("SPXW" in kp_tks or "ES" in kp_tks))))
+            if ticker_matched:
                 reasons.append(f"同标的 {tk}")
-            if bucket == "BAD_REGIME_ENTRY" and any(w in kp_text for w in ("vwap", "均值回归", "12:00", "前高", "接飞刀", "put-ask", "高iv", "震荡")):
+
+            root_matched = False
+            if bucket == "BAD_REGIME_ENTRY" and _contains_token(
+                kp_text, ("vwap", "均值回归", "12:00", "破前高", "接飞刀", "put-ask", "高iv", "高波动", "箱体震荡")
+            ):
                 reasons.append("Junkman 当日提示过入场环境/反例约束")
-            if bucket == "PROFIT_GIVEBACK" and any(w in kp_text for w in ("锁利", "立刻", "回吐", "tp", "反抽")):
+                root_matched = True
+            elif bucket == "PROFIT_GIVEBACK" and _contains_token(
+                kp_text, ("锁利", "回吐", "保本", "移动止盈", "止盈", "反抽", "trailing")
+            ):
                 reasons.append("Junkman 当日强调快速锁利/拒回立刻离场")
-            if hhmm >= "11:45" and ("12:00" in kp_text or "12点" in kp_text or "午" in kp_text):
+                root_matched = True
+            elif bucket == "EXECUTION_SLIPPAGE" and _contains_token(
+                kp_text, ("流动性", "点差", "滑点", "假突破")
+            ):
+                reasons.append("Junkman 当日提示点差/流动性滑点风险")
+                root_matched = True
+            elif bucket == "DIRECTION_WRONG" and _contains_token(
+                kp_text, ("gamma flip", "king strike", "gex", "大紫", "破位回收", "假跌破")
+            ):
+                reasons.append("Junkman 当日分析结构位/方向关键阈值")
+                root_matched = True
+
+            if hhmm >= "11:45" and _contains_token(kp_text, ("12:00", "12点", "午盘分水岭", "未破前高", "破前高")):
                 reasons.append("午盘时段契合 12:00 ET 破前高分水岭")
-            if len(reasons) >= 2:
+
+            kp_has_images = bool(kp.get("local_images") or kp.get("evidence_images") or day_has_images)
+            if ticker_matched and root_matched and len(reasons) >= 2:
                 pair = (str(tr.get("trade_id") or ""), str(kp.get("id") or kp.get("title") or ""))
                 if pair in seen_pairs:
                     continue
@@ -377,6 +423,7 @@ def cross_match_junkman(
                     "kp_id": str(kp.get("id") or ""),
                     "kp_title": str(kp.get("title") or ""),
                     "match_reasons": reasons,
+                    "has_image_evidence": kp_has_images,
                 })
     return matches[:12]
 
@@ -432,11 +479,11 @@ def generate_auto_rsi_proposals(
     engine_reports: dict[str, Any],
     cross_matches: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Generate CANDIDATE RSI proposals only when anti-overfitting counts are met."""
+    """Generate CANDIDATE/HYPOTHESIS RSI proposals only when multi-day repetition counts are met."""
     out: list[dict[str, Any]] = []
-    match_note_by_eng: dict[str, list[str]] = defaultdict(list)
+    matches_by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for m in cross_matches:
-        match_note_by_eng[str(m.get("engine") or "")].append(f"{m.get('kp_title')}({m.get('opened_at_et')})")
+        matches_by_key[(str(m.get("engine") or ""), str(m.get("loss_bucket") or ""))].append(m)
 
     for eng, rep in engine_reports.items():
         cum = rep.get("cumulative") or {}
@@ -444,39 +491,51 @@ def generate_auto_rsi_proposals(
         for bkt, info in loss_buckets.items():
             cnt = int(info.get("count") or 0)
             days = int(info.get("distinct_days") or 0)
-            # Anti-overfitting gate: NEVER emit from 1-2 single-day losses
+            # Repetition screen only (true OOS promotion requires strategy_eval_gate walk-forward proof)
             if not ((cnt >= 3 and days >= 2) or cnt >= 5):
                 continue
+            bkt_matches = matches_by_key.get((eng, bkt), [])
+            match_notes = [f"{m.get('kp_title')}({m.get('opened_at_et')})" for m in bkt_matches]
+            has_img = any(bool(m.get("has_image_evidence")) for m in bkt_matches)
             tpl = _BUCKET_PROPOSAL_TEMPLATES.get((eng, bkt))
             if tpl is None:
-                title = f"{rep.get('label', eng)} 重复根因 {bkt} 治理（累计 {cnt} 笔 / 跨 {days} 天）"
+                title = f"{rep.get('label', eng)} 重复根因 {bkt} 治理"
                 target_file = f"{eng}.py"
                 hypothesis = (
                     f"{bkt} 已在 {days} 个交易日累计发生 {cnt} 笔，合计影响 ${float(info.get('total_pnl_usd') or 0.0):+.2f}。"
                 )
-                suggested = "收集结构与盘口特征样本并构造对比回放后，通过 strategy_eval_gate.py 验证再改动。"
+                suggested = "收集结构与盘口特征样本并构造对比回放后，通过 strategy_eval_gate.py Walk-Forward OOS 验证再改动。"
             else:
                 title = tpl["title"]
                 target_file = tpl["target_file"]
                 hypothesis = tpl["hypothesis"] + f"（实测累计 {cnt} 笔 / 跨 {days} 日，净影响 ${float(info.get('total_pnl_usd') or 0.0):+.2f}）"
                 suggested = tpl["suggested_change"]
 
-            if match_note_by_eng.get(eng):
-                suggested += f" 当日 Junkman 交叉印证：{'; '.join(match_note_by_eng[eng][:2])}。"
+            if match_notes:
+                suggested += f" 当日 Junkman 交叉印证：{'; '.join(match_notes[:2])}。"
 
-            digest = hashlib.sha1(f"{eng}:{bkt}:{title}".encode("utf-8")).hexdigest()[:10]
+            if has_img:
+                ev_tier = "图文已确认"
+            elif bkt_matches:
+                ev_tier = "文字证据"
+            else:
+                ev_tier = "研究假设"
+
             out.append({
-                "id": f"rsi-auto-{eng}-{bkt.lower()}-{digest[:6]}",
+                "id": f"rsi-auto-{eng}-{bkt.lower()}-v1",
+                "root_cause_key": f"{eng}:{bkt}",
                 "date_et": date_et,
+                "as_of_date_et": date_et,
                 "engine": eng.upper(),
                 "target_file": target_file,
                 "title": title,
                 "coverage": "PARAM_TUNE" if bkt in ("BAD_REGIME_ENTRY", "PROFIT_GIVEBACK") else "NEW_GAP",
                 "status": "CANDIDATE",
-                "evidence_tier": "图文已确认" if match_note_by_eng.get(eng) else "研究假设",
+                "lifecycle_stage": "HYPOTHESIS",
+                "evidence_tier": ev_tier,
                 "hypothesis": hypothesis,
                 "suggested_change": suggested,
-                "verification_plan": "运行本地账本回测与 strategy_eval_gate.py（交易日粒度 DSR + Purged CPCV + 压力滑点），确认正期望后由人工批准升级。",
+                "verification_plan": "运行本地账本回测与 strategy_eval_gate.py（交易日粒度 DSR + Walk-Forward 样本外 + 压力滑点），确认正期望后由人工批准升级。",
                 "source": "daily_rsi_review",
                 "stats": {"count": cnt, "distinct_days": days, "total_pnl_usd": info.get("total_pnl_usd")},
             })
@@ -536,10 +595,10 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
                 f"↔ **{m['kp_title']}**（{'；'.join(m['match_reasons'])}）"
             )
 
-    lines.extend(["", "## 四、防过拟合校验通过的自动 RSI 候选提案", ""])
+    lines.extend(["", "## 四、自动 RSI 候选假设提案（待 Walk-Forward 样本外验证）", ""])
     props = report.get("auto_proposals") or []
     if not props:
-        lines.append("- 本日无新增或达标候选提案（防过拟合门禁要求同类根因累计 `>=3 笔且跨 >=2 日` 或 `>=5 笔`）。")
+        lines.append("- 本日无新增或达标候选假设（初筛门禁要求同类根因累计 `>=3 笔且跨 >=2 日` 或 `>=5 笔`，正式晋级仍需通过 Walk-Forward 样本外验证）。")
     else:
         for p in props:
             lines.append(f"- **`{p['id']}`** [`{p['engine']}`] {p['title']} → `{p['target_file']}`")
@@ -584,7 +643,12 @@ def run_daily_rsi_review(
         try:
             seg_trades = seg.load_ledger_trades(eng, db_path=db_path, as_of_date_et=target_date)
             cap = float(seg.LEDGER_SPECS[eng]["capital_usd"])
-            gate_out = seg.evaluate_promotion_gate(eng, seg_trades, capital_usd=cap)
+            gate_out = seg.evaluate_promotion_gate(
+                eng,
+                seg_trades,
+                capital_usd=cap,
+                n_trials=seg.DEFAULT_PROMOTION_TRIALS,
+            )
         except Exception as exc:
             gate_out = {"verdict": "ERROR", "error": str(exc)}
 
@@ -596,6 +660,7 @@ def run_daily_rsi_review(
             "eval_gate": {
                 "status": verdict,
                 "promotion_ready": verdict == "PROMOTE_READY",
+                "n_trials": (gate_out.get("daily_stats") or {}).get("n_trials", seg.DEFAULT_PROMOTION_TRIALS),
                 "gates": gate_out.get("gates") or {},
             },
         }

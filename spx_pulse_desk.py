@@ -511,6 +511,7 @@ class PulseDeskService:
         self._last_t3_mark_at: datetime | None = None
         self._last_t3_urgent_at: datetime | None = None
         self._last_skew_saved_minute: str = ""
+        self._nday_skew_baseline: dict[str, Any] | None = None
         self._last_spot_ts: datetime | None = None
         self._last_sibling_ts: datetime | None = None
         self._latest_micro_at: datetime | None = None
@@ -577,7 +578,12 @@ class PulseDeskService:
         # 1) Dealer GEX live (ETag conditional) or cached 1m GEX close if historical
         try:
             if sess == latest_sess:
-                gex_body, new_etag, rem = dealer_gex_live(client._key, ticker=tk, etag=self.gex_etag)
+                gex_body, new_etag, rem = dealer_gex_live(
+                    client._key,
+                    ticker=tk,
+                    etag=self.gex_etag,
+                    coordinator=getattr(client, "_coordinator", None),
+                )
                 with self._lock:
                     self.gex_etag = new_etag
                     if rem is not None:
@@ -766,6 +772,7 @@ class PulseDeskService:
             self._last_sibling_fetch_at = 0.0
             self._last_sibling_ws_at = 0.0
             self._last_skew_saved_minute = ""
+            self._nday_skew_baseline = None
             self.flow_bars_1m = []
             self.gex_live = {}
             self.gex_etag = None
@@ -1252,7 +1259,12 @@ class PulseDeskService:
             return False
         tk = self.ticker
         try:
-            body, new_etag, rem = dealer_gex_live(api_key, ticker=tk, etag=self.gex_etag)
+            body, new_etag, rem = dealer_gex_live(
+                api_key,
+                ticker=tk,
+                etag=self.gex_etag,
+                coordinator=getattr(self.client, "_coordinator", None),
+            )
             with self._lock:
                 if self.ticker != tk:
                     return False
@@ -1548,10 +1560,11 @@ class PulseDeskService:
                 self.pending_trades.clear()
 
                 micro_snap = self.micro.update(spot, fresh_contracts, now, trades=trades_5s)
+                if self._nday_skew_baseline is not None:
+                    micro_snap["nday_skew_baseline"] = dict(self._nday_skew_baseline)
                 et_min = str(micro_snap.get("et_time") or "")[:5]
                 skew_to_save: tuple[str, str, str, dict[str, Any]] | None = None
                 if micro_snap.get("available") and self.ticker == "SPX" and len(et_min) == 5 and et_min != self._last_skew_saved_minute:
-                    self._last_skew_saved_minute = et_min
                     skew_to_save = (self.ticker, self.session_date_et, et_min, dict(micro_snap))
                 self.latest_micro_frame = micro_snap
                 self._latest_micro_at = now
@@ -1578,12 +1591,19 @@ class PulseDeskService:
 
         if skew_to_save is not None:
             tk_s, sess_s, min_s, snap_s = skew_to_save
-            self.store.save_skew_minute(ticker=tk_s, session_date_et=sess_s, et_minute=min_s, point=snap_s)
-            baseline = self.store.get_skew_nday_baseline(tk_s, min_s, exclude_session=sess_s)
-            if baseline.get("rr25_mean") is not None and baseline.get("rr25_sd") and snap_s.get("rr25") is not None:
-                baseline["rr25_nday_z"] = round((float(snap_s["rr25"]) - float(baseline["rr25_mean"])) / float(baseline["rr25_sd"]), 2)
-            with self._lock:
-                self.latest_micro_frame["nday_skew_baseline"] = baseline
+            try:
+                self.store.save_skew_minute(ticker=tk_s, session_date_et=sess_s, et_minute=min_s, point=snap_s)
+                baseline = self.store.get_skew_nday_baseline(tk_s, min_s, exclude_session=sess_s)
+                if baseline.get("rr25_mean") is not None and baseline.get("rr25_sd") and snap_s.get("rr25") is not None:
+                    baseline["rr25_nday_z"] = round((float(snap_s["rr25"]) - float(baseline["rr25_mean"])) / float(baseline["rr25_sd"]), 2)
+                with self._lock:
+                    if self.ticker == tk_s and self.session_date_et == sess_s:
+                        self._last_skew_saved_minute = min_s
+                        self._nday_skew_baseline = dict(baseline)
+                        self.latest_micro_frame["nday_skew_baseline"] = dict(baseline)
+            except Exception as exc:
+                with self._lock:
+                    self.ws_status["last_error"] = f"Skew DB: {str(exc)[:100]}"
 
         emitted_res = self._check_and_deliver_live_resonance(now)
 
@@ -2214,6 +2234,9 @@ class PulseDeskService:
             gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
             flow_cum = compute_cumulative_flow(flow_1m, step_sec=60)
             micro_snap = self.micro.snapshot()
+            nday_base = dict(self._nday_skew_baseline) if self._nday_skew_baseline else None
+            if nday_base is not None:
+                micro_snap["nday_skew_baseline"] = nday_base
             orders_for_res = list(self.cached_flow_orders)
             if not orders_for_res and self.generations:
                 orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
@@ -2269,6 +2292,7 @@ class PulseDeskService:
                 "pulse_logs": list(self.tracker.logs),
                 "resonance_signals": resonance_signals,
                 "micro": micro_snap,
+                "nday_skew_baseline": nday_base,
                 "recent_tape": list(self.recent_tape)[:40],
                 "safety": SAFETY_TEXT,
                 "safety_code": OBSERVATION_SAFETY,
