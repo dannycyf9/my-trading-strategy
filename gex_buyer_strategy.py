@@ -14,6 +14,8 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from market_calendar import nyse_flat_by_hm, nyse_session_boundaries
+
 ET = ZoneInfo("America/New_York")
 
 DEFAULT_WATCHLIST = (
@@ -474,6 +476,7 @@ def evaluate_exit_tick(
     current_option_ask: float | None = None,
     atr_5m: float | None = None,
     option_delta: float | None = None,
+    session_date: date | None = None,
 ) -> tuple[str, str | None, float]:
     """Dual-track mark-to-market exit engine: HOLD, SCALE_OUT_50, or CLOSE_ALL."""
     unrealized_roi_pct = round(((current_option_price - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
@@ -559,7 +562,12 @@ def evaluate_exit_tick(
             return "SCALE_OUT_50", "SCALE_OUT_50_OVERNIGHT", current_option_price
         return "HOLD", ("HOLD_STOPS_ON_HOLD" if stops_on_hold else None), current_option_price
 
-    if pos.is_0dte and current_et_hhmm >= w.eod_0dte_force_close_hhmm:
+    eod_flat_hm = (
+        nyse_flat_by_hm(session_date, default_hm=w.eod_0dte_force_close_hhmm, lead_minutes=20)
+        if session_date is not None
+        else w.eod_0dte_force_close_hhmm
+    )
+    if pos.is_0dte and current_et_hhmm >= eod_flat_hm:
         return "CLOSE_ALL", "EOD_0DTE_CLOSE", current_option_price
 
     if stop_spot_hit and pos.spot_stop_hits >= req_hits:
@@ -685,6 +693,7 @@ def parse_heatmap_frame(
     now: datetime,
     *,
     check_freshness: bool = True,
+    enforce_causal: bool = True,
     max_dte: int = 7,
 ) -> HeatmapFrame:
     """Validate and normalize one Nightwatch Heatmap snapshot into HeatmapFrame."""
@@ -699,9 +708,12 @@ def parse_heatmap_frame(
     today_str = now_et.date().isoformat()
     if data.get("session_date_et") != today_str:
         raise BuyerDataError("heatmap session date mismatch")
-    bucket_at = parse_ts(str(data.get("generated_at", "")))
+    raw_bucket = data.get("bucket_at") or data.get("generated_at", "")
+    bucket_at = parse_ts(str(raw_bucket))
+    if enforce_causal and now < bucket_at + timedelta(minutes=5):
+        raise BuyerDataError("heatmap bucket unavailable causally")
     if check_freshness:
-        if now < bucket_at + timedelta(minutes=5) or now - bucket_at > timedelta(minutes=11):
+        if now - bucket_at > timedelta(minutes=11):
             raise BuyerDataError("heatmap bucket unavailable or stale")
     raw_spot = data.get("spot_usd")
     if isinstance(raw_spot, bool) or raw_spot is None:
@@ -1306,8 +1318,19 @@ def evaluate_gex_buyer(
     cur = history[-1]
     now_et = now.astimezone(ET)
     clock = now_et.time()
-    if clock < time(9, 45) or clock >= time(15, 0):
-        return None, ["entry window is 09:45-15:00 ET"]
+    bounds = nyse_session_boundaries(
+        now_et.date(),
+        entry_end_default=(15, 0),
+        entry_lead_minutes=60,
+        flat_default=(15, 40),
+        flat_lead_minutes=20,
+        loop_end_default=(15, 50),
+        loop_lead_minutes=10,
+    )
+    end_h, end_m = bounds["entry_end_hm"]
+    entry_end = time(end_h, end_m)
+    if clock < time(9, 45) or clock >= entry_end:
+        return None, [f"entry window is 09:45-{entry_end.strftime('%H:%M')} ET"]
     if len(history) < 3:
         return None, [f"need >= 3 heatmap frames ({len(history)}/3)"]
 

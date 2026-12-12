@@ -18,7 +18,7 @@ import json
 import sqlite3
 import sys
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -71,22 +71,38 @@ def _et_hhmm_from_iso(raw: Any) -> str:
 def load_detailed_closed_trades(
     engine: str,
     db_path: Path,
+    *,
+    as_of_date_et: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load closed trades with rich diagnostics for loss_reflection classification."""
     if not db_path.exists():
         return []
+    cutoff_et: datetime | None = None
+    if as_of_date_et is not None:
+        d_cut = date.fromisoformat(str(as_of_date_et).strip())
+        cutoff_et = datetime(d_cut.year, d_cut.month, d_cut.day, tzinfo=ET) + timedelta(days=1)
+
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
         if not cols:
             return []
+        if "closed_at" not in cols:
+            raise ValueError(f"positions table missing closed_at column in {engine}")
         where = "status = 'CLOSED' AND ledger = 'MAIN'" if engine == "flow" else "status = 'CLOSED'"
-        order_col = "COALESCE(closed_at, opened_at)" if "closed_at" in cols else "opened_at"
-        rows = conn.execute(f"SELECT * FROM positions WHERE {where} ORDER BY session_date_et ASC, {order_col} ASC").fetchall()
+        rows = conn.execute(f"SELECT * FROM positions WHERE {where} ORDER BY closed_at ASC").fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
+            try:
+                closed_dt = seg.parse_ts_tz_strict(d.get("closed_at"))
+            except ValueError as exc:
+                raise ValueError(f"closed trade missing timezone-aware closed_at in {engine}: {exc}") from None
+            closed_et = closed_dt.astimezone(ET)
+            if cutoff_et is not None and closed_et >= cutoff_et:
+                continue
+            closed_date_et = closed_et.date().isoformat()
             if engine == "flow":
                 pnl = float(d.get("net_pnl_usd") or 0.0)
                 fees = float(d.get("entry_fee_usd") or 0.0) + float(d.get("exit_fee_usd") or 0.0)
@@ -122,10 +138,12 @@ def load_detailed_closed_trades(
                 "engine": engine,
                 "trade_id": tid,
                 "session_date_et": str(d.get("session_date_et") or ""),
+                "closed_date_et": closed_date_et,
+                "closed_at": closed_et.isoformat(),
                 "ticker": ticker,
                 "direction": direction,
                 "opened_at_et": _et_hhmm_from_iso(d.get("opened_at")),
-                "closed_at_et": _et_hhmm_from_iso(d.get("closed_at")),
+                "closed_at_et": closed_et.strftime("%H:%M"),
                 "entry_price": ent,
                 "exit_price": ex,
                 "roi_pct": round(roi, 2) if roi is not None else None,
@@ -268,7 +286,7 @@ def compute_engine_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     for t in losses:
         bkt, _ = classify_loss_reflection(str(t.get("engine") or ""), t)
         bucket_counts[bkt] += 1
-        bucket_days[bkt].add(str(t.get("session_date_et") or ""))
+        bucket_days[bkt].add(str(t.get("closed_date_et") or t.get("session_date_et") or ""))
         bucket_pnl[bkt] += float(t.get("pnl_usd") or 0.0)
         pk = _safe_float(t.get("peak_roi_pct"))
         if pk is not None and pk >= 10.0:
@@ -295,7 +313,7 @@ def compute_engine_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "expectancy_usd": round(expectancy, 2),
         "profit_factor": round(pf, 2),
         "giveback_losses": givebacks,
-        "distinct_days": len({str(t.get("session_date_et") or "") for t in trades if t.get("session_date_et")}),
+        "distinct_days": len({str(t.get("closed_date_et") or t.get("session_date_et") or "") for t in trades if (t.get("closed_date_et") or t.get("session_date_et"))}),
         "loss_buckets": loss_buckets,
     }
 
@@ -536,10 +554,12 @@ def run_daily_rsi_review(
     *,
     state_dir: Path | str = REPO_ROOT / "state",
     hub_dir: Path | str = REPO_ROOT / "knowledge_hub",
-    merge_proposals: bool = True,
+    merge_proposals: bool | None = None,
 ) -> dict[str, Any]:
     """Run full offline closed-loop daily RSI review for `date_et`."""
-    target_date = date_et or datetime.now(ET).date().isoformat()
+    today_et = datetime.now(ET).date().isoformat()
+    target_date = date_et or today_et
+    should_merge = (target_date == today_et) if merge_proposals is None else bool(merge_proposals)
     st_dir = Path(state_dir)
     hub = Path(hub_dir)
     engine_reports: dict[str, Any] = {}
@@ -548,8 +568,8 @@ def run_daily_rsi_review(
 
     for eng, (db_name, label) in ENGINE_DB_FILES.items():
         db_path = st_dir / db_name
-        all_trades = load_detailed_closed_trades(eng, db_path)
-        day_trades = [t for t in all_trades if t["session_date_et"] == target_date]
+        all_trades = load_detailed_closed_trades(eng, db_path, as_of_date_et=target_date)
+        day_trades = [t for t in all_trades if t["closed_date_et"] == target_date]
         day_trades_total += len(day_trades)
 
         for t in day_trades:
@@ -562,7 +582,7 @@ def run_daily_rsi_review(
                 })
 
         try:
-            seg_trades = seg.load_ledger_trades(eng, db_path=db_path)
+            seg_trades = seg.load_ledger_trades(eng, db_path=db_path, as_of_date_et=target_date)
             cap = float(seg.LEDGER_SPECS[eng]["capital_usd"])
             gate_out = seg.evaluate_promotion_gate(eng, seg_trades, capital_usd=cap)
         except Exception as exc:
@@ -584,7 +604,7 @@ def run_daily_rsi_review(
     cross_matches = cross_match_junkman(distilled, daily_reflections)
     auto_proposals = generate_auto_rsi_proposals(target_date, engine_reports, cross_matches)
 
-    if merge_proposals and auto_proposals:
+    if should_merge and auto_proposals:
         jd.merge_rsi_proposals(hub, auto_proposals)
 
     report = {
@@ -618,13 +638,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", default=str(REPO_ROOT / "state"), help="State SQLite directory")
     parser.add_argument("--hub-dir", default=str(REPO_ROOT / "knowledge_hub"), help="Knowledge hub directory")
     parser.add_argument("--no-merge", action="store_true", help="Do not merge auto proposals into rsi_proposals.json")
+    parser.add_argument("--merge-proposals", action="store_true", help="Explicitly merge proposals even when replaying a historical date")
     args = parser.parse_args(argv)
 
+    merge_arg: bool | None = False if args.no_merge else (True if args.merge_proposals else None)
     res = run_daily_rsi_review(
         args.date.strip() or None,
         state_dir=Path(args.state_dir).expanduser(),
         hub_dir=Path(args.hub_dir).expanduser(),
-        merge_proposals=not args.no_merge,
+        merge_proposals=merge_arg,
     )
     print(json.dumps({
         "action": "daily_rsi_review",

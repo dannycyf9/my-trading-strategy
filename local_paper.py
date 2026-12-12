@@ -13,7 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from spread_exit import SpreadPosition, evaluate_exit
-from spx_vertical import ts
+from spx_vertical import InvalidData, ts, validate_vertical_open_quote
 
 STATE = Path("state/shadow_book.sqlite3")
 SLIPPAGE_POINTS = 0.10  # conservative net spread price adjustment on each side
@@ -126,17 +126,18 @@ class ShadowBook:
             raise ShadowError("invalid spread side")
         q = observation["quote"]
         session = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        try:
+            vq = validate_vertical_open_quote(q, side, now, require_meta=False)
+        except InvalidData as exc:
+            msg = str(exc)
+            if "older than 15 seconds" in msg or "in the future" in msg:
+                raise ShadowError(f"opening quote stale: {msg}") from None
+            raise ShadowError(f"opening quote invalid: {msg}") from None
         stamp = ts(q["quoted_at"])
-        if not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2):
-            raise ShadowError("opening quote stale")
-        if side == "PUT_CREDIT":
-            width = float(q["short_strike"]) - float(q["long_strike"])
-            right = "P"
-        else:
-            width = float(q["long_strike"]) - float(q["short_strike"])
-            right = "C"
-        credit = round(float(q["short_bid"]) - float(q["long_ask"]) - SLIPPAGE_POINTS, 4)
-        if width not in (5.0, 10.0) or not (0 < credit < width) or not math.isfinite(credit):
+        width = vq["width"]
+        right = "P" if side == "PUT_CREDIT" else "C"
+        credit = round(vq["short_bid"] - vq["long_ask"] - SLIPPAGE_POINTS, 4)
+        if not (0 < credit < width) or not math.isfinite(credit):
             raise ShadowError("shadow spread price invalid")
         max_loss = round((width - credit) * 100, 2)
         if max_loss > 500 or max_loss > 5000 - 1000:

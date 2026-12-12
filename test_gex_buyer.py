@@ -560,6 +560,62 @@ class GexBuyerTests(unittest.TestCase):
         self.assertIsNone(cand_pm)
         self.assertTrue(any("post-10:30 purple GEX expansion favors pin" in r for r in reasons_pm))
 
+    def test_p0_07_causal_replay_truncation_and_stale_spot_fallback(self):
+        t_replay = datetime(2026, 12, 1, 10, 30, 0, tzinfo=ET)
+        t_1010 = datetime(2026, 12, 1, 10, 10, 0, tzinfo=ET)
+        t_1015 = datetime(2026, 12, 1, 10, 15, 0, tzinfo=ET)
+        t_1030 = datetime(2026, 12, 1, 10, 30, 0, tzinfo=ET)
+        t_1035 = datetime(2026, 12, 1, 10, 35, 0, tzinfo=ET)
+        cells = [(139.0, 3.2e6), (141.0, -2.5e6), (143.0, 2.5e6), (144.0, 1.0e6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SnapshotStore(Path(tmp) / "snaps.sqlite3")
+            try:
+                for bt, sp in ((t_1010, 139.2), (t_1015, 139.5), (t_1030, 140.0), (t_1035, 141.0)):
+                    store.save("NVDA", _hm_payload("NVDA", bt, sp, cells), bt + timedelta(minutes=5))
+                frames = store.session_frames("NVDA", "2026-12-01", t_replay)
+                # At 10:30, only completed 10:10 and 10:15 buckets are visible
+                self.assertEqual([f.bucket_at for f in frames], [t_1010, t_1015])
+                self.assertEqual(store.latest_spots("2026-12-01", t_replay).get("NVDA"), 139.5)
+                # Stale spot (>900s old at 11:00 -> latest completed 10:35 ended 20m ago)
+                t_stale = t_1035 + timedelta(minutes=25)
+                self.assertNotIn("NVDA", store.latest_spots("2026-12-01", t_stale))
+            finally:
+                store.close()
+
+    def test_p0_08_halfday_eod_close_and_entry_cutoff(self):
+        pos = PositionState(
+            position_id="hd-1", ticker="NVDA", direction="BULLISH",
+            entry_spot=140.0, entry_option_price=3.0, initial_stop_loss_spot=135.0,
+            stop_loss_spot=135.0, target_spot=145.0, is_0dte=True,
+        )
+        hd = datetime(2026, 12, 24, 12, 39, tzinfo=ET).date()
+        self.assertEqual(
+            evaluate_exit_tick(pos, 140.0, 3.0, 5.0, current_et_hhmm=(12, 39), session_date=hd)[0],
+            "HOLD",
+        )
+        self.assertEqual(
+            evaluate_exit_tick(pos, 140.0, 3.0, 5.0, current_et_hhmm=(12, 40), session_date=hd)[:2],
+            ("CLOSE_ALL", "EOD_0DTE_CLOSE"),
+        )
+        self.assertEqual(
+            evaluate_exit_tick(pos, 140.0, 3.0, 5.0, current_et_hhmm=(12, 41), session_date=hd)[:2],
+            ("CLOSE_ALL", "EOD_0DTE_CLOSE"),
+        )
+        # Regular day 12:41 holds cleanly, 15:40 closes
+        reg = datetime(2026, 12, 1, 12, 41, tzinfo=ET).date()
+        self.assertEqual(
+            evaluate_exit_tick(pos, 140.0, 3.0, 5.0, current_et_hhmm=(12, 41), session_date=reg)[0],
+            "HOLD",
+        )
+        self.assertEqual(
+            evaluate_exit_tick(pos, 140.0, 3.0, 5.0, current_et_hhmm=(15, 40), session_date=reg)[:2],
+            ("CLOSE_ALL", "EOD_0DTE_CLOSE"),
+        )
+        # Half-day entry blocked at 12:41 ET
+        cand, reasons = evaluate_gex_buyer("NVDA", _springboard_history(datetime(2026, 12, 24, 11, 50, tzinfo=ET)), datetime(2026, 12, 24, 12, 41, tzinfo=ET))
+        self.assertIsNone(cand)
+        self.assertTrue(any("09:45-12:00 ET" in r for r in reasons))
+
 
 if __name__ == "__main__":
     unittest.main()

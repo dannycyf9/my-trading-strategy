@@ -248,7 +248,7 @@ class MonitorTests(unittest.TestCase):
             "invalidation_spot": 6000.0,
             "quote": {
                 "short_strike": 5980.0, "long_strike": 5975.0,
-                "short_bid": 2.5, "long_ask": 1.4,
+                "short_bid": 2.5, "short_ask": 2.6, "long_bid": 1.3, "long_ask": 1.4,
                 "quoted_at": self.now.isoformat(),
             },
         }
@@ -330,7 +330,7 @@ class MonitorTests(unittest.TestCase):
             "invalidation_spot": 6000.0,
             "quote": {
                 "short_strike": 5980.0, "long_strike": 5975.0,
-                "short_bid": 2.5, "long_ask": 1.4,
+                "short_bid": 2.5, "short_ask": 2.6, "long_bid": 1.3, "long_ask": 1.4,
                 "quoted_at": self.now.isoformat(),
             },
         }

@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from collections import deque
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,7 +43,7 @@ from desk_overlays import (
 )
 from discord_notifier import deliver as deliver_event
 from flow_strategy import parse_occ_symbol
-from market_calendar import is_nyse_trading_day, nyse_close_hm
+from market_calendar import is_nyse_trading_day, nyse_close_hm, nyse_session_boundaries
 from nightwatch_client import NightwatchClient, NightwatchError
 from nightwatch_stream import (
     NightwatchStreamManager,
@@ -86,18 +86,23 @@ def _latest_trading_date_et(now_utc: datetime | None = None) -> str:
 
 
 def _parse_ts(raw: Any) -> datetime | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, datetime):
-        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else None
     if isinstance(raw, (int, float)):
         v = float(raw)
+        if not math.isfinite(v):
+            return None
         if v > 1e12:
             v /= 1000.0
         return datetime.fromtimestamp(v, tz=timezone.utc)
+    s = str(raw).strip()
+    if not s:
+        return None
     try:
-        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
     except ValueError:
         return None
 
@@ -506,6 +511,11 @@ class PulseDeskService:
         self._last_t3_mark_at: datetime | None = None
         self._last_t3_urgent_at: datetime | None = None
         self._last_skew_saved_minute: str = ""
+        self._last_spot_ts: datetime | None = None
+        self._last_sibling_ts: datetime | None = None
+        self._latest_micro_at: datetime | None = None
+        self._latest_micro_session: str = ""
+        self._dropped_late_ticks: int = 0
 
     # ---------- Backfill & Context Switching ----------
 
@@ -704,12 +714,23 @@ class PulseDeskService:
             raise ValueError("session_date_et must be YYYY-MM-DD")
 
         with self._lock:
+            if self.t3_book is not None:
+                open_pos = self.t3_book.open_position()
+                if open_pos is not None and (
+                    tk != str(open_pos["ticker"]).strip().upper()
+                    or sess != str(open_pos["session_date_et"]).strip()
+                ):
+                    raise ValueError("cannot switch ticker or session_date_et while an open T3 shadow position exists")
             self.mode = "LIVE"
             self.ticker = tk
             self.session_date_et = sess
             self._manual_historical = (sess != _latest_trading_date_et())
             self.spot = None
             self.prev_spot = None
+            self._last_spot_ts = None
+            self._last_sibling_ts = None
+            self._latest_micro_at = None
+            self._latest_micro_session = ""
             self.prev_close = None
             self.bars_1m = []
             self.sibling_bars_1m = []
@@ -1225,17 +1246,42 @@ class PulseDeskService:
 
     # ---------- Real-time stream ingestion ----------
 
-    def ingest_index_price(self, ticker: str, price: float, ts_raw: Any) -> None:
-        ts_dt = _parse_ts(ts_raw) or datetime.now(timezone.utc)
+    def ingest_index_price(
+        self,
+        ticker: str,
+        price: float,
+        ts_raw: Any,
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
+        ts_dt = _parse_ts(ts_raw)
+        if ts_dt is None:
+            with self._lock:
+                self._dropped_late_ticks += 1
+            return
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ts_dt > ref_now + timedelta(seconds=5):
+            with self._lock:
+                self._dropped_late_ticks += 1
+            return
         tk = str(ticker or "").strip().upper()
         with self._lock:
             if self.mode != "LIVE":
+                return
+            if ts_dt.astimezone(ET).date().isoformat() != self.session_date_et:
+                self._dropped_late_ticks += 1
                 return
             if tk == "VIX":
                 self.vix = round(price, 2)
                 return
             if tk == "QQQ" and self.ticker == "SPX":
                 t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
+                if (
+                    (self._last_sibling_ts is not None and ts_dt < self._last_sibling_ts)
+                    or (self.sibling_bars_1m and t1m < int(self.sibling_bars_1m[-1]["time"]))
+                ):
+                    self._dropped_late_ticks += 1
+                    return
                 if not self.sibling_bars_1m or self.sibling_bars_1m[-1]["time"] < t1m:
                     self.sibling_bars_1m.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
                 else:
@@ -1243,13 +1289,21 @@ class PulseDeskService:
                     sb["high"] = max(sb["high"], price)
                     sb["low"] = min(sb["low"], price)
                     sb["close"] = price
+                self._last_sibling_ts = ts_dt
                 self._last_sibling_ws_at = ts_dt.timestamp()
                 return
             if tk != self.ticker:
                 return
+            t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
+            if (
+                (self._last_spot_ts is not None and ts_dt < self._last_spot_ts)
+                or (self.bars_1m and t1m < int(self.bars_1m[-1]["time"]))
+            ):
+                self._dropped_late_ticks += 1
+                return
             self.prev_spot = self.spot
             self.spot = float(price)
-            t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
+            self._last_spot_ts = ts_dt
             if not self.bars_1m or self.bars_1m[-1]["time"] < t1m:
                 self.bars_1m.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
             else:
@@ -1258,7 +1312,12 @@ class PulseDeskService:
                 b["low"] = min(b["low"], price)
                 b["close"] = price
 
-    def ingest_option_quote(self, quote_row: dict[str, Any]) -> None:
+    def ingest_option_quote(
+        self,
+        quote_row: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
         sym = str(quote_row.get("contract_symbol") or quote_row.get("symbol") or "").strip().upper().split(":")[-1]
         if not sym:
             return
@@ -1272,6 +1331,12 @@ class PulseDeskService:
         want_exp = nearest_option_expiration(self.session_date_et, self.ticker)
         if exp != want_exp:
             return
+        q_dt = _parse_ts(quote_row.get("quoted_at") or quote_row.get("as_of") or quote_row.get("timestamp"))
+        if q_dt is None:
+            return
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if q_dt > ref_now + timedelta(seconds=5) or q_dt.astimezone(ET).date().isoformat() != self.session_date_et:
+            return
         bid = quote_row.get("bid_usd") if quote_row.get("bid_usd") is not None else quote_row.get("bid")
         ask = quote_row.get("ask_usd") if quote_row.get("ask_usd") is not None else quote_row.get("ask")
         try:
@@ -1281,8 +1346,12 @@ class PulseDeskService:
             return
         bsz = quote_row.get("bid_size")
         asz = quote_row.get("ask_size")
-        q_dt = _parse_ts(quote_row.get("quoted_at") or quote_row.get("as_of") or quote_row.get("timestamp")) or datetime.now(timezone.utc)
         with self._lock:
+            prev = self.quotes_by_symbol.get(sym)
+            if prev is not None:
+                prev_dt = _parse_ts(prev.get("quoted_at"))
+                if prev_dt is not None and q_dt < prev_dt:
+                    return
             self.quotes_by_symbol[sym] = {
                 "symbol": sym,
                 "right": right,
@@ -1290,11 +1359,17 @@ class PulseDeskService:
                 "bid": bid_f,
                 "ask": ask_f,
                 "quoted_at": q_dt.isoformat(),
+                "received_at": ref_now.isoformat(),
                 "bid_size": int(bsz) if isinstance(bsz, (int, float)) and not isinstance(bsz, bool) else None,
                 "ask_size": int(asz) if isinstance(asz, (int, float)) and not isinstance(asz, bool) else None,
             }
 
-    def ingest_flow_trade(self, row: dict[str, Any]) -> None:
+    def ingest_flow_trade(
+        self,
+        row: dict[str, Any],
+        *,
+        now_utc: datetime | None = None,
+    ) -> None:
         if not isinstance(row, dict):
             return
         if row.get("kind") not in (None, "order"):
@@ -1309,7 +1384,12 @@ class PulseDeskService:
         want_tks = ("SPX", "SPXW") if self.ticker == "SPX" else (self.ticker,)
         if occ_tk not in want_tks:
             return
-        ts_dt = _parse_ts(row.get("occurred_at") or row.get("timestamp")) or datetime.now(timezone.utc)
+        ts_dt = _parse_ts(row.get("occurred_at") or row.get("timestamp"))
+        if ts_dt is None:
+            return
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ts_dt > ref_now + timedelta(seconds=5) or ts_dt.astimezone(ET).date().isoformat() != self.session_date_et:
+            return
         prem = float(row.get("premium_usd") or 0.0)
         cts = float(row.get("contracts") or row.get("size") or 0.0)
         if prem <= 0 or cts <= 0:
@@ -1333,6 +1413,7 @@ class PulseDeskService:
 
             trade = {
                 "ts_utc": ts_dt.isoformat(),
+                "received_at": ref_now.isoformat(),
                 "et_time": ts_dt.astimezone(ET).strftime("%H:%M:%S"),
                 "contract_symbol": sym,
                 "expiration": exp,
@@ -1353,15 +1434,20 @@ class PulseDeskService:
                 self.cached_flow_orders = self.cached_flow_orders[-4000:]
             self.recent_tape.appendleft(trade)
 
-            # Update live 1m Flow Call/Put bar
+            # Update live 1m Flow Call/Put bar monotonically
             t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
             if not self.flow_bars_1m or self.flow_bars_1m[-1]["time"] < t1m:
                 self.flow_bars_1m.append({"time": t1m, "call_premium_usd": 0.0, "put_premium_usd": 0.0})
-            fb = self.flow_bars_1m[-1]
-            if right == "C":
-                fb["call_premium_usd"] += prem
+                fb = self.flow_bars_1m[-1]
+            elif self.flow_bars_1m[-1]["time"] == t1m:
+                fb = self.flow_bars_1m[-1]
             else:
-                fb["put_premium_usd"] += prem
+                fb = None
+            if fb is not None:
+                if right == "C":
+                    fb["call_premium_usd"] += prem
+                else:
+                    fb["put_premium_usd"] += prem
 
     def _maybe_refresh_sibling_bars(self, now: datetime) -> None:
         """Maintain QQQ 1m bars via WS ticks (0 REST quota); only backfill once or fallback when WS silent >=180s."""
@@ -1395,41 +1481,64 @@ class PulseDeskService:
     def step_5s_frame(self, ts_utc: datetime | None = None) -> dict[str, Any]:
         """Advance engines by one causal 5-second frame (LIVE mode)."""
         now = ts_utc or datetime.now(timezone.utc)
-        self._maybe_refresh_sibling_bars(now)
-        emitted_res = self._check_and_deliver_live_resonance(now)
-        if self.t3_book is not None and self.mode == "LIVE" and not self._manual_historical:
+        if self.t3_book is not None and self.t3_book.open_position() is not None:
             self.maybe_mark_t3_shadow(now)
+        self._maybe_refresh_sibling_bars(now)
 
         with self._lock:
             if self.mode != "LIVE" or self.spot is None or not self.quotes_by_symbol:
-                if emitted_res:
-                    self._broadcast("tick", self.get_state())
-                return {"skipped": True, "mode": self.mode, "resonance_emitted": emitted_res}
-            spot = float(self.spot)
-            contracts = list(self.quotes_by_symbol.values())
-            trades_5s = list(self.pending_trades)
-            self.pending_trades.clear()
+                self.latest_micro_frame = {
+                    "available": False,
+                    "status": "等待新鲜行情帧",
+                    "liq_withdrawal_shock": False,
+                    "safety": SAFETY_TEXT,
+                }
+                self._latest_micro_at = now
+                self._latest_micro_session = self.session_date_et
+                skip_res = True
+            else:
+                skip_res = False
+                spot = float(self.spot)
+                fresh_contracts: list[dict[str, Any]] = []
+                for q in self.quotes_by_symbol.values():
+                    q_dt = _parse_ts(q.get("quoted_at"))
+                    if (
+                        q_dt is not None
+                        and q_dt.astimezone(ET).date().isoformat() == self.session_date_et
+                        and (now - timedelta(seconds=25) <= q_dt <= now + timedelta(seconds=5))
+                    ):
+                        fresh_contracts.append(q)
+                trades_5s = list(self.pending_trades)
+                self.pending_trades.clear()
 
-            micro_snap = self.micro.update(spot, contracts, now, trades=trades_5s)
-            et_min = str(micro_snap.get("et_time") or "")[:5]
-            skew_to_save: tuple[str, str, str, dict[str, Any]] | None = None
-            if micro_snap.get("available") and self.ticker == "SPX" and len(et_min) == 5 and et_min != self._last_skew_saved_minute:
-                self._last_skew_saved_minute = et_min
-                skew_to_save = (self.ticker, self.session_date_et, et_min, dict(micro_snap))
-            self.latest_micro_frame = micro_snap
-            gen = {
-                "ts_utc": now.isoformat(),
-                "ts_sec": now.timestamp(),
-                "spot": spot,
-                "full_tape_active": True,
-                "trades": trades_5s,
-            }
-            self.generations.append(gen)
+                micro_snap = self.micro.update(spot, fresh_contracts, now, trades=trades_5s)
+                et_min = str(micro_snap.get("et_time") or "")[:5]
+                skew_to_save: tuple[str, str, str, dict[str, Any]] | None = None
+                if micro_snap.get("available") and self.ticker == "SPX" and len(et_min) == 5 and et_min != self._last_skew_saved_minute:
+                    self._last_skew_saved_minute = et_min
+                    skew_to_save = (self.ticker, self.session_date_et, et_min, dict(micro_snap))
+                self.latest_micro_frame = micro_snap
+                self._latest_micro_at = now
+                self._latest_micro_session = self.session_date_et
+                gen = {
+                    "ts_utc": now.isoformat(),
+                    "ts_sec": now.timestamp(),
+                    "spot": spot,
+                    "full_tape_active": True,
+                    "trades": trades_5s,
+                }
+                self.generations.append(gen)
 
-            analytics = self._build_analytics()
-            pulse = calculate_flow_pulse(list(self.generations), analytics, micro_state=self.micro)
-            self.latest_pulse = pulse
-            recorded = self.tracker.record(pulse)
+                analytics = self._build_analytics()
+                pulse = calculate_flow_pulse(list(self.generations), analytics, micro_state=self.micro)
+                self.latest_pulse = pulse
+                recorded = self.tracker.record(pulse)
+
+        if skip_res:
+            emitted_res = self._check_and_deliver_live_resonance(now)
+            if emitted_res:
+                self._broadcast("tick", self.get_state())
+            return {"skipped": True, "mode": self.mode, "resonance_emitted": emitted_res}
 
         if skew_to_save is not None:
             tk_s, sess_s, min_s, snap_s = skew_to_save
@@ -1439,6 +1548,8 @@ class PulseDeskService:
                 baseline["rr25_nday_z"] = round((float(snap_s["rr25"]) - float(baseline["rr25_mean"])) / float(baseline["rr25_sd"]), 2)
             with self._lock:
                 self.latest_micro_frame["nday_skew_baseline"] = baseline
+
+        emitted_res = self._check_and_deliver_live_resonance(now)
 
         if recorded is not None:
             self.store.save_event(recorded["event_id"], recorded["session_date_et"], "PULSE", recorded["ts_ms"], recorded)
@@ -1517,8 +1628,18 @@ class PulseDeskService:
                 self._deliver_resonance_discord(r, ticker=tk, session_date_et=sess, gex_diag=gex_diag)
             if self.t3_book is not None and tk == "SPX" and int(r.get("tier") or 0) >= 3:
                 with self._lock:
-                    liq_shock = bool(self.latest_micro_frame.get("liq_withdrawal_shock"))
-                sig_for_t3 = {**r, "liq_withdrawal_shock": liq_shock} if liq_shock else r
+                    micro_ok = (
+                        bool(self.latest_micro_frame.get("available"))
+                        and self._latest_micro_session == sess
+                        and self._latest_micro_at is not None
+                        and (now - self._latest_micro_at).total_seconds() <= 15.0
+                    )
+                    liq_shock = bool(micro_ok and self.latest_micro_frame.get("liq_withdrawal_shock"))
+                sig_for_t3 = {
+                    **r,
+                    "liq_withdrawal_shock": liq_shock,
+                    "liq_snapshot_available": micro_ok,
+                }
                 self._maybe_open_t3_shadow(sig_for_t3, session_date_et=sess, now=now)
         return pending
 
@@ -1586,7 +1707,15 @@ class PulseDeskService:
         if self.t3_book.open_position() is not None:
             return None
         clock = now.astimezone(ET).time()
-        if clock < T3_ENTRY_START_ET or clock > T3_ENTRY_END_ET:
+        bounds = nyse_session_boundaries(
+            now.astimezone(ET).date(),
+            entry_end_default=(T3_ENTRY_END_ET.hour, T3_ENTRY_END_ET.minute),
+            entry_lead_minutes=40,
+            flat_default=(15, 40),
+            flat_lead_minutes=20,
+        )
+        end_h, end_m = bounds["entry_end_hm"]
+        if clock < T3_ENTRY_START_ET or clock > dt_time(end_h, end_m):
             return None
         try:
             symbol, _strike, _right = select_atm_spxw_contract(
@@ -1646,7 +1775,18 @@ class PulseDeskService:
         self._last_t3_mark_at = now
         sym = str(open_pos["contract_symbol"])
         quote = self._get_live_option_quote_for_mark(sym, now)
-        ev = self.t3_book.mark_open_position(quote, self.spot, now, atr_5m=self._current_atr_5m())
+        with self._lock:
+            ctx_ok = (
+                self.ticker == str(open_pos["ticker"]).strip().upper()
+                and self.session_date_et == str(open_pos["session_date_et"]).strip()
+            )
+            spot_fresh = (
+                self._last_spot_ts is None
+                or (now - self._last_spot_ts).total_seconds() <= 60.0
+            )
+            spot_for_mark = self.spot if (ctx_ok and spot_fresh) else None
+            atr_for_mark = self._current_atr_5m() if (ctx_ok and spot_fresh) else 0.0
+        ev = self.t3_book.mark_open_position(quote, spot_for_mark, now, atr_5m=atr_for_mark)
         if ev is None:
             return None
         status = ev.get("status")
@@ -2225,7 +2365,8 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                     st = service.switch_context(c, tk, sess)
                     self._send_json(HTTPStatus.OK, {"ok": True, "ticker": st["ticker"], "session_date_et": st["session_date_et"], "bars_1m": len(st["bars_1m"]), "markers": len(st["pulse_markers"])})
                 except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    code = HTTPStatus.CONFLICT if "open T3 shadow" in str(exc) else HTTPStatus.BAD_REQUEST
+                    self._send_json(code, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
                 return

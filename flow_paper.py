@@ -77,6 +77,7 @@ class FlowBook:
             entry_fee_usd REAL NOT NULL DEFAULT 0.0,
             exit_fee_usd REAL NOT NULL DEFAULT 0.0,
             closed_at TEXT,
+            close_quote_at TEXT,
             exit_bid_usd REAL,
             exit_reason TEXT,
             net_pnl_usd REAL NOT NULL DEFAULT 0.0,
@@ -90,6 +91,7 @@ class FlowBook:
             ("has_sweep", "INTEGER NOT NULL DEFAULT 0"),
             ("conviction_tier", "TEXT DEFAULT 'STANDARD'"),
             ("vol_oi_ratio", "REAL"),
+            ("close_quote_at", "TEXT"),
         ):
             if col_def[0] not in cols:
                 self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -323,6 +325,7 @@ class FlowBook:
         exit_bid_usd: float,
         exit_reason: str,
         now_et: datetime,
+        close_quote_at: str | None = None,
     ) -> dict[str, Any]:
         et = now_et.astimezone(ET)
         try:
@@ -343,11 +346,11 @@ class FlowBook:
 
             self.db.execute(
                 """UPDATE positions SET
-                    status = 'CLOSED', closed_at = ?, exit_bid_usd = ?,
+                    status = 'CLOSED', closed_at = ?, close_quote_at = ?, exit_bid_usd = ?,
                     exit_reason = ?, exit_fee_usd = ?, net_pnl_usd = ?, roi_pct = ?
                    WHERE position_id = ?""",
                 (
-                    et.isoformat(), round(float(exit_bid_usd), 4), exit_reason,
+                    et.isoformat(), close_quote_at, round(float(exit_bid_usd), 4), exit_reason,
                     exit_fee, net_pnl, roi_pct, position_id,
                 ),
             )

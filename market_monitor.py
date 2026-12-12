@@ -654,30 +654,29 @@ def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
         if not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2):
             raise DataUnavailable("SPXW quote older than 15 seconds")
     try:
-        short_bid, long_ask = float(qshort["bid_usd"]), float(qlong["ask_usd"])
+        short_bid = float(qshort["bid_usd"])
+        short_ask = float(qshort["ask_usd"])
+        long_bid = float(qlong["bid_usd"])
+        long_ask = float(qlong["ask_usd"])
     except (TypeError, KeyError, ValueError) as exc:
-        raise DataUnavailable("invalid SPXW bid/ask") from exc
-    if not all(math.isfinite(v) and v > 0 for v in (short_bid, long_ask)):
-        raise DataUnavailable("invalid SPXW bid/ask")
+        raise DataUnavailable("invalid or incomplete SPXW two-sided bid/ask") from exc
+    if not all(math.isfinite(v) for v in (short_bid, short_ask, long_bid, long_ask)):
+        raise DataUnavailable("non-finite SPXW bid/ask")
+    if short_bid <= 0 or short_ask <= 0 or long_bid < 0 or long_ask <= 0:
+        raise DataUnavailable("invalid SPXW bid/ask range")
+    if short_bid > short_ask or long_bid > long_ask:
+        raise DataUnavailable("inverted SPXW leg quote (bid > ask)")
     credit = short_bid - long_ask
     if not 0 < credit < 5:
         raise DataUnavailable("no positive executable spread credit")
     out = {"root": "SPXW", "right": right, "short_strike": short,
-           "long_strike": long, "short_bid": short_bid, "long_ask": long_ask,
+           "long_strike": long, "short_bid": short_bid, "short_ask": short_ask,
+           "long_bid": long_bid, "long_ask": long_ask,
            "quoted_at": min(ts(qshort["quoted_at"]), ts(qlong["quoted_at"])).isoformat(),
            "indicative_credit_usd": round(credit * 100, 2),
            "indicative_max_loss_usd": round((5 - credit) * 100, 2)}
     if defense_wall is not None:
         out["defense_wall"] = defense_wall
-    if qshort.get("ask_usd") is not None and qlong.get("bid_usd") is not None:
-        try:
-            short_ask = float(qshort["ask_usd"])
-            long_bid = float(qlong["bid_usd"])
-            if math.isfinite(short_ask) and short_ask > 0 and math.isfinite(long_bid) and long_bid >= 0:
-                out["short_ask"] = short_ask
-                out["long_bid"] = long_bid
-        except (TypeError, ValueError):
-            pass
     return out
 
 
@@ -793,7 +792,8 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
         output["side"] = chosen_side
         output["reasons"] = list(result.reasons)
         output["quote"] = {"short_strike": q["short_strike"], "long_strike": q["long_strike"],
-                           "short_bid": q["short_bid"], "long_ask": q["long_ask"],
+                           "short_bid": q["short_bid"], "short_ask": q["short_ask"],
+                           "long_bid": q["long_bid"], "long_ask": q["long_ask"],
                            "quoted_at": q["quoted_at"],
                            "indicative_credit_usd": q["indicative_credit_usd"],
                            "indicative_max_loss_usd": q["indicative_max_loss_usd"]}

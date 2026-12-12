@@ -506,6 +506,74 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_12_p0_03_ws_missing_ts_monotonic_bars_quotes_and_dst(self) -> None:
+        idx_seen = []
+        mgr = NightwatchStreamManager(
+            api_key="test_key_never_used",
+            session_date_et="2026-12-03",
+            on_index_price=lambda tk, px, ts: idx_seen.append((tk, px, ts)),
+            on_option_quote=lambda r: None,
+            on_flow_trade=lambda r: None,
+        )
+        # Missing timestamp must NOT be filled with current wall-clock time
+        mgr._dispatch_message("market", {
+            "type": "data",
+            "channel": "index-price",
+            "rows": [{"ticker": "SPX", "index_points": 7374.0}],
+        })
+        self.assertEqual(idx_seen[0], ("SPX", 7374.0, None))
+        self.assertIsNone(mgr._status["last_index_at"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "mono.sqlite3")
+            try:
+                svc.session_date_et = "2026-12-03"
+                # Reject missing, naive, cross-day, and future timestamps
+                t_now = datetime(2026, 12, 3, 10, 45, 30, tzinfo=ET)
+                svc.ingest_index_price("QQQ", 500.0, None, now_utc=t_now)
+                svc.ingest_index_price("QQQ", 500.0, "2026-12-03T10:45:00", now_utc=t_now)
+                svc.ingest_index_price("QQQ", 500.0, "2026-12-02T10:45:00-05:00", now_utc=t_now)
+                svc.ingest_index_price("QQQ", 500.0, (t_now + timedelta(seconds=30)).isoformat(), now_utc=t_now)
+                self.assertEqual(svc.sibling_bars_1m, [])
+
+                # QQQ 10:45 at 500 followed by late 10:44 at 400 -> 10:45 bar stays 500!
+                t_1045 = datetime(2026, 12, 3, 10, 45, 10, tzinfo=ET)
+                t_1044 = datetime(2026, 12, 3, 10, 44, 50, tzinfo=ET)
+                svc.ingest_index_price("QQQ", 500.0, t_1045.isoformat(), now_utc=t_1045)
+                svc.ingest_index_price("QQQ", 400.0, t_1044.isoformat(), now_utc=t_1045 + timedelta(seconds=5))
+                self.assertEqual(len(svc.sibling_bars_1m), 1)
+                self.assertEqual(svc.sibling_bars_1m[0]["low"], 500.0)
+                self.assertEqual(svc.sibling_bars_1m[0]["close"], 500.0)
+
+                # Per-contract out-of-order quote must be rejected
+                svc.ingest_option_quote({
+                    "contract_symbol": "SPXW261203C07380000",
+                    "bid_usd": 12.0,
+                    "ask_usd": 12.4,
+                    "quoted_at": t_1045.isoformat(),
+                }, now_utc=t_1045)
+                svc.ingest_option_quote({
+                    "contract_symbol": "SPXW261203C07380000",
+                    "bid_usd": 9.0,
+                    "ask_usd": 9.4,
+                    "quoted_at": t_1044.isoformat(),
+                }, now_utc=t_1045 + timedelta(seconds=5))
+                self.assertEqual(svc.quotes_by_symbol["SPXW261203C07380000"]["bid"], 12.0)
+
+                # Stale quotes (>25s old) are excluded from micro frame -> available=False
+                svc.spot = 7380.0
+                res_stale = svc.step_5s_frame(t_1045 + timedelta(seconds=40))
+                self.assertFalse(svc.latest_micro_frame["available"])
+                self.assertIsNotNone(res_stale)
+
+                # EDT timezone handling check (summer date 2026-07-15 UTC-4)
+                svc.session_date_et = "2026-07-15"
+                t_edt = datetime(2026, 7, 15, 10, 0, 0, tzinfo=ET)
+                svc.ingest_index_price("SPX", 7450.0, t_edt.isoformat(), now_utc=t_edt)
+                self.assertEqual(svc.spot, 7450.0)
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

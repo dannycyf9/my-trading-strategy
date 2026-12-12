@@ -107,3 +107,31 @@ def nyse_flat_by_hm(
     total_min = close_h * 60 + close_m - max(0, lead_minutes)
     clamp_hm = (total_min // 60, total_min % 60)
     return min(default_hm, clamp_hm)
+
+
+def nyse_session_boundaries(
+    d: date,
+    *,
+    entry_end_default: tuple[int, int] = (15, 20),
+    entry_lead_minutes: int = 40,
+    flat_default: tuple[int, int] = (15, 40),
+    flat_lead_minutes: int = 20,
+    loop_end_default: tuple[int, int] = (15, 50),
+    loop_lead_minutes: int = 10,
+) -> dict[str, tuple[int, int]]:
+    """Return consistent (entry_end < flat_by <= loop_end < close) HM bounds for date `d`."""
+    close_hm = nyse_close_hm(d)
+    flat_by = nyse_flat_by_hm(d, default_hm=flat_default, lead_minutes=flat_lead_minutes)
+    entry_end = nyse_flat_by_hm(d, default_hm=entry_end_default, lead_minutes=entry_lead_minutes)
+    if entry_end >= flat_by:
+        flat_mins = flat_by[0] * 60 + flat_by[1] - 1
+        entry_end = (flat_mins // 60, flat_mins % 60)
+    loop_end = nyse_flat_by_hm(d, default_hm=loop_end_default, lead_minutes=loop_lead_minutes)
+    if loop_end < flat_by:
+        loop_end = flat_by
+    return {
+        "close_hm": close_hm,
+        "entry_end_hm": entry_end,
+        "flat_by_hm": flat_by,
+        "loop_end_hm": loop_end,
+    }

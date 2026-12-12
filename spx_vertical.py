@@ -114,39 +114,72 @@ def _shares(cells: dict[float, float], spot: float, atr: float) -> dict[str, flo
     }
 
 
-def _quote_plan(q: dict, equity: float, day_pnl: float, now: datetime, side: str = "PUT_CREDIT") -> tuple[int, float]:
-    if q.get("root") != "SPXW":
+def validate_vertical_open_quote(
+    q: dict,
+    side: str,
+    now: datetime,
+    *,
+    require_meta: bool = True,
+) -> dict[str, float]:
+    """Validate two-leg opening SPXW quote; require finite non-inverted bids/asks on both legs."""
+    if not isinstance(q, dict):
+        raise InvalidData("missing spread quote")
+    if require_meta and q.get("root") != "SPXW":
         raise InvalidData("only SPXW credit spreads are eligible")
     if side == "PUT_CREDIT":
-        if q.get("right") != "P":
+        if require_meta and q.get("right") != "P":
             raise InvalidData("PUT_CREDIT requires right='P'")
-        width = f(q["short_strike"]) - f(q["long_strike"])
+        width = f(q.get("short_strike")) - f(q.get("long_strike"))
     elif side == "CALL_CREDIT":
-        if q.get("right") != "C":
+        if require_meta and q.get("right") != "C":
             raise InvalidData("CALL_CREDIT requires right='C'")
-        width = f(q["long_strike"]) - f(q["short_strike"])
+        width = f(q.get("long_strike")) - f(q.get("short_strike"))
     else:
         raise InvalidData("unsupported spread side")
     if width not in (5.0, 10.0):
         raise InvalidData("spread width must be 5 or 10")
-    short_bid = f(q["short_bid"])
-    long_ask = f(q["long_ask"])
+
+    short_bid = f(q.get("short_bid"))
+    short_ask = f(q.get("short_ask"))
+    long_ask = f(q.get("long_ask"))
+    long_bid_raw = q.get("long_bid")
+    if isinstance(long_bid_raw, bool) or long_bid_raw is None:
+        raise InvalidData("missing long_bid")
+    long_bid = float(long_bid_raw)
+    if not isfinite(long_bid) or long_bid < 0:
+        raise InvalidData("invalid long bid")
+    if short_bid > short_ask:
+        raise InvalidData("inverted short leg quote (short_bid > short_ask)")
+    if long_bid > long_ask:
+        raise InvalidData("inverted long leg quote (long_bid > long_ask)")
+
     credit = short_bid - long_ask
     if credit < 0.50 or credit >= width:
         raise InvalidData("no valid executable credit >= $0.50")
-    if q.get("short_ask") is not None and q.get("long_bid") is not None:
-        short_ask = f(q["short_ask"])
-        long_bid = float(q["long_bid"])
-        if not isfinite(long_bid) or long_bid < 0:
-            raise InvalidData("invalid long bid")
-        friction = max(0.0, short_ask - short_bid) + max(0.0, long_ask - long_bid)
-        if friction > max(0.60, 0.50 * credit):
-            raise InvalidData("spread bid-ask friction too wide")
-    q_at = ts(q["quoted_at"])
+    friction = (short_ask - short_bid) + (long_ask - long_bid)
+    if friction > max(0.60, 0.50 * credit):
+        raise InvalidData("spread bid-ask friction too wide")
+
+    q_at = ts(str(q["quoted_at"]))
     if q_at < now - timedelta(seconds=15):
         raise InvalidData("spread quote older than 15 seconds")
     if q_at > now + timedelta(seconds=2):
         raise InvalidData("spread quote timestamp is in the future")
+    return {
+        "width": width,
+        "short_bid": short_bid,
+        "short_ask": short_ask,
+        "long_bid": long_bid,
+        "long_ask": long_ask,
+        "credit": credit,
+        "friction": friction,
+    }
+
+
+def _quote_plan(q: dict, equity: float, day_pnl: float, now: datetime, side: str = "PUT_CREDIT") -> tuple[int, float]:
+    vq = validate_vertical_open_quote(q, side, now, require_meta=True)
+    width = vq["width"]
+    credit = vq["credit"]
     if day_pnl <= -250:
         raise InvalidData("daily loss gate reached")
     max_loss = 100 * (width - credit)

@@ -46,6 +46,7 @@ from flow_strategy import (
     hard_filter,
     normalize_flow_trade,
     parse_ts_tz,
+    validate_completed_heatmap_payload,
 )
 from market_calendar import is_nyse_early_close, is_nyse_trading_day, nyse_flat_by_hm
 from market_monitor import DataUnavailable, assert_discover
@@ -66,35 +67,34 @@ def read_shared_heatmap_snapshot(
     shared_db: Path = SHARED_HEATMAP_DB,
     max_age_sec: float = 360.0,
 ) -> dict[str, Any] | None:
-    """Read a fresh Heatmap snapshot cached by Engine 2 without spending quota."""
+    """Read a fresh, completed Heatmap snapshot cached by Engine 2 without spending quota."""
     if not shared_db.exists():
         return None
     try:
         uri = f"file:{shared_db.resolve()}?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT payload FROM snapshots WHERE ticker = ? AND session_date_et = ? "
-                "ORDER BY bucket_at DESC LIMIT 1",
+                "ORDER BY bucket_at DESC LIMIT 6",
                 (ticker.upper(), session_date_et),
-            ).fetchone()
+            ).fetchall()
     except sqlite3.Error:
         return None
-    if not row:
-        return None
-    try:
-        payload = json.loads(row[0])
-    except ValueError:
-        return None
-    data = payload.get("data", payload) if isinstance(payload, dict) else None
-    if not isinstance(data, dict):
-        return None
-    gen_dt = parse_ts_tz(data.get("generated_at") or data.get("bucket_at"))
-    if gen_dt is None:
-        return None
-    age = (now_et.astimezone(ET) - gen_dt.astimezone(ET)).total_seconds()
-    if age < -5.0 or age > max_age_sec:
-        return None
-    return payload
+    for (raw_json,) in rows:
+        try:
+            payload = json.loads(raw_json)
+        except ValueError:
+            continue
+        ok, _why, _ts = validate_completed_heatmap_payload(
+            payload,
+            expected_ticker=ticker.upper(),
+            session_date_et=session_date_et,
+            now_et=now_et,
+            max_lag_min=max_age_sec / 60.0,
+        )
+        if ok:
+            return payload
+    return None
 
 
 class HeatmapCache:
@@ -116,20 +116,30 @@ class HeatmapCache:
         ticker: str,
         session_date_et: str,
         now_et: datetime,
+        *,
+        max_lag_min: float = 13.0,
     ) -> dict[str, Any] | None:
         tk = ticker.upper()
         cached = self._mem.get(tk)
         if cached is not None:
             fetched_at, payload = cached
-            if (now_et - fetched_at).total_seconds() <= self.ttl_seconds:
+            ok_mem, _why, _ts = validate_completed_heatmap_payload(
+                payload,
+                expected_ticker=tk,
+                session_date_et=session_date_et,
+                now_et=now_et,
+                max_lag_min=max_lag_min,
+            )
+            if ok_mem and (now_et - fetched_at).total_seconds() <= self.ttl_seconds:
                 return payload
+            self._mem.pop(tk, None)
 
         shared = read_shared_heatmap_snapshot(
             tk,
             session_date_et,
             now_et,
             shared_db=self.shared_db,
-            max_age_sec=self.ttl_seconds + 60.0,
+            max_age_sec=min(self.ttl_seconds + 60.0, max_lag_min * 60.0),
         )
         if shared is not None:
             self._mem[tk] = (now_et, shared)
@@ -139,7 +149,14 @@ class HeatmapCache:
             payload = client.heatmap_snapshot_for(tk)
         except NightwatchError:
             return None
-        if isinstance(payload, dict):
+        ok_rest, _why, _ts = validate_completed_heatmap_payload(
+            payload,
+            expected_ticker=tk,
+            session_date_et=session_date_et,
+            now_et=now_et,
+            max_lag_min=max_lag_min,
+        )
+        if ok_rest and isinstance(payload, dict):
             self._mem[tk] = (now_et, payload)
             return payload
         return None
@@ -370,7 +387,7 @@ def run_flow_scan_cycle(
                 )
                 continue
 
-        hm_payload = hm_cache.get(client, alert.ticker, session, et)
+        hm_payload = hm_cache.get(client, alert.ticker, session, et, max_lag_min=cfg.max_heatmap_lag_min)
         gex = classify_gex_3d(
             hm_payload,
             right=alert.right,
@@ -379,6 +396,8 @@ def run_flow_scan_cycle(
             dte=alert.dte,
             now_et=et,
             cfg=cfg,
+            expected_ticker=alert.ticker,
+            session_date_et=session,
         )
         base_log["gex"] = {
             "ok": gex.ok,
@@ -390,6 +409,20 @@ def run_flow_scan_cycle(
             "purple_regime": gex.purple_regime,
             "purple_warning": gex.purple_warning,
         }
+        gex_block_reason: str | None = None
+        if not gex.ok:
+            gex_block_reason = gex.reason or gex.label or "gex_invalid"
+        elif gex.purple_regime == "ABOVE_BROKEN_PW":
+            gex_block_reason = gex.purple_warning or gex.anchor_room_reason or "ABOVE_BROKEN_PW"
+        elif not gex.anchor_room_ok:
+            gex_block_reason = gex.anchor_room_reason or gex.anchor_permission or "anchor_room_blocked"
+        if gex_block_reason is not None:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "gex_gate", "reason": gex_block_reason},
+                decision_log_path,
+            )
+            continue
 
         try:
             quotes = _fetch_quotes_map(client, [alert.contract_symbol])
@@ -492,26 +525,30 @@ def run_flow_scan_cycle(
     }
 
 
-def _extract_fresh_bid(quote: dict[str, Any] | None, now_et: datetime, max_age_sec: float) -> tuple[float | None, str | None]:
+def _extract_fresh_bid(
+    quote: dict[str, Any] | None,
+    now_et: datetime,
+    max_age_sec: float,
+) -> tuple[float | None, datetime | None, str | None]:
     if not isinstance(quote, dict):
-        return None, "missing closing quote"
+        return None, None, "missing closing quote"
     q_dt = parse_ts_tz(quote.get("quoted_at"))
     if q_dt is None:
-        return None, "closing quote missing quoted_at"
+        return None, None, "closing quote missing quoted_at"
     now_ref = now_et.astimezone(ET)
     q_et = q_dt.astimezone(ET)
     if q_et.date() != now_ref.date():
-        return None, f"closing quote not from current session ({q_et.date().isoformat()})"
+        return None, None, f"closing quote not from current session ({q_et.date().isoformat()})"
     age = (now_ref - q_et).total_seconds()
     if age > max_age_sec or age < -5.0:
-        return None, f"closing quote stale ({age:.0f}s)"
+        return None, None, f"closing quote stale ({age:.0f}s)"
     try:
         bid = float(quote["bid_usd"])
     except (KeyError, TypeError, ValueError):
-        return None, "invalid closing bid_usd"
+        return None, None, "invalid closing bid_usd"
     if not math.isfinite(bid) or bid <= 0:
-        return None, "non-positive closing bid_usd"
-    return round(bid, 4), None
+        return None, None, "non-positive closing bid_usd"
+    return round(bid, 4), q_et, None
 
 
 def _extract_optional_ask(quote: dict[str, Any] | None) -> float | None:
@@ -577,8 +614,8 @@ def run_flow_mark_cycle(
     for row in open_rows:
         sym = str(row["contract_symbol"])
         quote_obj = quotes.get(sym)
-        bid, quote_err = _extract_fresh_bid(quote_obj, quote_now, cfg.max_mark_quote_age_sec)
-        if quote_err is not None or bid is None:
+        bid, q_et, quote_err = _extract_fresh_bid(quote_obj, quote_now, cfg.max_mark_quote_age_sec)
+        if quote_err is not None or bid is None or q_et is None:
             if row["ledger"] == "MAIN":
                 shadow_events.append({
                     "status": "SHADOW_URGENT_REVIEW",
@@ -591,6 +628,22 @@ def run_flow_mark_cycle(
 
         ask = _extract_optional_ask(quote_obj)
         decision = evaluate_flow_exit(row, bid, quote_now, cfg, ask_usd=ask)
+        quote_age_sec = (quote_now - q_et).total_seconds()
+        exit_fresh = quote_age_sec <= cfg.max_exit_quote_age_sec
+
+        if not exit_fresh:
+            # Separate observation/alert suppression from executable exit fills:
+            # never confirm stop hits or close on stale bids; keep OPEN and alert if an exit is due.
+            if (decision.should_exit or decision.reason == "HOLD_STOP_BREACH_1") and row["ledger"] == "MAIN":
+                shadow_events.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "position_id": row["position_id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "reason": f"stale exit quote ({quote_age_sec:.0f}s > {cfg.max_exit_quote_age_sec:.0f}s); manual review required",
+                })
+            continue
+
         book.update_mark(
             row["position_id"],
             peak_bid_usd=decision.next_peak_bid_usd,
@@ -603,6 +656,7 @@ def run_flow_mark_cycle(
                 exit_bid_usd=bid,
                 exit_reason=decision.reason,
                 now_et=quote_now,
+                close_quote_at=q_et.isoformat(),
             )
             if row["ledger"] == "MAIN":
                 shadow_events.append({**closed, "status": "SHADOW_CLOSE"})

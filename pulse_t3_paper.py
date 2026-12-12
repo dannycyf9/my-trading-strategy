@@ -27,7 +27,7 @@ from gex_buyer_strategy import (
     format_occ_symbol,
     parse_ts,
 )
-from market_calendar import nyse_flat_by_hm
+from market_calendar import nyse_flat_by_hm, nyse_session_boundaries
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_DB_PATH = Path("state/pulse_t3_book.sqlite3")
@@ -240,6 +240,8 @@ class PulseT3Book:
             raise PulseT3BookError("Q4 climax anti-chase lock active")
         if signal.get("liq_withdrawal_shock"):
             raise PulseT3BookError("bilateral liquidity withdrawal shock active (Liq red card)")
+        if signal.get("liq_snapshot_available") is False:
+            raise PulseT3BookError("fresh liquidity snapshot unavailable (Liq gate)")
         if signal.get("ny_lunch_chop") and tier < 4:
             raise PulseT3BookError("NY lunch chop window (11:45-13:15 ET) requires T4+ conviction")
         direction = str(signal.get("direction") or "").strip().upper()
@@ -248,8 +250,17 @@ class PulseT3Book:
 
         now_et = now.astimezone(ET)
         clock = now_et.time()
-        if clock < ENTRY_START_ET or clock > ENTRY_END_ET:
-            raise PulseT3BookError("entry window is 09:40-15:20 ET")
+        bounds = nyse_session_boundaries(
+            now_et.date(),
+            entry_end_default=(ENTRY_END_ET.hour, ENTRY_END_ET.minute),
+            entry_lead_minutes=40,
+            flat_default=(15, 40),
+            flat_lead_minutes=20,
+        )
+        entry_end_hm = bounds["entry_end_hm"]
+        entry_end_t = time(entry_end_hm[0], entry_end_hm[1])
+        if clock < ENTRY_START_ET or clock > entry_end_t:
+            raise PulseT3BookError(f"entry window is 09:40-{entry_end_t.strftime('%H:%M')} ET")
 
         spot = float(signal.get("price") or 0.0)
         z_vwap = float(signal.get("z_vwap") or 0.0)

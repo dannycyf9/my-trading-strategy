@@ -84,13 +84,37 @@ class StrategyEvalGateTests(unittest.TestCase):
                 "CREATE TABLE positions (id TEXT PRIMARY KEY, session_date_et TEXT, status TEXT, opened_at TEXT, closed_at TEXT, realized_pnl_usd REAL, fees_usd REAL)"
             )
             conn.execute(
-                "INSERT INTO positions VALUES ('1', '2026-12-04', 'CLOSED', '2026-12-04T10:00:00', '2026-12-04T10:30:00', -114.0, 4.0)"
+                "INSERT INTO positions VALUES ('1', '2026-12-04', 'CLOSED', '2026-12-04T10:00:00-05:00', '2026-12-04T10:30:00-05:00', -114.0, 4.0)"
+            )
+            # Overnight trade opened 12/04, realized 12/05
+            conn.execute(
+                "INSERT INTO positions VALUES ('2', '2026-12-04', 'CLOSED', '2026-12-04T15:00:00-05:00', '2026-12-05T10:15:00-05:00', 80.0, 4.0)"
             )
             conn.commit()
             conn.close()
-            loaded = load_ledger_trades("spx_vertical", db_path)
-            self.assertEqual(len(loaded), 1)
-            self.assertEqual(loaded[0]["pnl_usd"], -114.0)
+
+            loaded_cutoff = load_ledger_trades("spx_vertical", db_path, as_of_date_et="2026-12-04")
+            self.assertEqual(len(loaded_cutoff), 1)
+            self.assertEqual(loaded_cutoff[0]["pnl_usd"], -114.0)
+
+            loaded_all = load_ledger_trades("spx_vertical", db_path, as_of_date_et="2026-12-05")
+            self.assertEqual(len(loaded_all), 2)
+            daily = aggregate_daily_pnl(loaded_all, capital_usd=5000.0)
+            self.assertEqual([d[0] for d in daily], ["2026-12-04", "2026-12-05"])
+
+            # Missing/naive closed_at must fail loudly
+            bad_db = Path(tmp) / "bad.sqlite3"
+            bconn = sqlite3.connect(bad_db)
+            bconn.execute(
+                "CREATE TABLE positions (id TEXT PRIMARY KEY, session_date_et TEXT, status TEXT, opened_at TEXT, closed_at TEXT, realized_pnl_usd REAL, fees_usd REAL)"
+            )
+            bconn.execute(
+                "INSERT INTO positions VALUES ('1', '2026-12-04', 'CLOSED', '2026-12-04T10:00:00', '2026-12-04T10:30:00', -50.0, 4.0)"
+            )
+            bconn.commit()
+            bconn.close()
+            with self.assertRaises(ValueError):
+                load_ledger_trades("spx_vertical", bad_db)
 
 
 if __name__ == "__main__":

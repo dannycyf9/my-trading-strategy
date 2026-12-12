@@ -36,7 +36,8 @@ def fixture(now):
             "heatmap_now": snap(now - timedelta(minutes=5), {6015: 40, 5990: 20, 6025: -20, 5980: -20}),
             "side": "PUT_CREDIT", "sleeve_equity_usd": 5000, "session_high_usd": 6005,
             "quote": {"root": "SPXW", "right": "P", "short_strike": 5980,
-                      "long_strike": 5975, "short_bid": 2.5, "long_ask": 1.5,
+                      "long_strike": 5975, "short_bid": 2.5, "short_ask": 2.6,
+                      "long_bid": 1.4, "long_ask": 1.5,
                       "quoted_at": now.isoformat()}}
 
 
@@ -62,7 +63,8 @@ def bearish_fixture(now):
             "side": "CALL_CREDIT", "sleeve_equity_usd": 5000,
             "session_high_usd": 6005, "session_low_usd": 5995,
             "quote": {"root": "SPXW", "right": "C", "short_strike": 6010,
-                      "long_strike": 6015, "short_bid": 2.5, "long_ask": 1.5,
+                      "long_strike": 6015, "short_bid": 2.5, "short_ask": 2.6,
+                      "long_bid": 1.4, "long_ask": 1.5,
                       "quoted_at": now.isoformat()}}
 
 
@@ -124,8 +126,31 @@ class StrategyTests(unittest.TestCase):
 
         p_ok = fixture(self.now)
         p_ok["quote"]["short_bid"] = 2.00
+        p_ok["quote"]["short_ask"] = 2.10
+        p_ok["quote"]["long_bid"] = 1.40
         p_ok["quote"]["long_ask"] = 1.50
         self.assertEqual(evaluate(p_ok, self.now).status, "CANDIDATE_PUT_CREDIT")
+
+        # P0-09: crossed short/long legs, missing counter-quotes, NaN fail closed; long_bid=0.0 succeeds
+        p_inv_short = fixture(self.now)
+        p_inv_short["quote"].update(short_bid=2.50, short_ask=1.00, long_bid=1.90, long_ask=1.50)
+        self.assertEqual(evaluate(p_inv_short, self.now).status, "NO_TRADE")
+
+        p_inv_long = fixture(self.now)
+        p_inv_long["quote"].update(short_bid=2.50, short_ask=2.60, long_bid=1.90, long_ask=1.50)
+        self.assertEqual(evaluate(p_inv_long, self.now).status, "NO_TRADE")
+
+        p_missing_counter = fixture(self.now)
+        p_missing_counter["quote"].pop("short_ask")
+        self.assertEqual(evaluate(p_missing_counter, self.now).status, "NO_TRADE")
+
+        p_nan = fixture(self.now)
+        p_nan["quote"]["long_bid"] = float("nan")
+        self.assertEqual(evaluate(p_nan, self.now).status, "NO_TRADE")
+
+        p_zero_long = fixture(self.now)
+        p_zero_long["quote"].update(short_bid=0.70, short_ask=0.80, long_bid=0.0, long_ask=0.10)
+        self.assertEqual(evaluate(p_zero_long, self.now).status, "CANDIDATE_PUT_CREDIT")
 
         p2 = fixture(self.now)
         p2["quote"]["short_ask"] = 3.2

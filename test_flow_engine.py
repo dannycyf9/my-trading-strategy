@@ -30,9 +30,11 @@ ET = ZoneInfo("America/New_York")
 def _sample_heatmap(
     now_et: datetime,
     *,
+    ticker: str = "NVDA",
     spot: float = 100.0,
     exp: str = "2026-12-18",
     cells: list[dict] | None = None,
+    bucket_at: datetime | None = None,
 ) -> dict:
     if cells is None:
         cells = [
@@ -41,10 +43,13 @@ def _sample_heatmap(
             {"strike_usd": 102.0, "expiration": exp, "net_dealer_gex_usd": -1_000_000.0},
             {"strike_usd": 110.0, "expiration": exp, "net_dealer_gex_usd": 700_000.0},
         ]
+    b_dt = bucket_at or (now_et - timedelta(minutes=6))
     return {
         "data": {
+            "ticker": ticker,
             "spot_usd": spot,
-            "generated_at": (now_et - timedelta(minutes=2)).isoformat(),
+            "bucket_at": b_dt.isoformat(),
+            "generated_at": (b_dt + timedelta(minutes=5)).isoformat(),
             "cells": cells,
         }
     }
@@ -374,7 +379,7 @@ class FlowEngineTests(unittest.TestCase):
                 )
                 sconn.execute(
                     "INSERT INTO snapshots VALUES (?, ?, ?, ?)",
-                    ("NVDA", (self.now_et - timedelta(minutes=2)).isoformat(), "2026-12-01", json.dumps(hm_payload)),
+                    ("NVDA", (self.now_et - timedelta(minutes=6)).isoformat(), "2026-12-01", json.dumps(hm_payload)),
                 )
                 sconn.commit()
             sconn.close()
@@ -478,10 +483,15 @@ class FlowEngineTests(unittest.TestCase):
                     "quoted_at": quote_time.isoformat(),
                 }
             }
+            grrr_cells = [
+                {"strike_usd": 18.0, "expiration": "2026-12-18", "net_dealer_gex_usd": -700_000.0},
+                {"strike_usd": 19.5, "expiration": "2026-12-18", "net_dealer_gex_usd": -900_000.0},
+                {"strike_usd": 20.5, "expiration": "2026-12-18", "net_dealer_gex_usd": 500_000.0},
+            ]
             client = FakeFlowClient(
                 [{"data": [row]}],
                 quotes_map,
-                heatmaps={"GRRR": _sample_heatmap(self.now_et, spot=20.0)},
+                heatmaps={"GRRR": _sample_heatmap(self.now_et, ticker="GRRR", spot=20.0, cells=grrr_cells)},
             )
             hm_cache = flow_monitor.HeatmapCache(shared_db=shared_db)
             book = FlowBook(flow_db)
@@ -791,6 +801,116 @@ class FlowEngineTests(unittest.TestCase):
         self.assertEqual(flow_monitor.filter_flow_mark_discord_events([urgent], {"FLOW-20261208-003"}, streaks), [])
         out2 = flow_monitor.filter_flow_mark_discord_events([urgent], {"FLOW-20261208-003"}, streaks)
         self.assertEqual(out2, [urgent])
+
+    def test_p0_05_incomplete_bucket_empty_heatmap_and_broken_pw_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            shared_db = tmp_dir / "gex_buyer_snapshots.sqlite3"
+            decision_log = tmp_dir / "flow_decisions.jsonl"
+            sym = "NVDA261218C00105000"
+            t_1034 = datetime(2026, 12, 1, 10, 34, 59, tzinfo=ET)
+            t_1035 = datetime(2026, 12, 1, 10, 35, 0, tzinfo=ET)
+            b_1030 = datetime(2026, 12, 1, 10, 30, 0, tzinfo=ET)
+
+            row_1034 = _sample_flow_row(t_1034, aggregate_id="agg-incomplete", avg_price_usd=5.00)
+            q_1034 = {sym: {"contract_symbol": sym, "bid_usd": 4.85, "ask_usd": 5.00, "quoted_at": t_1034.isoformat()}}
+            hm_1030 = _sample_heatmap(t_1035, ticker="NVDA", spot=100.0, bucket_at=b_1030)
+
+            # 1) 10:34:59 with 10:30 bucket -> bucket incomplete -> rejected before open
+            book1 = FlowBook(tmp_dir / "fb1.sqlite3")
+            try:
+                c1 = FakeFlowClient([{"data": [row_1034]}], q_1034, heatmaps={"NVDA": hm_1030})
+                s1 = flow_monitor.run_flow_scan_cycle(
+                    c1, book1, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_1034, decision_log_path=decision_log
+                )
+                self.assertEqual(s1["opened_main"], 0)
+                self.assertEqual(s1["rejected"], 1)
+            finally:
+                book1.close()
+
+            # 2) 10:35:00 with 10:30 bucket -> bucket completed -> opens MAIN
+            book2 = FlowBook(tmp_dir / "fb2.sqlite3")
+            try:
+                row_1035 = _sample_flow_row(t_1035, aggregate_id="agg-complete", avg_price_usd=5.00)
+                q_1035 = {sym: {"contract_symbol": sym, "bid_usd": 4.85, "ask_usd": 5.00, "quoted_at": t_1035.isoformat()}}
+                c2 = FakeFlowClient([{"data": [row_1035]}], q_1035, heatmaps={"NVDA": hm_1030})
+                s2 = flow_monitor.run_flow_scan_cycle(
+                    c2, book2, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_1035, decision_log_path=decision_log
+                )
+                self.assertEqual(s2["opened_main"], 1)
+            finally:
+                book2.close()
+
+            # 3) Empty heatmap -> rejected; isolated ABOVE_BROKEN_PW -> rejected
+            book3 = FlowBook(tmp_dir / "fb3.sqlite3")
+            try:
+                row_1035_b = _sample_flow_row(t_1035, aggregate_id="agg-empty-hm", avg_price_usd=5.00)
+                q_1035 = {sym: {"contract_symbol": sym, "bid_usd": 4.85, "ask_usd": 5.00, "quoted_at": t_1035.isoformat()}}
+                c3 = FakeFlowClient([{"data": [row_1035_b]}], q_1035, heatmaps={"NVDA": {}})
+                s3 = flow_monitor.run_flow_scan_cycle(
+                    c3, book3, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_1035, decision_log_path=decision_log
+                )
+                self.assertEqual(s3["opened_main"], 0)
+
+                hm_pw = _sample_heatmap(
+                    t_1035,
+                    ticker="NVDA",
+                    spot=100.0,
+                    bucket_at=b_1030,
+                    cells=[
+                        {"strike_usd": 98.0, "expiration": "2026-12-18", "net_dealer_gex_usd": 200_000.0},
+                        {"strike_usd": 102.0, "expiration": "2026-12-18", "net_dealer_gex_usd": -1_000_000.0},
+                    ],
+                )
+                row_1035_c = _sample_flow_row(t_1035, aggregate_id="agg-broken-pw", avg_price_usd=5.00)
+                c4 = FakeFlowClient([{"data": [row_1035_c]}], q_1035, heatmaps={"NVDA": hm_pw})
+                s4 = flow_monitor.run_flow_scan_cycle(
+                    c4, book3, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_1035, decision_log_path=decision_log
+                )
+                self.assertEqual(s4["opened_main"], 0)
+                self.assertEqual(s4["rejected"], 1)
+            finally:
+                book3.close()
+
+    def test_p0_06_stale_exit_bid_blocks_eod_flatten_and_fresh_bid_records_close_quote_at(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            shared_db = tmp_dir / "gex_buyer_snapshots.sqlite3"
+            flow_db = tmp_dir / "flow_book.sqlite3"
+            sym = "NVDA261218C00105000"
+            t_open = datetime(2026, 12, 1, 10, 35, 0, tzinfo=ET)
+            book = FlowBook(flow_db)
+            try:
+                gex = classify_gex_3d(
+                    _sample_heatmap(t_open),
+                    right="C", strike=105.0, expiration="2026-12-18",
+                    dte=17, now_et=t_open, cfg=self.cfg, expected_ticker="NVDA", session_date_et="2026-12-01",
+                )
+                alert = normalize_flow_trade(_sample_flow_row(t_open, avg_price_usd=5.00), t_open)
+                assert alert is not None
+                gate = execution_gate(alert, {"bid_usd": 4.90, "ask_usd": 5.00, "quoted_at": t_open.isoformat()}, t_open, self.cfg)
+                book.open_position(ledger="MAIN", alert=alert, gate=gate, gex=gex, quantity=1, now_et=t_open)
+
+                # At 15:40 ET, 15:11 Bid (29m old) must NOT trigger EOD_FLATTEN; keeps OPEN & alerts urgent
+                t_eod = datetime(2026, 12, 1, 15, 40, 0, tzinfo=ET)
+                t_1511 = datetime(2026, 12, 1, 15, 11, 0, tzinfo=ET)
+                quotes_map = {sym: {"contract_symbol": sym, "bid_usd": 4.20, "ask_usd": 4.35, "quoted_at": t_1511.isoformat()}}
+                client = FakeFlowClient([], quotes_map)
+                m_stale = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t_eod)
+                self.assertEqual(m_stale["open_count"], 1)
+                self.assertEqual(m_stale["shadow_events"][0]["status"], "SHADOW_URGENT_REVIEW")
+                self.assertIn("stale exit quote", m_stale["shadow_events"][0]["reason"])
+
+                # Fresh 15:39:30 Bid at 15:40 ET closes cleanly and stores close_quote_at
+                t_153930 = datetime(2026, 12, 1, 15, 39, 30, tzinfo=ET)
+                quotes_map[sym] = {"contract_symbol": sym, "bid_usd": 4.25, "ask_usd": 4.40, "quoted_at": t_153930.isoformat()}
+                m_ok = flow_monitor.run_flow_mark_cycle(client, book, self.cfg, t_eod)
+                self.assertEqual(m_ok["open_count"], 0)
+                self.assertEqual(m_ok["shadow_events"][0]["status"], "SHADOW_CLOSE")
+                self.assertEqual(m_ok["shadow_events"][0]["exit_reason"], "EOD_FLATTEN")
+                self.assertEqual(m_ok["shadow_events"][0]["close_quote_at"], t_153930.isoformat())
+            finally:
+                book.close()
 
 
 if __name__ == "__main__":

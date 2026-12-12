@@ -545,6 +545,81 @@ class JunkmanHubTests(unittest.TestCase):
             exported_dates = [r["date_et"] for r in exported["daily_records"]]
             self.assertIn(today_et, exported_dates)
 
+    def test_10_scheduled_export_preserves_password_gate_and_sanitizes_share_rsi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            jd.save_hub_config(hub, {
+                "cf_project_name": "my-study-share",
+                "cf_branch": "main",
+                "auto_deploy": True,
+                "with_password_gate": True,
+            })
+            jd.merge_rsi_proposals(hub, [
+                {
+                    "id": "rsi-auto-test-1",
+                    "date_et": "2026-12-11",
+                    "engine": "PULSE_T3",
+                    "target_file": "pulse_t3_paper.py",
+                    "title": "Pulse 移动锁利治理",
+                    "status": "CANDIDATE",
+                    "hypothesis": "实测亏损 -$3,210.00，限制高权利金（实测累计 8 笔 / 跨 3 日，净影响 $-786.00）",
+                    "suggested_change": "保持 15s 盯市，合计影响 $-786.00。避免 >= $20 贵合约。",
+                    "note": "私人账户笔记：不要泄露 $5,000 本金",
+                    "stats": {"count": 8, "distinct_days": 3, "total_pnl_usd": -786.0},
+                }
+            ])
+
+            share_dir = Path(tmp) / "share_out"
+            # Pre-generate middleware like an earlier interactive run
+            jd.export_static_site(hub, share_dir, profile="share", with_password_gate=True)
+            self.assertTrue((share_dir / "functions" / "_middleware.js").exists())
+
+            deploy_calls = []
+
+            def fake_deploy(export_dir, **kwargs):
+                deploy_calls.append((Path(export_dir), kwargs))
+                return {"project_name": kwargs["project_name"], "url": "https://my-study-share.pages.dev"}
+
+            with (
+                patch.object(sys, "argv", [
+                    "junkman_distiller.py",
+                    "--hub-dir", str(hub),
+                    "--export-site", str(share_dir),
+                    "--auto-deploy",
+                ]),
+                patch.object(jd, "deploy_to_cloudflare_pages", side_effect=fake_deploy),
+            ):
+                self.assertEqual(jd.main(), 0)
+
+            self.assertEqual(len(deploy_calls), 1)
+            self.assertTrue(deploy_calls[0][1]["require_password_gate"])
+            self.assertTrue((share_dir / "functions" / "_middleware.js").exists())
+
+            data_text = (share_dir / "data.json").read_text(encoding="utf-8")
+            html_text = (share_dir / "index.html").read_text(encoding="utf-8")
+            exported = json.loads(data_text)
+            self.assertEqual(len(exported["rsi_proposals"]), 5)
+            prop = next(p for p in exported["rsi_proposals"] if p["id"] == "rsi-auto-test-1")
+            self.assertNotIn("note", prop)
+            self.assertNotIn("stats", prop)
+            self.assertTrue(all("note" not in p and "stats" not in p for p in exported["rsi_proposals"]))
+            self.assertNotIn("total_pnl_usd", data_text)
+            self.assertNotIn("私人账户笔记", data_text)
+            self.assertNotIn("3,210", data_text)
+            self.assertNotIn("-786", data_text)
+            self.assertNotIn("私人账户笔记", html_text)
+            self.assertNotIn("3,210", html_text)
+
+            # Missing _middleware.js must abort deploy when require_password_gate=True
+            (share_dir / "functions" / "_middleware.js").unlink()
+            with self.assertRaisesRegex(jd.DistillationError, "_middleware.js"):
+                jd.deploy_to_cloudflare_pages(
+                    share_dir,
+                    project_name="my-study-share",
+                    require_password_gate=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

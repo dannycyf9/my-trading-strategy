@@ -297,6 +297,7 @@ class GexBuyerBook:
                 current_et_hhmm=et_hhmm,
                 w=self.ew,
                 current_option_ask=ask,
+                session_date=now_et.date(),
             )
             roi_pct = round(((exit_px - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
 

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 from pulse_t3_paper import (
@@ -250,6 +250,16 @@ class PulseT3PaperTests(unittest.TestCase):
                     svc.spot = 7384.8
 
                     t_fire = datetime.fromtimestamp(t10 + 65, tz=timezone.utc)
+                    for k_s in (7375, 7380, 7385, 7390):
+                        for r_s in ("C", "P"):
+                            svc.ingest_option_quote({
+                                "contract_symbol": f"SPXW261203{r_s}0{k_s}000",
+                                "bid_usd": 10.0,
+                                "ask_usd": 10.4,
+                                "bid_size": 20,
+                                "ask_size": 20,
+                                "quoted_at": (t_fire - timedelta(seconds=2)).isoformat(),
+                            })
                     fake_client.now_ref = t_fire
                     res1 = svc.step_5s_frame(t_fire)
                     self.assertEqual(len(res1["resonance_emitted"]), 1)
@@ -462,6 +472,162 @@ class PulseT3PaperTests(unittest.TestCase):
                 self.assertEqual(closed["decision_cot"]["5_review_reflection"], closed["loss_reflection"])
             finally:
                 book.close()
+
+    def test_p0_02_same_frame_liq_red_card_and_cold_start_block_entry(self):
+        class FakeQuoteClient:
+            def option_quotes(self, symbols: list[str]) -> dict:
+                return {
+                    "_meta": {"stale": False},
+                    "data": {
+                        "quotes": [{
+                            "contract_symbol": symbols[0],
+                            "bid_usd": 10.0,
+                            "ask_usd": 10.4,
+                            "quoted_at": self.now_ref.isoformat(),
+                        }],
+                        "unavailable": [],
+                    },
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(
+                db_path=Path(tmp) / "desk_liq.sqlite3",
+                enable_discord=False,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmp) / "t3_liq.sqlite3",
+            )
+            fake_client = FakeQuoteClient()
+            svc.client = fake_client
+            base_et = datetime(2026, 12, 3, 10, 30, tzinfo=ET)
+            base_sec = int(base_et.timestamp())
+            bars = []
+            orders = []
+            for i in range(10):
+                t = base_sec + i * 60
+                px = 7400.0 - i * 2.0
+                bars.append({"time": t, "open": px + 0.6, "high": px + 1.0, "low": px - 1.2, "close": px, "volume": 0.0})
+                orders.append({"occurred_at": datetime.fromtimestamp(t, tz=timezone.utc).isoformat(), "right": "P", "side": "at_ask", "premium_usd": 500_000.0})
+            try:
+                with patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-03"):
+                    with svc._lock:
+                        svc.session_date_et = "2026-12-03"
+                        svc.bars_1m = list(bars)
+                        svc.spot = 7380.0
+                    svc._seed_resonance_cursor()
+
+                    # Warm up 10 frames with depth=20 -> micro available & no red card
+                    for w in range(10):
+                        tw = datetime.fromtimestamp(base_sec + 9 * 60 + 5 + w * 5, tz=timezone.utc)
+                        for k_s in (7375, 7380, 7385, 7390):
+                            for r_s in ("C", "P"):
+                                svc.ingest_option_quote({
+                                    "contract_symbol": f"SPXW261203{r_s}0{k_s}000",
+                                    "bid_usd": 10.0,
+                                    "ask_usd": 10.4,
+                                    "bid_size": 20,
+                                    "ask_size": 20,
+                                    "quoted_at": tw.isoformat(),
+                                })
+                        svc.step_5s_frame(tw)
+
+                    # In the exact firing frame: bilateral depth drops from 20 -> 3 AND T3 BULL fires
+                    t10 = base_sec + 10 * 60
+                    svc.bars_1m.append({"time": t10, "open": 7380.0, "high": 7385.5, "low": 7376.0, "close": 7384.8, "volume": 0.0})
+                    svc.cached_flow_orders = list(orders) + [
+                        {"occurred_at": datetime.fromtimestamp(t10 + 5, tz=timezone.utc).isoformat(), "right": "P", "side": "at_bid", "premium_usd": 450_000.0},
+                        {"occurred_at": datetime.fromtimestamp(t10 + 10, tz=timezone.utc).isoformat(), "right": "C", "side": "at_ask", "premium_usd": 900_000.0},
+                    ]
+                    t_fire = datetime.fromtimestamp(t10 + 65, tz=timezone.utc)
+                    fake_client.now_ref = t_fire
+                    svc.spot = 7384.8
+                    for k_s in (7375, 7380, 7385, 7390):
+                        for r_s in ("C", "P"):
+                            svc.ingest_option_quote({
+                                "contract_symbol": f"SPXW261203{r_s}0{k_s}000",
+                                "bid_usd": 10.0,
+                                "ask_usd": 10.4,
+                                "bid_size": 3,
+                                "ask_size": 3,
+                                "quoted_at": t_fire.isoformat(),
+                            })
+                    res = svc.step_5s_frame(t_fire)
+                    self.assertTrue(svc.latest_micro_frame["liq_withdrawal_shock"])
+                    self.assertGreaterEqual(len(res["resonance_emitted"]), 1)
+                    self.assertIsNone(svc.t3_book.open_position())
+
+                    # Cold start (liq_snapshot_available=False) also blocks entry
+                    book = svc.t3_book
+                    with self.assertRaisesRegex(PulseT3BookError, "Liq gate"):
+                        book.open_from_signal(
+                            {**self._signal(t_fire.astimezone(ET), tier=4), "liq_snapshot_available": False},
+                            self._quote(10.0, 10.4, t_fire),
+                            t_fire,
+                            session_date_et="2026-12-03",
+                        )
+
+                    # Recovery (depth back to 20) allows entry cleanly
+                    t_rec = t_fire + timedelta(minutes=1)
+                    t11 = t10 + 60
+                    svc.bars_1m.append({"time": t11, "open": 7384.8, "high": 7389.0, "low": 7383.5, "close": 7388.5, "volume": 0.0})
+                    svc.cached_flow_orders.extend([
+                        {"occurred_at": datetime.fromtimestamp(t11 + 5, tz=timezone.utc).isoformat(), "right": "P", "side": "at_bid", "premium_usd": 450_000.0},
+                        {"occurred_at": datetime.fromtimestamp(t11 + 10, tz=timezone.utc).isoformat(), "right": "C", "side": "at_ask", "premium_usd": 950_000.0},
+                    ])
+                    t_rec2 = datetime.fromtimestamp(t11 + 65, tz=timezone.utc)
+                    fake_client.now_ref = t_rec2
+                    for k_s in (7375, 7380, 7385, 7390):
+                        for r_s in ("C", "P"):
+                            svc.ingest_option_quote({
+                                "contract_symbol": f"SPXW261203{r_s}0{k_s}000",
+                                "bid_usd": 10.0,
+                                "ask_usd": 10.4,
+                                "bid_size": 20,
+                                "ask_size": 20,
+                                "quoted_at": t_rec2.isoformat(),
+                            })
+                    svc.step_5s_frame(t_rec2)
+                    self.assertFalse(svc.latest_micro_frame["liq_withdrawal_shock"])
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
+
+    def test_p0_04_and_p0_08_switch_context_guard_and_halfday_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(
+                db_path=Path(tmp) / "desk_sw.sqlite3",
+                enable_discord=False,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmp) / "t3_sw.sqlite3",
+            )
+            try:
+                svc.session_date_et = "2026-12-03"
+                svc.t3_book.open_from_signal(
+                    self._signal(self.t_entry, tier=4),
+                    self._quote(10.0, 10.4, self.t_entry),
+                    self.t_entry,
+                    session_date_et="2026-12-03",
+                )
+                with self.assertRaisesRegex(ValueError, "open T3 shadow"):
+                    svc.switch_context(MagicMock(), "QQQ", "2026-12-03")
+                with self.assertRaisesRegex(ValueError, "open T3 shadow"):
+                    svc.switch_context(MagicMock(), "SPX", "2026-12-02")
+
+                # Half-day 2026-12-24: 12:41 ET is after 12:20 entry cutoff and 12:40 flatten -> blocked
+                book2 = PulseT3Book(Path(tmp) / "t3_hd.sqlite3")
+                try:
+                    t_half_late = datetime(2026, 12, 24, 12, 41, tzinfo=ET)
+                    with self.assertRaisesRegex(PulseT3BookError, "09:40-12:20 ET"):
+                        book2.open_from_signal(
+                            self._signal(t_half_late, tier=4),
+                            {"contract_symbol": "SPXW261224C07380000", "bid_usd": 10.0, "ask_usd": 10.4, "quoted_at": t_half_late.isoformat()},
+                            t_half_late,
+                            session_date_et="2026-12-24",
+                        )
+                finally:
+                    book2.close()
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
 
 
 if __name__ == "__main__":

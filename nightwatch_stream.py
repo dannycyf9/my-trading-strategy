@@ -739,7 +739,8 @@ class NightwatchStreamManager:
 
             if ch in ("index-price", "stock-trades") or (kind == "market" and payload.get("ticker") and raw_p is not None and not payload.get("contract_symbol")):
                 tk = str(payload.get("ticker") or self.active_ticker).upper()
-                ts_str = str(payload.get("as_of") or payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts") or now_iso)
+                raw_ts = payload.get("as_of") or payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts")
+                ts_str = str(raw_ts).strip() if raw_ts not in (None, "") else None
                 try:
                     px = float(raw_p)
                 except (TypeError, ValueError):
@@ -747,7 +748,8 @@ class NightwatchStreamManager:
                 if px > 0:
                     if tk == self.active_ticker:
                         self.update_center_spot(px)
-                        latest_idx_ts = ts_str
+                        if ts_str:
+                            latest_idx_ts = ts_str
                     self.on_index_price(tk, px, ts_str)
             elif ch == "option-quotes" or (kind == "market" and (payload.get("contract_symbol") or payload.get("bid_usd") is not None)):
                 saw_quote = True

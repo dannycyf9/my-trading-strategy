@@ -31,7 +31,8 @@ class ShadowTests(unittest.TestCase):
         self.obs = {"status": "RESEARCH_CANDIDATE", "new_observation": True,
                     "bucket_at": "2026-11-11T10:40:00-05:00", "invalidation_spot": 5990,
                     "quote": {"short_strike": 5990, "long_strike": 5985,
-                              "short_bid": 2, "long_ask": 1, "quoted_at": self.now.isoformat()}}
+                              "short_bid": 2, "short_ask": 2.1,
+                              "long_bid": 0.9, "long_ask": 1, "quoted_at": self.now.isoformat()}}
         self.temp = tempfile.TemporaryDirectory()
         self.book = ShadowBook(Path(self.temp.name) / "shadow.sqlite3")
 
@@ -132,6 +133,8 @@ class ShadowTests(unittest.TestCase):
                 "short_strike": 6010.0,
                 "long_strike": 6015.0,
                 "short_bid": 2.0,
+                "short_ask": 2.1,
+                "long_bid": 0.9,
                 "long_ask": 1.0,
                 "quoted_at": self.now.isoformat(),
             },
@@ -189,6 +192,8 @@ class ShadowTests(unittest.TestCase):
                 "short_strike": 6010.0,
                 "long_strike": 6015.0,
                 "short_bid": 2.0,
+                "short_ask": 2.1,
+                "long_bid": 0.9,
                 "long_ask": 1.0,
                 "quoted_at": t2.isoformat(),
             },

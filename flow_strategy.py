@@ -61,6 +61,7 @@ class FlowConfig:
     max_spread_pct: float = 0.10
     max_chase_pct: float = 0.10
     max_quote_age_sec: float = 15.0
+    max_exit_quote_age_sec: float = 120.0
     max_mark_quote_age_sec: float = 1800.0
     require_quote: bool = True
 
@@ -385,6 +386,72 @@ def _anchor_room(
     return True, "可执行", target_wall, room_pct, None
 
 
+def validate_completed_heatmap_payload(
+    payload: dict[str, Any] | None,
+    *,
+    expected_ticker: str | None = None,
+    session_date_et: str | None = None,
+    now_et: datetime,
+    max_lag_min: float = 13.0,
+) -> tuple[bool, str | None, str | None]:
+    """Validate that a Heatmap snapshot is non-stale, matches ticker/session, and its 5m bucket is completed."""
+    if not isinstance(payload, dict):
+        return False, "heatmap_missing", None
+    if isinstance(payload.get("_meta"), dict) and payload["_meta"].get("stale"):
+        return False, "heatmap_stale_meta", None
+    data = payload.get("data", payload)
+    if not isinstance(data, dict):
+        return False, "heatmap_invalid", None
+
+    if expected_ticker:
+        raw_tk = str(data.get("ticker") or "").strip().upper()
+        if not raw_tk:
+            return False, "heatmap_missing_ticker", None
+        if raw_tk != str(expected_ticker).strip().upper():
+            return False, f"heatmap_ticker_mismatch:{raw_tk}", None
+
+    now_ref = now_et.astimezone(ET)
+    bucket_raw = data.get("bucket_at")
+    gen_raw = data.get("generated_at")
+    if bucket_raw is not None:
+        b_dt = parse_ts_tz(bucket_raw)
+        if b_dt is None:
+            return False, "heatmap_invalid_bucket_at", None
+        b_et = b_dt.astimezone(ET)
+        sess = session_date_et or now_ref.date().isoformat()
+        if b_et.date().isoformat() != sess:
+            return False, f"heatmap_wrong_session:{b_et.date().isoformat()}", str(bucket_raw)
+        if b_et + timedelta(minutes=5) > now_ref:
+            return False, "heatmap_incomplete_bucket", str(bucket_raw)
+        lag_min = (now_ref - b_et).total_seconds() / 60.0
+        if lag_min > max_lag_min:
+            return False, f"heatmap_stale_{lag_min:.0f}m", str(bucket_raw)
+        ts_str = str(bucket_raw)
+    elif gen_raw is not None:
+        g_dt = parse_ts_tz(gen_raw)
+        if g_dt is None:
+            return False, "heatmap_invalid_generated_at", None
+        g_et = g_dt.astimezone(ET)
+        sess = session_date_et or now_ref.date().isoformat()
+        if g_et.date().isoformat() != sess:
+            return False, f"heatmap_wrong_session:{g_et.date().isoformat()}", str(gen_raw)
+        lag_min = (now_ref - g_et).total_seconds() / 60.0
+        if lag_min < -1.0:
+            return False, "heatmap_future_timestamp", str(gen_raw)
+        if lag_min > max_lag_min:
+            return False, f"heatmap_stale_{lag_min:.0f}m", str(gen_raw)
+        ts_str = str(gen_raw)
+    else:
+        return False, "heatmap_missing_generated_at", None
+
+    if gen_raw is not None and bucket_raw is not None:
+        g_dt2 = parse_ts_tz(gen_raw)
+        if g_dt2 is not None and g_dt2.astimezone(ET) > now_ref + timedelta(minutes=1):
+            return False, "heatmap_future_generated_at", str(bucket_raw)
+
+    return True, None, ts_str
+
+
 def classify_gex_3d(
     payload: dict[str, Any] | None,
     *,
@@ -394,48 +461,34 @@ def classify_gex_3d(
     dte: int,
     now_et: datetime,
     cfg: FlowConfig,
+    expected_ticker: str | None = None,
+    session_date_et: str | None = None,
 ) -> Gex3DResult:
     """Layer 2: Compute 3D GEX Heatmap structure + ANCHOR spatial room attribution."""
-    if not isinstance(payload, dict):
+    ok_hm, err_reason, ts_str = validate_completed_heatmap_payload(
+        payload,
+        expected_ticker=expected_ticker,
+        session_date_et=session_date_et,
+        now_et=now_et,
+        max_lag_min=cfg.max_heatmap_lag_min,
+    )
+    if not ok_hm:
+        spot_maybe = _num(payload.get("data", payload).get("spot_usd")) if isinstance(payload, dict) and isinstance(payload.get("data", payload), dict) else None
         return Gex3DResult(
-            ok=False, spot_usd=None, structure=None, dom_strike=None, dom_sign=None,
+            ok=False, spot_usd=spot_maybe, structure=None, dom_strike=None, dom_sign=None,
             dom_side=None, ahead=None, path_density_label=None, path_ratio=None,
-            score=0, label="GEX 无快照", anchor_room_ok=True, anchor_permission="可执行",
-            reason="heatmap_missing",
+            score=0, label=f"GEX 无效 ({err_reason})", anchor_room_ok=False, anchor_permission="阻断",
+            generated_at=ts_str, reason=err_reason,
         )
+    assert isinstance(payload, dict)
     data = payload.get("data", payload)
-    if not isinstance(data, dict):
-        return Gex3DResult(
-            ok=False, spot_usd=None, structure=None, dom_strike=None, dom_sign=None,
-            dom_side=None, ahead=None, path_density_label=None, path_ratio=None,
-            score=0, label="GEX 数据格式无效", anchor_room_ok=True, anchor_permission="可执行",
-            reason="heatmap_invalid",
-        )
-
     spot = _num(data.get("spot_usd"))
-    gen_raw = data.get("generated_at") or data.get("bucket_at")
-    gen_dt = parse_ts_tz(gen_raw)
-    if gen_dt is None:
-        return Gex3DResult(
-            ok=False, spot_usd=spot, structure=None, dom_strike=None, dom_sign=None,
-            dom_side=None, ahead=None, path_density_label=None, path_ratio=None,
-            score=0, label="GEX 缺少时间", anchor_room_ok=True, anchor_permission="可执行",
-            reason="heatmap_missing_generated_at",
-        )
-    lag_min = (now_et.astimezone(ET) - gen_dt.astimezone(ET)).total_seconds() / 60.0
-    if lag_min > cfg.max_heatmap_lag_min or lag_min < -1.0:
-        return Gex3DResult(
-            ok=False, spot_usd=spot, structure=None, dom_strike=None, dom_sign=None,
-            dom_side=None, ahead=None, path_density_label=None, path_ratio=None,
-            score=0, label=f"GEX 延迟 {lag_min:.0f}m", anchor_room_ok=True,
-            anchor_permission="可执行", generated_at=str(gen_raw),
-            reason=f"heatmap_stale_{lag_min:.0f}m",
-        )
+    gen_raw = ts_str
     if spot is None or spot <= 0:
         return Gex3DResult(
             ok=False, spot_usd=None, structure=None, dom_strike=None, dom_sign=None,
             dom_side=None, ahead=None, path_density_label=None, path_ratio=None,
-            score=0, label="GEX 无现价", anchor_room_ok=True, anchor_permission="可执行",
+            score=0, label="GEX 无现价", anchor_room_ok=False, anchor_permission="阻断",
             generated_at=str(gen_raw), reason="heatmap_missing_spot",
         )
 
@@ -460,7 +513,7 @@ def classify_gex_3d(
         return Gex3DResult(
             ok=False, spot_usd=spot, structure=None, dom_strike=None, dom_sign=None,
             dom_side=None, ahead=None, path_density_label=None, path_ratio=None,
-            score=0, label="GEX 窗口内无节点", anchor_room_ok=True, anchor_permission="可执行",
+            score=0, label="GEX 窗口内无节点", anchor_room_ok=False, anchor_permission="阻断",
             generated_at=str(gen_raw), reason="no_nodes_in_window",
         )
 

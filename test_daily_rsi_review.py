@@ -122,6 +122,64 @@ class DailyRsiReviewTests(unittest.TestCase):
             with patch.object(sys, "argv", ["junkman_distiller.py", "--hub-dir", str(hub), "--date", "2026-12-11", "--mode", "offline", "--skip-if-empty", "--run-rsi-review"]):
                 self.assertEqual(jd.main(), 0)
 
+    def test_causal_as_of_date_cutoff_and_replay_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            st_dir = tmp_p / "state"
+            st_dir.mkdir(parents=True)
+            hub = tmp_p / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            initial_props = (hub / "rsi_proposals.json").read_text(encoding="utf-8")
+
+            con = sqlite3.connect(st_dir / "pulse_t3_book.sqlite3")
+            con.execute("""CREATE TABLE positions (
+                id TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, status TEXT NOT NULL,
+                ticker TEXT NOT NULL, direction TEXT NOT NULL, right TEXT NOT NULL,
+                tier INTEGER NOT NULL, tags_label TEXT NOT NULL, z_vwap REAL NOT NULL DEFAULT 0.0,
+                expiration TEXT NOT NULL, strike_usd REAL NOT NULL, contract_symbol TEXT NOT NULL,
+                quantity INTEGER NOT NULL, entry_spot REAL NOT NULL, entry_option_price REAL NOT NULL,
+                opened_at TEXT NOT NULL, open_quote_at TEXT NOT NULL,
+                peak_spot REAL NOT NULL DEFAULT 0.0, peak_option_price REAL NOT NULL DEFAULT 0.0,
+                peak_roi_pct REAL NOT NULL DEFAULT 0.0, soft_stop_level_pct REAL NOT NULL DEFAULT -22.0,
+                trailing_stop_level_pct REAL NOT NULL DEFAULT -999.0,
+                breakeven_locked INTEGER NOT NULL DEFAULT 0, trailing_active INTEGER NOT NULL DEFAULT 0,
+                closed_at TEXT, close_quote_at TEXT, exit_spot REAL, exit_option_price REAL,
+                roi_pct REAL, realized_pnl_usd REAL NOT NULL DEFAULT 0.0, fees_usd REAL NOT NULL DEFAULT 0.0,
+                close_reason TEXT
+            )""")
+            # Day 1: 1 realized loss on 2026-12-10 + 1 trade opened 12/10 but closed 12/11 + 2 losses on 12/11
+            con.execute(
+                "INSERT INTO positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("p1", "2026-12-10", "CLOSED", "SPX", "BEAR", "P", 3, "t", 0.5, "2026-12-10", 7100.0, "SPXW1", 1, 7100.0, 10.0,
+                 "2026-12-10T10:00:00-05:00", "2026-12-10T10:00:00-05:00", 7095.0, 12.0, 20.0, -22.0, 9.5, 1, 1,
+                 "2026-12-10T10:15:00-05:00", "2026-12-10T10:15:00-05:00", 7101.0, 9.5, -5.0, -52.0, 2.0, "TRAILING_STOP"),
+            )
+            con.commit()
+            base_1210 = drr.run_daily_rsi_review("2026-12-10", state_dir=st_dir, hub_dir=hub)
+
+            # Now append future trades (closed on 2026-12-11)
+            con.executemany(
+                "INSERT INTO positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    ("p_overnight", "2026-12-10", "CLOSED", "SPX", "BEAR", "P", 3, "t", 0.4, "2026-12-11", 7100.0, "SPXW_OVN", 1, 7100.0, 10.0,
+                     "2026-12-10T15:00:00-05:00", "2026-12-10T15:00:00-05:00", 7095.0, 12.0, 20.0, -22.0, 9.5, 1, 1,
+                     "2026-12-11T09:45:00-05:00", "2026-12-11T09:45:00-05:00", 7101.0, 9.5, -5.0, -52.0, 2.0, "TRAILING_STOP"),
+                    ("p2", "2026-12-11", "CLOSED", "SPX", "BEAR", "P", 4, "t", 0.4, "2026-12-11", 7080.0, "SPXW2", 1, 7080.0, 10.0,
+                     "2026-12-11T10:30:00-05:00", "2026-12-11T10:30:00-05:00", 7075.0, 12.5, 25.0, -22.0, 13.0, 1, 1,
+                     "2026-12-11T10:40:00-05:00", "2026-12-11T10:40:00-05:00", 7081.0, 9.2, -8.0, -82.0, 2.0, "TRAILING_STOP"),
+                ],
+            )
+            con.commit()
+            con.close()
+
+            replayed_1210 = drr.run_daily_rsi_review("2026-12-10", state_dir=st_dir, hub_dir=hub)
+            self.assertEqual(replayed_1210["day_trades_count"], 1)
+            self.assertEqual(replayed_1210["engines"]["pulse_t3"]["cumulative"]["count"], 1)
+            self.assertEqual(replayed_1210["auto_proposals"], [])
+            self.assertEqual(base_1210["engines"]["pulse_t3"], replayed_1210["engines"]["pulse_t3"])
+            # Historical replay default must not touch rsi_proposals.json
+            self.assertEqual((hub / "rsi_proposals.json").read_text(encoding="utf-8"), initial_props)
+
 
 if __name__ == "__main__":
     unittest.main()

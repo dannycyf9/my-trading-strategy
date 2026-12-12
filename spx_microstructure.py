@@ -13,7 +13,7 @@ import math
 import statistics
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -229,6 +229,28 @@ def _interp_iv_at_delta(points: list[tuple[float, float]], target_abs_delta: flo
     return pts[-1][1]
 
 
+def _parse_contract_ts_strict(raw: Any) -> datetime | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if v > 1e12:
+            v /= 1000.0
+        return datetime.fromtimestamp(v, tz=timezone.utc)
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
 def _parse_utc(ts: datetime | str | int | float) -> datetime:
     if isinstance(ts, datetime):
         return ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
@@ -419,6 +441,15 @@ class MicrostructureEngine:
         sized_count = 0
 
         for raw in contracts:
+            q_raw = raw.get("quoted_at") or raw.get("as_of") or raw.get("timestamp")
+            if q_raw is not None:
+                q_dt = _parse_contract_ts_strict(q_raw)
+                if q_dt is None:
+                    continue
+                if q_dt.astimezone(ET).date().isoformat() != sess_date:
+                    continue
+                if q_dt > ts_utc + timedelta(seconds=5) or (ts_utc - q_dt).total_seconds() > 25.0:
+                    continue
             right = str(raw.get("right") or "").strip().upper()
             if right not in ("C", "P"):
                 continue

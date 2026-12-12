@@ -29,8 +29,9 @@ from gex_buyer_strategy import (
     HeatmapFrame,
     evaluate_gex_buyer,
     parse_heatmap_frame,
+    parse_ts,
 )
-from market_calendar import is_nyse_trading_day
+from market_calendar import is_nyse_trading_day, nyse_session_boundaries
 from market_monitor import DataUnavailable, assert_discover
 from nightwatch_client import NightwatchClient, NightwatchError
 
@@ -82,24 +83,38 @@ class SnapshotStore:
         frames: list[HeatmapFrame] = []
         for (raw_json,) in rows:
             try:
-                frames.append(parse_heatmap_frame(ticker, json.loads(raw_json), now, check_freshness=False))
+                fr = parse_heatmap_frame(
+                    ticker, json.loads(raw_json), now, check_freshness=False, enforce_causal=True
+                )
+                if fr.bucket_at + timedelta(minutes=5) <= now:
+                    frames.append(fr)
             except BuyerDataError:
                 continue
         frames.sort(key=lambda f: f.bucket_at)
         return frames
 
-    def latest_spots(self, session_date_et: str) -> dict[str, float]:
+    def latest_spots(
+        self,
+        session_date_et: str,
+        now: datetime | None = None,
+        *,
+        max_age_sec: float = 900.0,
+    ) -> dict[str, float]:
         rows = self.db.execute(
-            """SELECT s.ticker, s.payload FROM snapshots s
-               INNER JOIN (
-                   SELECT ticker, MAX(bucket_at) AS max_b FROM snapshots
-                   WHERE session_date_et = ? GROUP BY ticker
-               ) m ON s.ticker = m.ticker AND s.bucket_at = m.max_b""",
+            "SELECT ticker, bucket_at, payload FROM snapshots "
+            "WHERE session_date_et = ? ORDER BY ticker ASC, bucket_at DESC",
             (session_date_et,),
         ).fetchall()
         out: dict[str, float] = {}
-        for tk, raw_json in rows:
+        for tk, bucket_raw, raw_json in rows:
+            if tk in out:
+                continue
             try:
+                if now is not None:
+                    b_dt = parse_ts(str(bucket_raw))
+                    bucket_end = b_dt + timedelta(minutes=5)
+                    if bucket_end > now or (now - bucket_end).total_seconds() > max_age_sec:
+                        continue
                 spot = float(json.loads(raw_json)["data"]["spot_usd"])
                 if math.isfinite(spot) and spot > 0:
                     out[tk] = spot
@@ -174,7 +189,7 @@ def run_scan_cycle(
     open_tickers = {r["ticker"] for r in open_rows}
 
     candidates: list[BuyerCandidate] = []
-    latest_spots: dict[str, float] = store.latest_spots(session)
+    latest_spots: dict[str, float] = store.latest_spots(session, now)
     ticker_errors: dict[str, str] = {}
 
     for tk in tickers:
@@ -275,7 +290,7 @@ def run_mark_cycle(
     for row in open_rows:
         symbols.append(str(row["contract_symbol"]))
         symbols.append(str(row["parity_symbol"]))
-    latest_spots = store.latest_spots(session)
+    latest_spots = store.latest_spots(session, now)
     try:
         quotes_map = _fetch_quotes_map(client, symbols)
         quote_now = now_fn() if now_fn is not None else now
@@ -650,15 +665,26 @@ def main() -> int:
                     now = datetime.now(timezone.utc)
                     et = now.astimezone(ET)
                     open_count = len(book.open_positions()) if book else 0
+                    bounds = nyse_session_boundaries(
+                        et.date(),
+                        entry_end_default=(15, 0),
+                        entry_lead_minutes=60,
+                        flat_default=(15, 40),
+                        flat_lead_minutes=20,
+                        loop_end_default=(15, 50),
+                        loop_lead_minutes=10,
+                    )
+                    entry_end_t = time(bounds["entry_end_hm"][0], bounds["entry_end_hm"][1], 25)
+                    loop_end_t = time(bounds["loop_end_hm"][0], bounds["loop_end_hm"][1], 25)
                     if args.watch:
-                        if et.time() >= time(15, 50, 25):
+                        if et.time() >= loop_end_t:
                             break
-                        if et.time() >= time(15, 0, 25) and open_count == 0:
+                        if et.time() >= entry_end_t and open_count == 0:
                             break
                         due = next_mark_tick(now) if open_count > 0 else next_scan_tick(now)
-                        if due.time() > time(15, 50, 25):
+                        if due.time() > loop_end_t:
                             break
-                        if due.time() >= time(15, 0, 25) and open_count == 0:
+                        if due.time() >= entry_end_t and open_count == 0:
                             break
                         wall_time.sleep(max(0.0, (due - et).total_seconds()))
                         now = datetime.now(timezone.utc)
@@ -667,9 +693,9 @@ def main() -> int:
                     _check_quota(client.monthly_remaining)
                     allow_new = (
                         (client.monthly_remaining is None or client.monthly_remaining >= QUOTA_PAUSE_ENTRIES_THRESHOLD)
-                        and et.time() < time(15, 0, 25)
+                        and et.time() < entry_end_t
                     )
-                    if args.watch and open_count > 0 and (et.minute % 5 != 0 or et.time() >= time(15, 0, 25)):
+                    if args.watch and open_count > 0 and (et.minute % 5 != 0 or et.time() >= entry_end_t):
                         assert book is not None
                         out = run_mark_cycle(client, store, book, now, now_fn=lambda: datetime.now(timezone.utc))
                     else:

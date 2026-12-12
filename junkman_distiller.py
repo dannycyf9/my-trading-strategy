@@ -1261,6 +1261,51 @@ def _sanitize_record_for_profile(
     return copy_rec
 
 
+_SHARE_RSI_ALLOWED_FIELDS = (
+    "id",
+    "date_et",
+    "as_of_date_et",
+    "source_date",
+    "engine",
+    "target_file",
+    "title",
+    "coverage",
+    "status",
+    "lifecycle_stage",
+    "evidence_tier",
+    "hypothesis",
+    "suggested_change",
+    "verification_plan",
+    "source",
+    "updated_at",
+)
+
+
+def _scrub_share_rsi_text(text: Any) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"（实测累计[^）]*）", "", s)
+    s = re.sub(r"\([^)]*\$[^)]*\)", "", s)
+    s = re.sub(r"[，,；;]\s*(?:合计影响|净影响|净盈亏|累计亏|累计赚)[^。；;\n]*", "", s)
+    s = re.sub(r"[+-]?\$\s*\d[\d,]*(?:\.\d+)?", "[脱敏金额]", s)
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s
+
+
+def _sanitize_rsi_proposal_for_share(item: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in _SHARE_RSI_ALLOWED_FIELDS:
+        if key not in item or item[key] is None:
+            continue
+        val = item[key]
+        if key in ("title", "hypothesis", "suggested_change", "verification_plan"):
+            out[key] = _scrub_share_rsi_text(val)
+        else:
+            out[key] = val
+    return out
+
+
 def load_hub_snapshot(
     hub_dir: Path | str = DEFAULT_HUB_DIR,
     *,
@@ -1291,6 +1336,8 @@ def load_hub_snapshot(
 
     raw_dates = list_raw_dates(hub)
     rsi_list = _read_json_list(hub / "rsi_proposals.json")
+    if norm_profile != "local":
+        rsi_list = [_sanitize_rsi_proposal_for_share(x) for x in rsi_list if isinstance(x, dict)]
     if norm_profile == "local":
         g_set = bool(secrets_loader.get_secret("GEMINI_API_KEY"))
         o_set = bool(secrets_loader.get_secret("OPENAI_API_KEY"))
@@ -1392,6 +1439,7 @@ def deploy_to_cloudflare_pages(
     hub_dir: Path | str | None = None,
     wrangler_bin: str | None = None,
     runner: Callable[..., Any] | None = None,
+    require_password_gate: bool = False,
 ) -> dict[str, Any]:
     proj = str(project_name or "").strip().lower()
     if not proj or not _CF_PROJECT_RE.fullmatch(proj):
@@ -1403,6 +1451,8 @@ def deploy_to_cloudflare_pages(
     dest = Path(export_dir)
     if not dest.exists() or not (dest / "index.html").exists():
         raise DistillationError(f"导出目录缺少 index.html: {dest}")
+    if require_password_gate and not (dest / "functions" / "_middleware.js").exists():
+        raise DistillationError(f"已启用密码门禁，但导出目录缺少 functions/_middleware.js: {dest}")
 
     bin_path = find_wrangler_bin(wrangler_bin)
     cmd = [
@@ -1808,6 +1858,9 @@ def main() -> int:
             print(json.dumps({"action": "distill_day", "date_et": target_date, "status": "skipped_empty"}, ensure_ascii=False, indent=2))
             return 0
 
+    cfg = load_hub_config(hub)
+    effective_password_gate = bool(args.with_password_gate or cfg.get("with_password_gate"))
+
     exported_dir: Path | None = None
     if args.export_site:
         exported_dir = Path(args.export_site).expanduser()
@@ -1815,11 +1868,10 @@ def main() -> int:
             hub,
             exported_dir,
             profile=args.profile,
-            with_password_gate=args.with_password_gate,
+            with_password_gate=effective_password_gate,
         )
         print(json.dumps({"action": "export_site", **exp}, ensure_ascii=False, indent=2))
 
-    cfg = load_hub_config(hub)
     target_proj = args.deploy_cf_project.strip().lower()
     if target_proj:
         cfg = save_hub_config(
@@ -1828,7 +1880,7 @@ def main() -> int:
                 "cf_project_name": target_proj,
                 "cf_branch": args.cf_branch,
                 "auto_deploy": True,
-                "with_password_gate": args.with_password_gate or bool(cfg.get("with_password_gate")),
+                "with_password_gate": effective_password_gate,
             },
         )
     elif args.auto_deploy:
@@ -1844,7 +1896,7 @@ def main() -> int:
                     hub,
                     exported_dir,
                     profile="share",
-                    with_password_gate=bool(args.with_password_gate or cfg.get("with_password_gate")),
+                    with_password_gate=effective_password_gate,
                 )
                 print(json.dumps({"action": "export_site", **exp}, ensure_ascii=False, indent=2))
             dep = deploy_to_cloudflare_pages(
@@ -1852,6 +1904,7 @@ def main() -> int:
                 project_name=target_proj,
                 branch=args.cf_branch or str(cfg.get("cf_branch") or "main"),
                 hub_dir=hub,
+                require_password_gate=effective_password_gate,
             )
             print(json.dumps({"action": "deploy_cloudflare", **dep}, ensure_ascii=False, indent=2))
 

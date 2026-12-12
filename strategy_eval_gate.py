@@ -19,8 +19,12 @@ import json
 import math
 import sqlite3
 import statistics
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
 
 EULER_GAMMA = 0.5772156649015329
 STANDARD_NORM_Z = 1.6448536269514722  # Phi^{-1}(0.95) for MinTRL
@@ -104,7 +108,24 @@ def _norm_ppf(p: float) -> float:
     )
 
 
-def load_ledger_trades(ledger_name: str, db_path: Path | None = None) -> list[dict[str, Any]]:
+def parse_ts_tz_strict(raw: Any) -> datetime:
+    """Parse an ISO-8601 timestamp string and require an explicit timezone."""
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("missing timestamp")
+    norm = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    dt = datetime.fromisoformat(norm)
+    if dt.tzinfo is None:
+        raise ValueError(f"naive timestamp without timezone: {s!r}")
+    return dt
+
+
+def load_ledger_trades(
+    ledger_name: str,
+    db_path: Path | None = None,
+    *,
+    as_of_date_et: str | None = None,
+) -> list[dict[str, Any]]:
     """Read closed shadow trades from SQLite without mutating state."""
     if ledger_name not in LEDGER_SPECS:
         raise ValueError(f"unknown ledger: {ledger_name}")
@@ -112,35 +133,51 @@ def load_ledger_trades(ledger_name: str, db_path: Path | None = None) -> list[di
     path = Path(db_path) if db_path is not None else Path(spec["db_path"])
     if not path.exists():
         return []
+    cutoff_et: datetime | None = None
+    if as_of_date_et is not None:
+        d = date.fromisoformat(str(as_of_date_et).strip())
+        cutoff_et = datetime(d.year, d.month, d.day, tzinfo=ET) + timedelta(days=1)
+
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
         if not cols:
             return []
-        has_closed_at = "closed_at" in cols
-        order_col = "COALESCE(closed_at, opened_at)" if has_closed_at else "opened_at"
+        if "closed_at" not in cols:
+            raise ValueError(f"positions table missing closed_at column in {ledger_name}")
+        order_col = "closed_at"
         qty_expr = spec["qty_expr"] if all(k in cols for k in ("quantity",) if "quantity" in spec["qty_expr"]) or "initial_qty" in cols else "1"
         if ledger_name == "gex_buyer" and "initial_qty" not in cols:
             qty_expr = "1"
         if ledger_name in ("flow", "pulse_t3") and "quantity" not in cols:
             qty_expr = "1"
         query = (
-            f"SELECT session_date_et, {spec['pnl_col']} AS pnl_usd, "
+            f"SELECT session_date_et, closed_at, {spec['pnl_col']} AS pnl_usd, "
             f"{spec['fee_expr']} AS fees_usd, {qty_expr} AS qty "
             f"FROM positions WHERE {spec['where']} "
-            f"ORDER BY session_date_et ASC, {order_col} ASC"
+            f"ORDER BY closed_at ASC"
         )
         rows = conn.execute(query).fetchall()
-        return [
-            {
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                closed_dt = parse_ts_tz_strict(r["closed_at"])
+            except ValueError as exc:
+                raise ValueError(f"closed trade missing timezone-aware closed_at in {ledger_name}: {exc}") from None
+            closed_et = closed_dt.astimezone(ET)
+            if cutoff_et is not None and closed_et >= cutoff_et:
+                continue
+            out.append({
                 "session_date_et": str(r["session_date_et"]),
+                "closed_at": closed_et.isoformat(),
+                "closed_date_et": closed_et.date().isoformat(),
                 "pnl_usd": float(r["pnl_usd"] or 0.0),
                 "fees_usd": float(r["fees_usd"] or 0.0),
                 "quantity": max(1, int(r["qty"] or 1)),
-            }
-            for r in rows
-        ]
+            })
+        out.sort(key=lambda tr: (tr["closed_at"], tr["session_date_et"]))
+        return out
     finally:
         conn.close()
 
@@ -149,12 +186,12 @@ def aggregate_daily_pnl(
     trades: list[dict[str, Any]],
     capital_usd: float = 5000.0,
 ) -> list[tuple[str, float, float]]:
-    """Aggregate trade PnLs strictly into chronological trading-day returns."""
+    """Aggregate trade PnLs strictly into chronological realized trading-day returns."""
     if capital_usd <= 0:
         raise ValueError("capital_usd must be positive")
     by_day: dict[str, float] = {}
     for tr in trades:
-        day = str(tr["session_date_et"])
+        day = str(tr.get("closed_date_et") or tr["session_date_et"])
         by_day[day] = by_day.get(day, 0.0) + float(tr["pnl_usd"])
     return [
         (day, round(pnl, 4), pnl / float(capital_usd))
