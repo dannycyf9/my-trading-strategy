@@ -629,9 +629,10 @@ class GexBuyerTests(unittest.TestCase):
             parse_heatmap_frame("NVDA", _hm_payload("NVDA", t2, 139.6, c_with_new), self.now, check_freshness=True),
         ]
         self.assertEqual(node_growth_state(hist, 140.0), "UNKNOWN")
-        self.assertEqual(HW.weight_node_new, 0.0)
+        # R2-03: frozen parameter weight_node_new=+8.0 retained inactive while UNKNOWN adds 0 bonus
+        self.assertEqual(HW.weight_node_new, 8.0)
 
-        # P1-01: Duplicate quote timestamp must not count 2 stop hits
+        # P1-01 & R1-01: Duplicate quote timestamp or unknown spot_at must not increment stop hits
         cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(self.now), self.now)
         assert cand is not None
         with tempfile.TemporaryDirectory() as tmp:
@@ -651,11 +652,34 @@ class GexBuyerTests(unittest.TestCase):
                 self.assertEqual(r2[0]["status"], "SHADOW_HOLD")
                 self.assertEqual(r2[0]["stop_confirm_hits"], 1)
 
+                # R1-01: Breached fallback spot with unknown spot_at=None cannot increment spot_stop_hits
+                r_no_ts = book.mark_open_positions(q_same, {"NVDA": cand.stop_loss_spot - 10.0}, t_s1 + timedelta(seconds=35), fallback_spot_times=None)
+                self.assertEqual(r_no_ts[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(r_no_ts[0]["stop_confirm_hits"], 1)
+                self.assertEqual(book.open_positions()[0]["spot_stop_hits"], 0)
+
                 t_s2 = t_s1 + timedelta(seconds=45)
                 q_new = {cand.contract_symbol: {"bid_usd": 2.40, "ask_usd": 2.50, "quoted_at": t_s2.isoformat()}}
                 r3 = book.mark_open_positions(q_new, {"NVDA": cand.spot_usd}, t_s2)
                 self.assertEqual(r3[0]["status"], "SHADOW_CLOSE")
                 self.assertEqual(r3[0]["reason"], "INITIAL_STOP_LOSS")
+
+                # Same fallback_spot_times polled twice across run_scan_cycle + run_mark_cycle counts 1 spot hit only
+                book2 = GexBuyerBook(Path(tmp) / "gex_spot_dedup.sqlite3")
+                try:
+                    t_open2 = t_s2 + timedelta(minutes=5)
+                    book2.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": t_open2.isoformat()}, t_open2)
+                    t_sp1 = t_open2 + timedelta(seconds=30)
+                    q_ok = {cand.contract_symbol: {"bid_usd": 3.10, "ask_usd": 3.20, "quoted_at": t_sp1.isoformat()}}
+                    book2.mark_open_positions(q_ok, {"NVDA": cand.stop_loss_spot - 5.0}, t_sp1, fallback_spot_times={"NVDA": t_sp1})
+                    self.assertEqual(book2.open_positions()[0]["spot_stop_hits"], 1)
+                    t_sp1_b = t_sp1 + timedelta(seconds=15)
+                    q_ok[cand.contract_symbol]["quoted_at"] = t_sp1_b.isoformat()
+                    r_dup_sp = book2.mark_open_positions(q_ok, {"NVDA": cand.stop_loss_spot - 5.0}, t_sp1_b, fallback_spot_times={"NVDA": t_sp1})
+                    self.assertEqual(r_dup_sp[0]["status"], "SHADOW_HOLD")
+                    self.assertEqual(book2.open_positions()[0]["spot_stop_hits"], 1)
+                finally:
+                    book2.close()
             finally:
                 book.close()
 

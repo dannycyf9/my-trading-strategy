@@ -219,7 +219,7 @@ class TestPulseDesk(unittest.TestCase):
                 }
 
             fake_client.stock_bars.side_effect = _fake_stock_bars
-            fake_client.discover.return_value = {"data": {"quota": {"monthly_remaining": 98000}}}
+            fake_client.discover.return_value = {"data": {"quota": {"monthly_remaining": 98000}, "user": {"access_scope": ["data-api:read"]}}}
             fake_client.heatmap_live.return_value = {
                 "data": {
                     "ticker": "NVDA",
@@ -623,7 +623,7 @@ class TestPulseDesk(unittest.TestCase):
                 class DummyClient:
                     _key = "k"
                     _coordinator = None
-                    def discover(self): return {"data": {"quota": {"monthly_remaining": 5000}}}
+                    def discover(self): return {"data": {"quota": {"monthly_remaining": 5000}, "user": {"access_scope": ["data-api:read"]}}}
                     def stock_bars(self, *a, **kw): return {"data": {"bars": []}}
                     def spx_index_ticks_window(self, *a, **kw): return []
                     def index_ohlc(self, *a, **kw): return {}
@@ -633,6 +633,55 @@ class TestPulseDesk(unittest.TestCase):
                 self.assertIsNone(svc._nday_skew_baseline)
                 self.assertEqual(svc._last_skew_saved_minute, "")
                 self.assertIsNone(svc.get_state()["nday_skew_baseline"])
+            finally:
+                svc.store.close()
+
+    def test_14_r0_03_stale_spot_blocks_micro_and_r1_05_quota_and_scope(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "stale_spot.sqlite3")
+            try:
+                svc.session_date_et = "2026-12-03"
+                svc.ticker = "SPX"
+                t_1030 = datetime(2026, 12, 3, 10, 30, 0, tzinfo=ET)
+                t_1033 = datetime(2026, 12, 3, 10, 33, 0, tzinfo=ET)
+
+                # Spot updated at 10:30, option chain updates at 10:33 (>60s spot gap) -> micro must be unavailable
+                svc.ingest_index_price("SPX", 7400.0, t_1030.isoformat(), now_utc=t_1030)
+                svc.ingest_option_quote({"contract_symbol": "SPXW261203C07400000", "bid_usd": 12.0, "ask_usd": 12.4, "quoted_at": t_1033.isoformat()}, now_utc=t_1033)
+                res_stale = svc.step_5s_frame(t_1033)
+                self.assertTrue(res_stale["skipped"])
+                self.assertFalse(svc.latest_micro_frame["available"])
+                self.assertTrue(svc.latest_micro_frame.get("spot_stale"))
+
+                # Fresh spot at 10:33 restores micro availability
+                svc.ingest_index_price("SPX", 7401.0, t_1033.isoformat(), now_utc=t_1033)
+                res_ok = svc.step_5s_frame(t_1033)
+                self.assertFalse(res_ok.get("skipped", False))
+                self.assertTrue(svc.latest_micro_frame["available"])
+
+                # R1-05: 2999 blocked, missing access_scope blocked, 3000 with access_scope passes
+                class _Client:
+                    def __init__(self, payload):
+                        self.payload = payload
+                        self._key = "k"
+                        self._coordinator = None
+                        self.bar_calls = 0
+                    def discover(self):
+                        return self.payload
+                    def stock_bars(self, *a, **kw):
+                        self.bar_calls += 1
+                        return {"data": {"bars": []}}
+                c_low = _Client({"data": {"quota": {"monthly_remaining": 2999}, "user": {"access_scope": ["data-api:read"]}}})
+                self.assertFalse(svc.verify_startup_quota(c_low))
+                bf_low = svc.backfill_session(c_low, session_date_et="2026-12-03", ticker="SPX")
+                self.assertIn("below minimum 3000", str(bf_low.get("discover_error") or ""))
+                self.assertEqual(c_low.bar_calls, 0)  # skipped non-essential backfill on failed preflight
+
+                c_noscope = _Client({"data": {"quota": {"monthly_remaining": 5000}}})
+                self.assertFalse(svc.verify_startup_quota(c_noscope))
+
+                c_ok = _Client({"data": {"quota": {"monthly_remaining": 3000}, "user": {"access_scope": ["data-api:read"]}}})
+                self.assertTrue(svc.verify_startup_quota(c_ok))
             finally:
                 svc.store.close()
 

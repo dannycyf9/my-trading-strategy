@@ -11,18 +11,23 @@ ET = ZoneInfo("America/New_York")
 
 
 class Quotes:
-    def __init__(self, now, short_ask=2.4, long_bid=0.9, stale=False):
+    def __init__(self, now, short_ask=2.4, long_bid=0.9, stale=False, short_bid=None, long_ask=None):
         self.now = now
         self.short_ask = short_ask
         self.long_bid = long_bid
         self.stale = stale
+        self.short_bid = short_bid
+        self.long_ask = long_ask
 
     def option_quotes(self, symbols):
         stamp = self.now - timedelta(seconds=30) if self.stale else self.now
-        return {"data": {"quotes": [
-            {"contract_symbol": symbols[0], "ask_usd": self.short_ask, "quoted_at": stamp.isoformat()},
-            {"contract_symbol": symbols[1], "bid_usd": self.long_bid, "quoted_at": stamp.isoformat()}],
-            "unavailable": []}}
+        q0 = {"contract_symbol": symbols[0], "ask_usd": self.short_ask, "quoted_at": stamp.isoformat()}
+        q1 = {"contract_symbol": symbols[1], "bid_usd": self.long_bid, "quoted_at": stamp.isoformat()}
+        if self.short_bid is not None:
+            q0["bid_usd"] = self.short_bid
+        if self.long_ask is not None:
+            q1["ask_usd"] = self.long_ask
+        return {"data": {"quotes": [q0, q1], "unavailable": []}}
 
 
 class ShadowTests(unittest.TestCase):
@@ -346,6 +351,35 @@ class ShadowTests(unittest.TestCase):
         obs_10w_ok["quote"] = {**self.obs["quote"], "long_strike": 5980.0, "short_bid": 6.74, "short_ask": 6.84, "long_bid": 1.4, "long_ask": 1.5}
         opened = self.book.open_from_candidate(obs_10w_ok, self.now)
         self.assertEqual(opened["status"], "SHADOW_OPEN")
+
+    def test_r1_01_duplicate_dual_leg_quote_does_not_double_count_loss_or_spot_and_r0_07_now_fn(self):
+        opened = self.book.open_from_candidate(self.obs, self.now)
+        self.assertEqual(opened["credit_points"], 0.9)
+        t_q4 = self.now + timedelta(seconds=4)
+        q_loss = Quotes(t_q4, short_ask=3.10, long_bid=1.00, short_bid=3.00, long_ask=1.10)
+
+        # Poll 1 at t+5s: hits loss breach 1
+        r1 = self.book.evaluate_open(q_loss, 6000.0, self.now + timedelta(seconds=5), spot_at=self.now + timedelta(seconds=5))
+        self.assertEqual(r1["status"], "SHADOW_HOLD")
+        self.assertEqual(r1["loss_breach_hits"], 1)
+
+        # Poll 2 at t+9s with SAME 4th-second quote & SAME spot timestamp -> stays HOLD at hit 1
+        r2 = self.book.evaluate_open(q_loss, 6000.0, self.now + timedelta(seconds=9), spot_at=self.now + timedelta(seconds=5))
+        self.assertEqual(r2["status"], "SHADOW_HOLD")
+        self.assertEqual(r2["loss_breach_hits"], 1)
+
+        # R0-07: now_fn post-retry advances clock -> stale 16s-old quote fails instead of passing under old pre-retry `now`
+        q_loss2 = Quotes(t_q4 + timedelta(seconds=10), short_ask=3.10, long_bid=1.00, short_bid=3.00, long_ask=1.10)
+        with self.assertRaisesRegex(ShadowError, "closing leg quote stale"):
+            self.book.evaluate_open(
+                q_loss2, 6000.0, t_q4 + timedelta(seconds=10),
+                now_fn=lambda: t_q4 + timedelta(seconds=28),
+            )
+
+        # Newer independent loss quote confirms 2nd hit -> LOSS_LIMIT_1X_CLEAN_MID
+        r3 = self.book.evaluate_open(q_loss2, 6000.0, t_q4 + timedelta(seconds=12), spot_at=t_q4 + timedelta(seconds=12))
+        self.assertEqual(r3["status"], "SHADOW_CLOSE")
+        self.assertEqual(r3["reason"], "LOSS_LIMIT_1X_CLEAN_MID")
 
 
 if __name__ == "__main__":

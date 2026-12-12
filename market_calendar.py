@@ -109,6 +109,18 @@ def nyse_flat_by_hm(
     return min(default_hm, clamp_hm)
 
 
+def spx_vertical_flat_by_hm(d: date) -> tuple[int, int]:
+    """Return SPX 0DTE vertical flatten time (13:00 ET regular, 12:40 ET on half-days)."""
+    return nyse_flat_by_hm(d, default_hm=(13, 0), lead_minutes=20)
+
+
+def spx_vertical_entry_cutoff_hm(d: date) -> tuple[int, int]:
+    """Return SPX 0DTE vertical last entry bar time (12:30 ET regular, 12:10 ET on half-days)."""
+    flat_h, flat_m = spx_vertical_flat_by_hm(d)
+    cutoff_min = flat_h * 60 + flat_m - 30
+    return (cutoff_min // 60, cutoff_min % 60)
+
+
 def nyse_session_boundaries(
     d: date,
     *,

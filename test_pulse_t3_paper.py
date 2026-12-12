@@ -247,9 +247,8 @@ class PulseT3PaperTests(unittest.TestCase):
                     svc.bars_1m.append({"time": t10, "open": 7380.0, "high": 7385.5, "low": 7376.0, "close": 7384.8, "volume": 0.0})
                     svc.cached_flow_orders.append({"occurred_at": datetime.fromtimestamp(t10 + 5, tz=timezone.utc).isoformat(), "right": "P", "side": "at_bid", "premium_usd": 450_000.0})
                     svc.cached_flow_orders.append({"occurred_at": datetime.fromtimestamp(t10 + 10, tz=timezone.utc).isoformat(), "right": "C", "side": "at_ask", "premium_usd": 900_000.0})
-                    svc.spot = 7384.8
-
                     t_fire = datetime.fromtimestamp(t10 + 65, tz=timezone.utc)
+                    svc.ingest_index_price("SPX", 7384.8, t_fire.isoformat(), now_utc=t_fire)
                     for k_s in (7375, 7380, 7385, 7390):
                         for r_s in ("C", "P"):
                             svc.ingest_option_quote({
@@ -512,7 +511,8 @@ class PulseT3PaperTests(unittest.TestCase):
                     with svc._lock:
                         svc.session_date_et = "2026-12-03"
                         svc.bars_1m = list(bars)
-                        svc.spot = 7380.0
+                    tw_init = datetime.fromtimestamp(base_sec + 9 * 60, tz=timezone.utc)
+                    svc.ingest_index_price("SPX", 7380.0, tw_init.isoformat(), now_utc=tw_init)
                     svc._seed_resonance_cursor()
 
                     # Warm up 10 frames with depth=20 -> micro available & no red card
@@ -539,7 +539,7 @@ class PulseT3PaperTests(unittest.TestCase):
                     ]
                     t_fire = datetime.fromtimestamp(t10 + 65, tz=timezone.utc)
                     fake_client.now_ref = t_fire
-                    svc.spot = 7384.8
+                    svc.ingest_index_price("SPX", 7384.8, t_fire.isoformat(), now_utc=t_fire)
                     for k_s in (7375, 7380, 7385, 7390):
                         for r_s in ("C", "P"):
                             svc.ingest_option_quote({
@@ -705,6 +705,51 @@ class PulseT3PaperTests(unittest.TestCase):
                 pos = svc.t3_book.open_position()
                 self.assertIsNotNone(pos)
                 self.assertAlmostEqual(pos["peak_option_price"], 10.5)
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
+
+    def test_r0_03_stale_spot_blocks_t3_open_and_unknown_spot_time_does_not_vote_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(
+                db_path=Path(tmp) / "desk_r03.sqlite3",
+                enable_discord=False,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmp) / "t3_r03.sqlite3",
+            )
+            try:
+                base_sec = int(datetime(2026, 12, 3, 10, 30, 0, tzinfo=ET).timestamp())
+                bars = []
+                orders = []
+                for i in range(11):
+                    t = base_sec + i * 60
+                    px = 7400.0 - i * 1.5 if i < 10 else 7384.8
+                    bars.append({"time": t, "open": px + 0.5, "high": px + 1.0, "low": px - 1.0, "close": px, "volume": 0.0})
+                    orders.append({"occurred_at": datetime.fromtimestamp(t + 5, tz=timezone.utc).isoformat(), "right": "C" if i == 10 else "P", "side": "at_ask" if i == 10 else "at_bid", "premium_usd": 900_000.0})
+                with patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-03"):
+                    with svc._lock:
+                        svc.session_date_et = "2026-12-03"
+                        svc.bars_1m = bars
+                        svc.cached_flow_orders = orders
+                    svc._seed_resonance_cursor()
+                    # Spot only at 10:30, option quotes fresh at 10:33 (10:30 + 3m? use base+11*60-175s vs base+10*60+65s -> >60s old spot)
+                    t_old_spot = datetime.fromtimestamp(base_sec, tz=timezone.utc)
+                    t_fire = datetime.fromtimestamp(base_sec + 10 * 60 + 65, tz=timezone.utc)
+                    svc.ingest_index_price("SPX", 7384.8, t_old_spot.isoformat(), now_utc=t_old_spot)
+                    for k_s in (7375, 7380, 7385, 7390):
+                        for r_s in ("C", "P"):
+                            svc.ingest_option_quote({"contract_symbol": f"SPXW261203{r_s}0{k_s}000", "bid_usd": 10.0, "ask_usd": 10.4, "quoted_at": (t_fire - timedelta(seconds=2)).isoformat()}, now_utc=t_fire)
+                    svc.step_5s_frame(t_fire)
+                    self.assertIsNone(svc.t3_book.open_position())
+
+                    # Marking with missing spot_at (None) does NOT increment spot_stop_hits while option exit works
+                    opened = svc.t3_book.open_from_signal(self._signal(self.t_entry, tier=4), self._quote(10.0, 10.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+                    self.assertIsNotNone(opened)
+                    t_m1 = self.t_entry + timedelta(seconds=30)
+                    # Breached spot 7300 without spot_at -> spot_stop_hits stays 0
+                    ev_no_ts = svc.t3_book.mark_open_position(self._quote(10.0, 10.4, t_m1), 7300.0, t_m1, spot_at=None)
+                    self.assertEqual(ev_no_ts["status"], "SHADOW_HOLD")
+                    self.assertEqual(svc.t3_book.open_position()["spot_stop_hits"], 0)
             finally:
                 svc.t3_book.close()
                 svc.store.close()

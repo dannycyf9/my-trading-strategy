@@ -125,9 +125,11 @@ def volatility_bundle(client: NightwatchClient, ticker: str = "SPX") -> dict[str
     return out
 
 
-def stream_token(api_key: str | None = None, *, opener=urlopen) -> dict[str, Any]:
+def stream_token(api_key: str | None = None, *, opener=urlopen, coordinator=None) -> dict[str, Any]:
     """Exchange API key for a 10-minute Nightwatch WS token (weight-0, 0 quota)."""
     key = api_key or get_secret("YEHANGSHE_API_KEY")
+    if coordinator is not None:
+        coordinator.acquire(is_snapshot=False)
     req = Request(
         API_BASE + "/v1/stream/token",
         method="POST",
@@ -141,9 +143,19 @@ def stream_token(api_key: str | None = None, *, opener=urlopen) -> dict[str, Any
         with opener(req, timeout=15) as resp:
             body = json.load(resp)
     except HTTPError as exc:
-        code = exc.code
-        exc.close()
-        raise NightwatchError(f"Nightwatch stream token HTTP {code}") from None
+        try:
+            code = exc.code
+            if code == 429:
+                wait = parse_retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+                if coordinator is not None:
+                    coordinator.record_rate_limit(wait)
+                raise NightwatchError(
+                    f"Nightwatch stream token rate limited (retry_after={int(round(wait))}s)",
+                    retry_after_seconds=wait,
+                ) from None
+            raise NightwatchError(f"Nightwatch stream token HTTP {code}") from None
+        finally:
+            exc.close()
     except (URLError, TimeoutError, ValueError) as exc:
         raise NightwatchError(f"Nightwatch stream token error: {exc}") from None
     data = body.get("data") if isinstance(body, dict) else None
@@ -450,6 +462,7 @@ class NightwatchStreamManager:
     active_ticker: str = "SPX"
     initial_spot: float = 7400.0
     half_range_pts: int = 75
+    coordinator: Any = None
 
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _token_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -594,7 +607,7 @@ class NightwatchStreamManager:
             now = time.time()
             if self._token_cache is not None and (self._token_exp_ts - now) > 90.0:
                 return self._token_cache
-            tok = stream_token(self.api_key)
+            tok = stream_token(self.api_key, coordinator=self.coordinator)
             exp_raw = tok.get("expires_at")
             exp_ts = now + 540.0
             if exp_raw:

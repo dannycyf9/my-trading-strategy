@@ -433,6 +433,44 @@ def run_flow_scan_cycle(
             base_log["quote_error"] = str(exc)
 
         quote_now = now_fn().astimezone(ET) if now_fn is not None else et
+        if quote_now.date().isoformat() != session:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "entry_cutoff", "reason": f"取价后跨交易日 ({quote_now.date().isoformat()})"},
+                decision_log_path,
+            )
+            continue
+        q_cutoff_hm = entry_cutoff_hm(quote_now.date())
+        if (quote_now.hour, quote_now.minute) >= q_cutoff_hm:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "entry_cutoff", "reason": f"取价后超过入场截止时间 {q_cutoff_hm[0]:02d}:{q_cutoff_hm[1]:02d} ET"},
+                decision_log_path,
+            )
+            continue
+        post_hard_why = hard_filter(alert, cfg, quote_now)
+        if post_hard_why is not None:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "hard_filter", "reason": f"取价后复核拦截: {post_hard_why}"},
+                decision_log_path,
+            )
+            continue
+        ok_hm_post, why_hm_post, _ = validate_completed_heatmap_payload(
+            hm_payload,
+            expected_ticker=alert.ticker,
+            session_date_et=session,
+            now_et=quote_now,
+            max_lag_min=cfg.max_heatmap_lag_min,
+        )
+        if not ok_hm_post:
+            counts["rejected"] += 1
+            append_decision_log(
+                {**base_log, "stage": "gex_gate", "reason": f"取价后 Heatmap 复核失败: {why_hm_post}"},
+                decision_log_path,
+            )
+            continue
+
         gate = execution_gate(alert, quote, quote_now, cfg)
         base_log["execution"] = {
             "ok": gate.ok,
@@ -637,12 +675,30 @@ def run_flow_mark_cycle(
             continue
 
         ask = _extract_optional_ask(quote_obj)
+        opened_parsed = parse_ts_tz(row["opened_at"])
+        opened_et = opened_parsed.astimezone(ET) if opened_parsed is not None else None
         prev_q_et: datetime | None = None
         if row["last_mark_quote_at"] if "last_mark_quote_at" in row.keys() else None:
             parsed_prev = parse_ts_tz(row["last_mark_quote_at"])
             prev_q_et = parsed_prev.astimezone(ET) if parsed_prev is not None else None
-        allow_stop_inc = (prev_q_et is None or q_et > prev_q_et)
-        next_q_iso = q_et.isoformat() if allow_stop_inc else str(row["last_mark_quote_at"])
+
+        flat_hm = nyse_flat_by_hm(quote_now.date(), cfg.flat_by_hm, lead_minutes=20)
+        eod_due = (quote_now.hour, quote_now.minute) >= flat_hm
+        quote_before_open = opened_et is not None and q_et < opened_et
+        quote_out_of_order = prev_q_et is not None and q_et <= prev_q_et
+        if quote_before_open or quote_out_of_order:
+            if eod_due and row["ledger"] == "MAIN":
+                shadow_events.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "position_id": row["position_id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "reason": "stale/out-of-order quote at EOD flatten; manual review required",
+                })
+            continue
+
+        allow_stop_inc = True
+        next_q_iso = q_et.isoformat()
 
         decision = evaluate_flow_exit(
             row, bid, quote_now, cfg, ask_usd=ask, allow_stop_increment=allow_stop_inc

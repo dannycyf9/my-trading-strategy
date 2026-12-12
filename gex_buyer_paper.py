@@ -295,7 +295,7 @@ class GexBuyerBook:
                 except ValueError:
                     prev_s_at = None
             allow_opt_stop = (prev_q_at is None or q_stamp > prev_q_at)
-            allow_spot_stop = True if spot_at is None else (prev_s_at is None or spot_at > prev_s_at)
+            allow_spot_stop = (spot_at is not None and (prev_s_at is None or spot_at > prev_s_at))
             next_q_iso = q_stamp.isoformat() if (prev_q_at is None or q_stamp > prev_q_at) else row_dict.get("last_mark_quote_at")
             next_s_iso = (
                 spot_at.isoformat()

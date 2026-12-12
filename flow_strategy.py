@@ -413,43 +413,34 @@ def validate_completed_heatmap_payload(
     now_ref = now_et.astimezone(ET)
     bucket_raw = data.get("bucket_at")
     gen_raw = data.get("generated_at")
-    if bucket_raw is not None:
-        b_dt = parse_ts_tz(bucket_raw)
-        if b_dt is None:
-            return False, "heatmap_invalid_bucket_at", None
-        b_et = b_dt.astimezone(ET)
-        sess = session_date_et or now_ref.date().isoformat()
-        if b_et.date().isoformat() != sess:
-            return False, f"heatmap_wrong_session:{b_et.date().isoformat()}", str(bucket_raw)
-        if b_et + timedelta(minutes=5) > now_ref:
-            return False, "heatmap_incomplete_bucket", str(bucket_raw)
-        lag_min = (now_ref - b_et).total_seconds() / 60.0
-        if lag_min > max_lag_min:
-            return False, f"heatmap_stale_{lag_min:.0f}m", str(bucket_raw)
-        ts_str = str(bucket_raw)
-    elif gen_raw is not None:
-        g_dt = parse_ts_tz(gen_raw)
-        if g_dt is None:
-            return False, "heatmap_invalid_generated_at", None
-        g_et = g_dt.astimezone(ET)
-        sess = session_date_et or now_ref.date().isoformat()
-        if g_et.date().isoformat() != sess:
-            return False, f"heatmap_wrong_session:{g_et.date().isoformat()}", str(gen_raw)
-        lag_min = (now_ref - g_et).total_seconds() / 60.0
-        if lag_min < -1.0:
-            return False, "heatmap_future_timestamp", str(gen_raw)
-        if lag_min > max_lag_min:
-            return False, f"heatmap_stale_{lag_min:.0f}m", str(gen_raw)
-        ts_str = str(gen_raw)
-    else:
-        return False, "heatmap_missing_generated_at", None
+    if bucket_raw is None:
+        return False, "heatmap_missing_bucket_at", None
+    b_dt = parse_ts_tz(bucket_raw)
+    if b_dt is None:
+        return False, "heatmap_invalid_bucket_at", None
+    b_et = b_dt.astimezone(ET)
+    sess = session_date_et or now_ref.date().isoformat()
+    if b_et.date().isoformat() != sess:
+        return False, f"heatmap_wrong_session:{b_et.date().isoformat()}", str(bucket_raw)
+    if b_et > now_ref or b_et + timedelta(minutes=5) > now_ref:
+        return False, "heatmap_incomplete_bucket", str(bucket_raw)
+    lag_min = (now_ref - b_et).total_seconds() / 60.0
+    if lag_min > max_lag_min:
+        return False, f"heatmap_stale_{lag_min:.0f}m", str(bucket_raw)
 
-    if gen_raw is not None and bucket_raw is not None:
+    if gen_raw is not None:
         g_dt2 = parse_ts_tz(gen_raw)
-        if g_dt2 is not None and g_dt2.astimezone(ET) > now_ref + timedelta(minutes=1):
+        if g_dt2 is None:
+            return False, "heatmap_invalid_generated_at", str(bucket_raw)
+        g_et2 = g_dt2.astimezone(ET)
+        if g_et2.date().isoformat() != sess:
+            return False, f"heatmap_wrong_session:{g_et2.date().isoformat()}", str(bucket_raw)
+        if g_et2 > now_ref:
             return False, "heatmap_future_generated_at", str(bucket_raw)
+        if g_et2 < b_et + timedelta(minutes=5):
+            return False, "heatmap_generated_before_bucket_complete", str(bucket_raw)
 
-    return True, None, ts_str
+    return True, None, str(bucket_raw)
 
 
 def classify_gex_3d(

@@ -970,6 +970,97 @@ class FlowEngineTests(unittest.TestCase):
             finally:
                 book.close()
 
+    def test_r0_01_r0_02_r0_07_bucket_required_chronological_quotes_and_cutoff_recheck(self):
+        from flow_strategy import validate_completed_heatmap_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            shared_db = tmp_dir / "shared.sqlite3"
+            decision_log = tmp_dir / "flow_decisions.jsonl"
+            sym = "NVDA261218C00105000"
+
+            # R0-01: Missing bucket_at (only generated_at), future generated_at (+30s), or generated_at < bucket+5m all rejected
+            t_1034 = datetime(2026, 12, 1, 10, 34, 59, tzinfo=ET)
+            t_1030 = datetime(2026, 12, 1, 10, 30, 0, tzinfo=ET)
+            hm_no_bucket = _sample_heatmap(t_1030, ticker="NVDA", spot=100.0)
+            hm_no_bucket["data"].pop("bucket_at", None)
+            hm_future_gen = _sample_heatmap(t_1034, ticker="NVDA", spot=100.0, bucket_at=t_1030)
+            hm_future_gen["data"]["generated_at"] = (t_1034 + timedelta(seconds=30)).isoformat()
+            hm_early_gen = _sample_heatmap(t_1030, ticker="NVDA", spot=100.0, bucket_at=t_1030)
+            hm_early_gen["data"]["generated_at"] = (t_1030 + timedelta(minutes=2)).isoformat()
+            for hm_bad, now_ref in ((hm_no_bucket, t_1034), (hm_future_gen, t_1034), (hm_early_gen, datetime(2026, 12, 1, 10, 35, 0, tzinfo=ET))):
+                ok_h, _, _ = validate_completed_heatmap_payload(
+                    hm_bad, expected_ticker="NVDA", session_date_et="2026-12-01", now_et=now_ref, max_lag_min=13.0
+                )
+                self.assertFalse(ok_h)
+
+            # End-to-end R0-01 missing bucket_at cannot open MAIN at 10:34:59
+            book1 = FlowBook(tmp_dir / "fb_r01.sqlite3")
+            try:
+                row_1034 = _sample_flow_row(t_1034, aggregate_id="agg-nobucket", avg_price_usd=5.00)
+                q_1034 = {sym: {"contract_symbol": sym, "bid_usd": 4.85, "ask_usd": 5.00, "quoted_at": t_1034.isoformat()}}
+                s1 = flow_monitor.run_flow_scan_cycle(
+                    FakeFlowClient([{"data": [row_1034]}], q_1034, heatmaps={"NVDA": hm_no_bucket}),
+                    book1, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_1034, decision_log_path=decision_log,
+                )
+                self.assertEqual(s1["opened_main"], 0)
+            finally:
+                book1.close()
+
+            # R0-07: Scan begins at 14:29:59, clock advances to 14:30:04 during quote fetch -> blocked at post-quote cutoff recheck
+            t_142959 = datetime(2026, 12, 1, 14, 29, 59, tzinfo=ET)
+            t_143004 = datetime(2026, 12, 1, 14, 30, 4, tzinfo=ET)
+            hm_1420 = _sample_heatmap(datetime(2026, 12, 1, 14, 25, 0, tzinfo=ET), ticker="NVDA", spot=100.0, bucket_at=datetime(2026, 12, 1, 14, 20, 0, tzinfo=ET))
+            row_late = _sample_flow_row(t_142959, aggregate_id="agg-cutoff-cross", avg_price_usd=5.00)
+            q_late = {sym: {"contract_symbol": sym, "bid_usd": 4.85, "ask_usd": 5.00, "quoted_at": t_143004.isoformat()}}
+            book2 = FlowBook(tmp_dir / "fb_r07.sqlite3")
+            try:
+                s_cut = flow_monitor.run_flow_scan_cycle(
+                    FakeFlowClient([{"data": [row_late]}], q_late, heatmaps={"NVDA": hm_1420}),
+                    book2, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_142959,
+                    decision_log_path=decision_log, now_fn=lambda: t_143004,
+                )
+                self.assertEqual(s_cut["opened_main"], 0)
+            finally:
+                book2.close()
+
+            # R0-02: Peak 8.00 at 10:35:59 arms trailing; out-of-order 10:35:29 Bid 5.00 at 10:36:04 must stay OPEN;
+            # newer 10:36:10 Bid 5.00 triggers TRAILING_STOP_20PP cleanly
+            book3 = FlowBook(tmp_dir / "fb_r02.sqlite3")
+            try:
+                t_open = datetime(2026, 12, 1, 10, 34, 59, tzinfo=ET)
+                t_peak = datetime(2026, 12, 1, 10, 35, 59, tzinfo=ET)
+                t_ooo_now = datetime(2026, 12, 1, 10, 36, 4, tzinfo=ET)
+                t_ooo_quote = datetime(2026, 12, 1, 10, 35, 29, tzinfo=ET)
+                t_real_dip = datetime(2026, 12, 1, 10, 36, 10, tzinfo=ET)
+
+                hm_ok = _sample_heatmap(t_open, ticker="NVDA", spot=100.0, bucket_at=datetime(2026, 12, 1, 10, 25, 0, tzinfo=ET))
+                gex = classify_gex_3d(
+                    hm_ok, right="C", strike=105.0, expiration="2026-12-18", dte=17,
+                    now_et=t_open, cfg=self.cfg, expected_ticker="NVDA", session_date_et="2026-12-01",
+                )
+                al = normalize_flow_trade(_sample_flow_row(t_open, aggregate_id="agg-r02", avg_price_usd=5.00), t_open)
+                assert al is not None
+                g5 = execution_gate(al, {"bid_usd": 4.90, "ask_usd": 5.00, "quoted_at": t_open.isoformat()}, t_open, self.cfg)
+                book3.open_position(ledger="MAIN", alert=al, gate=g5, gex=gex, quantity=1, now_et=t_open)
+
+                q_m = {sym: {"contract_symbol": sym, "bid_usd": 8.00, "ask_usd": 8.10, "quoted_at": t_peak.isoformat()}}
+                m_arm = flow_monitor.run_flow_mark_cycle(FakeFlowClient([], q_m), book3, self.cfg, t_peak)
+                self.assertEqual(m_arm["open_count"], 1)
+
+                q_m[sym] = {"contract_symbol": sym, "bid_usd": 5.00, "ask_usd": 5.10, "quoted_at": t_ooo_quote.isoformat()}
+                m_ooo = flow_monitor.run_flow_mark_cycle(FakeFlowClient([], q_m), book3, self.cfg, t_ooo_now)
+                self.assertEqual(m_ooo["open_count"], 1)
+                self.assertEqual(book3.open_positions()[0]["last_mark_quote_at"], t_peak.isoformat())
+
+                q_m[sym] = {"contract_symbol": sym, "bid_usd": 5.00, "ask_usd": 5.10, "quoted_at": t_real_dip.isoformat()}
+                m_dip = flow_monitor.run_flow_mark_cycle(FakeFlowClient([], q_m), book3, self.cfg, t_real_dip)
+                self.assertEqual(m_dip["open_count"], 0)
+                self.assertEqual(m_dip["shadow_events"][0]["exit_reason"], "TRAILING_STOP_20PP")
+                self.assertEqual(m_dip["shadow_events"][0]["close_quote_at"], t_real_dip.isoformat())
+            finally:
+                book3.close()
+
 
 if __name__ == "__main__":
     unittest.main()

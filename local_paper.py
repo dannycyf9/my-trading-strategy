@@ -95,7 +95,8 @@ class ShadowBook:
             debit_points REAL, realized_pnl_usd REAL, close_reason TEXT,
             trailing_armed INTEGER NOT NULL DEFAULT 0, fees_usd REAL NOT NULL DEFAULT 0.0,
             spot_breach_hits INTEGER NOT NULL DEFAULT 0, loss_breach_hits INTEGER NOT NULL DEFAULT 0,
-            decision_cot_json TEXT, loss_reflection TEXT)""")
+            decision_cot_json TEXT, loss_reflection TEXT,
+            last_mark_quote_key TEXT, last_mark_spot_at TEXT, exit_diagnostics_json TEXT)""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "side" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
@@ -111,6 +112,12 @@ class ShadowBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN decision_cot_json TEXT")
         if "loss_reflection" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN loss_reflection TEXT")
+        if "last_mark_quote_key" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_quote_key TEXT")
+        if "last_mark_spot_at" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_spot_at TEXT")
+        if "exit_diagnostics_json" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN exit_diagnostics_json TEXT")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_open_shadow ON positions(status) WHERE status = 'OPEN'")
         self.db.commit()
 
@@ -224,6 +231,8 @@ class ShadowBook:
         spot: float | None,
         now: datetime,
         *,
+        spot_at: datetime | None = None,
+        now_fn: Callable[[], datetime] | None = None,
         retry_delay_sec: float = 1.5,
         sleep_fn: Callable[[float], None] = wall_time.sleep,
     ) -> dict:
@@ -254,9 +263,10 @@ class ShadowBook:
                         sleep_fn(retry_delay_sec)
                     continue
                 raise
+        eval_now = now_fn() if now_fn is not None else now
         stamps = [ts(quotes[s]["quoted_at"]) for s in symbols]
         max_future_skew = 2.0 + (retry_delay_sec if attempt_used > 0 else 0.0)
-        if any(not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=max_future_skew) for stamp in stamps):
+        if any(not eval_now - timedelta(seconds=15) <= stamp <= eval_now + timedelta(seconds=max_future_skew) for stamp in stamps):
             raise ShadowError("closing leg quote stale")
         try:
             short_ask = float(quotes[symbols[0]]["ask_usd"])
@@ -279,6 +289,18 @@ class ShadowBook:
             except (TypeError, ValueError):
                 pass
         debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
+        q_key = f"{stamps[0].isoformat()}|{stamps[1].isoformat()}"
+        prev_q_key = position.get("last_mark_quote_key")
+        prev_s_raw = position.get("last_mark_spot_at")
+        prev_s_at: datetime | None = ts(prev_s_raw) if prev_s_raw else None
+        allow_loss_inc = (prev_q_key is None or q_key != prev_q_key)
+        if spot_at is not None:
+            allow_spot_inc = (prev_s_at is None or spot_at > prev_s_at)
+            next_s_iso = spot_at.isoformat() if allow_spot_inc else prev_s_raw
+        else:
+            allow_spot_inc = allow_loss_inc
+            next_s_iso = prev_s_raw
+
         trailing_armed = bool(position["trailing_armed"])
         spot_breach_hits = int(position.get("spot_breach_hits") or 0)
         loss_breach_hits = int(position.get("loss_breach_hits") or 0)
@@ -289,18 +311,52 @@ class ShadowBook:
                                 spot_breach_hits=spot_breach_hits,
                                 loss_breach_hits=loss_breach_hits)
         decision = evaluate_exit(spread, short_ask=short_ask, long_bid=long_bid, spot=spot,
-                                 quote_age_seconds=max(0.0, (now - min(stamps)).total_seconds()), now=now,
+                                 quote_age_seconds=max(0.0, (eval_now - min(stamps)).total_seconds()), now=eval_now,
                                  round_trip_fee_usd=ROUND_TRIP_FEE_USD,
                                  short_bid=short_bid, long_ask=long_ask,
-                                 slippage_points=SLIPPAGE_POINTS)
+                                 slippage_points=SLIPPAGE_POINTS,
+                                 allow_spot_increment=allow_spot_inc,
+                                 allow_loss_increment=allow_loss_inc)
+        diag: dict = {}
+        if position.get("exit_diagnostics_json"):
+            try:
+                loaded_diag = json.loads(position["exit_diagnostics_json"])
+                if isinstance(loaded_diag, dict):
+                    diag = loaded_diag
+            except (TypeError, ValueError):
+                diag = {}
+        diag.update({
+            "credit_points": float(position["credit_points"]),
+            "executable_debit": debit,
+            "short_ask": short_ask,
+            "long_bid": long_bid,
+            "short_bid": short_bid,
+            "long_ask": long_ask,
+            "clean_mid_debit": decision.clean_mid_debit,
+            "loss_threshold": decision.loss_threshold,
+            "fees_usd": ROUND_TRIP_FEE_USD,
+        })
+        if decision.loss_breach_hits == 1 and "first_breach_clean_mid_debit" not in diag:
+            diag["first_breach_clean_mid_debit"] = decision.clean_mid_debit
+            diag["first_breach_executable_debit"] = debit
+            diag["first_breach_at"] = min(stamps).isoformat()
+        diag_json = json.dumps(diag, ensure_ascii=False)
         if not decision.close:
             new_armed = trailing_armed or decision.arm_trailing
             new_hits = decision.spot_breach_hits
             new_loss_hits = decision.loss_breach_hits
-            if new_armed != trailing_armed or new_hits != spot_breach_hits or new_loss_hits != loss_breach_hits:
+            if (
+                new_armed != trailing_armed
+                or new_hits != spot_breach_hits
+                or new_loss_hits != loss_breach_hits
+                or q_key != prev_q_key
+                or next_s_iso != prev_s_raw
+            ):
                 self.db.execute(
-                    "UPDATE positions SET trailing_armed=?, spot_breach_hits=?, loss_breach_hits=? WHERE id=? AND status='OPEN'",
-                    (int(new_armed), int(new_hits), int(new_loss_hits), position["id"]),
+                    """UPDATE positions SET trailing_armed=?, spot_breach_hits=?, loss_breach_hits=?,
+                       last_mark_quote_key=?, last_mark_spot_at=?, exit_diagnostics_json=?
+                       WHERE id=? AND status='OPEN'""",
+                    (int(new_armed), int(new_hits), int(new_loss_hits), q_key, next_s_iso, diag_json, position["id"]),
                 )
                 self.db.commit()
                 trailing_armed = new_armed
@@ -332,11 +388,11 @@ class ShadowBook:
             self.db.execute("BEGIN IMMEDIATE")
             updated = self.db.execute("""UPDATE positions SET status='CLOSED', closed_at=?,
                 close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?, fees_usd=?,
-                decision_cot_json=?, loss_reflection=?
+                decision_cot_json=?, loss_reflection=?, last_mark_quote_key=?, last_mark_spot_at=?, exit_diagnostics_json=?
                 WHERE id=? AND status='OPEN'""",
-                (now.isoformat(), min(stamps).isoformat(), debit,
+                (eval_now.isoformat(), min(stamps).isoformat(), debit,
                  decision.estimated_pnl_usd, decision.reason, ROUND_TRIP_FEE_USD,
-                 updated_cot_json, loss_refl, position["id"]))
+                 updated_cot_json, loss_refl, q_key, next_s_iso, diag_json, position["id"]))
             if updated.rowcount != 1:
                 raise ShadowError("shadow position changed during close")
             self.db.commit()

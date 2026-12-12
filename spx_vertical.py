@@ -15,6 +15,8 @@ from statistics import median
 from math import isfinite
 from zoneinfo import ZoneInfo
 
+from market_calendar import spx_vertical_entry_cutoff_hm
+
 ET = ZoneInfo("America/New_York")
 OPEN_SLIPPAGE_POINTS = 0.10
 CLOSE_SLIPPAGE_POINTS = 0.10
@@ -465,9 +467,11 @@ def _evaluate_valid(payload: dict, now: datetime, bars: list[dict], atr: float,
     if (vix1d_val is not None and vix1d_val >= 25.0) or atr_pct >= 0.0028:
         reasons.append("high volatility expansion regime: credit spread paused")
 
-    bar_clock = ts(bars[-1]["end_at"]).astimezone(ET).time()
-    if bar_clock < time(10, 0) or bar_clock > time(12, 30):
-        reasons.append("entry window is 10:00-12:30 ET")
+    bar_dt_et = ts(bars[-1]["end_at"]).astimezone(ET)
+    bar_clock = bar_dt_et.time()
+    cut_h, cut_m = spx_vertical_entry_cutoff_hm(bar_dt_et.date())
+    if bar_clock < time(10, 0) or bar_clock > time(cut_h, cut_m):
+        reasons.append(f"entry window is 10:00-{cut_h:02d}:{cut_m:02d} ET")
 
     plan = None
     if not reasons:

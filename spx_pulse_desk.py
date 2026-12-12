@@ -520,7 +520,15 @@ class PulseDeskService:
         self.entries_allowed_by_quota: bool = True
         self.startup_quota_error: str | None = None
 
-    def verify_startup_quota(self, client: NightwatchClient, *, min_remaining: int = 1000) -> bool:
+    def _spot_is_fresh_locked(self, now: datetime, max_age_sec: float = 60.0) -> bool:
+        if self.spot is None or self._last_spot_ts is None:
+            return False
+        if self._last_spot_ts.astimezone(ET).date().isoformat() != self.session_date_et:
+            return False
+        age = (now - self._last_spot_ts).total_seconds()
+        return -5.0 <= age <= max_age_sec
+
+    def verify_startup_quota(self, client: NightwatchClient, *, min_remaining: int = 3000) -> bool:
         """Verify Nightwatch discover() permissions and quota; disable new entries if unverified or low."""
         try:
             disc = client.discover()
@@ -533,7 +541,7 @@ class PulseDeskService:
                 raise NightwatchError("discover() missing integer monthly_remaining")
             user = data.get("user") or {}
             scopes = user.get("access_scope")
-            if isinstance(scopes, list) and "data-api:read" not in scopes:
+            if not isinstance(scopes, list) or "data-api:read" not in scopes:
                 raise NightwatchError("discover() missing data-api:read permission")
             with self._lock:
                 self.quota_remaining = rem
@@ -574,6 +582,7 @@ class PulseDeskService:
 
         if not self.verify_startup_quota(client):
             info["discover_error"] = self.startup_quota_error
+            return info
 
         # 1) Dealer GEX live (ETag conditional) or cached 1m GEX close if historical
         try:
@@ -1534,10 +1543,15 @@ class PulseDeskService:
             now = datetime.now(timezone.utc)
 
         with self._lock:
-            if self.mode != "LIVE" or self.spot is None or not self.quotes_by_symbol:
+            spot_ok = self._spot_is_fresh_locked(now)
+            if self.mode != "LIVE" or not spot_ok or not self.quotes_by_symbol:
+                spot_stale_flag = bool(self.spot is not None and not spot_ok)
+                if spot_stale_flag:
+                    self.ws_status["last_error"] = "SPX spot stale or missing"
                 self.latest_micro_frame = {
                     "available": False,
-                    "status": "等待新鲜行情帧",
+                    "status": "现货停更/缺失，暂停微结构与新开仓" if spot_stale_flag else "等待新鲜行情帧",
+                    "spot_stale": spot_stale_flag,
                     "liq_withdrawal_shock": False,
                     "safety": SAFETY_TEXT,
                 }
@@ -1684,13 +1698,23 @@ class PulseDeskService:
                 self._deliver_resonance_discord(r, ticker=tk, session_date_et=sess, gex_diag=gex_diag)
             if self.t3_book is not None and tk == "SPX" and int(r.get("tier") or 0) >= 3:
                 with self._lock:
+                    spot_fresh_now = self._spot_is_fresh_locked(now)
+                    latest_bar_ok = bool(bars_done) and (cutoff_t - int(bars_done[-1]["time"])) <= 120
                     micro_ok = (
-                        bool(self.latest_micro_frame.get("available"))
+                        spot_fresh_now
+                        and latest_bar_ok
+                        and bool(self.latest_micro_frame.get("available"))
                         and self._latest_micro_session == sess
                         and self._latest_micro_at is not None
                         and (now - self._latest_micro_at).total_seconds() <= 15.0
                     )
                     liq_shock = bool(micro_ok and self.latest_micro_frame.get("liq_withdrawal_shock"))
+                if not (spot_fresh_now and latest_bar_ok):
+                    print(json.dumps({
+                        "status": "T3_SHADOW_SKIPPED",
+                        "reason": "SPX spot or 1m bar stale/missing",
+                    }, ensure_ascii=False), flush=True)
+                    continue
                 sig_for_t3 = {
                     **r,
                     "liq_withdrawal_shock": liq_shock,
@@ -1842,10 +1866,7 @@ class PulseDeskService:
                 self.ticker == str(open_pos["ticker"]).strip().upper()
                 and self.session_date_et == str(open_pos["session_date_et"]).strip()
             )
-            spot_fresh = (
-                self._last_spot_ts is None
-                or (now - self._last_spot_ts).total_seconds() <= 60.0
-            )
+            spot_fresh = self._spot_is_fresh_locked(now, max_age_sec=60.0)
             spot_for_mark = self.spot if (ctx_ok and spot_fresh) else None
             atr_for_mark = self._current_atr_5m() if (ctx_ok and spot_fresh) else 0.0
             spot_ts_for_mark = self._last_spot_ts if (ctx_ok and spot_fresh) else None
@@ -2511,6 +2532,7 @@ def main() -> int:
                 on_option_quote=service.ingest_option_quote,
                 on_flow_trade=service.ingest_flow_trade,
                 on_status=lambda st: setattr(service, "ws_status", st),
+                coordinator=getattr(client, "_coordinator", None),
             )
             service.ws_manager = ws_manager
             ws_manager.start()
@@ -2521,7 +2543,6 @@ def main() -> int:
         service.run_demo_replay()
 
     def _bg_5s_loop() -> None:
-        gex_tick = 0
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=5.0):
                 break
@@ -2548,9 +2569,6 @@ def main() -> int:
                 ):
                     service.switch_context(client, service.ticker, latest_sess)
                 service.step_5s_frame()
-                gex_tick += 1
-                if gex_tick % 6 == 0 and client is not None and not args.no_stream:
-                    service.poll_gex_once(client._key)
             except Exception as exc:
                 err_txt = f"bg_5s_loop: {str(exc)[:120]}"
                 with service._lock:
@@ -2562,8 +2580,23 @@ def main() -> int:
                     except Exception as exc_m:
                         print(json.dumps({"t3_fallback_mark_error": str(exc_m)}, ensure_ascii=False), file=sys.stderr, flush=True)
 
+    def _bg_gex_loop() -> None:
+        while not stop_ev.is_set():
+            if stop_ev.wait(timeout=30.0):
+                break
+            if client is None or args.no_stream:
+                continue
+            try:
+                service.poll_gex_once(client._key)
+            except Exception as exc:
+                err_txt = f"bg_gex_loop: {str(exc)[:120]}"
+                with service._lock:
+                    service.ws_status["last_error"] = err_txt
+
     t_eval = threading.Thread(target=_bg_5s_loop, name="pulse-5s-eval", daemon=True)
     t_eval.start()
+    t_gex = threading.Thread(target=_bg_gex_loop, name="pulse-30s-gex", daemon=True)
+    t_gex.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_http_handler(service))
     server_box.append(server)

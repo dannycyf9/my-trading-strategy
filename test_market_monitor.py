@@ -761,6 +761,37 @@ class MonitorTests(unittest.TestCase):
             self.assertTrue(any(s >= 119.0 for s in sleeps))
             dealer_gex_live("k", ticker="SPX", opener=ok_opener, coordinator=coord2)
 
+            # R2-01: stream_token 429 Retry-After=90 propagates cooldown to second client
+            sleeps.clear()
+            clock[0] += 1.0
+            def token_429(req, timeout=15):
+                hdrs = Message()
+                hdrs["Retry-After"] = "90"
+                raise HTTPError(req.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"{}"))
+            from nightwatch_stream import stream_token
+            with self.assertRaises(NightwatchError) as tok_ctx:
+                stream_token("k", opener=token_429, coordinator=coord1)
+            self.assertEqual(tok_ctx.exception.retry_after_seconds, 90.0)
+            c2.discover()
+            self.assertTrue(any(s >= 89.0 for s in sleeps))
+
+    def test_r0_06_spx_half_day_early_close_and_entry_cutoff(self):
+        from spread_exit import SpreadPosition, evaluate_exit
+        from market_calendar import spx_vertical_entry_cutoff_hm, spx_vertical_flat_by_hm
+
+        # 2026-12-24 is NYSE 13:00 ET early-close day -> flatten at 12:40 ET, entry cutoff at 12:10 ET
+        t_half_1239 = datetime(2026, 12, 24, 12, 39, 0, tzinfo=ET)
+        t_half_1240 = datetime(2026, 12, 24, 12, 40, 0, tzinfo=ET)
+        self.assertEqual(spx_vertical_flat_by_hm(t_half_1240.date()), (12, 40))
+        self.assertEqual(spx_vertical_entry_cutoff_hm(t_half_1240.date()), (12, 10))
+
+        pos = SpreadPosition(credit_usd=0.90, width_points=5.0, quantity=1, side="PUT_CREDIT", invalidation_spot=5985.0)
+        d_hold = evaluate_exit(pos, short_ask=0.80, long_bid=0.10, spot=6005.0, quote_age_seconds=1.0, now=t_half_1239, short_bid=0.70, long_ask=0.20)
+        self.assertFalse(d_hold.close)
+        d_flat = evaluate_exit(pos, short_ask=0.80, long_bid=0.10, spot=6005.0, quote_age_seconds=1.0, now=t_half_1240, short_bid=0.70, long_ask=0.20)
+        self.assertTrue(d_flat.close)
+        self.assertEqual(d_flat.reason, "TIME_EXIT_EARLY_CLOSE_ET")
+
 
 if __name__ == "__main__":
     unittest.main()

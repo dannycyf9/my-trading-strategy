@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from discord_notifier import DeliveryError, deliver
 from local_paper import ShadowBook, ShadowError
-from market_calendar import is_nyse_trading_day
+from market_calendar import is_nyse_trading_day, spx_vertical_flat_by_hm
 from nightwatch_client import NightwatchClient, NightwatchError
 from spx_vertical import evaluate, ts
 
@@ -899,6 +899,7 @@ def handle_session_end_open_position(
     now: datetime,
     *,
     max_retries: int = 3,
+    max_total_seconds: float = 20.0,
     sleep_fn=wall_time.sleep,
     deliver_fn=None,
     now_fn=None,
@@ -908,23 +909,29 @@ def handle_session_end_open_position(
     if open_pos is None:
         return {"status": "NO_SHADOW_POSITION"}
 
+    started_mono = wall_time.monotonic()
     last_err = "exit quotes unavailable at session end"
     for attempt in range(max(1, int(max_retries))):
         eval_now = now_fn() if now_fn is not None else now
         spot_now: float | None = None
+        spot_ts: datetime | None = None
         try:
-            spot_now = fetch_spx_spot_now(client, eval_now)
+            spot_now, spot_ts = fetch_spx_spot_record_now(client, eval_now)
         except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
             spot_now = None
+            spot_ts = None
         try:
-            res = book.evaluate_open(client, spot_now, eval_now)
+            res = book.evaluate_open(client, spot_now, eval_now, spot_at=spot_ts, now_fn=now_fn)
             if res.get("status") == "SHADOW_CLOSE" or book.open_position() is None:
                 return res
             last_err = str(res.get("reason") or res.get("status") or last_err)
         except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
             last_err = str(exc)
-        if attempt + 1 < max(1, int(max_retries)) and sleep_fn is not None:
-            sleep_fn(1.0)
+        if attempt + 1 < max(1, int(max_retries)):
+            if (wall_time.monotonic() - started_mono) >= max_total_seconds:
+                break
+            if sleep_fn is not None:
+                sleep_fn(1.0)
 
     unresolved = {
         "status": "UNRESOLVED_OPEN_POSITION",
@@ -965,7 +972,7 @@ def next_mark_tick(now: datetime) -> datetime:
     return start + timedelta(minutes=math.floor(elapsed / 60) + 1)
 
 
-def fetch_spx_spot_now(client: NightwatchClient, now: datetime) -> float:
+def fetch_spx_spot_record_now(client: NightwatchClient, now: datetime) -> tuple[float, datetime]:
     data = _market_data(client.index_price_now("SPX"))
     if not isinstance(data, dict) or data.get("ticker") != "SPX":
         raise DataUnavailable("SPX spot response is not SPX")
@@ -983,6 +990,11 @@ def fetch_spx_spot_now(client: NightwatchClient, now: datetime) -> float:
         raise DataUnavailable("invalid SPX index_points") from exc
     if not math.isfinite(spot) or spot <= 0:
         raise DataUnavailable("invalid SPX index_points")
+    return spot, stamp
+
+
+def fetch_spx_spot_now(client: NightwatchClient, now: datetime) -> float:
+    spot, _ = fetch_spx_spot_record_now(client, now)
     return spot
 
 
@@ -994,13 +1006,14 @@ def mark_open_position_1m(
     now_fn: Callable[[], datetime] | None = None,
 ) -> tuple[dict, dict]:
     spot_error: str | None = None
+    spot_ts: datetime | None = None
     try:
-        spot: float | None = fetch_spx_spot_now(client, now)
+        spot, spot_ts = fetch_spx_spot_record_now(client, now)
     except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError) as exc:
         spot = None
         spot_error = str(exc)
     eval_now = now_fn() if now_fn is not None else now
-    shadow_result = book.evaluate_open(client, spot, eval_now)
+    shadow_result = book.evaluate_open(client, spot, eval_now, spot_at=spot_ts, now_fn=now_fn)
     mark_output: dict = {
         "status": "MARK_1M" if spot is not None else "MARK_1M_SPOT_DEGRADED",
         "checked_at": now.isoformat(),
@@ -1100,7 +1113,9 @@ def main() -> int:
                     now = datetime.now(timezone.utc)
                     et = now.astimezone(ET)
                     had_open = bool(book and book.open_position())
-                    cutoff_t = time(13, 0, 25)
+                    flat_h, flat_m = spx_vertical_flat_by_hm(et.date())
+                    cutoff_t = time(flat_h, flat_m, 25)
+                    flat_t = time(flat_h, flat_m)
                     if args.watch and et.time() >= cutoff_t:
                         if had_open and book is not None:
                             res_end = handle_session_end_open_position(
@@ -1135,7 +1150,11 @@ def main() -> int:
                         due = next_mark_tick(now) if had_open else next_tick(now)
                         if due.time() > cutoff_t:
                             if had_open and book is not None:
-                                wall_time.sleep(max(0.0, (et.replace(hour=13, minute=0, second=25, microsecond=0) - et).total_seconds()))
+                                sleep_sec = max(
+                                    0.0,
+                                    (et.replace(hour=flat_h, minute=flat_m, second=25, microsecond=0) - et).total_seconds(),
+                                )
+                                wall_time.sleep(sleep_sec)
                                 end_now = datetime.now(timezone.utc)
                                 res_end = handle_session_end_open_position(
                                     client,
@@ -1150,6 +1169,22 @@ def main() -> int:
                             break
                         wall_time.sleep(max(0, (due - et).total_seconds()))
                         now = datetime.now(timezone.utc)
+                        et = now.astimezone(ET)
+                        had_open = bool(book and book.open_position())
+                        if had_open and book is not None and et.time() >= flat_t:
+                            res_end = handle_session_end_open_position(
+                                client,
+                                book,
+                                now,
+                                deliver_fn=(deliver if args.discord else None),
+                                now_fn=lambda: datetime.now(timezone.utc),
+                            )
+                            print(json.dumps(res_end, ensure_ascii=False), flush=True)
+                            if res_end.get("status") == "UNRESOLVED_OPEN_POSITION":
+                                exit_code = 2
+                            if et.time() >= cutoff_t or res_end.get("status") == "SHADOW_CLOSE":
+                                break
+                            continue
                     _check_quota(client.monthly_remaining)
                     allow_new_entries = (
                         client.monthly_remaining is None
@@ -1198,19 +1233,33 @@ def main() -> int:
                                     if book.open_position():
                                         try:
                                             try:
-                                                spot_now: float | None = fetch_spx_spot_now(client, now)
+                                                spot_now, spot_ts = fetch_spx_spot_record_now(client, now)
                                                 spot_for_obs = spot_now
                                                 last_spot_usd = spot_now
                                             except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
                                                 spot_now = None
-                                            shadow_result = book.evaluate_open(client, spot_now, datetime.now(timezone.utc))
+                                                spot_ts = None
+                                            shadow_result = book.evaluate_open(
+                                                client,
+                                                spot_now,
+                                                datetime.now(timezone.utc),
+                                                spot_at=spot_ts,
+                                                now_fn=lambda: datetime.now(timezone.utc),
+                                            )
                                         except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc2:
                                             shadow_result = {
                                                 "status": "SHADOW_URGENT_REVIEW",
                                                 "reason": f"market data unavailable ({exc2}); local position remains open",
                                             }
                                 elif had_open:
-                                    shadow_result = book.evaluate_open(client, float(result["spot_usd"]), datetime.now(timezone.utc))
+                                    b_ts = ts(str(result["bucket_at"])) if result.get("bucket_at") else None
+                                    shadow_result = book.evaluate_open(
+                                        client,
+                                        float(result["spot_usd"]),
+                                        datetime.now(timezone.utc),
+                                        spot_at=b_ts,
+                                        now_fn=lambda: datetime.now(timezone.utc),
+                                    )
                                 elif result["status"] == "RESEARCH_CANDIDATE" and allow_new_entries:
                                     shadow_result = book.open_from_candidate(result, datetime.now(timezone.utc))
                             except (NightwatchError, ShadowError, KeyError, TypeError, ValueError) as exc:

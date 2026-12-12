@@ -102,7 +102,8 @@ class HeatmapWeights:
     min_passing_score: float = 55.0
 
     weight_node_growing: float = +12.0
-    weight_node_new: float = 0.0
+    # Frozen historical constant (retained unused; unseen Top nodes now map to "UNKNOWN" with 0 bonus)
+    weight_node_new: float = +8.0
     weight_node_flat: float = +4.0
     weight_node_decaying_at_wall: float = -16.0
     weight_node_decaying_in_trend: float = -2.0

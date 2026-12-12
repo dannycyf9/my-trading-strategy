@@ -200,7 +200,9 @@ def run_scan_cycle(
     open_tickers = {r["ticker"] for r in open_rows}
 
     candidates: list[BuyerCandidate] = []
-    latest_spots: dict[str, float] = store.latest_spots(session, now)
+    latest_spot_recs = store.latest_spot_records(session, now)
+    latest_spots: dict[str, float] = {tk: v[0] for tk, v in latest_spot_recs.items()}
+    latest_spot_times: dict[str, datetime] = {tk: v[1] for tk, v in latest_spot_recs.items()}
     ticker_errors: dict[str, str] = {}
 
     for tk in tickers:
@@ -208,6 +210,7 @@ def run_scan_cycle(
             raw = client.heatmap_snapshot_for(tk)
             frame = store.save(tk, raw, now)
             latest_spots[tk] = frame.spot
+            latest_spot_times[tk] = frame.bucket_at
             if allow_new_entries and tk not in open_tickers:
                 history = store.session_frames(tk, session, now)
                 cand, _reasons = evaluate_gex_buyer(tk, history, now)
@@ -244,7 +247,11 @@ def run_scan_cycle(
                     "reason": quote_error,
                 })
         else:
-            shadow_events.extend(book.mark_open_positions(quotes_map, latest_spots, quote_now))
+            shadow_events.extend(
+                book.mark_open_positions(
+                    quotes_map, latest_spots, quote_now, fallback_spot_times=latest_spot_times
+                )
+            )
 
     candidates.sort(key=lambda c: c.score, reverse=True)
     if book and allow_new_entries and candidates and not quote_error:
