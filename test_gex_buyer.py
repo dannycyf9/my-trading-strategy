@@ -695,7 +695,7 @@ class GexBuyerTests(unittest.TestCase):
                 # +35% arms trailing stop level
                 h_peak = book.mark_open_positions(
                     {cand.contract_symbol: {"bid_usd": 4.32, "ask_usd": 4.50, "quoted_at": t_peak.isoformat()}},
-                    {"NVDA": cand.spot_usd},
+                    {"NVDA": cand.spot_usd + 1.0},
                     t_peak,
                     fallback_spot_times={"NVDA": t_peak},
                 )
@@ -706,7 +706,7 @@ class GexBuyerTests(unittest.TestCase):
                 t_ooo = t_peak - timedelta(seconds=30)
                 h_ooo = book.mark_open_positions(
                     {cand.contract_symbol: {"bid_usd": 2.00, "ask_usd": 2.15, "quoted_at": t_ooo.isoformat()}},
-                    {"NVDA": cand.spot_usd},
+                    {"NVDA": cand.spot_usd + 1.0},
                     t_peak + timedelta(seconds=10),
                     fallback_spot_times={"NVDA": t_peak + timedelta(seconds=10)},
                 )
@@ -716,6 +716,81 @@ class GexBuyerTests(unittest.TestCase):
                 self.assertEqual(book.open_positions()[0]["stop_confirm_hits"], 0)
             finally:
                 book.close()
+
+            # U0-05 + U2-01: Duplicate option quote still resets/tracks independent spot_stop_hits and reports last valid ROI (not peak)
+            book_u05 = GexBuyerBook(Path(tmp) / "gex_u05.sqlite3")
+            try:
+                t_start = self.now + timedelta(minutes=10)
+                book_u05.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": t_start.isoformat()}, t_start)
+                t_dip = t_start + timedelta(seconds=20)
+                h_dip = book_u05.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 2.80, "ask_usd": 2.95, "quoted_at": t_dip.isoformat()}},
+                    {"NVDA": cand.stop_loss_spot - 5.0},
+                    t_dip,
+                    fallback_spot_times={"NVDA": t_dip},
+                )
+                self.assertEqual(h_dip[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(h_dip[0]["roi_pct"], -12.50)
+                self.assertEqual(h_dip[0]["spot_stop_hits"], 1)
+
+                t_rec = t_start + timedelta(seconds=35)
+                h_dup = book_u05.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 2.80, "ask_usd": 2.95, "quoted_at": t_dip.isoformat()}},
+                    {"NVDA": cand.spot_usd},
+                    t_rec,
+                    fallback_spot_times={"NVDA": t_rec},
+                )
+                self.assertEqual(h_dup[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(h_dup[0]["roi_pct"], -12.50)
+                self.assertEqual(h_dup[0]["spot_stop_hits"], 0)
+                self.assertEqual(book_u05.open_positions()[0]["spot_stop_hits"], 0)
+            finally:
+                book_u05.close()
+
+            # U0-04: SCALE_OUT_50 must persist last_mark_quote_at across restart so earlier/duplicate quotes cannot close remaining contract
+            db_scale = Path(tmp) / "gex_u04.sqlite3"
+            book_sc = GexBuyerBook(db_scale)
+            try:
+                t_open = self.now + timedelta(minutes=20)
+                book_sc.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": t_open.isoformat()}, t_open)
+                t20 = t_open + timedelta(seconds=20)
+                sc_res = book_sc.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 6.10, "ask_usd": 6.25, "quoted_at": t20.isoformat()}},
+                    {"NVDA": cand.spot_usd + 1.0},
+                    t20,
+                    fallback_spot_times={"NVDA": t20},
+                )
+                self.assertEqual(sc_res[0]["status"], "SHADOW_SCALE_OUT")
+                self.assertEqual(sc_res[0]["remaining_qty"], 1)
+                book_sc.close()
+
+                book_sc = GexBuyerBook(db_scale)
+                pos_row = book_sc.open_positions()[0]
+                self.assertIsNotNone(pos_row["last_mark_quote_at"])
+
+                # Earlier +15s low quote (3.15) cannot trigger TRAILING_STOP
+                t15 = t_open + timedelta(seconds=15)
+                r_old = book_sc.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 3.15, "ask_usd": 3.25, "quoted_at": t15.isoformat()}},
+                    {"NVDA": cand.spot_usd + 1.0},
+                    t20 + timedelta(seconds=5),
+                    fallback_spot_times={"NVDA": t20 + timedelta(seconds=5)},
+                )
+                self.assertEqual(r_old[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(len(book_sc.open_positions()), 1)
+
+                # Truly newer +30s low quote (3.15) DOES trigger TRAILING_STOP on remaining contract
+                t30 = t_open + timedelta(seconds=30)
+                r_new = book_sc.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 3.15, "ask_usd": 3.25, "quoted_at": t30.isoformat()}},
+                    {"NVDA": cand.spot_usd + 1.0},
+                    t30,
+                    fallback_spot_times={"NVDA": t30},
+                )
+                self.assertEqual(r_new[0]["status"], "SHADOW_CLOSE")
+                self.assertEqual(r_new[0]["reason"], "TRAILING_STOP")
+            finally:
+                book_sc.close()
 
 
 if __name__ == "__main__":

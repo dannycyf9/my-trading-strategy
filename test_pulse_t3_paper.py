@@ -797,6 +797,41 @@ class PulseT3PaperTests(unittest.TestCase):
             finally:
                 book.close()
 
+    def test_u0_05_and_u2_01_duplicate_option_quote_preserves_spot_recovery_and_last_roi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = PulseT3Book(Path(tmp) / "t3_u05.sqlite3")
+            try:
+                t0 = datetime(2026, 12, 3, 10, 0, tzinfo=ET)
+                sig = self._signal(t0, tier=3, price=7400.0)
+                opened = book.open_from_signal(sig, self._quote(10.0, 10.4, t0), t0, session_date_et="2026-12-03", atr_5m=19.46)
+                self.assertEqual(opened["status"], "SHADOW_OPEN")
+                stop_spot = float(book.open_position()["stop_loss_spot"])  # ~7374.7
+
+                # +20s: Bid 9.00 (-13.46% ROI) and breached spot -> spot_stop_hits = 1
+                t20 = t0 + timedelta(seconds=20)
+                h1 = book.mark_open_position(self._quote(9.0, 9.4, t20), stop_spot - 5.0, t20, spot_at=t20)
+                self.assertEqual(h1["status"], "SHADOW_HOLD")
+                self.assertEqual(h1["roi_pct"], -13.46)
+                self.assertEqual(h1["spot_stop_hits"], 1)
+
+                # +35s: DUPLICATE option quote (+20s), but FRESH recovered spot (7385 > stop_spot):
+                # U0-05: spot_stop_hits MUST reset to 0; U2-01: roi_pct MUST stay -13.46 (not 0.0 from peak)
+                t35 = t0 + timedelta(seconds=35)
+                h2 = book.mark_open_position(self._quote(9.0, 9.4, t20), stop_spot + 10.0, t35, spot_at=t35)
+                self.assertEqual(h2["status"], "SHADOW_HOLD")
+                self.assertEqual(h2["roi_pct"], -13.46)
+                self.assertEqual(h2["spot_stop_hits"], 0)
+                self.assertEqual(book.open_position()["spot_stop_hits"], 0)
+
+                # +50s: New +50s option quote & breached spot -> MUST stay OPEN at spot_stop_hits = 1 (not 2!)
+                t50 = t0 + timedelta(seconds=50)
+                h3 = book.mark_open_position(self._quote(9.2, 9.6, t50), stop_spot - 5.0, t50, spot_at=t50)
+                self.assertEqual(h3["status"], "SHADOW_HOLD")
+                self.assertEqual(h3["spot_stop_hits"], 1)
+                self.assertIsNotNone(book.open_position())
+            finally:
+                book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

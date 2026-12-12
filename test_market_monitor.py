@@ -871,6 +871,56 @@ class MonitorTests(unittest.TestCase):
                 with self.assertRaisesRegex(NightwatchError, "deadline"):
                     nc.option_quotes(["SPXW261203P05990000"], max_attempts=1, deadline_ts=clock[0] + 5.0)
                 self.assertEqual(sleeps, [])
+
+                # U1-03: Response arriving AFTER deadline (clock advances 21s > 20s inside opener) MUST NOT commit SHADOW_CLOSE
+                book2 = ShadowBook(Path(td) / "s_u103.sqlite3")
+                alerts_u103 = []
+                try:
+                    book2.open_from_candidate(cand, t_open)
+                    clock2 = [2000.0]
+
+                    class _RespOk:
+                        status = 200
+                        headers = {}
+                        def __init__(self, body):
+                            self._b = json.dumps(body).encode("utf-8")
+                        def read(self):
+                            return self._b
+                        def __enter__(self):
+                            return self
+                        def __exit__(self, *a):
+                            return False
+
+                    def slow_opener(req, timeout=15):
+                        clock2[0] += 21.0
+                        return _RespOk({"_meta": {"stale": False}, "data": {"quotes": [
+                            {"contract_symbol": "SPXW261203P05990000", "ask_usd": 0.40, "bid_usd": 0.30, "quoted_at": t_end.isoformat()},
+                            {"contract_symbol": "SPXW261203P05985000", "bid_usd": 0.0, "ask_usd": 0.10, "quoted_at": t_end.isoformat()},
+                        ], "unavailable": []}})
+
+                    nc_slow = NightwatchClient(
+                        key="k",
+                        opener=slow_opener,
+                        coordinator=RateLimitCoordinator(Path(td) / "rl2.json", time_fn=lambda: clock2[0], sleep_fn=lambda s: None),
+                        time_fn=lambda: clock2[0],
+                        sleep_fn=lambda s: None,
+                    )
+                    res_late = handle_session_end_open_position(
+                        nc_slow,
+                        book2,
+                        t_end,
+                        max_retries=2,
+                        max_total_seconds=20.0,
+                        sleep_fn=lambda _: None,
+                        deliver_fn=lambda ev: alerts_u103.append(ev),
+                        mono_fn=lambda: clock2[0],
+                    )
+                    self.assertEqual(res_late["status"], "UNRESOLVED_OPEN_POSITION")
+                    self.assertIsNotNone(book2.open_position())
+                    self.assertEqual(len(alerts_u103), 1)
+                    self.assertEqual(alerts_u103[0]["event_type"], "fault")
+                finally:
+                    book2.close()
             finally:
                 book.close()
                 store.close()

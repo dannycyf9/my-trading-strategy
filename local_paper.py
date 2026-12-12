@@ -9,10 +9,11 @@ import json
 import math
 import sqlite3
 import time as wall_time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from market_calendar import spx_vertical_flat_by_hm
 from spread_exit import SpreadPosition, evaluate_exit
 from spx_vertical import (
     CLOSE_SLIPPAGE_POINTS,
@@ -242,6 +243,7 @@ class ShadowBook:
         retry_delay_sec: float = 1.5,
         sleep_fn: Callable[[float], None] = wall_time.sleep,
         deadline_mono: float | None = None,
+        mono_fn: Callable[[], float] = wall_time.monotonic,
     ) -> dict:
         position = self.open_position()
         if position is None:
@@ -257,13 +259,13 @@ class ShadowBook:
         except (TypeError, ValueError):
             oq_params = {}
         for attempt in range(2):
-            if deadline_mono is not None and wall_time.monotonic() >= deadline_mono:
+            if deadline_mono is not None and mono_fn() >= deadline_mono:
                 raise ShadowError("closing quote deadline reached")
             attempt_used = attempt
             try:
                 kwargs: dict = {}
                 if deadline_mono is not None and "deadline_ts" in oq_params:
-                    rem_sec = deadline_mono - wall_time.monotonic()
+                    rem_sec = deadline_mono - mono_fn()
                     if rem_sec <= 0.0:
                         raise ShadowError("closing quote deadline reached")
                     client_clock = getattr(client, "_time", wall_time.time)
@@ -271,6 +273,8 @@ class ShadowBook:
                 if deadline_mono is not None and "max_attempts" in oq_params:
                     kwargs["max_attempts"] = 1
                 response = oq_fn(symbols, **kwargs)
+                if deadline_mono is not None and mono_fn() > deadline_mono:
+                    raise ShadowError("closing quote response exceeded deadline")
                 if not isinstance(response, dict) or response.get("_meta", {}).get("stale"):
                     raise ShadowError("closing quote response stale")
                 data = response.get("data")
@@ -282,7 +286,7 @@ class ShadowBook:
                 break
             except ShadowError:
                 if attempt == 0:
-                    if deadline_mono is not None and (wall_time.monotonic() + max(0.0, retry_delay_sec)) >= deadline_mono:
+                    if deadline_mono is not None and (mono_fn() + max(0.0, retry_delay_sec)) >= deadline_mono:
                         raise
                     if retry_delay_sec > 0:
                         sleep_fn(retry_delay_sec)
@@ -316,6 +320,7 @@ class ShadowBook:
                 pass
         debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
         short_q_utc, long_q_utc = stamps[0], stamps[1]
+        opened_utc = ts(str(position["opened_at"])).astimezone(timezone.utc)
         open_q_raw = position.get("open_quote_at") or position["opened_at"]
         open_q_utc = ts(str(open_q_raw)).astimezone(timezone.utc)
 
@@ -329,11 +334,27 @@ class ShadowBook:
         prev_sq_utc = ts(str(prev_sq_raw)).astimezone(timezone.utc) if prev_sq_raw else None
         prev_lq_utc = ts(str(prev_lq_raw)).astimezone(timezone.utc) if prev_lq_raw else None
 
-        not_before_open = (short_q_utc >= open_q_utc and long_q_utc >= open_q_utc)
+        not_pre_open = (
+            short_q_utc >= opened_utc
+            and long_q_utc >= opened_utc
+            and short_q_utc >= open_q_utc
+            and long_q_utc >= open_q_utc
+        )
+        not_regressed = (
+            (prev_sq_utc is None or short_q_utc >= prev_sq_utc)
+            and (prev_lq_utc is None or long_q_utc >= prev_lq_utc)
+        )
+        pair_advanced = (
+            prev_sq_utc is None
+            or prev_lq_utc is None
+            or short_q_utc > prev_sq_utc
+            or long_q_utc > prev_lq_utc
+        )
+        option_quotes_usable = (not_pre_open and not_regressed and pair_advanced)
         if prev_sq_utc is None or prev_lq_utc is None:
-            allow_loss_inc = not_before_open
+            allow_loss_inc = option_quotes_usable
         else:
-            allow_loss_inc = (not_before_open and short_q_utc > prev_sq_utc and long_q_utc >= prev_lq_utc)
+            allow_loss_inc = (option_quotes_usable and short_q_utc > prev_sq_utc and long_q_utc >= prev_lq_utc)
 
         next_sq_utc = max(prev_sq_utc, short_q_utc) if prev_sq_utc is not None else short_q_utc
         next_lq_utc = max(prev_lq_utc, long_q_utc) if prev_lq_utc is not None else long_q_utc
@@ -345,7 +366,11 @@ class ShadowBook:
         prev_s_utc: datetime | None = ts(str(prev_s_raw)).astimezone(timezone.utc) if prev_s_raw else None
         if spot is not None and spot_at is not None:
             spot_utc = spot_at.astimezone(timezone.utc)
-            allow_spot_inc = (spot_utc >= open_q_utc and (prev_s_utc is None or spot_utc > prev_s_utc))
+            allow_spot_inc = (
+                spot_utc >= opened_utc
+                and spot_utc >= open_q_utc
+                and (prev_s_utc is None or spot_utc > prev_s_utc)
+            )
             next_s_iso = (max(prev_s_utc, spot_utc) if prev_s_utc is not None else spot_utc).isoformat()
         else:
             # Never borrow option quote timestamps for spot invalidation counting.
@@ -355,6 +380,39 @@ class ShadowBook:
         trailing_armed = bool(position["trailing_armed"])
         spot_breach_hits = int(position.get("spot_breach_hits") or 0)
         loss_breach_hits = int(position.get("loss_breach_hits") or 0)
+
+        if not option_quotes_usable:
+            inv_spot = float(position["invalidation_spot"])
+            spot_crossed = (
+                spot is not None
+                and ((position["side"] == "PUT_CREDIT" and spot < inv_spot) or (position["side"] == "CALL_CREDIT" and spot > inv_spot))
+            )
+            if spot is not None and allow_spot_inc:
+                new_spot_hits = (spot_breach_hits + 1) if spot_crossed else 0
+            else:
+                new_spot_hits = spot_breach_hits
+            if new_spot_hits != spot_breach_hits or next_s_iso != prev_s_raw:
+                self.db.execute(
+                    "UPDATE positions SET spot_breach_hits=?, last_mark_spot_at=? WHERE id=? AND status='OPEN'",
+                    (int(new_spot_hits), next_s_iso, position["id"]),
+                )
+                self.db.commit()
+            eval_et = eval_now.astimezone(ZoneInfo("America/New_York"))
+            flat_h, flat_m = spx_vertical_flat_by_hm(eval_et.date())
+            expired_now = eval_et.time() >= dt_time(flat_h, flat_m)
+            if expired_now or (spot_crossed and new_spot_hits >= 2):
+                raise ShadowError("closing leg quote pre-open, regressed, or duplicate")
+            return {
+                "status": "SHADOW_HOLD",
+                "simulation_id": position["id"],
+                "estimated_pnl_usd": None,
+                "trailing_armed": trailing_armed,
+                "spot_breach_hits": new_spot_hits,
+                "loss_breach_hits": loss_breach_hits,
+                "stops_on_hold": True,
+                "spot_verified": spot is not None and allow_spot_inc,
+                "hold_reason": "out_of_order_or_duplicate_quote",
+            }
         spread = SpreadPosition(credit_usd=position["credit_points"],
                                 width_points=position["width_points"], quantity=1,
                                 side=position["side"], invalidation_spot=position["invalidation_spot"],
@@ -445,6 +503,8 @@ class ShadowBook:
         existing_cot["5_review_reflection"] = loss_refl
         updated_cot_json = json.dumps(existing_cot, ensure_ascii=False)
         try:
+            if deadline_mono is not None and mono_fn() > deadline_mono:
+                raise ShadowError("closing commit exceeded deadline")
             self.db.execute("BEGIN IMMEDIATE")
             updated = self.db.execute("""UPDATE positions SET status='CLOSED', closed_at=?,
                 close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?, fees_usd=?,

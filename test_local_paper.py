@@ -437,6 +437,44 @@ class ShadowTests(unittest.TestCase):
         self.assertNotIn("first_breach_executable_debit", diag_rec)
         self.assertNotIn("first_breach_at", diag_rec)
 
+    def test_u0_03_pre_open_and_regressed_quotes_blocked_before_tp_or_trailing_exit(self):
+        self.book.open_from_candidate(self.obs, self.now)
+
+        # Pre-open quote (self.now - 2s) with take-profit prices must NOT close as TAKE_PROFIT_75_PERCENT_CREDIT
+        t_eval1 = self.now + timedelta(seconds=5)
+        r_pre = self.book.evaluate_open(
+            Quotes(self.now - timedelta(seconds=2), short_ask=0.10, long_bid=0.0, short_bid=0.05, long_ask=0.05),
+            6000.0,
+            t_eval1,
+            spot_at=t_eval1,
+        )
+        self.assertEqual(r_pre["status"], "SHADOW_HOLD")
+        self.assertEqual(r_pre["hold_reason"], "out_of_order_or_duplicate_quote")
+        self.assertIsNotNone(self.book.open_position())
+
+        # Valid +5s quote arms trailing (+50% profit lock threshold)
+        t_arm = self.now + timedelta(seconds=5)
+        r_arm = self.book.evaluate_open(
+            Quotes(t_arm, short_ask=0.25, long_bid=0.0, short_bid=0.20, long_ask=0.05),
+            6000.0,
+            t_arm,
+            spot_at=t_arm,
+        )
+        self.assertEqual(r_arm["status"], "SHADOW_HOLD")
+        self.assertTrue(r_arm["trailing_armed"])
+
+        # Earlier +2s regressed quote with trailing-lock debit (0.80) at +8s must NOT close TRAILING_PROFIT_LOCK_25_PERCENT
+        t_reg = self.now + timedelta(seconds=2)
+        r_reg = self.book.evaluate_open(
+            Quotes(t_reg, short_ask=0.80, long_bid=0.0, short_bid=0.75, long_ask=0.05),
+            6000.0,
+            self.now + timedelta(seconds=8),
+            spot_at=self.now + timedelta(seconds=8),
+        )
+        self.assertEqual(r_reg["status"], "SHADOW_HOLD")
+        self.assertEqual(r_reg["hold_reason"], "out_of_order_or_duplicate_quote")
+        self.assertIsNotNone(self.book.open_position())
+
 
 if __name__ == "__main__":
     unittest.main()

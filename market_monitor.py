@@ -904,16 +904,17 @@ def handle_session_end_open_position(
     sleep_fn=wall_time.sleep,
     deliver_fn=None,
     now_fn=None,
+    mono_fn=wall_time.monotonic,
 ) -> dict:
     """Prioritize closing an open SPXW spread at/past session cutoff without fabricating prices."""
     open_pos = book.open_position()
     if open_pos is None:
         return {"status": "NO_SHADOW_POSITION"}
 
-    deadline_mono = wall_time.monotonic() + max(0.5, float(max_total_seconds))
+    deadline_mono = mono_fn() + max(0.5, float(max_total_seconds))
     last_err = "exit quotes unavailable at session end"
     for attempt in range(max(1, int(max_retries))):
-        if wall_time.monotonic() >= deadline_mono:
+        if mono_fn() >= deadline_mono:
             last_err = "session-end wall-clock budget reached"
             break
         eval_now = now_fn() if now_fn is not None else now
@@ -926,14 +927,15 @@ def handle_session_end_open_position(
                 spot_at=None,
                 now_fn=now_fn,
                 deadline_mono=deadline_mono,
+                mono_fn=mono_fn,
             )
             if res.get("status") == "SHADOW_CLOSE" or book.open_position() is None:
                 return res
-            if res.get("status") == "SHADOW_HOLD" and wall_time.monotonic() < deadline_mono:
+            if res.get("status") == "SHADOW_HOLD" and mono_fn() < deadline_mono:
                 spot_now: float | None = None
                 spot_ts: datetime | None = None
                 try:
-                    rem_spot = deadline_mono - wall_time.monotonic()
+                    rem_spot = deadline_mono - mono_fn()
                     if rem_spot > 0.0:
                         client_clock = getattr(client, "_time", wall_time.time)
                         spot_deadline = float(client_clock()) + rem_spot
@@ -946,7 +948,7 @@ def handle_session_end_open_position(
                 except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
                     spot_now = None
                     spot_ts = None
-                if spot_now is not None and wall_time.monotonic() < deadline_mono:
+                if spot_now is not None and mono_fn() < deadline_mono:
                     res = book.evaluate_open(
                         client,
                         spot_now,
@@ -954,6 +956,7 @@ def handle_session_end_open_position(
                         spot_at=spot_ts,
                         now_fn=now_fn,
                         deadline_mono=deadline_mono,
+                        mono_fn=mono_fn,
                     )
                     if res.get("status") == "SHADOW_CLOSE" or book.open_position() is None:
                         return res
@@ -961,7 +964,7 @@ def handle_session_end_open_position(
         except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
             last_err = str(exc)
         if attempt + 1 < max(1, int(max_retries)):
-            rem = deadline_mono - wall_time.monotonic()
+            rem = deadline_mono - mono_fn()
             if rem <= 0.0:
                 break
             if sleep_fn is not None:

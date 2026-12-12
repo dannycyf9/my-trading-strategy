@@ -249,6 +249,8 @@ class NightwatchClient:
             try:
                 with self._opener(req, timeout=req_timeout) as response:
                     body = json.load(response)
+                    if deadline_ts is not None and float(self._time()) > float(deadline_ts):
+                        raise NightwatchError("Nightwatch response exceeded deadline")
                     if getattr(response, "status", 200) == 202:
                         if attempt + 1 < max_attempts:
                             wait = max(1.0, min(30.0, float(body.get("_meta", {}).get("retry_after_seconds", 5))))
