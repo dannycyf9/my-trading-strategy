@@ -275,6 +275,7 @@ class PulseT3PaperTests(unittest.TestCase):
                     self.assertIsNone(svc.t3_book.open_position())
                     self.assertEqual(mock_deliver.call_count, 3)
                     self.assertEqual(mock_deliver.call_args_list[2].args[0]["event_type"], "shadow_close")
+                    self.assertEqual(mock_deliver.call_args_list[2].kwargs["channel"], "pulse")
 
                     # HTTP GET /api/t3-shadow returns live summary (socket-free handler check)
                     cls = make_http_handler(svc)
@@ -298,6 +299,7 @@ class PulseT3PaperTests(unittest.TestCase):
                     self.assertEqual(rep, "sent")
                     self.assertEqual(mock_deliver.call_count, 4)
                     self.assertEqual(mock_deliver.call_args_list[3].args[0]["event_type"], "report")
+                    self.assertEqual(mock_deliver.call_args_list[3].kwargs["channel"], "report")
             finally:
                 svc.t3_book.close()
                 svc.store.close()
@@ -321,6 +323,39 @@ class PulseT3PaperTests(unittest.TestCase):
                 self.assertEqual(opened["tier"], 4)
             finally:
                 book.close()
+
+    def test_pulse_desk_service_urgent_fault_routes_to_ops(self):
+        class MissingQuoteClient:
+            def option_quotes(self, symbols: list[str]) -> dict:
+                return {"_meta": {"stale": False}, "data": {"quotes": [], "unavailable": symbols}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(
+                db_path=Path(tmp) / "desk.sqlite3",
+                enable_discord=True,
+                discord_min_tier=2,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmp) / "t3.sqlite3",
+            )
+            svc.client = MissingQuoteClient()
+            svc.spot = 7385.0
+            try:
+                svc.t3_book.open_from_signal(
+                    self._signal(self.t_entry, tier=4),
+                    self._quote(10.0, 10.4, self.t_entry),
+                    self.t_entry,
+                    session_date_et="2026-12-03",
+                )
+                with patch("spx_pulse_desk.deliver_event", return_value="sent") as mock_deliver:
+                    ev = svc.maybe_mark_t3_shadow(self.t_entry + timedelta(minutes=2))
+                self.assertIsNotNone(ev)
+                self.assertEqual(ev["status"], "SHADOW_URGENT_REVIEW")
+                mock_deliver.assert_called_once()
+                self.assertEqual(mock_deliver.call_args.args[0]["event_type"], "fault")
+                self.assertEqual(mock_deliver.call_args.kwargs["channel"], "ops")
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
 
 
 if __name__ == "__main__":

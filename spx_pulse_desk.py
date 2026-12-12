@@ -1551,7 +1551,7 @@ class PulseDeskService:
                 }
                 try:
                     db_file = str(self.store.path.parent / "discord_events.sqlite3")
-                    deliver_event(payload, db_path=db_file, channel="pulse")
+                    deliver_event(payload, db_path=db_file, channel="ops")
                 except Exception:
                     pass
         return ev
@@ -1584,7 +1584,7 @@ class PulseDeskService:
         }
         try:
             db_file = str(self.store.path.parent / "discord_events.sqlite3")
-            return deliver_event(payload, db_path=db_file, channel="pulse")
+            return deliver_event(payload, db_path=db_file, channel="report")
         except Exception:
             return None
 
