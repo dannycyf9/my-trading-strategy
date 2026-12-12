@@ -1,6 +1,7 @@
 import io
 import json
 import plistlib
+import sys
 import tempfile
 import threading
 import unittest
@@ -355,6 +356,7 @@ class JunkmanHubTests(unittest.TestCase):
         parsed = plistlib.loads(xml_bytes)
         self.assertEqual(parsed["Label"], "com.mytradingstrategy.junkman-distiller")
         self.assertIn("/tmp/repo/junkman_distiller.py", parsed["ProgramArguments"])
+        self.assertIn("--distill-today", parsed["ProgramArguments"])
         self.assertIn("--skip-if-empty", parsed["ProgramArguments"])
         self.assertIn("--auto-deploy", parsed["ProgramArguments"])
         self.assertEqual(parsed["StartCalendarInterval"], {"Hour": 17, "Minute": 0})
@@ -494,6 +496,54 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertEqual(code_dep, 200)
             self.assertTrue(res_dep["ok"])
             self.assertEqual(res_dep["deploy"]["url"], "https://my-study.pages.dev")
+
+    def test_9_cli_distill_with_export_and_skip_if_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            today_et = jd._et_today()
+            export_dir = Path(tmp) / "export_out"
+
+            # 1) Empty raw day with --skip-if-empty skips distilling & exporting cleanly
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "junkman_distiller.py",
+                    "--hub-dir",
+                    str(hub),
+                    "--mode",
+                    "offline",
+                    "--skip-if-empty",
+                    "--export-site",
+                    str(export_dir),
+                ],
+            ):
+                self.assertEqual(jd.main(), 0)
+            self.assertFalse((hub / "distilled" / f"{today_et}.json").exists())
+            self.assertFalse((export_dir / "data.json").exists())
+
+            # 2) Non-empty raw day with --skip-if-empty + --export-site MUST distill today before exporting
+            self._write_sample_raw_day(hub, today_et)
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "junkman_distiller.py",
+                    "--hub-dir",
+                    str(hub),
+                    "--mode",
+                    "offline",
+                    "--skip-if-empty",
+                    "--export-site",
+                    str(export_dir),
+                ],
+            ):
+                self.assertEqual(jd.main(), 0)
+            self.assertTrue((hub / "distilled" / f"{today_et}.json").exists())
+            exported = json.loads((export_dir / "data.json").read_text(encoding="utf-8"))
+            exported_dates = [r["date_et"] for r in exported["daily_records"]]
+            self.assertIn(today_et, exported_dates)
 
 
 if __name__ == "__main__":

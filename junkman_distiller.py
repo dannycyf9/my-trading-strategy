@@ -1461,7 +1461,8 @@ def deploy_to_cloudflare_pages(
 
     urls = _PAGES_DEV_URL_RE.findall(combined)
     prod_url = f"https://{proj}.pages.dev"
-    deployed_url = prod_url if prod_url in urls else (urls[-1] if urls else prod_url)
+    preview_url = urls[-1] if urls else prod_url
+    deployed_url = prod_url if br == "main" else preview_url
     deployed_at = datetime.now(timezone.utc).isoformat()
 
     if hub_dir is not None:
@@ -1479,6 +1480,7 @@ def deploy_to_cloudflare_pages(
         "project_name": proj,
         "branch": br,
         "url": deployed_url,
+        "deployment_url": preview_url,
         "deployed_at": deployed_at,
     }
 
@@ -1728,6 +1730,7 @@ def main() -> int:
     parser.add_argument("--deploy-cf-project", default="", help="Deploy exported share site to this Cloudflare Pages project via wrangler")
     parser.add_argument("--cf-branch", default="main", help="Cloudflare Pages branch name (default: main)")
     parser.add_argument("--auto-deploy", action="store_true", help="Automatically deploy to configured cf_project_name in knowledge_hub/config.json")
+    parser.add_argument("--distill-today", action="store_true", help="Explicitly distill today's ET raw messages even when --export-site is also specified")
     parser.add_argument("--skip-if-empty", action="store_true", help="Skip distilling/export/deploy cleanly when raw messages for date_et are empty")
     parser.add_argument("--setup-llm-key", choices=("gemini", "openai"), default="", help="Store GEMINI_API_KEY or OPENAI_API_KEY safely in 0600 .env")
     parser.add_argument("--notify-discord", action="store_true", help="Send a concise distillation summary to DISCORD_REPORT_WEBHOOK_URL if configured")
@@ -1751,7 +1754,7 @@ def main() -> int:
             "knowledge_points": rec["stats"]["knowledge_points"],
             "rsi_proposals": rec["stats"]["rsi_proposals"],
         }, ensure_ascii=False, indent=2))
-    elif args.date or not (args.seed_archive or args.export_site):
+    elif args.date or args.distill_today or args.skip_if_empty or not (args.seed_archive or args.export_site or args.deploy_cf_project):
         target_date = args.date or _et_today()
         if args.skip_if_empty and not load_raw_messages(hub, target_date):
             print(json.dumps({"action": "distill_day", "date_et": target_date, "status": "skipped_empty"}, ensure_ascii=False, indent=2))

@@ -58,7 +58,7 @@ SERVICES = {
     "distiller": {
         "label": "com.mytradingstrategy.junkman-distiller",
         "script": "junkman_distiller.py",
-        "args": ["--mode", "auto", "--skip-if-empty", "--export-site", "knowledge_hub/exports/share", "--auto-deploy"],
+        "args": ["--mode", "auto", "--distill-today", "--skip-if-empty", "--export-site", "knowledge_hub/exports/share", "--auto-deploy"],
         "et_hour": 20,
         "et_minute": 0,
         "everyday": True,
