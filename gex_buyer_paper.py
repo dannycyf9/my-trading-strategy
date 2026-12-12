@@ -82,6 +82,8 @@ class GexBuyerBook:
             stop_confirm_hits INTEGER NOT NULL DEFAULT 0,
             spot_stop_hits INTEGER NOT NULL DEFAULT 0,
             entry_atr_5m REAL NOT NULL DEFAULT 0.0,
+            last_mark_quote_at TEXT,
+            last_mark_spot_at TEXT,
             closed_at TEXT,
             close_quote_at TEXT,
             exit_option_price REAL,
@@ -96,6 +98,10 @@ class GexBuyerBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN spot_stop_hits INTEGER NOT NULL DEFAULT 0")
         if "entry_atr_5m" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN entry_atr_5m REAL NOT NULL DEFAULT 0.0")
+        if "last_mark_quote_at" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_quote_at TEXT")
+        if "last_mark_spot_at" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_spot_at TEXT")
         self.db.commit()
 
     def close(self) -> None:
@@ -206,6 +212,8 @@ class GexBuyerBook:
         quotes_by_symbol: dict[str, dict[str, Any]],
         fallback_spots: dict[str, float],
         now: datetime,
+        *,
+        fallback_spot_times: dict[str, datetime] | None = None,
     ) -> list[dict]:
         """Evaluate every open shadow position against fresh bid quotes & parity spot."""
         results: list[dict] = []
@@ -261,9 +269,39 @@ class GexBuyerBook:
             parity_q = quotes_by_symbol.get(row["parity_symbol"])
             call_q, put_q = (q, parity_q) if row["right"] == "C" else (parity_q, q)
             spot = parity_spot_from_quotes(float(row["strike_usd"]), call_q, put_q, now)
-            if spot is None:
+            spot_at: datetime | None = None
+            if spot is not None and isinstance(call_q, dict) and isinstance(put_q, dict):
+                try:
+                    spot_at = min(parse_ts(str(call_q["quoted_at"])), parse_ts(str(put_q["quoted_at"])))
+                except (KeyError, ValueError):
+                    spot_at = None
+            elif spot is None:
                 fb = fallback_spots.get(row["ticker"])
                 spot = float(fb) if fb is not None and math.isfinite(float(fb)) and float(fb) > 0 else None
+                if spot is not None and fallback_spot_times:
+                    spot_at = fallback_spot_times.get(row["ticker"])
+
+            row_dict = dict(row)
+            prev_q_at: datetime | None = None
+            if row_dict.get("last_mark_quote_at"):
+                try:
+                    prev_q_at = parse_ts(str(row_dict["last_mark_quote_at"]))
+                except ValueError:
+                    prev_q_at = None
+            prev_s_at: datetime | None = None
+            if row_dict.get("last_mark_spot_at"):
+                try:
+                    prev_s_at = parse_ts(str(row_dict["last_mark_spot_at"]))
+                except ValueError:
+                    prev_s_at = None
+            allow_opt_stop = (prev_q_at is None or q_stamp > prev_q_at)
+            allow_spot_stop = True if spot_at is None else (prev_s_at is None or spot_at > prev_s_at)
+            next_q_iso = q_stamp.isoformat() if (prev_q_at is None or q_stamp > prev_q_at) else row_dict.get("last_mark_quote_at")
+            next_s_iso = (
+                spot_at.isoformat()
+                if (spot_at is not None and (prev_s_at is None or spot_at > prev_s_at))
+                else row_dict.get("last_mark_spot_at")
+            )
 
             pos = PositionState(
                 position_id=row["id"],
@@ -298,6 +336,8 @@ class GexBuyerBook:
                 w=self.ew,
                 current_option_ask=ask,
                 session_date=now_et.date(),
+                allow_option_stop_increment=allow_opt_stop,
+                allow_spot_stop_increment=allow_spot_stop,
             )
             roi_pct = round(((exit_px - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
 
@@ -307,13 +347,15 @@ class GexBuyerBook:
                         peak_spot=?, peak_option_price=?, peak_roi_pct=?,
                         soft_stop_level_pct=?, trailing_stop_level_pct=?,
                         stop_loss_spot=?, breakeven_locked=?, trailing_active=?,
-                        stop_confirm_hits=?, spot_stop_hits=?
+                        stop_confirm_hits=?, spot_stop_hits=?,
+                        last_mark_quote_at=?, last_mark_spot_at=?
                        WHERE id=? AND status='OPEN'""",
                     (
                         pos.peak_spot, pos.peak_option_price, pos.peak_roi_pct,
                         pos.soft_stop_level_pct, pos.trailing_stop_level_pct,
                         pos.stop_loss_spot, int(pos.breakeven_locked), int(pos.trailing_active),
                         int(pos.stop_confirm_hits), int(pos.spot_stop_hits),
+                        next_q_iso, next_s_iso,
                         row["id"],
                     ),
                 )

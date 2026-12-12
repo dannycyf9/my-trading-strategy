@@ -93,6 +93,34 @@ class SnapshotStore:
         frames.sort(key=lambda f: f.bucket_at)
         return frames
 
+    def latest_spot_records(
+        self,
+        session_date_et: str,
+        now: datetime | None = None,
+        *,
+        max_age_sec: float = 900.0,
+    ) -> dict[str, tuple[float, datetime]]:
+        rows = self.db.execute(
+            "SELECT ticker, bucket_at, payload FROM snapshots "
+            "WHERE session_date_et = ? ORDER BY ticker ASC, bucket_at DESC",
+            (session_date_et,),
+        ).fetchall()
+        out: dict[str, tuple[float, datetime]] = {}
+        for tk, bucket_raw, raw_json in rows:
+            if tk in out:
+                continue
+            try:
+                b_dt = parse_ts(str(bucket_raw))
+                bucket_end = b_dt + timedelta(minutes=5)
+                if now is not None and (bucket_end > now or (now - bucket_end).total_seconds() > max_age_sec):
+                    continue
+                spot = float(json.loads(raw_json)["data"]["spot_usd"])
+                if math.isfinite(spot) and spot > 0:
+                    out[tk] = (spot, bucket_end)
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+
     def latest_spots(
         self,
         session_date_et: str,
@@ -100,27 +128,10 @@ class SnapshotStore:
         *,
         max_age_sec: float = 900.0,
     ) -> dict[str, float]:
-        rows = self.db.execute(
-            "SELECT ticker, bucket_at, payload FROM snapshots "
-            "WHERE session_date_et = ? ORDER BY ticker ASC, bucket_at DESC",
-            (session_date_et,),
-        ).fetchall()
-        out: dict[str, float] = {}
-        for tk, bucket_raw, raw_json in rows:
-            if tk in out:
-                continue
-            try:
-                if now is not None:
-                    b_dt = parse_ts(str(bucket_raw))
-                    bucket_end = b_dt + timedelta(minutes=5)
-                    if bucket_end > now or (now - bucket_end).total_seconds() > max_age_sec:
-                        continue
-                spot = float(json.loads(raw_json)["data"]["spot_usd"])
-                if math.isfinite(spot) and spot > 0:
-                    out[tk] = spot
-            except (KeyError, TypeError, ValueError):
-                continue
-        return out
+        return {
+            tk: val[0]
+            for tk, val in self.latest_spot_records(session_date_et, now, max_age_sec=max_age_sec).items()
+        }
 
 
 def next_scan_tick(now: datetime) -> datetime:
@@ -290,11 +301,15 @@ def run_mark_cycle(
     for row in open_rows:
         symbols.append(str(row["contract_symbol"]))
         symbols.append(str(row["parity_symbol"]))
-    latest_spots = store.latest_spots(session, now)
+    latest_spot_recs = store.latest_spot_records(session, now)
+    latest_spots = {tk: v[0] for tk, v in latest_spot_recs.items()}
+    latest_spot_times = {tk: v[1] for tk, v in latest_spot_recs.items()}
     try:
         quotes_map = _fetch_quotes_map(client, symbols)
         quote_now = now_fn() if now_fn is not None else now
-        shadow_events = book.mark_open_positions(quotes_map, latest_spots, quote_now)
+        shadow_events = book.mark_open_positions(
+            quotes_map, latest_spots, quote_now, fallback_spot_times=latest_spot_times
+        )
     except (NightwatchError, ValueError) as exc:
         shadow_events = [
             {

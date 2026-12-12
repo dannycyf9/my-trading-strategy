@@ -124,12 +124,25 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(out.status, "NO_TRADE")
         self.assertIn("no valid executable credit >= $0.50", out.reasons)
 
+        p_gross_50 = fixture(self.now)
+        p_gross_50["quote"].update(short_bid=2.00, short_ask=2.10, long_bid=1.40, long_ask=1.50)
+        self.assertEqual(evaluate(p_gross_50, self.now).status, "NO_TRADE")
+
         p_ok = fixture(self.now)
-        p_ok["quote"]["short_bid"] = 2.00
-        p_ok["quote"]["short_ask"] = 2.10
+        p_ok["quote"]["short_bid"] = 2.10
+        p_ok["quote"]["short_ask"] = 2.20
         p_ok["quote"]["long_bid"] = 1.40
         p_ok["quote"]["long_ask"] = 1.50
         self.assertEqual(evaluate(p_ok, self.now).status, "CANDIDATE_PUT_CREDIT")
+
+        # P1-04: 10-pt width gross credit 5.10 -> net 5.00, stressed loss $514 > $500 -> rejected; gross 5.24 -> accepted
+        p_10w_bad = fixture(self.now)
+        p_10w_bad["quote"].update(long_strike=5970, short_bid=6.60, short_ask=6.70, long_bid=1.40, long_ask=1.50)
+        self.assertEqual(evaluate(p_10w_bad, self.now).status, "NO_TRADE")
+
+        p_10w_ok = fixture(self.now)
+        p_10w_ok["quote"].update(long_strike=5970, short_bid=6.74, short_ask=6.84, long_bid=1.40, long_ask=1.50)
+        self.assertEqual(evaluate(p_10w_ok, self.now).status, "CANDIDATE_PUT_CREDIT")
 
         # P0-09: crossed short/long legs, missing counter-quotes, NaN fail closed; long_bid=0.0 succeeds
         p_inv_short = fixture(self.now)

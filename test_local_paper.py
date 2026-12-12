@@ -294,6 +294,59 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(closed["loss_reflection"], "")
         self.assertIn("顺势收租盈利", closed["decision_cot"]["5_review_reflection"])
 
+    def test_p1_03_trailing_loss_blocks_same_and_opposite_reentry_across_restart(self):
+        opened = self.book.open_from_candidate(self.obs, self.now)
+        self.assertEqual(opened["credit_points"], 0.9)
+        t1 = self.now + timedelta(minutes=2)
+        hold_arm = self.book.evaluate_open(Quotes(t1, short_ask=0.30, long_bid=0.0), 6000, t1)
+        self.assertTrue(hold_arm["trailing_armed"])
+
+        t2 = t1 + timedelta(minutes=1)
+        lost_trail = self.book.evaluate_open(Quotes(t2, short_ask=1.10, long_bid=0.0), 6000, t2)
+        self.assertEqual(lost_trail["status"], "SHADOW_CLOSE")
+        self.assertEqual(lost_trail["reason"], "TRAILING_PROFIT_LOCK_25_PERCENT")
+        self.assertEqual(lost_trail["realized_pnl_usd"], -34.0)
+
+        # Reopen book (simulate process restart): both same-side & opposite-side must be blocked same day
+        self.book.close()
+        self.book = ShadowBook(Path(self.temp.name) / "shadow.sqlite3")
+        t3 = t2 + timedelta(minutes=5)
+        same_side = dict(self.obs, bucket_at="2026-11-11T10:50:00-05:00")
+        same_side["quote"] = dict(self.obs["quote"], quoted_at=t3.isoformat())
+        with self.assertRaisesRegex(ShadowError, "same-day re-entry blocked after realized loss"):
+            self.book.open_from_candidate(same_side, t3)
+
+        opp_side = dict(self.obs, side="CALL_CREDIT", bucket_at="2026-11-11T10:55:00-05:00")
+        opp_side["quote"] = {
+            "short_strike": 6010.0, "long_strike": 6015.0,
+            "short_bid": 2.0, "short_ask": 2.1, "long_bid": 0.9, "long_ask": 1.0,
+            "quoted_at": t3.isoformat(),
+        }
+        with self.assertRaisesRegex(ShadowError, "same-day revenge reversal blocked"):
+            self.book.open_from_candidate(opp_side, t3)
+
+        # Next trading day unlocks
+        t_next = datetime(2026, 11, 12, 10, 45, tzinfo=ET)
+        next_obs = dict(self.obs, bucket_at="2026-11-12T10:40:00-05:00")
+        next_obs["quote"] = dict(self.obs["quote"], quoted_at=t_next.isoformat())
+        self.assertEqual(self.book.open_from_candidate(next_obs, t_next)["status"], "SHADOW_OPEN")
+
+    def test_p1_04_ledger_matches_net_credit_and_stressed_max_loss_cap(self):
+        obs_gross_50 = dict(self.obs, bucket_at="2026-11-11T10:40:00-05:00")
+        obs_gross_50["quote"] = {**self.obs["quote"], "short_bid": 2.0, "short_ask": 2.1, "long_bid": 1.4, "long_ask": 1.5}
+        with self.assertRaisesRegex(ShadowError, "executable credit >= \\$0.50"):
+            self.book.open_from_candidate(obs_gross_50, self.now)
+
+        obs_10w_bad = dict(self.obs, bucket_at="2026-11-11T10:42:00-05:00")
+        obs_10w_bad["quote"] = {**self.obs["quote"], "long_strike": 5980.0, "short_bid": 6.60, "short_ask": 6.70, "long_bid": 1.4, "long_ask": 1.5}
+        with self.assertRaisesRegex(ShadowError, "risk sleeve exceeded"):
+            self.book.open_from_candidate(obs_10w_bad, self.now)
+
+        obs_10w_ok = dict(self.obs, bucket_at="2026-11-11T10:44:00-05:00")
+        obs_10w_ok["quote"] = {**self.obs["quote"], "long_strike": 5980.0, "short_bid": 6.74, "short_ask": 6.84, "long_bid": 1.4, "long_ask": 1.5}
+        opened = self.book.open_from_candidate(obs_10w_ok, self.now)
+        self.assertEqual(opened["status"], "SHADOW_OPEN")
+
 
 if __name__ == "__main__":
     unittest.main()

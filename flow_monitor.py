@@ -31,6 +31,7 @@ from flow_paper import (
     F1_CAPACITY_REASONS,
     FlowBook,
     FlowBookError,
+    OPTION_FEE_PER_CONTRACT_SIDE,
     append_decision_log,
 )
 from flow_strategy import (
@@ -458,18 +459,27 @@ def run_flow_scan_cycle(
             )
             continue
 
+        proposed_cost = round(float(gate.fill_ask_usd) * 100.0 * qty + qty * OPTION_FEE_PER_CONTRACT_SIDE, 2)
         cap_why = book.check_main_capacity(
-            session, alert.ticker, alert.right, alert.contract_symbol
+            session, alert.ticker, alert.right, alert.contract_symbol, proposed_cost_usd=proposed_cost
         )
         if cap_why is None:
-            pos = book.open_position(
-                ledger="MAIN",
-                alert=alert,
-                gate=gate,
-                gex=gex,
-                quantity=qty,
-                now_et=quote_now,
-            )
+            try:
+                pos = book.open_position(
+                    ledger="MAIN",
+                    alert=alert,
+                    gate=gate,
+                    gex=gex,
+                    quantity=qty,
+                    now_et=quote_now,
+                )
+            except FlowBookError as exc:
+                counts["rejected"] += 1
+                append_decision_log(
+                    {**base_log, "stage": "portfolio_rejected", "reason": str(exc)},
+                    decision_log_path,
+                )
+                continue
             counts["opened_main"] += 1
             shadow_events.append({**pos, "status": "SHADOW_OPEN"})
             append_decision_log(
@@ -627,7 +637,16 @@ def run_flow_mark_cycle(
             continue
 
         ask = _extract_optional_ask(quote_obj)
-        decision = evaluate_flow_exit(row, bid, quote_now, cfg, ask_usd=ask)
+        prev_q_et: datetime | None = None
+        if row["last_mark_quote_at"] if "last_mark_quote_at" in row.keys() else None:
+            parsed_prev = parse_ts_tz(row["last_mark_quote_at"])
+            prev_q_et = parsed_prev.astimezone(ET) if parsed_prev is not None else None
+        allow_stop_inc = (prev_q_et is None or q_et > prev_q_et)
+        next_q_iso = q_et.isoformat() if allow_stop_inc else str(row["last_mark_quote_at"])
+
+        decision = evaluate_flow_exit(
+            row, bid, quote_now, cfg, ask_usd=ask, allow_stop_increment=allow_stop_inc
+        )
         quote_age_sec = (quote_now - q_et).total_seconds()
         exit_fresh = quote_age_sec <= cfg.max_exit_quote_age_sec
 
@@ -649,6 +668,7 @@ def run_flow_mark_cycle(
             peak_bid_usd=decision.next_peak_bid_usd,
             stop_hits=decision.next_stop_hits,
             trailing_armed=decision.next_trailing_armed,
+            last_mark_quote_at=next_q_iso,
         )
         if decision.should_exit:
             closed = book.close_position(

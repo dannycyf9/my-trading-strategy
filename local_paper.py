@@ -13,7 +13,15 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from spread_exit import SpreadPosition, evaluate_exit
-from spx_vertical import InvalidData, ts, validate_vertical_open_quote
+from spx_vertical import (
+    CLOSE_SLIPPAGE_POINTS,
+    InvalidData,
+    OPEN_SLIPPAGE_POINTS,
+    ROUND_TRIP_FEE_USD,
+    compute_vertical_economics,
+    ts,
+    validate_vertical_open_quote,
+)
 
 STATE = Path("state/shadow_book.sqlite3")
 SLIPPAGE_POINTS = 0.10  # conservative net spread price adjustment on each side
@@ -136,11 +144,20 @@ class ShadowBook:
         stamp = ts(q["quoted_at"])
         width = vq["width"]
         right = "P" if side == "PUT_CREDIT" else "C"
-        credit = round(vq["short_bid"] - vq["long_ask"] - SLIPPAGE_POINTS, 4)
-        if not (0 < credit < width) or not math.isfinite(credit):
+        econ = compute_vertical_economics(
+            vq["short_bid"],
+            vq["long_ask"],
+            width,
+            open_slippage=SLIPPAGE_POINTS,
+            close_slippage=CLOSE_SLIPPAGE_POINTS,
+            round_trip_fee_usd=ROUND_TRIP_FEE_USD,
+        )
+        credit = econ["net_credit"]
+        if credit < 0.50 or not (0 < credit < width) or not math.isfinite(credit):
             raise ShadowError("shadow spread price invalid")
-        max_loss = round((width - credit) * 100, 2)
-        if max_loss > 500 or max_loss > 5000 - 1000:
+        max_loss = econ["theoretical_max_loss_usd"]
+        stressed_loss = econ["stressed_max_loss_usd"]
+        if stressed_loss > 500 or stressed_loss > 5000 - 1000:
             raise ShadowError("shadow risk sleeve exceeded")
         signal_id = str(observation["bucket_at"])
         short_symbol = _osi_option(session, right, float(q["short_strike"]))
@@ -176,6 +193,8 @@ class ShadowBook:
                 for r in closed_today
             ):
                 raise ShadowError("same-day re-entry blocked after stop-out")
+            if any(float(r["realized_pnl_usd"] or 0.0) < 0 for r in closed_today):
+                raise ShadowError("same-day re-entry blocked after realized loss")
             self.db.execute("""INSERT INTO positions
                 (id,session_date_et,status,side,short_symbol,long_symbol,short_strike,long_strike,
                  credit_points,width_points,invalidation_spot,opened_at,open_quote_at,trailing_armed,fees_usd,decision_cot_json)

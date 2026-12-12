@@ -893,6 +893,60 @@ def filter_shadow_discord_event(
     return None
 
 
+def handle_session_end_open_position(
+    client: NightwatchClient,
+    book: ShadowBook,
+    now: datetime,
+    *,
+    max_retries: int = 3,
+    sleep_fn=wall_time.sleep,
+    deliver_fn=None,
+    now_fn=None,
+) -> dict:
+    """Prioritize closing an open SPXW spread at/past session cutoff without fabricating prices."""
+    open_pos = book.open_position()
+    if open_pos is None:
+        return {"status": "NO_SHADOW_POSITION"}
+
+    last_err = "exit quotes unavailable at session end"
+    for attempt in range(max(1, int(max_retries))):
+        eval_now = now_fn() if now_fn is not None else now
+        spot_now: float | None = None
+        try:
+            spot_now = fetch_spx_spot_now(client, eval_now)
+        except (NightwatchError, DataUnavailable, KeyError, TypeError, ValueError):
+            spot_now = None
+        try:
+            res = book.evaluate_open(client, spot_now, eval_now)
+            if res.get("status") == "SHADOW_CLOSE" or book.open_position() is None:
+                return res
+            last_err = str(res.get("reason") or res.get("status") or last_err)
+        except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
+            last_err = str(exc)
+        if attempt + 1 < max(1, int(max_retries)) and sleep_fn is not None:
+            sleep_fn(1.0)
+
+    unresolved = {
+        "status": "UNRESOLVED_OPEN_POSITION",
+        "simulation_id": open_pos["id"],
+        "short_strike": open_pos.get("short_strike"),
+        "long_strike": open_pos.get("long_strike"),
+        "reason": f"session-end exit failed after retries ({last_err}); local position remains OPEN",
+    }
+    if deliver_fn is not None:
+        session_et = now.astimezone(ET).date().isoformat()
+        try:
+            deliver_fn({
+                "event_type": "fault",
+                "signal_id": f"session-end-unresolved-{open_pos['id']}",
+                "session_date_et": session_et,
+                "reason": unresolved["reason"],
+            })
+        except Exception:
+            pass
+    return unresolved
+
+
 def next_tick(now: datetime) -> datetime:
     et = now.astimezone(ET)
     start = et.replace(hour=9, minute=35, second=25, microsecond=0)
@@ -1040,17 +1094,59 @@ def main() -> int:
             _check_quota(remaining)
             last_spot_usd: float | None = None
             miss_streaks: dict[str, int] = {}
+            exit_code = 0
             try:
                 while True:
                     now = datetime.now(timezone.utc)
                     et = now.astimezone(ET)
-                    if args.watch and et.time() >= time(13, 0, 25):
-                        break
                     had_open = bool(book and book.open_position())
+                    cutoff_t = time(13, 0, 25)
+                    if args.watch and et.time() >= cutoff_t:
+                        if had_open and book is not None:
+                            res_end = handle_session_end_open_position(
+                                client,
+                                book,
+                                now,
+                                deliver_fn=(deliver if args.discord else None),
+                                now_fn=lambda: datetime.now(timezone.utc),
+                            )
+                            print(json.dumps(res_end, ensure_ascii=False), flush=True)
+                            if res_end.get("status") == "SHADOW_CLOSE":
+                                try:
+                                    record_king_close(store, res_end, last_spot_usd, now)
+                                except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+                                    pass
+                                if args.discord:
+                                    try:
+                                        deliver({
+                                            "event_type": "shadow_close",
+                                            "signal_id": res_end.get("simulation_id") or "session-end-close",
+                                            "session_date_et": et.date().isoformat(),
+                                            "reason": res_end.get("reason", "TIME_EXIT_13_ET"),
+                                            "realized_pnl_usd": res_end.get("realized_pnl_usd"),
+                                        })
+                                    except (DeliveryError, ValueError):
+                                        pass
+                            elif res_end.get("status") == "UNRESOLVED_OPEN_POSITION":
+                                exit_code = 2
+                        break
                     due = None
                     if args.watch:
                         due = next_mark_tick(now) if had_open else next_tick(now)
-                        if due.time() > time(13, 0, 25):
+                        if due.time() > cutoff_t:
+                            if had_open and book is not None:
+                                wall_time.sleep(max(0.0, (et.replace(hour=13, minute=0, second=25, microsecond=0) - et).total_seconds()))
+                                end_now = datetime.now(timezone.utc)
+                                res_end = handle_session_end_open_position(
+                                    client,
+                                    book,
+                                    end_now,
+                                    deliver_fn=(deliver if args.discord else None),
+                                    now_fn=lambda: datetime.now(timezone.utc),
+                                )
+                                print(json.dumps(res_end, ensure_ascii=False), flush=True)
+                                if res_end.get("status") == "UNRESOLVED_OPEN_POSITION":
+                                    exit_code = 2
                             break
                         wall_time.sleep(max(0, (due - et).total_seconds()))
                         now = datetime.now(timezone.utc)
@@ -1226,6 +1322,7 @@ def main() -> int:
                 store.close()
                 if book:
                     book.close()
+            return exit_code
         except (NightwatchError, DataUnavailable) as exc:
             print(json.dumps({"status": "STARTUP_FAILURE", "reason": str(exc)}), file=sys.stderr)
             if args.discord:

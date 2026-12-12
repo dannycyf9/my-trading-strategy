@@ -616,6 +616,49 @@ class GexBuyerTests(unittest.TestCase):
         self.assertIsNone(cand)
         self.assertTrue(any("09:45-12:00 ET" in r for r in reasons))
 
+    def test_p1_01_and_p1_10_stop_quote_dedup_and_first_seen_node_is_unknown(self):
+        # P1-10: Newly visible Top node returns UNKNOWN (never NEW +8 bonus)
+        t0 = self.now - timedelta(minutes=20)
+        t1 = self.now - timedelta(minutes=15)
+        t2 = self.now - timedelta(minutes=5)
+        c_early = [(139.0, 3.0e6), (141.0, -2.5e6), (143.0, 2.5e6), (144.0, 1.0e6)]
+        c_with_new = c_early + [(140.0, 2.0e6)]
+        hist = [
+            parse_heatmap_frame("NVDA", _hm_payload("NVDA", t0, 139.5, c_early), self.now, check_freshness=False),
+            parse_heatmap_frame("NVDA", _hm_payload("NVDA", t1, 139.5, c_early), self.now, check_freshness=False),
+            parse_heatmap_frame("NVDA", _hm_payload("NVDA", t2, 139.6, c_with_new), self.now, check_freshness=True),
+        ]
+        self.assertEqual(node_growth_state(hist, 140.0), "UNKNOWN")
+        self.assertEqual(HW.weight_node_new, 0.0)
+
+        # P1-01: Duplicate quote timestamp must not count 2 stop hits
+        cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(self.now), self.now)
+        assert cand is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "gex_dedup.sqlite3"
+            book = GexBuyerBook(db_path)
+            try:
+                book.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": self.now.isoformat()}, self.now)
+                t_s1 = self.now + timedelta(seconds=30)
+                q_same = {cand.contract_symbol: {"bid_usd": 2.40, "ask_usd": 2.50, "quoted_at": t_s1.isoformat()}}
+                r1 = book.mark_open_positions(q_same, {"NVDA": cand.spot_usd}, t_s1)
+                self.assertEqual(r1[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(r1[0]["stop_confirm_hits"], 1)
+
+                book.close()
+                book = GexBuyerBook(db_path)
+                r2 = book.mark_open_positions(q_same, {"NVDA": cand.spot_usd}, t_s1 + timedelta(seconds=30))
+                self.assertEqual(r2[0]["status"], "SHADOW_HOLD")
+                self.assertEqual(r2[0]["stop_confirm_hits"], 1)
+
+                t_s2 = t_s1 + timedelta(seconds=45)
+                q_new = {cand.contract_symbol: {"bid_usd": 2.40, "ask_usd": 2.50, "quoted_at": t_s2.isoformat()}}
+                r3 = book.mark_open_positions(q_new, {"NVDA": cand.spot_usd}, t_s2)
+                self.assertEqual(r3[0]["status"], "SHADOW_CLOSE")
+                self.assertEqual(r3[0]["reason"], "INITIAL_STOP_LOSS")
+            finally:
+                book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

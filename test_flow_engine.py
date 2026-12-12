@@ -671,10 +671,10 @@ class FlowEngineTests(unittest.TestCase):
                 last_log = json.loads(decision_log.read_text(encoding="utf-8").splitlines()[-1])
                 self.assertEqual(last_log["stage"], "sizing")
 
-                # 2) Fill MAIN daily limit (5) and F1_SHADOW open cap (15)
-                for idx in range(MAX_NEW_PER_DAY_MAIN):
-                    sym = f"AAPL261218C{(200 + idx * 5) * 1000:08d}"
-                    a = FlowAlert(**{**base_alert.__dict__, "ticker": "AAPL", "aggregate_id": f"m-{idx}", "contract_symbol": sym})
+                # 2) Fill MAIN daily limit (5) across distinct tickers and F1_SHADOW open cap (15)
+                for idx, m_tk in enumerate(("AAPL", "AMD", "GOOGL", "META", "NFLX")[:MAX_NEW_PER_DAY_MAIN]):
+                    sym = f"{m_tk}261218C{(200 + idx * 5) * 1000:08d}"
+                    a = FlowAlert(**{**base_alert.__dict__, "ticker": m_tk, "aggregate_id": f"m-{idx}", "contract_symbol": sym})
                     book.open_position(ledger="MAIN", alert=a, gate=gate, gex=gex, quantity=1, now_et=self.now_et)
 
                 last_f1_id = ""
@@ -909,6 +909,64 @@ class FlowEngineTests(unittest.TestCase):
                 self.assertEqual(m_ok["shadow_events"][0]["status"], "SHADOW_CLOSE")
                 self.assertEqual(m_ok["shadow_events"][0]["exit_reason"], "EOD_FLATTEN")
                 self.assertEqual(m_ok["shadow_events"][0]["close_quote_at"], t_153930.isoformat())
+            finally:
+                book.close()
+
+    def test_p1_01_p1_02_p1_05_flow_exact_stop_trailing_priority_dedup_and_capital_cap(self):
+        # P1-02: exact -20% (5.00 -> 4.00) counts stop breach; 4.01 holds; armed peak 8.00 gap to 3.95 uses TRAILING_STOP_20PP
+        pos = {"entry_ask_usd": 5.00, "peak_bid_usd": 5.00, "stop_hits": 0, "trailing_armed": 0, "expiration": "2026-12-18", "session_date_et": "2026-12-01"}
+        self.assertEqual(evaluate_flow_exit(pos, 4.01, self.now_et, self.cfg).next_stop_hits, 0)
+        d_exact = evaluate_flow_exit(pos, 4.00, self.now_et, self.cfg)
+        self.assertEqual(d_exact.reason, "HOLD_STOP_BREACH_1")
+        self.assertEqual(d_exact.next_stop_hits, 1)
+        pos_armed = {"entry_ask_usd": 5.00, "peak_bid_usd": 8.00, "stop_hits": 0, "trailing_armed": 1, "expiration": "2026-12-18", "session_date_et": "2026-12-01"}
+        d_gap = evaluate_flow_exit(pos_armed, 3.95, self.now_et, self.cfg)
+        self.assertTrue(d_gap.should_exit)
+        self.assertEqual(d_gap.reason, "TRAILING_STOP_20PP")
+
+        # P1-01 & P1-05: repeated quote timestamp doesn't double-increment stop_hits; $7,500 deployed cap enforced atomically
+        with tempfile.TemporaryDirectory() as tmp:
+            flow_db = Path(tmp) / "flow_p1.sqlite3"
+            book = FlowBook(flow_db)
+            try:
+                gex = classify_gex_3d(
+                    _sample_heatmap(self.now_et), right="C", strike=105.0,
+                    expiration="2026-12-18", dte=17, now_et=self.now_et, cfg=self.cfg,
+                    expected_ticker="NVDA", session_date_et="2026-12-01",
+                )
+                t_open = self.now_et
+                a1 = normalize_flow_trade(_sample_flow_row(t_open, aggregate_id="agg-p1-1", avg_price_usd=20.0), t_open)
+                assert a1 is not None
+                g20 = execution_gate(a1, {"bid_usd": 19.60, "ask_usd": 20.00, "quoted_at": t_open.isoformat()}, t_open, self.cfg)
+                p1 = book.open_position(ledger="MAIN", alert=a1, gate=g20, gex=gex, quantity=1, now_et=t_open)
+
+                # Same stop quote polled twice -> stays HOLD at stop_hits=1; new quote hits stop_hits=2 -> HARD_STOP_20PCT
+                t_m1 = t_open + timedelta(seconds=30)
+                quotes_m = {a1.contract_symbol: {"contract_symbol": a1.contract_symbol, "bid_usd": 15.80, "ask_usd": 16.00, "quoted_at": t_m1.isoformat()}}
+                c_m = FakeFlowClient([], quotes_m)
+                m1 = flow_monitor.run_flow_mark_cycle(c_m, book, self.cfg, t_m1)
+                self.assertEqual(m1["open_count"], 1)
+                m2 = flow_monitor.run_flow_mark_cycle(c_m, book, self.cfg, t_m1 + timedelta(seconds=20))
+                self.assertEqual(m2["open_count"], 1)
+                t_m2 = t_m1 + timedelta(seconds=35)
+                quotes_m[a1.contract_symbol]["quoted_at"] = t_m2.isoformat()
+                m3 = flow_monitor.run_flow_mark_cycle(c_m, book, self.cfg, t_m2)
+                self.assertEqual(m3["open_count"], 0)
+                self.assertEqual(m3["shadow_events"][0]["exit_reason"], "HARD_STOP_20PCT")
+                self.assertIsNotNone(p1["position_id"])
+
+                # Deployed capital cap ($7,500): 3 x $2,000 (~$6,002) succeeds, 4th x $2,000 (>$7,500) rejected atomically
+                book2 = FlowBook(Path(tmp) / "flow_cap.sqlite3")
+                try:
+                    for idx, tk in enumerate(("AAPL", "MSFT", "META")):
+                        sym_k = f"{tk}261218C00105000"
+                        al = FlowAlert(**{**a1.__dict__, "aggregate_id": f"cap-{idx}", "ticker": tk, "contract_symbol": sym_k})
+                        book2.open_position(ledger="MAIN", alert=al, gate=g20, gex=gex, quantity=1, now_et=t_open)
+                    al4 = FlowAlert(**{**a1.__dict__, "aggregate_id": "cap-3", "ticker": "AMZN", "contract_symbol": "AMZN261218C00105000"})
+                    with self.assertRaisesRegex(FlowBookError, "总资金占用达限"):
+                        book2.open_position(ledger="MAIN", alert=al4, gate=g20, gex=gex, quantity=1, now_et=t_open)
+                finally:
+                    book2.close()
             finally:
                 book.close()
 

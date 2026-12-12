@@ -16,6 +16,31 @@ from math import isfinite
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
+OPEN_SLIPPAGE_POINTS = 0.10
+CLOSE_SLIPPAGE_POINTS = 0.10
+ROUND_TRIP_FEE_USD = 4.0
+
+
+def compute_vertical_economics(
+    short_bid: float,
+    long_ask: float,
+    width: float,
+    *,
+    open_slippage: float = OPEN_SLIPPAGE_POINTS,
+    close_slippage: float = CLOSE_SLIPPAGE_POINTS,
+    round_trip_fee_usd: float = ROUND_TRIP_FEE_USD,
+) -> dict[str, float]:
+    """Compute consistent gross credit, slippage-adjusted net credit, and stressed max loss."""
+    gross_credit = round(float(short_bid) - float(long_ask), 4)
+    net_credit = round(gross_credit - float(open_slippage), 4)
+    theoretical_max_loss = round((float(width) - net_credit) * 100.0, 2)
+    stressed_max_loss = round((float(width) - net_credit + float(close_slippage)) * 100.0 + float(round_trip_fee_usd), 2)
+    return {
+        "gross_credit": gross_credit,
+        "net_credit": net_credit,
+        "theoretical_max_loss_usd": theoretical_max_loss,
+        "stressed_max_loss_usd": stressed_max_loss,
+    }
 
 
 class InvalidData(ValueError):
@@ -153,8 +178,10 @@ def validate_vertical_open_quote(
     if long_bid > long_ask:
         raise InvalidData("inverted long leg quote (long_bid > long_ask)")
 
-    credit = short_bid - long_ask
-    if credit < 0.50 or credit >= width:
+    credit = round(short_bid - long_ask, 4)
+    econ = compute_vertical_economics(short_bid, long_ask, width)
+    net_credit = econ["net_credit"]
+    if net_credit < 0.50 or credit >= width or net_credit <= 0:
         raise InvalidData("no valid executable credit >= $0.50")
     friction = (short_ask - short_bid) + (long_ask - long_bid)
     if friction > max(0.60, 0.50 * credit):
@@ -172,20 +199,22 @@ def validate_vertical_open_quote(
         "long_bid": long_bid,
         "long_ask": long_ask,
         "credit": credit,
+        "net_credit": net_credit,
+        "theoretical_max_loss_usd": econ["theoretical_max_loss_usd"],
+        "stressed_max_loss_usd": econ["stressed_max_loss_usd"],
         "friction": friction,
     }
 
 
 def _quote_plan(q: dict, equity: float, day_pnl: float, now: datetime, side: str = "PUT_CREDIT") -> tuple[int, float]:
     vq = validate_vertical_open_quote(q, side, now, require_meta=True)
-    width = vq["width"]
-    credit = vq["credit"]
     if day_pnl <= -250:
         raise InvalidData("daily loss gate reached")
-    max_loss = 100 * (width - credit)
+    max_loss = vq["theoretical_max_loss_usd"]
+    stressed_loss = vq["stressed_max_loss_usd"]
     # Initial rollout: one position and one contract; leave $1,000 untouched.
     sleeve = min(5000.0, equity)
-    count = min(1, int(min(500.0, sleeve - 1000.0) // max_loss))
+    count = min(1, int(min(500.0, sleeve - 1000.0) // stressed_loss))
     if count < 1:
         raise InvalidData("insufficient risk sleeve")
     return count, max_loss * count

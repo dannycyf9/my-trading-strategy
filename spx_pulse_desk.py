@@ -516,6 +516,41 @@ class PulseDeskService:
         self._latest_micro_at: datetime | None = None
         self._latest_micro_session: str = ""
         self._dropped_late_ticks: int = 0
+        self.entries_allowed_by_quota: bool = True
+        self.startup_quota_error: str | None = None
+
+    def verify_startup_quota(self, client: NightwatchClient, *, min_remaining: int = 1000) -> bool:
+        """Verify Nightwatch discover() permissions and quota; disable new entries if unverified or low."""
+        try:
+            disc = client.discover()
+            if not isinstance(disc, dict):
+                raise NightwatchError("discover() returned invalid payload")
+            data = disc.get("data") or {}
+            quota = data.get("quota") or {}
+            rem = quota.get("monthly_remaining")
+            if isinstance(rem, bool) or not isinstance(rem, int):
+                raise NightwatchError("discover() missing integer monthly_remaining")
+            user = data.get("user") or {}
+            scopes = user.get("access_scope")
+            if isinstance(scopes, list) and "data-api:read" not in scopes:
+                raise NightwatchError("discover() missing data-api:read permission")
+            with self._lock:
+                self.quota_remaining = rem
+                if rem < min_remaining:
+                    self.entries_allowed_by_quota = False
+                    self.startup_quota_error = f"monthly quota {rem} below minimum {min_remaining}"
+                    return False
+                self.entries_allowed_by_quota = True
+                self.startup_quota_error = None
+            return True
+        except Exception as exc:
+            msg = f"discover guard blocked new entries: {str(exc)[:140]}"
+            with self._lock:
+                self.entries_allowed_by_quota = False
+                self.startup_quota_error = msg
+                self.ws_status["last_error"] = msg
+            print(json.dumps({"startup_quota_guard": "BLOCKED_ENTRIES", "reason": msg}, ensure_ascii=False), file=sys.stderr, flush=True)
+            return False
 
     # ---------- Backfill & Context Switching ----------
 
@@ -536,14 +571,8 @@ class PulseDeskService:
             self.session_date_et = sess
             self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
 
-        try:
-            disc = client.discover()
-            rem = (disc.get("data") or {}).get("quota", {}).get("monthly_remaining")
-            if isinstance(rem, int):
-                with self._lock:
-                    self.quota_remaining = rem
-        except Exception as exc:
-            info["discover_error"] = str(exc)
+        if not self.verify_startup_quota(client):
+            info["discover_error"] = self.startup_quota_error
 
         # 1) Dealer GEX live (ETag conditional) or cached 1m GEX close if historical
         try:
@@ -1483,7 +1512,14 @@ class PulseDeskService:
         now = ts_utc or datetime.now(timezone.utc)
         if self.t3_book is not None and self.t3_book.open_position() is not None:
             self.maybe_mark_t3_shadow(now)
-        self._maybe_refresh_sibling_bars(now)
+        try:
+            self._maybe_refresh_sibling_bars(now)
+        except Exception as exc:
+            with self._lock:
+                self.ws_status["last_error"] = f"sibling_refresh: {str(exc)[:100]}"
+            print(json.dumps({"sibling_refresh_error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        if ts_utc is None:
+            now = datetime.now(timezone.utc)
 
         with self._lock:
             if self.mode != "LIVE" or self.spot is None or not self.quotes_by_symbol:
@@ -1704,6 +1740,12 @@ class PulseDeskService:
     ) -> dict[str, Any] | None:
         if self.t3_book is None or int(res.get("tier") or 0) < 3:
             return None
+        if not self.entries_allowed_by_quota or (self.quota_remaining is not None and self.quota_remaining < 1000):
+            print(
+                json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": self.startup_quota_error or "quota/discover guard active"}, ensure_ascii=False),
+                flush=True,
+            )
+            return None
         if self.t3_book.open_position() is not None:
             return None
         clock = now.astimezone(ET).time()
@@ -1786,7 +1828,14 @@ class PulseDeskService:
             )
             spot_for_mark = self.spot if (ctx_ok and spot_fresh) else None
             atr_for_mark = self._current_atr_5m() if (ctx_ok and spot_fresh) else 0.0
-        ev = self.t3_book.mark_open_position(quote, spot_for_mark, now, atr_5m=atr_for_mark)
+            spot_ts_for_mark = self._last_spot_ts if (ctx_ok and spot_fresh) else None
+        ev = self.t3_book.mark_open_position(
+            quote,
+            spot_for_mark,
+            now,
+            atr_5m=atr_for_mark,
+            spot_at=spot_ts_for_mark,
+        )
         if ev is None:
             return None
         status = ev.get("status")
@@ -2478,8 +2527,16 @@ def main() -> int:
                 gex_tick += 1
                 if gex_tick % 6 == 0 and client is not None and not args.no_stream:
                     service.poll_gex_once(client._key)
-            except Exception:
-                pass
+            except Exception as exc:
+                err_txt = f"bg_5s_loop: {str(exc)[:120]}"
+                with service._lock:
+                    service.ws_status["last_error"] = err_txt
+                print(json.dumps({"pulse_loop_error": err_txt}, ensure_ascii=False), file=sys.stderr, flush=True)
+                if service.t3_book is not None and service.t3_book.open_position() is not None:
+                    try:
+                        service.maybe_mark_t3_shadow(datetime.now(timezone.utc))
+                    except Exception as exc_m:
+                        print(json.dumps({"t3_fallback_mark_error": str(exc_m)}, ensure_ascii=False), file=sys.stderr, flush=True)
 
     t_eval = threading.Thread(target=_bg_5s_loop, name="pulse-5s-eval", daemon=True)
     t_eval.start()

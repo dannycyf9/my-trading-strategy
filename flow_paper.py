@@ -25,6 +25,7 @@ OPTION_FEE_PER_CONTRACT_SIDE = 0.65
 MAX_OPEN_MAIN = 5
 MAX_NEW_PER_DAY_MAIN = 5
 MAX_OPEN_F1_SHADOW = 15
+MAX_DEPLOYED_CAPITAL_MAIN_USD = 7500.0
 DAILY_LOSS_LIMIT_USD = -500.0
 F1_CAPACITY_REASONS = ("持仓已满", "今日开仓数已满", "同标的同方向已有仓")
 
@@ -74,6 +75,7 @@ class FlowBook:
             reject_reason TEXT,
             opened_at TEXT NOT NULL,
             open_quote_at TEXT,
+            last_mark_quote_at TEXT,
             entry_fee_usd REAL NOT NULL DEFAULT 0.0,
             exit_fee_usd REAL NOT NULL DEFAULT 0.0,
             closed_at TEXT,
@@ -92,6 +94,7 @@ class FlowBook:
             ("conviction_tier", "TEXT DEFAULT 'STANDARD'"),
             ("vol_oi_ratio", "REAL"),
             ("close_quote_at", "TEXT"),
+            ("last_mark_quote_at", "TEXT"),
         ):
             if col_def[0] not in cols:
                 self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -153,12 +156,21 @@ class FlowBook:
         ).fetchone()
         return round(float(row[0]), 2)
 
+    def deployed_capital_main(self) -> float:
+        row = self.db.execute(
+            "SELECT COALESCE(SUM(entry_ask_usd * 100.0 * quantity + entry_fee_usd), 0.0) "
+            "FROM positions WHERE status = 'OPEN' AND ledger = 'MAIN'"
+        ).fetchone()
+        return round(float(row[0]), 2)
+
     def check_main_capacity(
         self,
         session_date_et: str,
         ticker: str,
         right: str,
         contract_symbol: str,
+        *,
+        proposed_cost_usd: float = 0.0,
     ) -> str | None:
         if self.daily_realized_pnl(session_date_et, "MAIN") <= DAILY_LOSS_LIMIT_USD:
             return "日内亏损达限"
@@ -179,6 +191,8 @@ class FlowBook:
             return "今日开仓数已满"
         if any(r["ticker"] == ticker and r["right"] == right for r in open_main):
             return "同标的同方向已有仓"
+        if round(self.deployed_capital_main() + float(proposed_cost_usd or 0.0), 2) > MAX_DEPLOYED_CAPITAL_MAIN_USD:
+            return "总资金占用达限"
         return None
 
     def check_f1_capacity(self, session_date_et: str, contract_symbol: str) -> str | None:
@@ -239,7 +253,18 @@ class FlowBook:
 
         try:
             self.db.execute("BEGIN IMMEDIATE")
-            if ledger == "F1_SHADOW":
+            if ledger == "MAIN":
+                proposed_cost = round(float(gate.fill_ask_usd) * 100.0 * qty + entry_fee, 2)
+                main_why = self.check_main_capacity(
+                    session,
+                    alert.ticker,
+                    alert.right,
+                    alert.contract_symbol,
+                    proposed_cost_usd=proposed_cost,
+                )
+                if main_why is not None:
+                    raise FlowBookError(main_why)
+            elif ledger == "F1_SHADOW":
                 open_f1 = self.db.execute(
                     "SELECT COUNT(*) FROM positions WHERE status = 'OPEN' AND ledger = 'F1_SHADOW'"
                 ).fetchone()[0]
@@ -309,13 +334,22 @@ class FlowBook:
         peak_bid_usd: float,
         stop_hits: int,
         trailing_armed: bool,
+        last_mark_quote_at: str | None = None,
     ) -> None:
-        self.db.execute(
-            """UPDATE positions
-               SET peak_bid_usd = ?, stop_hits = ?, trailing_armed = ?
-               WHERE position_id = ? AND status = 'OPEN'""",
-            (round(peak_bid_usd, 4), int(stop_hits), int(trailing_armed), position_id),
-        )
+        if last_mark_quote_at is not None:
+            self.db.execute(
+                """UPDATE positions
+                   SET peak_bid_usd = ?, stop_hits = ?, trailing_armed = ?, last_mark_quote_at = ?
+                   WHERE position_id = ? AND status = 'OPEN'""",
+                (round(peak_bid_usd, 4), int(stop_hits), int(trailing_armed), last_mark_quote_at, position_id),
+            )
+        else:
+            self.db.execute(
+                """UPDATE positions
+                   SET peak_bid_usd = ?, stop_hits = ?, trailing_armed = ?
+                   WHERE position_id = ? AND status = 'OPEN'""",
+                (round(peak_bid_usd, 4), int(stop_hits), int(trailing_armed), position_id),
+            )
         self.db.commit()
 
     def close_position(

@@ -102,7 +102,7 @@ class HeatmapWeights:
     min_passing_score: float = 55.0
 
     weight_node_growing: float = +12.0
-    weight_node_new: float = +8.0
+    weight_node_new: float = 0.0
     weight_node_flat: float = +4.0
     weight_node_decaying_at_wall: float = -16.0
     weight_node_decaying_in_trend: float = -2.0
@@ -328,8 +328,6 @@ def compute_structure_confirmation_score(
 
     if node_growth_state_val == "GROWING":
         score += w.weight_node_growing
-    elif node_growth_state_val == "NEW":
-        score += w.weight_node_new
     elif node_growth_state_val == "FLAT":
         score += w.weight_node_flat
     elif node_growth_state_val == "DECAYING":
@@ -477,6 +475,8 @@ def evaluate_exit_tick(
     atr_5m: float | None = None,
     option_delta: float | None = None,
     session_date: date | None = None,
+    allow_option_stop_increment: bool = True,
+    allow_spot_stop_increment: bool = True,
 ) -> tuple[str, str | None, float]:
     """Dual-track mark-to-market exit engine: HOLD, SCALE_OUT_50, or CLOSE_ALL."""
     unrealized_roi_pct = round(((current_option_price - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
@@ -532,7 +532,8 @@ def evaluate_exit_tick(
         )
     )
     if current_spot is not None and pos.stop_loss_spot > 0:
-        pos.spot_stop_hits = (pos.spot_stop_hits + 1) if stop_spot_hit else 0
+        if allow_spot_stop_increment:
+            pos.spot_stop_hits = (pos.spot_stop_hits + 1) if stop_spot_hit else 0
 
     target_hit = (
         current_spot is not None
@@ -546,7 +547,8 @@ def evaluate_exit_tick(
     req_hits = max(1, int(w.required_stop_confirm_ticks))
 
     def _confirm_option_stop(reason: str) -> tuple[str, str | None, float]:
-        pos.stop_confirm_hits += 1
+        if allow_option_stop_increment:
+            pos.stop_confirm_hits += 1
         if pos.stop_confirm_hits >= req_hits:
             return "CLOSE_ALL", reason, current_option_price
         return "HOLD", "HOLD_STOP_BREACH_1", current_option_price
@@ -618,7 +620,8 @@ def evaluate_exit_tick(
     if not pos.breakeven_locked and unrealized_roi_pct <= w.initial_stop_loss_roi_pct:
         return _confirm_option_stop("INITIAL_STOP_LOSS")
 
-    pos.stop_confirm_hits = 0
+    if allow_option_stop_increment:
+        pos.stop_confirm_hits = 0
     return "HOLD", None, current_option_price
 
 
@@ -821,9 +824,6 @@ def node_growth_state(history: list[HeatmapFrame], strike: float, current_abs_ge
         g_now_abs = abs(current_abs_gex)
     else:
         g_now_abs = abs(g_now)
-    earlier = [f for f in history[:-1] if f.exp == cur.exp]
-    if len(history) >= 3 and earlier and all(strike not in dict(f.cells) for f in earlier):
-        return "NEW"
     ref = _pick_reference(history[:-1], cur.bucket_at, 540, 1600, 900)
     if ref is None or ref.exp != cur.exp:
         return "UNKNOWN"
@@ -942,7 +942,7 @@ def _magnet_ok(cells: tuple[tuple[float, float], ...], history: list[HeatmapFram
     if not side or max(side, key=lambda x: x[1])[0] != wall_k:
         return True, ""
     gs = node_growth_state(history, wall_k) if history else "UNKNOWN"
-    if gs in ("GROWING", "NEW"):
+    if gs == "GROWING":
         return False, f"distant wall {wall_k:g} growing ({gs}); magnet pull risk"
     return True, ""
 
@@ -1131,7 +1131,7 @@ def _find_springboard(ticker: str, fr: HeatmapFrame, cx: IntradayContext, gmin: 
         return None, "no bullish stabilization confirmation"
     if d_floor <= 0.006:
         gs = node_growth_state(history, floor[0])
-        if gs not in ("GROWING", "NEW") and t5 < 0.0010:
+        if gs != "GROWING" and t5 < 0.0010:
             return None, "near floor without wall growth or 5m bounce"
     trigger = "REJECTION_BOUNCE" if d_floor <= 0.006 else "TREND_PULLBACK_HOLD"
     return _StructureCandidate(

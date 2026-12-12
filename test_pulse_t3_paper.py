@@ -629,6 +629,86 @@ class PulseT3PaperTests(unittest.TestCase):
                 svc.t3_book.close()
                 svc.store.close()
 
+    def test_p1_01_duplicate_quote_does_not_double_count_stop_across_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "t3_dedup.sqlite3"
+            book = PulseT3Book(db_path)
+            try:
+                book.open_from_signal(
+                    self._signal(self.t_entry, tier=4),
+                    self._quote(10.0, 10.4, self.t_entry),
+                    self.t_entry,
+                    session_date_et="2026-12-03",
+                )
+                t_stop = self.t_entry + timedelta(seconds=15)
+                q_same = self._quote(7.6, 7.8, t_stop)
+                # Poll 1 at +15s -> 1 hit
+                ev1 = book.mark_open_position(q_same, 7380.0, t_stop, spot_at=t_stop)
+                self.assertEqual(ev1["status"], "SHADOW_HOLD")
+                self.assertEqual(ev1["stop_confirm_hits"], 1)
+
+                # Poll 2 at +30s with SAME quoted_at (e.g. 25s WS cache) -> still 1 hit even after DB reload!
+                book.close()
+                book = PulseT3Book(db_path)
+                ev2 = book.mark_open_position(q_same, 7380.0, t_stop + timedelta(seconds=15), spot_at=t_stop)
+                self.assertEqual(ev2["status"], "SHADOW_HOLD")
+                self.assertEqual(ev2["stop_confirm_hits"], 1)
+
+                # Distinct newer breach quote triggers 2nd hit -> SHADOW_CLOSE
+                t_stop2 = t_stop + timedelta(seconds=20)
+                ev3 = book.mark_open_position(self._quote(7.6, 7.8, t_stop2), 7380.0, t_stop2, spot_at=t_stop2)
+                self.assertEqual(ev3["status"], "SHADOW_CLOSE")
+                self.assertEqual(ev3["reason"], "INITIAL_STOP_LOSS")
+            finally:
+                book.close()
+
+    def test_p1_11_startup_quota_guard_and_nonblocking_mark_on_sibling_error(self):
+        class BadDiscoverClient:
+            monthly_remaining = 95000
+            def discover(self):
+                raise RuntimeError("discover HTTP 500")
+            def option_quotes(self, symbols):
+                return {"_meta": {"stale": False}, "data": {"quotes": [{
+                    "contract_symbol": symbols[0],
+                    "bid_usd": 10.5,
+                    "ask_usd": 10.8,
+                    "quoted_at": (self_t_mark).isoformat(),
+                }]}}
+
+        self_t_mark = self.t_entry + timedelta(minutes=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(
+                db_path=Path(tmp) / "desk_q.sqlite3",
+                enable_discord=False,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmp) / "t3_q.sqlite3",
+            )
+            try:
+                svc.session_date_et = "2026-12-03"
+                bad_c = BadDiscoverClient()
+                svc.client = bad_c
+                self.assertFalse(svc.verify_startup_quota(bad_c))
+                # Entry must be skipped when discover fails
+                res = svc._maybe_open_t3_shadow(self._signal(self.t_entry, tier=4), session_date_et="2026-12-03", now=self.t_entry)
+                self.assertIsNone(res)
+
+                # Even if sibling backfill raises, mark-to-market on open position still runs
+                svc.t3_book.open_from_signal(
+                    self._signal(self.t_entry, tier=4),
+                    self._quote(10.0, 10.4, self.t_entry),
+                    self.t_entry,
+                    session_date_et="2026-12-03",
+                )
+                with patch.object(svc, "_maybe_refresh_sibling_bars", side_effect=RuntimeError("qqq fail")):
+                    svc.step_5s_frame(self_t_mark)
+                self.assertIn("sibling_refresh", str(svc.ws_status.get("last_error") or ""))
+                pos = svc.t3_book.open_position()
+                self.assertIsNotNone(pos)
+                self.assertAlmostEqual(pos["peak_option_price"], 10.5)
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

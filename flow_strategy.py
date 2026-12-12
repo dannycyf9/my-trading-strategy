@@ -671,6 +671,7 @@ def evaluate_flow_exit(
     cfg: FlowConfig,
     *,
     ask_usd: float | None = None,
+    allow_stop_increment: bool = True,
 ) -> FlowExitDecision:
     """Layer 5 exit rules evaluated against live realizable bid price with Stops-on-Hold."""
     et = now_et.astimezone(ET)
@@ -700,22 +701,24 @@ def evaluate_flow_exit(
         if ask_usd < bid_usd or (mid >= 0.25 and (ask_usd - bid_usd) / mid > cfg.stops_on_hold_spread_pct):
             return FlowExitDecision(False, "HOLD_STOPS_ON_HOLD", peak_bid, stop_hits, trailing_armed, roi_pct)
 
-    ret = (bid_usd / entry) - 1.0
-    next_peak = max(peak_bid, bid_usd)
+    bid_px = round(float(bid_usd), 4)
+    next_peak = round(max(peak_bid, bid_px), 4)
     peak_ret = (next_peak / entry) - 1.0
+    arm_px = round(entry * (1.0 + cfg.trail_activate_pct), 4)
+    next_armed = trailing_armed or (next_peak >= arm_px)
 
-    if ret <= cfg.hard_stop_pct:
-        next_hits = stop_hits + 1
-        if next_hits >= cfg.hard_stop_confirm_ticks:
-            return FlowExitDecision(True, "HARD_STOP_20PCT", next_peak, next_hits, trailing_armed, roi_pct)
-        return FlowExitDecision(False, "HOLD_STOP_BREACH_1", next_peak, next_hits, trailing_armed, roi_pct)
-
-    next_hits = 0
-    next_armed = trailing_armed or (peak_ret >= cfg.trail_activate_pct)
     if next_armed:
         floor_ret = max(peak_ret - cfg.trail_giveback_pp, cfg.trail_floor_pct)
-        stop_px = entry * (1.0 + floor_ret)
-        if bid_usd <= stop_px:
-            return FlowExitDecision(True, "TRAILING_STOP_20PP", next_peak, next_hits, True, roi_pct)
+        stop_px = round(entry * (1.0 + floor_ret), 4)
+        if bid_px <= stop_px:
+            return FlowExitDecision(True, "TRAILING_STOP_20PP", next_peak, 0, True, roi_pct)
 
+    hard_stop_px = round(entry * (1.0 + cfg.hard_stop_pct), 4)
+    if (not next_armed) and bid_px <= hard_stop_px:
+        next_hits = (stop_hits + 1) if allow_stop_increment else stop_hits
+        if next_hits >= cfg.hard_stop_confirm_ticks:
+            return FlowExitDecision(True, "HARD_STOP_20PCT", next_peak, next_hits, next_armed, roi_pct)
+        return FlowExitDecision(False, "HOLD_STOP_BREACH_1", next_peak, next_hits, next_armed, roi_pct)
+
+    next_hits = 0 if allow_stop_increment else stop_hits
     return FlowExitDecision(False, "HOLD", next_peak, next_hits, next_armed, roi_pct)

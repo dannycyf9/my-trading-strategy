@@ -186,6 +186,8 @@ class PulseT3Book:
             entry_atr_5m REAL NOT NULL DEFAULT 0.0,
             stop_confirm_hits INTEGER NOT NULL DEFAULT 0,
             spot_stop_hits INTEGER NOT NULL DEFAULT 0,
+            last_mark_quote_at TEXT,
+            last_mark_spot_at TEXT,
             closed_at TEXT,
             close_quote_at TEXT,
             exit_spot REAL,
@@ -206,6 +208,8 @@ class PulseT3Book:
             ("spot_stop_hits", "INTEGER NOT NULL DEFAULT 0"),
             ("decision_cot_json", "TEXT"),
             ("loss_reflection", "TEXT"),
+            ("last_mark_quote_at", "TEXT"),
+            ("last_mark_spot_at", "TEXT"),
         ):
             if col_def[0] not in cols:
                 self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -390,6 +394,7 @@ class PulseT3Book:
         now: datetime,
         *,
         atr_5m: float = 0.0,
+        spot_at: datetime | None = None,
     ) -> dict[str, Any] | None:
         row = self.open_position()
         if row is None:
@@ -466,6 +471,28 @@ class PulseT3Book:
             spot_stop_hits=int(row["spot_stop_hits"] or 0),
             entry_atr_5m=float(row["entry_atr_5m"] or 0.0),
         )
+        row_dict = dict(row)
+        prev_q_at: datetime | None = None
+        if row_dict.get("last_mark_quote_at"):
+            try:
+                prev_q_at = parse_ts(str(row_dict["last_mark_quote_at"]))
+            except ValueError:
+                prev_q_at = None
+        prev_s_at: datetime | None = None
+        if row_dict.get("last_mark_spot_at"):
+            try:
+                prev_s_at = parse_ts(str(row_dict["last_mark_spot_at"]))
+            except ValueError:
+                prev_s_at = None
+        allow_opt_stop = (prev_q_at is None or q_stamp > prev_q_at)
+        allow_spot_stop = True if spot_at is None else (prev_s_at is None or spot_at > prev_s_at)
+        next_q_iso = q_stamp.isoformat() if (prev_q_at is None or q_stamp > prev_q_at) else row_dict.get("last_mark_quote_at")
+        next_s_iso = (
+            spot_at.isoformat()
+            if (spot_at is not None and (prev_s_at is None or spot_at > prev_s_at))
+            else row_dict.get("last_mark_spot_at")
+        )
+
         held_min = max(0.0, (now - parse_ts(row["opened_at"])).total_seconds() / 60.0)
         flat_hhmm = nyse_flat_by_hm(now_et.date(), default_hm=(15, 40), lead_minutes=20)
         ew = replace(self.ew, eod_0dte_force_close_hhmm=flat_hhmm)
@@ -478,6 +505,8 @@ class PulseT3Book:
             w=ew,
             current_option_ask=ask,
             atr_5m=atr_5m if atr_5m > 0 else None,
+            allow_option_stop_increment=allow_opt_stop,
+            allow_spot_stop_increment=allow_spot_stop,
         )
         roi_pct = round(((exit_px - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
 
@@ -488,7 +517,8 @@ class PulseT3Book:
                     soft_stop_level_pct=?, trailing_stop_level_pct=?,
                     stop_loss_spot=?, initial_stop_loss_spot=?,
                     breakeven_locked=?, trailing_active=?,
-                    stop_confirm_hits=?, spot_stop_hits=?
+                    stop_confirm_hits=?, spot_stop_hits=?,
+                    last_mark_quote_at=?, last_mark_spot_at=?
                    WHERE id=? AND status='OPEN'""",
                 (
                     pos.peak_spot,
@@ -502,6 +532,8 @@ class PulseT3Book:
                     int(pos.trailing_active),
                     int(pos.stop_confirm_hits),
                     int(pos.spot_stop_hits),
+                    next_q_iso,
+                    next_s_iso,
                     row["id"],
                 ),
             )

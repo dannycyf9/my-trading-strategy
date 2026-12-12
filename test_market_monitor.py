@@ -12,10 +12,10 @@ from market_monitor import (DataUnavailable, Store, _aggregate_ticks_to_5m_bar,
                             assert_discover, compute_invalidation_spot,
                             extract_spx_gex_king, fetch_spx_spot_now,
                             filter_shadow_discord_event, flush_king_followups,
-                            mark_open_position_1m, next_mark_tick, next_tick,
-                            normalize_bars, osi_put, publish_daily_report,
-                            record_king_close, record_king_open, run_once,
-                            select_strikes)
+                            handle_session_end_open_position, mark_open_position_1m,
+                            next_mark_tick, next_tick, normalize_bars, osi_put,
+                            publish_daily_report, record_king_close,
+                            record_king_open, run_once, select_strikes)
 from nightwatch_client import NightwatchClient, NightwatchError
 from test_strategy import ET, bearish_fixture, fixture
 
@@ -625,6 +625,67 @@ class MonitorTests(unittest.TestCase):
         opened = {"status": "SHADOW_OPEN", "simulation_id": "s2"}
         self.assertEqual(filter_shadow_discord_event(opened, streaks), opened)
         self.assertEqual(streaks, {})
+
+    def test_p1_12_session_end_open_position_priority_and_urgent_fault_alert(self):
+        candidate = {
+            "status": "RESEARCH_CANDIDATE",
+            "new_observation": True,
+            "bucket_at": (self.now - timedelta(minutes=5)).isoformat(),
+            "side": "PUT_CREDIT",
+            "invalidation_spot": 6000.0,
+            "quote": {
+                "short_strike": 5980.0, "long_strike": 5975.0,
+                "short_bid": 2.5, "short_ask": 2.6, "long_bid": 1.3, "long_ask": 1.4,
+                "quoted_at": self.now.isoformat(),
+            },
+        }
+        t_end = datetime(2026, 11, 11, 13, 1, 0, tzinfo=ET)
+
+        # 1) Past 13:00 ET with valid exit quotes closes cleanly without fetching 5m heatmaps/bars
+        class EndExitClient:
+            def __init__(self, fail_quotes=False):
+                self.fail_quotes = fail_quotes
+                self.quote_calls = 0
+
+            def index_price_now(self, ticker):
+                return {"data": {"ticker": "SPX", "as_of": t_end.isoformat(), "index_points": 6010.0}}
+
+            def option_quotes(self, symbols):
+                self.quote_calls += 1
+                if self.fail_quotes:
+                    raise NightwatchError("HTTP 429 rate limited")
+                return {"_meta": {"stale": False}, "data": {"quotes": [
+                    {"contract_symbol": symbols[0], "ask_usd": 0.4, "bid_usd": 0.3, "quoted_at": t_end.isoformat()},
+                    {"contract_symbol": symbols[1], "bid_usd": 0.0, "ask_usd": 0.1, "quoted_at": t_end.isoformat()},
+                ], "unavailable": []}}
+
+        with tempfile.TemporaryDirectory() as td:
+            b1 = ShadowBook(Path(td) / "s1.sqlite3")
+            try:
+                b1.open_from_candidate(candidate, self.now)
+                res_ok = handle_session_end_open_position(EndExitClient(), b1, t_end, max_retries=2, sleep_fn=lambda _: None)
+                self.assertEqual(res_ok["status"], "SHADOW_CLOSE")
+                self.assertEqual(res_ok["reason"], "TIME_EXIT_13_ET")
+                self.assertIsNone(b1.open_position())
+            finally:
+                b1.close()
+
+            # 2) Persistent 429 leaves position OPEN (never fabricates price) & sends urgent fault alert
+            b2 = ShadowBook(Path(td) / "s2.sqlite3")
+            alerts = []
+            try:
+                b2.open_from_candidate(candidate, self.now)
+                c_fail = EndExitClient(fail_quotes=True)
+                res_fail = handle_session_end_open_position(
+                    c_fail, b2, t_end, max_retries=2, sleep_fn=lambda _: None, deliver_fn=lambda ev: alerts.append(ev)
+                )
+                self.assertEqual(res_fail["status"], "UNRESOLVED_OPEN_POSITION")
+                self.assertEqual(c_fail.quote_calls, 2)
+                self.assertIsNotNone(b2.open_position())
+                self.assertEqual(len(alerts), 1)
+                self.assertEqual(alerts[0]["event_type"], "fault")
+            finally:
+                b2.close()
 
 
 if __name__ == "__main__":
