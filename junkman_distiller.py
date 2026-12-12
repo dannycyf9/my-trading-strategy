@@ -309,6 +309,34 @@ def _to_lifecycle_stage(raw: str) -> str:
     return "HYPOTHESIS"
 
 
+def _proposal_content_fingerprint(item: dict[str, Any]) -> str:
+    """Hash stable hypothesis semantics (ignoring daily trade/day counters) to bind approvals to a version."""
+    hyp = str(item.get("hypothesis") or "")
+    hyp = re.sub(r"（实测累计[^）]*）", "", hyp)
+    hyp = re.sub(r"已在\s*\d+\s*个交易日累计发生\s*\d+\s*笔[^。]*", "", hyp)
+    sug = str(item.get("suggested_change") or "")
+    sug = re.sub(r"\s*当日\s*Junkman\s*交叉印证：.*$", "", sug)
+    parts = [
+        str(item.get("engine") or "").strip().upper(),
+        str(item.get("title") or "").strip(),
+        str(item.get("target_file") or "").strip(),
+        hyp.strip(),
+        sug.strip(),
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _clamp_new_proposal_stage(raw_status: str, raw_stage: str, *, allow_initial_status: bool) -> tuple[str, str]:
+    st_in = _normalize_rsi_status(raw_status or "CANDIDATE")
+    lg_in = _to_lifecycle_stage(raw_stage or st_in)
+    if allow_initial_status:
+        return st_in, lg_in
+    # Untrusted imports / new proposals can never bypass human review to HUMAN_APPROVED/DEPLOYED/POST_MONITOR
+    if lg_in in ("OBSERVED", "HYPOTHESIS", "BACKTEST_CHECK") and st_in in ("OBSERVED", "HYPOTHESIS", "CANDIDATE", "WATCHING", "BACKTEST_CHECK"):
+        return st_in, lg_in
+    return "CANDIDATE", "HYPOTHESIS"
+
+
 def normalize_distilled_record(
     raw_obj: dict[str, Any],
     *,
@@ -379,6 +407,13 @@ def normalize_distilled_record(
             continue
         engine = str(rp.get("engine") or "ALL").strip()
         r_id = str(rp.get("id") or _slug_id("rsi", f"{date_et}:{engine}:{r_title}")).strip()
+        imp_st, imp_lg = _clamp_new_proposal_stage(
+            str(rp.get("status") or "CANDIDATE"),
+            str(rp.get("lifecycle_stage") or rp.get("status") or "CANDIDATE"),
+            allow_initial_status=False,
+        )
+        if imp_lg not in ("OBSERVED", "HYPOTHESIS"):
+            imp_st, imp_lg = "CANDIDATE", "HYPOTHESIS"
         rsi_out.append({
             "id": r_id,
             "source_date": date_et,
@@ -392,8 +427,8 @@ def normalize_distilled_record(
                 rp.get("verification_plan") or "先跑通 unittest + strategy_eval_gate.py 样本外晋级门禁"
             ).strip(),
             "evidence_tier": _normalize_evidence_tier(str(rp.get("evidence_tier") or "研究假设")),
-            "status": _normalize_rsi_status(str(rp.get("status") or "CANDIDATE")),
-            "lifecycle_stage": _to_lifecycle_stage(str(rp.get("lifecycle_stage") or rp.get("status") or "CANDIDATE")),
+            "status": imp_st,
+            "lifecycle_stage": imp_lg,
             "note": str(rp.get("note") or "").strip(),
         })
 
@@ -813,7 +848,14 @@ def _read_rsi_proposals_strict(path: Path) -> list[dict[str, Any]]:
         raise DistillationError(f"RSI 提案账本损坏或不可读，拒绝覆盖: {path} ({exc})") from exc
     if not isinstance(data, list):
         raise DistillationError(f"RSI 提案账本格式非法（非 JSON 数组），拒绝覆盖: {path}")
-    return [x for x in data if isinstance(x, dict)]
+    for idx, x in enumerate(data):
+        if not isinstance(x, dict):
+            raise DistillationError(
+                f"RSI 提案账本第 {idx} 项格式非法（期望对象，实际 {type(x).__name__}），拒绝覆盖: {path}"
+            )
+        if not (str(x.get("title") or "").strip() or str(x.get("id") or "").strip()):
+            raise DistillationError(f"RSI 提案账本第 {idx} 项缺少 id/title，拒绝覆盖: {path}")
+    return data
 
 
 @contextmanager
@@ -850,7 +892,12 @@ def _write_json(path: Path, obj: Any, *, backup: bool = False) -> None:
         raise
 
 
-def merge_rsi_proposals(hub_dir: Path | str, new_proposals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def merge_rsi_proposals(
+    hub_dir: Path | str,
+    new_proposals: list[dict[str, Any]],
+    *,
+    allow_initial_status: bool = False,
+) -> list[dict[str, Any]]:
     hub = Path(hub_dir)
     rsi_path = hub / "rsi_proposals.json"
     with _rsi_lock(hub):
@@ -865,6 +912,7 @@ def merge_rsi_proposals(hub_dir: Path | str, new_proposals: list[dict[str, Any]]
                 "lifecycle_stage",
                 _to_lifecycle_stage(str(item.get("lifecycle_stage") or item.get("status") or "CANDIDATE")),
             )
+            item.setdefault("content_fingerprint", _proposal_content_fingerprint(item))
             rid = str(item.get("id") or "").strip()
             rc_key = str(item.get("root_cause_key") or "").strip().lower()
             k = (str(item.get("engine") or "").upper(), str(item.get("title") or "").strip().lower())
@@ -884,31 +932,82 @@ def merge_rsi_proposals(hub_dir: Path | str, new_proposals: list[dict[str, Any]]
             rc_key = str(np.get("root_cause_key") or "").strip().lower()
             k = (str(np.get("engine") or "").upper(), str(np.get("title") or "").strip().lower())
             match = by_id.get(rid) or (by_rc_key.get(rc_key) if rc_key else None) or by_key.get(k)
+            new_fp = _proposal_content_fingerprint(np)
+            should_fork_new = False
             if match is not None:
-                # Refresh evolving metrics/snapshots while preserving user-curated status, stage & notes
-                for fld in ("hypothesis", "suggested_change", "verification_plan", "target_file", "coverage", "as_of_date_et", "root_cause_key"):
-                    if np.get(fld):
-                        match[fld] = np[fld]
-                if isinstance(np.get("stats"), dict):
-                    match["stats"] = dict(np["stats"])
-                new_tier = str(np.get("evidence_tier") or "").strip()
-                if new_tier and _EVIDENCE_TIER_RANK.get(new_tier, 0) > _EVIDENCE_TIER_RANK.get(str(match.get("evidence_tier") or ""), 0):
-                    match["evidence_tier"] = new_tier
-                match["updated_at"] = now_iso
-            else:
+                cur_stage = _to_lifecycle_stage(str(match.get("lifecycle_stage") or match.get("status") or "HYPOTHESIS"))
+                old_fp = str(match.get("content_fingerprint") or _proposal_content_fingerprint(match))
+                cur_id = str(match.get("id") or "").strip()
+                has_curated_body = bool(str(match.get("hypothesis") or "").strip() or str(match.get("suggested_change") or "").strip())
+                diff_id_on_curated = bool(rid and cur_id and rid != cur_id and cur_stage in ("BACKTEST_CHECK", "HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "REJECTED"))
+                substantive_change_post_approval = (
+                    cur_stage in ("HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "REJECTED")
+                    and has_curated_body
+                    and new_fp != old_fp
+                )
+                substantive_change_in_backtest = (
+                    cur_stage == "BACKTEST_CHECK"
+                    and bool(str(match.get("suggested_change") or "").strip())
+                    and bool(str(np.get("suggested_change") or "").strip())
+                    and new_fp != old_fp
+                )
+                if diff_id_on_curated or substantive_change_post_approval or substantive_change_in_backtest:
+                    should_fork_new = True
+                elif cur_stage in ("HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR"):
+                    # Approved/deployed versions stay frozen; only update stats, observation date & upgrade tier
+                    if np.get("as_of_date_et"):
+                        match["as_of_date_et"] = np["as_of_date_et"]
+                    if isinstance(np.get("stats"), dict):
+                        match["stats"] = dict(np["stats"])
+                    new_tier = str(np.get("evidence_tier") or "").strip()
+                    if new_tier and _EVIDENCE_TIER_RANK.get(new_tier, 0) > _EVIDENCE_TIER_RANK.get(str(match.get("evidence_tier") or ""), 0):
+                        match["evidence_tier"] = new_tier
+                    match["updated_at"] = now_iso
+                else:
+                    # Pre-approval hypothesis/backtest same-version refresh
+                    for fld in ("hypothesis", "suggested_change", "verification_plan", "target_file", "coverage", "as_of_date_et", "root_cause_key"):
+                        if np.get(fld):
+                            match[fld] = np[fld]
+                    match["content_fingerprint"] = _proposal_content_fingerprint(match)
+                    if isinstance(np.get("stats"), dict):
+                        match["stats"] = dict(np["stats"])
+                    new_tier = str(np.get("evidence_tier") or "").strip()
+                    if new_tier and _EVIDENCE_TIER_RANK.get(new_tier, 0) > _EVIDENCE_TIER_RANK.get(str(match.get("evidence_tier") or ""), 0):
+                        match["evidence_tier"] = new_tier
+                    match["updated_at"] = now_iso
+
+            if match is None or should_fork_new:
                 clean = dict(np)
-                norm_st = _normalize_rsi_status(str(clean.get("status") or "CANDIDATE"))
+                norm_st, norm_stage = _clamp_new_proposal_stage(
+                    str(clean.get("status") or "CANDIDATE"),
+                    str(clean.get("lifecycle_stage") or clean.get("status") or "CANDIDATE"),
+                    allow_initial_status=allow_initial_status,
+                )
+                if should_fork_new and match is not None:
+                    norm_st, norm_stage = "CANDIDATE", "HYPOTHESIS"
+                    base_id = rid or str(match.get("id") or "rsi-prop").strip()
+                    if not base_id or base_id in by_id:
+                        base_id = f"{(rid or str(match.get('id') or 'rsi-prop').strip())}-{new_fp[:6]}"
+                    suffix = 2
+                    cand_id = base_id
+                    while cand_id in by_id:
+                        cand_id = f"{base_id}-{suffix}"
+                        suffix += 1
+                    clean["id"] = cand_id
+                    clean["supersedes_id"] = str(match.get("id") or "")
                 clean["status"] = norm_st
-                clean["lifecycle_stage"] = _to_lifecycle_stage(str(clean.get("lifecycle_stage") or norm_st))
-                clean.setdefault("approval_history", [])
+                clean["lifecycle_stage"] = norm_stage
+                clean["content_fingerprint"] = _proposal_content_fingerprint(clean)
+                clean["approval_history"] = list(clean.get("approval_history") or []) if allow_initial_status else []
                 clean.setdefault("note", "")
                 clean.setdefault("updated_at", now_iso)
                 ordered.append(clean)
-                if rid:
-                    by_id[rid] = clean
-                if rc_key:
+                new_rid = str(clean.get("id") or "").strip()
+                if new_rid:
+                    by_id[new_rid] = clean
+                if rc_key and not should_fork_new:
                     by_rc_key[rc_key] = clean
-                if k[1]:
+                if k[1] and not should_fork_new:
                     by_key[k] = clean
 
         _write_json(rsi_path, ordered, backup=True)
@@ -943,6 +1042,10 @@ def update_rsi_proposal_status(
                 now_iso = datetime.now(timezone.utc).isoformat()
                 item["status"] = norm_status
                 item["lifecycle_stage"] = next_stage
+                fp_now = _proposal_content_fingerprint(item)
+                item["content_fingerprint"] = fp_now
+                if next_stage in ("HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR"):
+                    item["approved_fingerprint"] = fp_now
                 if note is not None:
                     item["note"] = str(note).strip()
                 item["updated_at"] = now_iso
@@ -953,6 +1056,7 @@ def update_rsi_proposal_status(
                         "from_stage": cur_stage,
                         "to_stage": next_stage,
                         "status": norm_status,
+                        "content_fingerprint": fp_now,
                         "note": str(note or "").strip(),
                         "approver": str(approver or "").strip(),
                         "gate_verdict": str(gate_verdict or "").strip(),
@@ -1351,7 +1455,7 @@ def seed_knowledge_hub(
             _write_json(out_path, rec)
             seeded_dates.append(rec["date_et"])
 
-    merge_rsi_proposals(hub, _initial_rsi_proposals())
+    merge_rsi_proposals(hub, _initial_rsi_proposals(), allow_initial_status=True)
     return {
         "hub_dir": str(hub),
         "archived_docs_indexed": playbook["archived_doc_count"],
@@ -1395,6 +1499,12 @@ def _sanitize_record_for_profile(
                     asset_map[rel_s] = flat
                 mapped_imgs.append(flat)
             kp["local_images"] = mapped_imgs
+        if isinstance(copy_rec.get("rsi_proposals"), list):
+            copy_rec["rsi_proposals"] = [
+                _sanitize_rsi_proposal_for_share(p)
+                for p in copy_rec["rsi_proposals"]
+                if isinstance(p, dict)
+            ]
     return copy_rec
 
 
@@ -1425,6 +1535,7 @@ def _scrub_share_rsi_text(text: Any) -> str:
     s = re.sub(r"（实测累计[^）]*）", "", s)
     s = re.sub(r"\([^)]*\$[^)]*\)", "", s)
     s = re.sub(r"[，,；;]\s*(?:合计影响|净影响|净盈亏|累计亏|累计赚)[^。；;\n]*", "", s)
+    s = re.sub(r"(?:净亏|净赚|亏|赚)\s*[+-]?\$\s*\d[\d,]*(?:\.\d+)?", "[脱敏金额]", s)
     s = re.sub(r"[+-]?\$\s*\d[\d,]*(?:\.\d+)?", "[脱敏金额]", s)
     s = re.sub(r"\s{2,}", " ", s).strip()
     return s
@@ -1576,7 +1687,7 @@ def deploy_to_cloudflare_pages(
     hub_dir: Path | str | None = None,
     wrangler_bin: str | None = None,
     runner: Callable[..., Any] | None = None,
-    require_password_gate: bool = False,
+    require_password_gate: bool = True,
 ) -> dict[str, Any]:
     proj = str(project_name or "").strip().lower()
     if not proj or not _CF_PROJECT_RE.fullmatch(proj):
@@ -1996,7 +2107,8 @@ def main() -> int:
             return 0
 
     cfg = load_hub_config(hub)
-    effective_password_gate = bool(args.with_password_gate or cfg.get("with_password_gate"))
+    deploy_requested = bool(args.deploy_cf_project or args.auto_deploy)
+    effective_password_gate = True if deploy_requested else bool(args.with_password_gate or cfg.get("with_password_gate"))
 
     exported_dir: Path | None = None
     if args.export_site:

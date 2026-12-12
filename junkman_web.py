@@ -163,7 +163,11 @@ def make_handler(
                 return
 
             if req_path == "/api/export":
-                with_gate = bool(body.get("with_password_gate", False))
+                saved_cfg = jd.load_hub_config(hub)
+                if "with_password_gate" in body and body.get("with_password_gate") is not None:
+                    with_gate = bool(body.get("with_password_gate"))
+                else:
+                    with_gate = bool(saved_cfg.get("with_password_gate", False))
                 out_dir = hub / "exports" / "share"
                 try:
                     res = jd.export_static_site(
@@ -180,11 +184,35 @@ def make_handler(
                 return
 
             if req_path == "/api/deploy":
-                proj = str(body.get("project_name") or "").strip().lower()
-                br = str(body.get("branch") or "main").strip() or "main"
-                auto_dep = bool(body.get("auto_deploy", True))
-                with_gate = bool(body.get("with_password_gate", False))
+                saved_cfg = jd.load_hub_config(hub)
+                if "project_name" in body and body.get("project_name") is not None:
+                    proj = str(body.get("project_name") or "").strip().lower()
+                else:
+                    proj = str(saved_cfg.get("cf_project_name") or "").strip().lower()
+                if "branch" in body and body.get("branch") is not None:
+                    br = str(body.get("branch") or "main").strip() or "main"
+                else:
+                    br = str(saved_cfg.get("cf_branch") or "main").strip() or "main"
+                if "auto_deploy" in body and body.get("auto_deploy") is not None:
+                    auto_dep = bool(body.get("auto_deploy"))
+                else:
+                    auto_dep = bool(saved_cfg.get("auto_deploy", True))
                 save_only = bool(body.get("save_only", False))
+                if "with_password_gate" in body and body.get("with_password_gate") is not None:
+                    with_gate = bool(body.get("with_password_gate"))
+                elif save_only:
+                    with_gate = bool(saved_cfg.get("with_password_gate", False))
+                else:
+                    with_gate = True
+                if not save_only and not with_gate:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "分享发布必须启用密码门保护 (with_password_gate=True)"},
+                    )
+                    return
+                if not save_only and not proj:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请先填写 Cloudflare Pages 项目名（如 junkman-study-share）"})
+                    return
                 try:
                     cfg = jd.save_hub_config(
                         hub,
@@ -198,9 +226,6 @@ def make_handler(
                     if save_only:
                         self._send_json(HTTPStatus.OK, {"ok": True, "saved": True, "deploy_config": cfg})
                         return
-                    if not proj:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请先填写 Cloudflare Pages 项目名（如 junkman-study-share）"})
-                        return
                     out_dir = hub / "exports" / "share"
                     exp = jd.export_static_site(
                         hub,
@@ -209,7 +234,13 @@ def make_handler(
                         with_password_gate=with_gate,
                         ui_template_path=tpl_path,
                     )
-                    dep = jd.deploy_to_cloudflare_pages(out_dir, project_name=proj, branch=br, hub_dir=hub)
+                    dep = jd.deploy_to_cloudflare_pages(
+                        out_dir,
+                        project_name=proj,
+                        branch=br,
+                        hub_dir=hub,
+                        require_password_gate=True,
+                    )
                     cfg = jd.load_hub_config(hub)
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})

@@ -395,7 +395,7 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertEqual(local_snap["deploy_config"]["cf_project_name"], "junkman-study-share")
 
             share_dir = Path(tmp) / "share_out"
-            jd.export_static_site(hub, share_dir)
+            jd.export_static_site(hub, share_dir, with_password_gate=True)
 
             calls = []
 
@@ -445,7 +445,7 @@ class JunkmanHubTests(unittest.TestCase):
 
             with patch.object(jd, "find_wrangler_bin", return_value="/opt/homebrew/bin/wrangler"):
                 with self.assertRaisesRegex(jd.DistillationError, "wrangler login"):
-                    jd.deploy_to_cloudflare_pages(share_dir, project_name="junkman-study-share", runner=fail_runner)
+                    jd.deploy_to_cloudflare_pages(share_dir, project_name="junkman-study-share", runner=fail_runner, require_password_gate=True)
 
             # Non-interactive missing-project prompt triggers `wrangler pages project create` then retries deploy
             auto_calls = []
@@ -500,15 +500,36 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertTrue(res_save["saved"])
             self.assertEqual(res_save["deploy_config"]["cf_project_name"], "my-study")
 
-            with patch.object(
-                jd,
-                "deploy_to_cloudflare_pages",
-                return_value={"project_name": "my-study", "branch": "main", "url": "https://my-study.pages.dev", "deployed_at": "2026-12-10T00:00:00Z"},
+            with (
+                patch.object(
+                    jd,
+                    "deploy_to_cloudflare_pages",
+                    return_value={"project_name": "my-study", "branch": "main", "url": "https://my-study.pages.dev", "deployed_at": "2026-12-10T00:00:00Z"},
+                ) as mock_web_deploy,
             ):
                 code_dep, res_dep = _invoke_post("/api/deploy", {"project_name": "my-study", "auto_deploy": True})
             self.assertEqual(code_dep, 200)
             self.assertTrue(res_dep["ok"])
             self.assertEqual(res_dep["deploy"]["url"], "https://my-study.pages.dev")
+            self.assertTrue(mock_web_deploy.call_args.kwargs.get("require_password_gate"))
+            self.assertTrue(jd.load_hub_config(hub)["with_password_gate"])
+
+            # R0-05: omitting with_password_gate on /api/export preserves True; explicit False on /api/deploy rejects 400 cleanly
+            (share_dir_web := hub / "exports" / "share" / "functions" / "_middleware.js").unlink(missing_ok=True)
+            code_exp_omit, res_exp_omit = _invoke_post("/api/export", {})
+            self.assertEqual(code_exp_omit, 200)
+            self.assertTrue(res_exp_omit["with_password_gate"])
+            self.assertTrue((hub / "exports" / "share" / "functions" / "_middleware.js").exists())
+
+            with patch.object(jd, "deploy_to_cloudflare_pages") as mock_blocked_deploy:
+                code_no_gate, res_no_gate = _invoke_post("/api/deploy", {"project_name": "other-proj", "with_password_gate": False})
+                self.assertEqual(code_no_gate, 400)
+                self.assertFalse(res_no_gate["ok"])
+                mock_blocked_deploy.assert_not_called()
+                # Original saved config preserved untouched
+                cfg_after = jd.load_hub_config(hub)
+                self.assertEqual(cfg_after["cf_project_name"], "my-study")
+                self.assertTrue(cfg_after["with_password_gate"])
 
     def test_9_cli_distill_with_export_and_skip_if_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -663,7 +684,7 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertEqual(cur["as_of_date_et"], "2026-12-11")
 
             jd.update_rsi_proposal_status(hub, p1["id"], "HUMAN_APPROVED", "样本外通过", approver="yifan", gate_verdict="PROMOTE_READY")
-            updated = jd.update_rsi_proposal_status(hub, p1["id"], "POST_MONITOR", "上线后观察") if False else jd.update_rsi_proposal_status(hub, p1["id"], "DEPLOYED", "已发布")
+            updated = jd.update_rsi_proposal_status(hub, p1["id"], "DEPLOYED", "已发布")
             self.assertEqual(updated["lifecycle_stage"], "DEPLOYED")
             self.assertEqual(len(updated["approval_history"]), 3)
             self.assertTrue((hub / "rsi_proposals.json.bak").exists())
@@ -672,6 +693,83 @@ class JunkmanHubTests(unittest.TestCase):
             (hub / "rsi_proposals.json").write_text("{corrupt", encoding="utf-8")
             with self.assertRaisesRegex(jd.DistillationError, "损坏"):
                 jd.merge_rsi_proposals(hub, [p1])
+
+    def test_12_r0_04_nested_share_scrub_r1_06_version_isolation_and_r2_02_mixed_array(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+
+            # R1-06a: Importing a pre-marked DEPLOYED proposal via normalize+save forces HYPOTHESIS with empty approval_history
+            ext = Path(tmp) / "ext.json"
+            ext.write_text(json.dumps({
+                "date_et": "2026-12-12",
+                "title": "2026-12-12｜反例脱敏",
+                "one_line_summary": "测试日总结",
+                "knowledge_points": [{"title": "要点1", "tickers": ["SPX"], "summary": "总结"}],
+                "rsi_proposals": [
+                    {
+                        "id": "rsi-imp-1",
+                        "engine": "PULSE_T3",
+                        "title": "净亏 $123.45 限制追高",
+                        "hypothesis": "实测累计 4 笔，净亏 $123.45",
+                        "suggested_change": "收紧 VWAP 阈值至 0.9",
+                        "note": "SYNTH_NOTE 不应出现在分享站",
+                        "status": "DEPLOYED",
+                    }
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            rec = jd.apply_distillation_file(hub, ext)
+            self.assertEqual(rec["rsi_proposals"][0]["lifecycle_stage"], "HYPOTHESIS")
+            self.assertEqual(rec["rsi_proposals"][0]["status"], "CANDIDATE")
+
+            all_props = json.loads((hub / "rsi_proposals.json").read_text(encoding="utf-8"))
+            imp = next(x for x in all_props if x["id"] == "rsi-imp-1")
+            self.assertEqual(imp["lifecycle_stage"], "HYPOTHESIS")
+            self.assertEqual(imp["approval_history"], [])
+
+            # R0-04: Share export scrubs BOTH top-level rsi_proposals AND nested daily_records[].rsi_proposals[]
+            share_dir = Path(tmp) / "share"
+            jd.export_static_site(hub, share_dir, profile="share", with_password_gate=True)
+            data_txt = (share_dir / "data.json").read_text(encoding="utf-8")
+            html_txt = (share_dir / "index.html").read_text(encoding="utf-8")
+            self.assertNotIn("SYNTH_NOTE", data_txt)
+            self.assertNotIn("123.45", data_txt)
+            self.assertNotIn("SYNTH_NOTE", html_txt)
+            self.assertNotIn("123.45", html_txt)
+            exported_obj = json.loads(data_txt)
+            self.assertTrue(any(p["id"] == "rsi-imp-1" for p in exported_obj["rsi_proposals"]))
+
+            # R1-06b: Approved proposal keeps approval frozen; substantive change/new ID forks fresh HYPOTHESIS
+            v1 = {
+                "id": "rsi-auto-flow-profit_giveback-v1",
+                "root_cause_key": "flow:PROFIT_GIVEBACK",
+                "engine": "FLOW",
+                "title": "Flow 移动止盈阶梯",
+                "hypothesis": "回吐严重",
+                "suggested_change": "改为 +25% 保本",
+            }
+            jd.merge_rsi_proposals(hub, [v1])
+            jd.update_rsi_proposal_status(hub, v1["id"], "BACKTEST_CHECK", "测")
+            jd.update_rsi_proposal_status(hub, v1["id"], "HUMAN_APPROVED", "批", approver="yifan")
+
+            v2_diff_id = dict(v1, id="rsi-auto-flow-profit_giveback-v2", suggested_change="彻底重构出场逻辑")
+            after_fork = jd.merge_rsi_proposals(hub, [v2_diff_id])
+            kept_v1 = next(x for x in after_fork if x["id"] == v1["id"])
+            forked_v2 = next(x for x in after_fork if x["id"] == v2_diff_id["id"])
+            self.assertEqual(kept_v1["lifecycle_stage"], "HUMAN_APPROVED")
+            self.assertEqual(kept_v1["suggested_change"], "改为 +25% 保本")
+            self.assertEqual(forked_v2["lifecycle_stage"], "HYPOTHESIS")
+            self.assertEqual(forked_v2["approval_history"], [])
+
+            # R2-02: Mixed array with non-dict item ("invalid") rejects without altering main or .bak
+            bak_before = (hub / "rsi_proposals.json.bak").read_text(encoding="utf-8")
+            cur_list = json.loads((hub / "rsi_proposals.json").read_text(encoding="utf-8"))
+            bad_mixed = json.dumps([cur_list[0], "invalid"], ensure_ascii=False)
+            (hub / "rsi_proposals.json").write_text(bad_mixed, encoding="utf-8")
+            with self.assertRaisesRegex(jd.DistillationError, "第 1 项"):
+                jd.merge_rsi_proposals(hub, [v1])
+            self.assertEqual((hub / "rsi_proposals.json").read_text(encoding="utf-8"), bad_mixed)
+            self.assertEqual((hub / "rsi_proposals.json.bak").read_text(encoding="utf-8"), bak_before)
 
 
 if __name__ == "__main__":
