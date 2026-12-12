@@ -31,30 +31,8 @@ def validate_loopback_host(host: str) -> str:
 
 
 def resolve_safe_media_path(hub_dir: Path | str, rel_path: str) -> Path | None:
-    """Resolve an image path strictly inside <hub_dir>/raw/images/, rejecting traversal or non-images."""
-    hub = Path(hub_dir)
-    images_root = (hub / "raw" / "images").resolve()
-    raw_clean = urllib.parse.unquote(str(rel_path or "")).lstrip("/").replace("\\", "/")
-    if not raw_clean or ".." in Path(raw_clean).parts:
-        return None
-    if raw_clean.startswith("raw/images/"):
-        sub_rel = raw_clean[len("raw/images/") :]
-    elif raw_clean.startswith("images/"):
-        sub_rel = raw_clean[len("images/") :]
-    else:
-        sub_rel = raw_clean
-    if not sub_rel or ".." in Path(sub_rel).parts:
-        return None
-    candidate = (images_root / sub_rel).resolve()
-    try:
-        candidate.relative_to(images_root)
-    except ValueError:
-        return None
-    if candidate.suffix.lower() not in ALLOWED_IMAGE_EXTS:
-        return None
-    if not candidate.exists() or not candidate.is_file():
-        return None
-    return candidate
+    """Resolve an image path strictly inside <hub_dir>/raw/images/ with magic-byte validation."""
+    return jd.resolve_safe_image_path(hub_dir, rel_path)
 
 
 def make_handler(

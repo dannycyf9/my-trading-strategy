@@ -771,6 +771,104 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertEqual((hub / "rsi_proposals.json").read_text(encoding="utf-8"), bad_mixed)
             self.assertEqual((hub / "rsi_proposals.json.bak").read_text(encoding="utf-8"), bak_before)
 
+    def test_13_t0_05_t0_06_t2_01_t2_03_share_scrub_safe_media_atomic_export_dedup_and_middleware(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            self._write_sample_raw_day(hub, "2026-12-10")
+
+            # T0-05: Signed currency (-$320.50, 450.25 USD), PnL/equity/winrate must be scrubbed across ALL share RSI text fields
+            p_leak = {
+                "id": "rsi-t005-leak",
+                "engine": "FLOW",
+                "title": "净盈亏 -450.25 USD 回撤 -$320.50 修正",
+                "hypothesis": "账户权益 $5,000（胜率 28.6%），累计亏损 680.40 美元后建议过滤 1DTE。",
+                "suggested_change": "收紧 DTE，目标避免单笔 $-195.5 止损（净亏 195.5 美元）。",
+                "verification_plan": "累计影响 -820.10 USD 后在 20 日样本外验证。",
+                "source": "每日复盘 净赚 +$310.00",
+            }
+            jd.merge_rsi_proposals(hub, [p_leak])
+            snap = jd.load_hub_snapshot(hub, profile="share")
+            scrubbed = next(x for x in snap["rsi_proposals"] if x["id"] == "rsi-t005-leak")
+            joined = json.dumps(scrubbed, ensure_ascii=False)
+            for forbidden in ("450.25", "320.50", "5,000", "28.6%", "680.40", "195.5", "820.10", "310.00"):
+                self.assertNotIn(forbidden, joined)
+
+            # T0-06: Fake PNG magic bytes & symlink traversal outside raw/images must be rejected; export atomic swap purges withdrawn assets
+            bad_png = hub / "raw" / "images" / "2026-12-10" / "fake.png"
+            bad_png.write_text("<html>not-an-image</html>", encoding="utf-8")
+            secret_outside = Path(tmp) / "outside_secret.png"
+            secret_outside.write_bytes(b"\x89PNG\r\n\x1a\nOUTSIDE")
+            sym_png = hub / "raw" / "images" / "2026-12-10" / "escape.png"
+            try:
+                sym_png.symlink_to(secret_outside)
+            except OSError:
+                pass
+            self.assertIsNone(junkman_web.resolve_safe_media_path(hub, "raw/images/2026-12-10/fake.png"))
+            self.assertIsNone(junkman_web.resolve_safe_media_path(hub, "raw/images/2026-12-10/escape.png"))
+
+            share_dir = Path(tmp) / "share_atomic"
+            stale_dir = share_dir / "assets"
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            (stale_dir / "withdrawn_old.png").write_bytes(b"\x89PNG\r\n\x1a\nOLD")
+            rec_with_bad = {
+                "date_et": "2026-12-11",
+                "title": "2026-12-11｜媒体安全测试",
+                "one_line_summary": "测试安全媒体",
+                "knowledge_points": [
+                    {
+                        "title": "包含合法与非法图",
+                        "tickers": ["SPX"],
+                        "summary": "测试",
+                        "local_images": [
+                            "raw/images/2026-12-10/m2_0.png",
+                            "raw/images/2026-12-10/fake.png",
+                            "raw/images/2026-12-10/escape.png",
+                        ],
+                    }
+                ],
+                "rsi_proposals": [],
+            }
+            jd._write_json(hub / "distilled" / "2026-12-11.json", rec_with_bad)
+            exp = jd.export_static_site(hub, share_dir, profile="share", with_password_gate=True)
+            self.assertFalse((share_dir / "assets" / "withdrawn_old.png").exists())
+            exported_d11 = json.loads((share_dir / "data.json").read_text(encoding="utf-8"))
+            d11_rec = next(r for r in exported_d11["daily_records"] if r["date_et"] == "2026-12-11")
+            self.assertEqual(d11_rec["knowledge_points"][0]["local_images"], ["assets/2026-12-11_m2_0.png"])
+            self.assertGreaterEqual(exp["assets_copied"], 1)
+
+            # T2-03: Empty or tampered _middleware.js fails deploy_to_cloudflare_pages when password gate enabled
+            mw_path = share_dir / "functions" / "_middleware.js"
+            mw_path.write_text("// empty\n", encoding="utf-8")
+            with self.assertRaisesRegex(jd.DistillationError, "内容不完整或已被篡改"):
+                jd.deploy_to_cloudflare_pages(
+                    share_dir,
+                    project_name="test-proj",
+                    wrangler_bin="echo",
+                    runner=lambda *a, **k: None,
+                    require_password_gate=True,
+                )
+
+            # T2-01: Revising a proposal with [事前]/[事后] tags & minor punctuation refreshes instead of duplicating
+            r1 = {
+                "id": "rsi-rev-a",
+                "engine": "PULSE",
+                "title": "[事前] 开盘 15m 禁止反向接飞刀",
+                "hypothesis": "开盘 15m 实体跌破 VWAP 时接多胜率低。",
+                "suggested_change": "增加 15m VWAP 实体站稳门控。",
+            }
+            jd.merge_rsi_proposals(hub, [r1])
+            count_before = len(json.loads((hub / "rsi_proposals.json").read_text(encoding="utf-8")))
+            r1_rev = {
+                "id": "rsi-rev-b",
+                "engine": "PULSE",
+                "title": "[事后] 开盘 15m 禁止反向接飞刀",
+                "hypothesis": "开盘 15m 实体跌破 VWAP 时接多胜率低（修订：补充盘后记录）。",
+                "suggested_change": "增加 15m VWAP 实体站稳门控",
+            }
+            after_rev = jd.merge_rsi_proposals(hub, [r1_rev])
+            self.assertEqual(len(after_rev), count_before)
+
 
 if __name__ == "__main__":
     unittest.main()

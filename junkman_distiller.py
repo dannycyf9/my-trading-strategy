@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -309,19 +310,25 @@ def _to_lifecycle_stage(raw: str) -> str:
     return "HYPOTHESIS"
 
 
+def _normalize_rsi_fp_text(text: Any) -> str:
+    s = str(text or "").strip().lower()
+    s = re.sub(r"[\[【(（]\s*(?:事前|事后|盘前|盘后|修订|更新|v\d+(?:\.\d+)?)\s*[\]】)）]", "", s)
+    s = re.sub(r"（实测累计[^）]*）", "", s)
+    s = re.sub(r"已在\s*\d+\s*个交易日累计发生\s*\d+\s*笔[^。；;\n]*", "", s)
+    s = re.sub(r"\s*当日\s*junkman\s*交叉印证：.*$", "", s)
+    s = re.sub(r"[（(]\s*(?:修改|修订|补充|备注)[^)）]*[)）]", "", s)
+    s = re.sub(r"[\s\u3000·•|,，。；;:：\-_/]+", "", s)
+    return s
+
+
 def _proposal_content_fingerprint(item: dict[str, Any]) -> str:
-    """Hash stable hypothesis semantics (ignoring daily trade/day counters) to bind approvals to a version."""
-    hyp = str(item.get("hypothesis") or "")
-    hyp = re.sub(r"（实测累计[^）]*）", "", hyp)
-    hyp = re.sub(r"已在\s*\d+\s*个交易日累计发生\s*\d+\s*笔[^。]*", "", hyp)
-    sug = str(item.get("suggested_change") or "")
-    sug = re.sub(r"\s*当日\s*Junkman\s*交叉印证：.*$", "", sug)
+    """Hash stable hypothesis semantics (stripping revision/pre-post/counter noise) to dedup versions."""
     parts = [
         str(item.get("engine") or "").strip().upper(),
-        str(item.get("title") or "").strip(),
-        str(item.get("target_file") or "").strip(),
-        hyp.strip(),
-        sug.strip(),
+        _normalize_rsi_fp_text(item.get("title") or ""),
+        str(item.get("target_file") or "").strip().lower(),
+        _normalize_rsi_fp_text(item.get("hypothesis") or ""),
+        _normalize_rsi_fp_text(item.get("suggested_change") or ""),
     ]
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
@@ -906,13 +913,15 @@ def merge_rsi_proposals(
         by_id: dict[str, dict[str, Any]] = {}
         by_rc_key: dict[str, dict[str, Any]] = {}
         by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        by_fp: dict[str, dict[str, Any]] = {}
         ordered: list[dict[str, Any]] = []
         for item in existing:
             item.setdefault(
                 "lifecycle_stage",
                 _to_lifecycle_stage(str(item.get("lifecycle_stage") or item.get("status") or "CANDIDATE")),
             )
-            item.setdefault("content_fingerprint", _proposal_content_fingerprint(item))
+            fp_existing = _proposal_content_fingerprint(item)
+            item["content_fingerprint"] = fp_existing
             rid = str(item.get("id") or "").strip()
             rc_key = str(item.get("root_cause_key") or "").strip().lower()
             k = (str(item.get("engine") or "").upper(), str(item.get("title") or "").strip().lower())
@@ -922,6 +931,8 @@ def merge_rsi_proposals(
                 by_rc_key[rc_key] = item
             if k[1]:
                 by_key[k] = item
+            if fp_existing:
+                by_fp.setdefault(fp_existing, item)
             ordered.append(item)
 
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -931,15 +942,26 @@ def merge_rsi_proposals(
             rid = str(np.get("id") or "").strip()
             rc_key = str(np.get("root_cause_key") or "").strip().lower()
             k = (str(np.get("engine") or "").upper(), str(np.get("title") or "").strip().lower())
-            match = by_id.get(rid) or (by_rc_key.get(rc_key) if rc_key else None) or by_key.get(k)
             new_fp = _proposal_content_fingerprint(np)
+            match = (
+                by_id.get(rid)
+                or (by_rc_key.get(rc_key) if rc_key else None)
+                or by_key.get(k)
+                or by_fp.get(new_fp)
+            )
             should_fork_new = False
             if match is not None:
                 cur_stage = _to_lifecycle_stage(str(match.get("lifecycle_stage") or match.get("status") or "HYPOTHESIS"))
                 old_fp = str(match.get("content_fingerprint") or _proposal_content_fingerprint(match))
                 cur_id = str(match.get("id") or "").strip()
                 has_curated_body = bool(str(match.get("hypothesis") or "").strip() or str(match.get("suggested_change") or "").strip())
-                diff_id_on_curated = bool(rid and cur_id and rid != cur_id and cur_stage in ("BACKTEST_CHECK", "HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "REJECTED"))
+                diff_id_on_curated = bool(
+                    rid
+                    and cur_id
+                    and rid != cur_id
+                    and new_fp != old_fp
+                    and cur_stage in ("BACKTEST_CHECK", "HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "REJECTED")
+                )
                 substantive_change_post_approval = (
                     cur_stage in ("HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "REJECTED")
                     and has_curated_body
@@ -1009,6 +1031,8 @@ def merge_rsi_proposals(
                     by_rc_key[rc_key] = clean
                 if k[1] and not should_fork_new:
                     by_key[k] = clean
+                if not should_fork_new:
+                    by_fp.setdefault(clean["content_fingerprint"], clean)
 
         _write_json(rsi_path, ordered, backup=True)
         return ordered
@@ -1473,11 +1497,64 @@ def _normalize_snapshot_profile(profile: str) -> str:
     raise ValueError(f"不支持的 profile: {profile!r}")
 
 
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+
+def _has_valid_image_magic_bytes(path: Path) -> bool:
+    ext = path.suffix.lower()
+    if ext not in ALLOWED_IMAGE_EXTS:
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    if ext == ".png":
+        return head.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return head.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return head.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    return False
+
+
+def resolve_safe_image_path(hub_dir: Path | str, rel_path: str) -> Path | None:
+    """Resolve an image path strictly inside <hub_dir>/raw/images/ and verify image magic bytes."""
+    hub = Path(hub_dir)
+    images_root = (hub / "raw" / "images").resolve()
+    raw_clean = urllib.parse.unquote(str(rel_path or "")).lstrip("/").replace("\\", "/")
+    if not raw_clean or ".." in Path(raw_clean).parts:
+        return None
+    if raw_clean.startswith("raw/images/"):
+        sub_rel = raw_clean[len("raw/images/") :]
+    elif raw_clean.startswith("images/"):
+        sub_rel = raw_clean[len("images/") :]
+    else:
+        sub_rel = raw_clean
+    if not sub_rel or ".." in Path(sub_rel).parts:
+        return None
+    candidate = (images_root / sub_rel).resolve()
+    try:
+        candidate.relative_to(images_root)
+    except ValueError:
+        return None
+    if candidate.suffix.lower() not in ALLOWED_IMAGE_EXTS:
+        return None
+    if not candidate.exists() or not candidate.is_file():
+        return None
+    if not _has_valid_image_magic_bytes(candidate):
+        return None
+    return candidate
+
+
 def _sanitize_record_for_profile(
     rec: dict[str, Any],
     *,
     profile: str,
     asset_map: dict[str, str] | None = None,
+    hub_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     copy_rec = json.loads(json.dumps(rec))
     date_et = str(copy_rec.get("date_et") or "unknown")
@@ -1493,6 +1570,8 @@ def _sanitize_record_for_profile(
             for rel in kp.get("local_images") or []:
                 rel_s = str(rel).strip()
                 if not rel_s:
+                    continue
+                if hub_dir is not None and resolve_safe_image_path(hub_dir, rel_s) is None:
                     continue
                 flat = f"assets/{date_et}_{Path(rel_s).name}"
                 if asset_map is not None:
@@ -1532,11 +1611,27 @@ def _scrub_share_rsi_text(text: Any) -> str:
     s = str(text or "").strip()
     if not s:
         return ""
-    s = re.sub(r"（实测累计[^）]*）", "", s)
-    s = re.sub(r"\([^)]*\$[^)]*\)", "", s)
-    s = re.sub(r"[，,；;]\s*(?:合计影响|净影响|净盈亏|累计亏|累计赚)[^。；;\n]*", "", s)
-    s = re.sub(r"(?:净亏|净赚|亏|赚)\s*[+-]?\$\s*\d[\d,]*(?:\.\d+)?", "[脱敏金额]", s)
-    s = re.sub(r"[+-]?\$\s*\d[\d,]*(?:\.\d+)?", "[脱敏金额]", s)
+    # Strip parenthesized private performance / PnL / dollar clauses
+    s = re.sub(
+        r"[（(][^()（）]*(?:\$|USD|美元|盈亏|净赚|净亏|胜率|权益|回撤|实测累计|合计影响|净影响)[^()（）]*[）)]",
+        "",
+        s,
+    )
+    # Strip inline private PnL, win-rate, equity, and drawdown metric clauses
+    s = re.sub(
+        r"[，,；;]?\s*(?:实测|累计|合计|总|净|账户|组合)?(?:盈亏|净赚|净亏|净收益|回撤|权益|胜率|win[\s_-]*rate|pnl|equity)[:：\s=]*[+-]?\$?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|USD|美元|元)?[^。；;\n]*",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Strip any remaining signed/unsigned currency amounts ($..., -$..., $-..., ... USD, ... 美元)
+    s = re.sub(
+        r"(?:[+-]?\$\s*[+-]?\d[\d,]*(?:\.\d+)?|\b[+-]?\d[\d,]*(?:\.\d+)?\s*(?:USD|美元)\b)",
+        "[脱敏金额]",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"(\[脱敏金额\]\s*){2,}", "[脱敏金额]", s)
     s = re.sub(r"\s{2,}", " ", s).strip()
     return s
 
@@ -1547,7 +1642,9 @@ def _sanitize_rsi_proposal_for_share(item: dict[str, Any]) -> dict[str, Any]:
         if key not in item or item[key] is None:
             continue
         val = item[key]
-        if key in ("title", "hypothesis", "suggested_change", "verification_plan"):
+        if key in ("title", "hypothesis", "suggested_change", "verification_plan") or (
+            key == "source" and isinstance(val, str)
+        ):
             out[key] = _scrub_share_rsi_text(val)
         else:
             out[key] = val
@@ -1580,7 +1677,14 @@ def load_hub_snapshot(
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(rec, dict):
-                daily_records.append(_sanitize_record_for_profile(rec, profile=norm_profile, asset_map=asset_map))
+                daily_records.append(
+                    _sanitize_record_for_profile(
+                        rec,
+                        profile=norm_profile,
+                        asset_map=asset_map,
+                        hub_dir=hub,
+                    )
+                )
 
     raw_dates = list_raw_dates(hub)
     rsi_list = _read_json_list(hub / "rsi_proposals.json")
@@ -1699,8 +1803,16 @@ def deploy_to_cloudflare_pages(
     dest = Path(export_dir)
     if not dest.exists() or not (dest / "index.html").exists():
         raise DistillationError(f"导出目录缺少 index.html: {dest}")
-    if require_password_gate and not (dest / "functions" / "_middleware.js").exists():
-        raise DistillationError(f"已启用密码门禁，但导出目录缺少 functions/_middleware.js: {dest}")
+    if require_password_gate:
+        mw_file = dest / "functions" / "_middleware.js"
+        if not mw_file.exists():
+            raise DistillationError(f"已启用密码门禁，但导出目录缺少 functions/_middleware.js: {dest}")
+        try:
+            mw_text = mw_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise DistillationError(f"无法读取 functions/_middleware.js: {exc}") from None
+        if mw_text != _CLOUDFLARE_MIDDLEWARE_JS:
+            raise DistillationError(f"已启用密码门禁，但 functions/_middleware.js 内容不完整或已被篡改: {mw_file}")
 
     bin_path = find_wrangler_bin(wrangler_bin)
     cmd = [
@@ -1939,7 +2051,7 @@ def export_static_site(
         raise ValueError("静态导出仅支持分享视图 'share'")
     hub = Path(hub_dir)
     dest = Path(out_dir)
-    dest.mkdir(parents=True, exist_ok=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     tpl = DEFAULT_UI_TEMPLATE if ui_template_path is None else Path(ui_template_path)
     if not tpl.exists():
         raise FileNotFoundError(f"找不到网页模板: {tpl}")
@@ -1947,49 +2059,60 @@ def export_static_site(
     asset_map: dict[str, str] = {}
     snapshot = load_hub_snapshot(hub, profile="share", asset_map=asset_map)
 
-    assets_copied = 0
-    assets_dir = dest / "assets"
-    if asset_map:
-        assets_dir.mkdir(parents=True, exist_ok=True)
-        for src_rel, flat_rel in asset_map.items():
-            src_file = (hub / src_rel).resolve()
-            try:
-                src_file.relative_to(hub.resolve())
-            except ValueError:
-                continue
-            if src_file.exists() and src_file.is_file():
-                shutil.copy2(src_file, dest / flat_rel)
+    staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.staging.", dir=str(dest.parent)))
+    old_backup: Path | None = None
+    try:
+        assets_copied = 0
+        assets_dir = staging / "assets"
+        if asset_map:
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            for src_rel, flat_rel in asset_map.items():
+                src_file = resolve_safe_image_path(hub, src_rel)
+                if src_file is None:
+                    continue
+                shutil.copy2(src_file, staging / flat_rel)
                 assets_copied += 1
 
-    data_json = json.dumps(snapshot, ensure_ascii=False, indent=2)
-    (dest / "data.json").write_text(data_json + "\n", encoding="utf-8")
+        data_json = json.dumps(snapshot, ensure_ascii=False, indent=2)
+        (staging / "data.json").write_text(data_json + "\n", encoding="utf-8")
 
-    # Escape '<' as '\u003c' so embedded JSON can never prematurely close <script>.
-    safe_bootstrap = json.dumps(snapshot, ensure_ascii=False).replace("<", "\\u003c")
-    html_tpl = tpl.read_text(encoding="utf-8")
-    bootstrap_tag = f"<script>window.__HUB_BOOTSTRAP__ = {safe_bootstrap};</script>"
-    if "<!-- __HUB_BOOTSTRAP_PLACEHOLDER__ -->" in html_tpl:
-        rendered_html = html_tpl.replace("<!-- __HUB_BOOTSTRAP_PLACEHOLDER__ -->", bootstrap_tag, 1)
-    else:
-        rendered_html = html_tpl.replace("</head>", f"{bootstrap_tag}\n</head>", 1)
-    (dest / "index.html").write_text(rendered_html, encoding="utf-8")
+        # Escape '<' as '\u003c' so embedded JSON can never prematurely close <script>.
+        safe_bootstrap = json.dumps(snapshot, ensure_ascii=False).replace("<", "\\u003c")
+        html_tpl = tpl.read_text(encoding="utf-8")
+        bootstrap_tag = f"<script>window.__HUB_BOOTSTRAP__ = {safe_bootstrap};</script>"
+        if "<!-- __HUB_BOOTSTRAP_PLACEHOLDER__ -->" in html_tpl:
+            rendered_html = html_tpl.replace("<!-- __HUB_BOOTSTRAP_PLACEHOLDER__ -->", bootstrap_tag, 1)
+        else:
+            rendered_html = html_tpl.replace("</head>", f"{bootstrap_tag}\n</head>", 1)
+        (staging / "index.html").write_text(rendered_html, encoding="utf-8")
 
-    fn_dir = dest / "functions"
-    mw_path = fn_dir / "_middleware.js"
-    extras: list[str] = [str(dest / "DEPLOY_CLOUDFLARE.md")]
-    if with_password_gate:
-        fn_dir.mkdir(parents=True, exist_ok=True)
-        mw_path.write_text(_CLOUDFLARE_MIDDLEWARE_JS, encoding="utf-8")
-        extras.append(str(mw_path))
-    else:
-        if mw_path.exists():
-            mw_path.unlink()
-        if fn_dir.exists() and not any(fn_dir.iterdir()):
-            fn_dir.rmdir()
-    (dest / "DEPLOY_CLOUDFLARE.md").write_text(
-        _render_share_deploy_guide(dest, with_password_gate=with_password_gate),
-        encoding="utf-8",
-    )
+        extras: list[str] = [str(dest / "DEPLOY_CLOUDFLARE.md")]
+        if with_password_gate:
+            fn_dir = staging / "functions"
+            fn_dir.mkdir(parents=True, exist_ok=True)
+            (fn_dir / "_middleware.js").write_text(_CLOUDFLARE_MIDDLEWARE_JS, encoding="utf-8")
+            extras.append(str(dest / "functions" / "_middleware.js"))
+        (staging / "DEPLOY_CLOUDFLARE.md").write_text(
+            _render_share_deploy_guide(dest, with_password_gate=with_password_gate),
+            encoding="utf-8",
+        )
+
+        if dest.exists():
+            old_backup = Path(tempfile.mkdtemp(prefix=f".{dest.name}.old.", dir=str(dest.parent)))
+            shutil.rmtree(old_backup, ignore_errors=True)
+            dest.rename(old_backup)
+        staging.rename(dest)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        if old_backup is not None and old_backup.exists() and not dest.exists():
+            try:
+                old_backup.rename(dest)
+            except OSError:
+                pass
+        raise
+    finally:
+        if old_backup is not None and old_backup.exists():
+            shutil.rmtree(old_backup, ignore_errors=True)
 
     return {
         "profile": "share",
