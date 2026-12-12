@@ -114,7 +114,7 @@ class PulseT3PaperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             book = PulseT3Book(Path(tmp) / "t3.sqlite3")
             try:
-                # 1) Trailing ratchet exit: open at $10.00 -> peak $13.00 (+30%) -> 2 ticks at $11.50 (+15%) closes
+                # 1) Trailing ratchet exit: open at $10.00 -> peak $13.00 (+30%) -> immediate 1-tick close at $11.50 (+15%)
                 t0 = datetime(2026, 12, 3, 10, 0, tzinfo=ET)
                 book.open_from_signal(self._signal(t0, tier=3), self._quote(9.6, 10.0, t0), t0, session_date_et="2026-12-03")
                 t1 = t0 + timedelta(minutes=3)
@@ -122,10 +122,7 @@ class PulseT3PaperTests(unittest.TestCase):
                 self.assertEqual(hold["status"], "SHADOW_HOLD")
                 self.assertEqual(hold["peak_roi_pct"], 30.0)
                 t2 = t0 + timedelta(minutes=5)
-                trail_hold = book.mark_open_position(self._quote(11.5, 11.9, t2), 7385.0, t2)
-                self.assertEqual(trail_hold["status"], "SHADOW_HOLD")
-                t2b = t0 + timedelta(minutes=6)
-                trail_close = book.mark_open_position(self._quote(11.5, 11.9, t2b), 7385.0, t2b)
+                trail_close = book.mark_open_position(self._quote(11.5, 11.9, t2), 7385.0, t2)
                 self.assertEqual(trail_close["status"], "SHADOW_CLOSE")
                 self.assertEqual(trail_close["reason"], "TRAILING_STOP")
                 self.assertEqual(trail_close["realized_pnl_usd"], 148.0)
@@ -353,6 +350,92 @@ class PulseT3PaperTests(unittest.TestCase):
                 mock_deliver.assert_called_once()
                 self.assertEqual(mock_deliver.call_args.args[0]["event_type"], "fault")
                 self.assertEqual(mock_deliver.call_args.kwargs["channel"], "ops")
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
+
+    def test_vwap_band_and_max_ask_entry_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = PulseT3Book(Path(tmp) / "t3.sqlite3")
+            try:
+                sig_chase = dict(self._signal(self.t_entry, tier=4), z_vwap=1.15)
+                with self.assertRaisesRegex(PulseT3BookError, "z_vwap"):
+                    book.open_from_signal(sig_chase, self._quote(10.0, 10.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+
+                sig_knife = dict(self._signal(self.t_entry, tier=4), z_vwap=-1.05)
+                with self.assertRaisesRegex(PulseT3BookError, "z_vwap"):
+                    book.open_from_signal(sig_knife, self._quote(10.0, 10.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+
+                sig_ok = dict(self._signal(self.t_entry, tier=4), z_vwap=0.95)
+                with self.assertRaisesRegex(PulseT3BookError, "max risk cap"):
+                    book.open_from_signal(sig_ok, self._quote(20.1, 20.5, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+
+                opened = book.open_from_signal(sig_ok, self._quote(18.0, 18.4, self.t_entry), self.t_entry, session_date_et="2026-12-03")
+                self.assertEqual(opened["status"], "SHADOW_OPEN")
+            finally:
+                book.close()
+
+    def test_ws_first_15s_mark_uses_zero_rest_and_falls_back_when_stale(self):
+        class SpyQuoteClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def option_quotes(self, symbols: list[str]) -> dict:
+                self.calls += 1
+                return {
+                    "_meta": {"stale": False},
+                    "data": {
+                        "quotes": [{
+                            "contract_symbol": symbols[0],
+                            "bid_usd": 9.8,
+                            "ask_usd": 10.2,
+                            "quoted_at": (datetime(2026, 12, 3, 10, 46, tzinfo=ET)).isoformat(),
+                        }],
+                        "unavailable": [],
+                    },
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(
+                db_path=Path(tmp) / "desk.sqlite3",
+                enable_discord=False,
+                enable_t3_shadow=True,
+                t3_book_path=Path(tmp) / "t3.sqlite3",
+            )
+            spy = SpyQuoteClient()
+            svc.client = spy
+            svc.session_date_et = "2026-12-03"
+            svc.spot = 7385.0
+            try:
+                opened = svc.t3_book.open_from_signal(
+                    self._signal(self.t_entry, tier=4),
+                    self._quote(10.0, 10.4, self.t_entry),
+                    self.t_entry,
+                    session_date_et="2026-12-03",
+                )
+                sym = opened["contract_symbol"]
+                t_ws = self.t_entry + timedelta(seconds=16)
+                svc.ingest_option_quote({
+                    "contract_symbol": sym,
+                    "bid_usd": 10.8,
+                    "ask_usd": 11.2,
+                    "quoted_at": t_ws.isoformat(),
+                })
+                # Fresh WS quote -> 0 REST calls
+                ev1 = svc.maybe_mark_t3_shadow(t_ws + timedelta(seconds=2))
+                self.assertIsNotNone(ev1)
+                self.assertEqual(ev1["status"], "SHADOW_HOLD")
+                self.assertEqual(spy.calls, 0)
+
+                # Within 15s throttle -> skipped (still 0 REST calls)
+                self.assertIsNone(svc.maybe_mark_t3_shadow(t_ws + timedelta(seconds=10)))
+                self.assertEqual(spy.calls, 0)
+
+                # After 15s throttle when WS quote is stale (>25s old) -> falls back to REST
+                t_stale_check = self.t_entry + timedelta(seconds=55)
+                ev2 = svc.maybe_mark_t3_shadow(t_stale_check)
+                self.assertIsNotNone(ev2)
+                self.assertEqual(spy.calls, 1)
             finally:
                 svc.t3_book.close()
                 svc.store.close()

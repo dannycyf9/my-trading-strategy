@@ -37,6 +37,8 @@ FIXED_QTY = 1
 MAX_CONCURRENT_POSITIONS = 1
 SPXW_FEE_PER_CONTRACT_SIDE_USD = 1.00
 MAX_OPEN_SPREAD_PCT = 0.10
+MAX_ENTRY_ABS_Z_VWAP = 1.0
+MAX_ENTRY_OPTION_ASK_USD = 20.0
 
 
 class PulseT3BookError(ValueError):
@@ -193,18 +195,26 @@ class PulseT3Book:
             raise PulseT3BookError("entry window is 09:40-15:20 ET")
 
         spot = float(signal.get("price") or 0.0)
+        z_vwap = float(signal.get("z_vwap") or 0.0)
+        if abs(z_vwap) > MAX_ENTRY_ABS_Z_VWAP:
+            raise PulseT3BookError(
+                f"|z_vwap| {abs(z_vwap):.2f} exceeds {MAX_ENTRY_ABS_Z_VWAP:.1f} anti-chase/anti-knife-catch band"
+            )
         symbol, strike, right = select_atm_spxw_contract(spot, session_date_et, direction)
         ok, why, clean_q = validate_pulse_open_quote(quote, now)
         if not ok or clean_q is None:
             raise PulseT3BookError(why)
 
         ask = float(clean_q["ask_usd"])
+        if ask > MAX_ENTRY_OPTION_ASK_USD:
+            raise PulseT3BookError(
+                f"0DTE ATM ask ${ask:.2f} exceeds ${MAX_ENTRY_OPTION_ASK_USD:.2f} max risk cap"
+            )
         bid = float(clean_q["bid_usd"])
         open_fee = round(FIXED_QTY * SPXW_FEE_PER_CONTRACT_SIDE_USD, 2)
         t_bar = int(signal["time"])
         sim_id = f"RES-{clean_ticker}-{session_date_et}-{t_bar}-{direction}"
         tags_label = str(signal.get("label") or "")
-        z_vwap = float(signal.get("z_vwap") or 0.0)
 
         clean_atr = float(atr_5m) if (atr_5m is not None and math.isfinite(float(atr_5m)) and float(atr_5m) > 0) else 0.0
         init_stop_spot = 0.0

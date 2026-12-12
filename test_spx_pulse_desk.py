@@ -440,6 +440,43 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_10_qqq_sibling_ws_aggregation_avoids_rest_polling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "qqq_ws.sqlite3")
+            fake_client = MagicMock()
+            fake_client.stock_bars.return_value = {
+                "_meta": {"stale": False},
+                "data": {"bars": [
+                    {"bar_at": "2026-12-03T14:30:00Z", "open_usd": 520.0, "high_usd": 520.5, "low_usd": 519.8, "close_usd": 520.2, "volume_shares": 1000}
+                ]},
+            }
+            svc.client = fake_client
+            with svc._lock:
+                svc.mode = "LIVE"
+                svc.ticker = "SPX"
+                svc.session_date_et = "2026-12-03"
+                svc.bars_1m = [{"time": 1796308200, "open": 7370.0, "high": 7372.0, "low": 7369.0, "close": 7371.0, "volume": 0.0}]
+            try:
+                # Stream QQQ tick -> builds sibling_bars_1m without changing SPX spot
+                t1 = datetime(2026, 12, 3, 14, 31, 15, tzinfo=timezone.utc)
+                svc.ingest_index_price("QQQ", 521.4, t1.isoformat())
+                self.assertIsNone(svc.spot)
+                self.assertEqual(len(svc.sibling_bars_1m), 1)
+                self.assertEqual(svc.sibling_bars_1m[0]["close"], 521.4)
+
+                # While WS QQQ is fresh (<180s), _maybe_refresh_sibling_bars makes 0 REST calls
+                svc._maybe_refresh_sibling_bars(t1 + timedelta(seconds=60))
+                self.assertEqual(fake_client.stock_bars.call_count, 0)
+
+                # If WS QQQ goes silent >=180s, falls back once per 300s and merges bars
+                svc._maybe_refresh_sibling_bars(t1 + timedelta(seconds=200))
+                self.assertEqual(fake_client.stock_bars.call_count, 1)
+                self.assertEqual(len(svc.sibling_bars_1m), 2)
+                svc._maybe_refresh_sibling_bars(t1 + timedelta(seconds=260))
+                self.assertEqual(fake_client.stock_bars.call_count, 1)
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

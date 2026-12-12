@@ -583,11 +583,11 @@ def select_strikes(
     session: str | None = None,
 ) -> tuple[float, float, float | None]:
     if side == "PUT_CREDIT":
-        safe_upper = min(bars[-1]["low"], spot - atr)
+        safe_upper = min(bars[-1]["low"], spot - 1.25 * atr)
         short = float(math.floor((safe_upper - 0.001) / 5) * 5)
         step = -5.0
     elif side == "CALL_CREDIT":
-        safe_lower = max(bars[-1]["high"], spot + atr)
+        safe_lower = max(bars[-1]["high"], spot + 1.25 * atr)
         short = float(math.ceil((safe_lower + 0.001) / 5) * 5)
         step = 5.0
     else:
@@ -624,13 +624,13 @@ def compute_invalidation_spot(
     atr: float,
     side: str,
 ) -> float:
-    """Compute a structural invalidation spot buffered by 2 bars + 0.25 ATR inside short strike."""
+    """Compute a structural invalidation spot buffered by 2 bars + 0.50 ATR inside short strike."""
     recent = bars[-2:] if len(bars) >= 2 else bars[-1:]
     if side == "PUT_CREDIT":
-        raw_inv = min(float(b["low"]) for b in recent) - 0.25 * float(atr)
+        raw_inv = min(float(b["low"]) for b in recent) - 0.50 * float(atr)
         return round(min(float(bars[-1]["low"]), max(raw_inv, float(short_strike) + 2.0)), 2)
     if side == "CALL_CREDIT":
-        raw_inv = max(float(b["high"]) for b in recent) + 0.25 * float(atr)
+        raw_inv = max(float(b["high"]) for b in recent) + 0.50 * float(atr)
         return round(max(float(bars[-1]["high"]), min(raw_inv, float(short_strike) - 2.0)), 2)
     raise DataUnavailable("unsupported spread side")
 

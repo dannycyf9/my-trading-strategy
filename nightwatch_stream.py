@@ -449,6 +449,7 @@ class NightwatchStreamManager:
     _center_spot: float = field(default=7400.0, init=False)
     _subscribed_contracts: list[str] = field(default_factory=list, init=False)
     _subscribed_price_ticker: str = field(default="SPX", init=False)
+    _subscribed_sibling_tickers: list[str] = field(default_factory=list, init=False)
     _subscribed_flow_tickers: list[str] = field(default_factory=lambda: ["SPX", "SPXW"], init=False)
     _threads: list[threading.Thread] = field(default_factory=list, init=False)
     _status: dict[str, Any] = field(default_factory=dict, init=False)
@@ -502,10 +503,18 @@ class NightwatchStreamManager:
                         mkt_ws.send_json({"type": "unsubscribe", "id": "uidx", "channel": "index-price", "tickers": ["SPX"]})
                     else:
                         mkt_ws.send_json({"type": "unsubscribe", "id": "ustk", "channel": "stock-trades", "tickers": [old_tk]})
+                    unsub_sib = [s for s in self._subscribed_sibling_tickers if s != tk]
+                    if unsub_sib:
+                        mkt_ws.send_json({"type": "unsubscribe", "id": "ustk-sib", "channel": "stock-trades", "tickers": unsub_sib})
+                        self._subscribed_sibling_tickers = []
                     if tk == "SPX":
                         mkt_ws.send_json({"type": "subscribe", "id": "idx-1", "channel": "index-price", "tickers": ["SPX", "VIX"]})
+                        if "QQQ" not in self._subscribed_sibling_tickers:
+                            mkt_ws.send_json({"type": "subscribe", "id": "stk-sib", "channel": "stock-trades", "tickers": ["QQQ"]})
+                            self._subscribed_sibling_tickers = ["QQQ"]
                     else:
                         mkt_ws.send_json({"type": "subscribe", "id": "stk-1", "channel": "stock-trades", "tickers": [tk]})
+                        self._subscribed_sibling_tickers = []
                     self._subscribed_price_ticker = tk
 
                 _, new_contracts = build_nearest_contracts(tk, session_date_et, self._center_spot)
@@ -614,7 +623,15 @@ class NightwatchStreamManager:
                             "channel": "index-price",
                             "tickers": ["SPX", "VIX"],
                         })
+                        ws.send_json({
+                            "type": "subscribe",
+                            "id": "stk-sib",
+                            "channel": "stock-trades",
+                            "tickers": ["QQQ"],
+                        })
+                        self._subscribed_sibling_tickers = ["QQQ"]
                     else:
+                        self._subscribed_sibling_tickers = []
                         ws.send_json({
                             "type": "subscribe",
                             "id": "idx-1",

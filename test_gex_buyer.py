@@ -240,14 +240,12 @@ class GexBuyerTests(unittest.TestCase):
         act2, rsn2, _ = evaluate_exit_tick(p2, current_spot=139.6, current_option_price=1.65, held_minutes=20.0, current_et_hhmm=(11, 16), w=EW)
         self.assertEqual((act2, rsn2), ("CLOSE_ALL", "DEAD_MOMENTUM_TRUNCATE_10M"))
 
-        # 3) Peak +50% arms continuous ratchet (~34.1%), pullback confirms TRAILING_STOP in 2 ticks
+        # 3) Peak +50% arms continuous ratchet (~34.1%), pullback triggers immediate 1-tick TRAILING_STOP
         p3 = PositionState("p3", "NVDA", "BULLISH", 140.0, 2.00, 138.0, 138.0, 145.0, is_0dte=True)
         act3a, _, _ = evaluate_exit_tick(p3, current_spot=142.0, current_option_price=3.00, held_minutes=12.0, current_et_hhmm=(11, 10), w=EW)
         self.assertEqual(act3a, "HOLD")
         self.assertGreater(p3.trailing_stop_level_pct, 30.0)
-        act3_h, rsn3_h, _ = evaluate_exit_tick(p3, current_spot=141.8, current_option_price=2.60, held_minutes=15.0, current_et_hhmm=(11, 13), w=EW)
-        self.assertEqual((act3_h, rsn3_h), ("HOLD", "HOLD_STOP_BREACH_1"))
-        act3b, rsn3b, _ = evaluate_exit_tick(p3, current_spot=141.8, current_option_price=2.60, held_minutes=16.0, current_et_hhmm=(11, 14), w=EW)
+        act3b, rsn3b, _ = evaluate_exit_tick(p3, current_spot=141.8, current_option_price=2.60, held_minutes=15.0, current_et_hhmm=(11, 13), w=EW)
         self.assertEqual((act3b, rsn3b), ("CLOSE_ALL", "TRAILING_STOP"))
 
         # 4) 15:40 ET mandatory 0DTE MOC-shield close

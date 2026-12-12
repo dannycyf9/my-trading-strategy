@@ -174,6 +174,7 @@ class ExitWeights:
     eod_0dte_force_close_hhmm: tuple[int, int] = (15, 40)
     stops_on_hold_spread_pct: float = 0.15
     required_stop_confirm_ticks: int = 2
+    trailing_stop_confirm_ticks: int = 1
     use_delta_chandelier: bool = True
     chandelier_base_atr: float = 2.4
     chandelier_deep_itm_atr: float = 1.4
@@ -589,12 +590,21 @@ def evaluate_exit_tick(
         pos.stop_confirm_hits = 0
         return "SCALE_OUT_50", "SCALE_OUT_50", current_option_price
 
+    def _confirm_profit_stop(reason: str) -> tuple[str, str | None, float]:
+        if int(w.trailing_stop_confirm_ticks) <= 1:
+            pos.stop_confirm_hits = 0
+            return "CLOSE_ALL", reason, current_option_price
+        pos.stop_confirm_hits += 1
+        if pos.stop_confirm_hits >= int(w.trailing_stop_confirm_ticks):
+            return "CLOSE_ALL", reason, current_option_price
+        return "HOLD", "HOLD_STOP_BREACH_1", current_option_price
+
     if unrealized_roi_pct >= w.hard_take_profit_roi_pct:
         return "CLOSE_ALL", "HARD_TP_CAP", current_option_price
     if pos.trailing_active and unrealized_roi_pct <= pos.trailing_stop_level_pct:
-        return _confirm_option_stop("TRAILING_STOP")
+        return _confirm_profit_stop("TRAILING_STOP")
     if pos.breakeven_locked and unrealized_roi_pct <= w.breakeven_floor_roi_pct:
-        return _confirm_option_stop("BREAKEVEN_STOP")
+        return _confirm_profit_stop("BREAKEVEN_STOP")
     if pos.soft_stop_level_pct > w.initial_stop_loss_roi_pct and unrealized_roi_pct <= pos.soft_stop_level_pct:
         return _confirm_option_stop("RATCHET_SOFT_STOP")
     if not pos.breakeven_locked and unrealized_roi_pct <= w.initial_stop_loss_roi_pct:

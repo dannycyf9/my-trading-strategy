@@ -589,12 +589,21 @@ class MonitorTests(unittest.TestCase):
         ]
         self.assertEqual(compute_invalidation_spot(bars_call, 7335.0, 17.5, "CALL_CREDIT"), 7333.0)
 
-        # PUT_CREDIT with tighter ATR: max(7307.0 - 0.25*8 = 7305.0, 7295+2=7297) = 7305.0
+        # PUT_CREDIT with tighter ATR: max(7307.0 - 0.50*8 = 7303.0, 7295+2=7297) = 7303.0
         bars_put = [
             {"open": 7312.0, "high": 7318.0, "low": 7307.0, "close": 7314.0},
             {"open": 7314.0, "high": 7320.0, "low": 7310.0, "close": 7318.0},
         ]
-        self.assertEqual(compute_invalidation_spot(bars_put, 7295.0, 8.0, "PUT_CREDIT"), 7305.0)
+        self.assertEqual(compute_invalidation_spot(bars_put, 7295.0, 8.0, "PUT_CREDIT"), 7303.0)
+
+    def test_select_strikes_enforces_125_atr_otm_distance(self):
+        bars = self.example["bars"]
+        # CALL_CREDIT: max(bar[-1].high=6002, spot=6000 + 1.25*10 = 6012.5) -> ceil(6012.5/5)*5 = 6015
+        short_c, long_c, _ = select_strikes(bars, spot=6000.0, atr=10.0, side="CALL_CREDIT")
+        self.assertEqual((short_c, long_c), (6015.0, 6020.0))
+        # PUT_CREDIT: min(bar[-1].low=5998, spot=6004 - 1.25*10 = 5991.5) -> floor(5991.5/5)*5 = 5990
+        short_p, long_p, _ = select_strikes(bars, spot=6004.0, atr=10.0, side="PUT_CREDIT")
+        self.assertEqual((short_p, long_p), (5990.0, 5985.0))
 
     def test_filter_shadow_discord_event_debounces_single_miss_and_resets_on_hold(self):
         streaks = {}

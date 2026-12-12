@@ -397,6 +397,7 @@ class PulseDeskService:
         self.bars_1d: list[dict[str, Any]] = []
         self.sibling_bars_1m: list[dict[str, Any]] = []
         self._last_sibling_fetch_at: float = 0.0
+        self._last_sibling_ws_at: float = 0.0
         self.flow_bars_1m: list[dict[str, Any]] = []
         self.gex_live: dict[str, Any] = {}
         self.gex_etag: str | None = None
@@ -632,6 +633,7 @@ class PulseDeskService:
             self.bars_1m = []
             self.sibling_bars_1m = []
             self._last_sibling_fetch_at = 0.0
+            self._last_sibling_ws_at = 0.0
             self.flow_bars_1m = []
             self.gex_live = {}
             self.gex_etag = None
@@ -1150,6 +1152,17 @@ class PulseDeskService:
             if tk == "VIX":
                 self.vix = round(price, 2)
                 return
+            if tk == "QQQ" and self.ticker == "SPX":
+                t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
+                if not self.sibling_bars_1m or self.sibling_bars_1m[-1]["time"] < t1m:
+                    self.sibling_bars_1m.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
+                else:
+                    sb = self.sibling_bars_1m[-1]
+                    sb["high"] = max(sb["high"], price)
+                    sb["low"] = min(sb["low"], price)
+                    sb["close"] = price
+                self._last_sibling_ws_at = ts_dt.timestamp()
+                return
             if tk != self.ticker:
                 return
             self.prev_spot = self.spot
@@ -1186,6 +1199,7 @@ class PulseDeskService:
             return
         bsz = quote_row.get("bid_size")
         asz = quote_row.get("ask_size")
+        q_dt = _parse_ts(quote_row.get("quoted_at") or quote_row.get("as_of") or quote_row.get("timestamp")) or datetime.now(timezone.utc)
         with self._lock:
             self.quotes_by_symbol[sym] = {
                 "symbol": sym,
@@ -1193,6 +1207,7 @@ class PulseDeskService:
                 "strike": strike,
                 "bid": bid_f,
                 "ask": ask_f,
+                "quoted_at": q_dt.isoformat(),
                 "bid_size": int(bsz) if isinstance(bsz, (int, float)) and not isinstance(bsz, bool) else None,
                 "ask_size": int(asz) if isinstance(asz, (int, float)) and not isinstance(asz, bool) else None,
             }
@@ -1267,12 +1282,18 @@ class PulseDeskService:
                 fb["put_premium_usd"] += prem
 
     def _maybe_refresh_sibling_bars(self, now: datetime) -> None:
-        """Fetch lightweight QQQ 1m bars at most once per 60s when watching LIVE SPX."""
+        """Maintain QQQ 1m bars via WS ticks (0 REST quota); only backfill once or fallback when WS silent >=180s."""
         now_sec = now.timestamp()
         with self._lock:
             if self.mode != "LIVE" or self.ticker != "SPX" or self._manual_historical or not self.bars_1m:
                 return
-            if self.client is None or (now_sec - self._last_sibling_fetch_at) < 60.0:
+            if self.client is None:
+                return
+            has_bars = bool(self.sibling_bars_1m)
+            ws_fresh = has_bars and self._last_sibling_ws_at > 0.0 and (now_sec - self._last_sibling_ws_at) < 180.0
+            if ws_fresh:
+                return
+            if (now_sec - self._last_sibling_fetch_at) < 300.0:
                 return
             client = self.client
             sess = self.session_date_et
@@ -1284,7 +1305,10 @@ class PulseDeskService:
         if qqq_bars:
             with self._lock:
                 if self.ticker == "SPX" and self.session_date_et == sess:
-                    self.sibling_bars_1m = qqq_bars
+                    merged: dict[int, dict[str, Any]] = {int(b["time"]): b for b in self.sibling_bars_1m}
+                    for b in qqq_bars:
+                        merged[int(b["time"])] = b
+                    self.sibling_bars_1m = [merged[k] for k in sorted(merged)]
 
     def step_5s_frame(self, ts_utc: datetime | None = None) -> dict[str, Any]:
         """Advance engines by one causal 5-second frame (LIVE mode)."""
@@ -1417,6 +1441,29 @@ class PulseDeskService:
                 return q
         return None
 
+    def _get_live_option_quote_for_mark(self, symbol: str, now: datetime) -> dict[str, Any] | None:
+        """Prefer fresh WS option quote (0 REST quota); fall back to REST if stale or absent."""
+        target = symbol.strip().upper()
+        with self._lock:
+            q = self.quotes_by_symbol.get(target)
+        if isinstance(q, dict):
+            bid_val = q.get("bid")
+            q_stamp = _parse_ts(q.get("quoted_at"))
+            if (
+                isinstance(bid_val, (int, float))
+                and bid_val > 0
+                and q_stamp is not None
+                and (now - timedelta(seconds=25) <= q_stamp <= now + timedelta(seconds=5))
+            ):
+                ask_val = q.get("ask")
+                return {
+                    "contract_symbol": target,
+                    "bid_usd": float(bid_val),
+                    "ask_usd": float(ask_val) if isinstance(ask_val, (int, float)) and ask_val >= bid_val else None,
+                    "quoted_at": q_stamp.isoformat(),
+                }
+        return self._fetch_single_option_quote(target)
+
     def _current_atr_5m(self) -> float:
         candles = aggregate_5m_candles(self.bars_1m)
         if not candles:
@@ -1495,11 +1542,11 @@ class PulseDeskService:
         open_pos = self.t3_book.open_position()
         if open_pos is None:
             return None
-        if self._last_t3_mark_at is not None and (now - self._last_t3_mark_at).total_seconds() < 55.0:
+        if self._last_t3_mark_at is not None and (now - self._last_t3_mark_at).total_seconds() < 15.0:
             return None
         self._last_t3_mark_at = now
         sym = str(open_pos["contract_symbol"])
-        quote = self._fetch_single_option_quote(sym)
+        quote = self._get_live_option_quote_for_mark(sym, now)
         ev = self.t3_book.mark_open_position(quote, self.spot, now, atr_5m=self._current_atr_5m())
         if ev is None:
             return None
