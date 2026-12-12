@@ -42,7 +42,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 
 ## 策略版本 2.3（SPX 0DTE 双向垂直价差）
 
-- 只研究 `SPX` 的当日到期 `SPXW`，美东 `10:00–12:30 ET` 入场（至少需要 6 根已完成 5 分钟 K 线），常规市 `13:00 ET` / NYSE 半日市提前强制平仓；内置 NYSE 交易日、法定假日与半日市日历（`market_calendar.py`，休市日自动退出，收盘前优先完成持仓退场及有界重试，失败时保留 OPEN 并推送 `fault` 紧急告警及非零退出码）。
+- 只研究 `SPX` 的当日到期 `SPXW`，常规市美东 `10:00–12:30 ET` 入场、`13:00 ET` 强平，NYSE 半日市自动收紧为 **`10:00–12:10 ET` 入场、`12:40 ET` 强平**（`spx_vertical_entry_cutoff_hm` / `spx_vertical_flat_by_hm`，至少需要 6 根已完成 5 分钟 K 线）；内置 NYSE 交易日、法定假日与半日市日历（`market_calendar.py`，休市日自动退出，收盘前优先完成持仓退场及有界超时重试，失败时保留 OPEN 并推送 `fault` 紧急告警及非零退出码）。
 - **双向对称结构（A–G）+ 分层环境门禁**：
   - 看涨结构（`PUT_CREDIT`）：`A–E` 顺势/重心结构需满足现价站在开盘价与日内均价代理（VWAP proxy）上方；若通过**正 Gamma 墙体防守/均值回归结构**（`G` 支撑防守或净 GEX ≥ 0 下的 `F` 正节点收回），不再硬卡开盘价/VWAP proxy。**`G` 墙体须通过 30 分钟持续性检验（较 30 分钟前未衰减 >35%，或净 GEX ≥ 25% 下占全盘 ≥ 25%）**。同时均需满足无负 Gamma 急跌加速、5 分钟回踩/支撑或节点收回确认，短腿在回踩低点与 1×5 分钟波幅以下；选腿若命中强负 GEX 节点（占比 ≥ 15%）自动外移 5 点避让，并记录正 GEX 防守墙。
   - 看跌结构（`CALL_CREDIT`）：对称看跌 `A–E` 需位于开盘价与 VWAP proxy 下方；正 Gamma 下的 `F_bear / G_bear` 阻力防守同样豁免开盘价/VWAP proxy 限制并受同款墙体持续性检验，均需满足无负 Gamma 逼空加速、5 分钟反抽受阻或节点跌破收回确认，短腿在反抽高点与 1×5 分钟波幅以上；同理避让强负 GEX 节点。
@@ -55,7 +55,7 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 
 ## 5. Junkman 知识蒸馏站与 RSI 演进台 (`junkman_distiller.py` / `junkman_web.py`)
 
-仅收录 `junk_man` 的盘中发言与永久本地截图（全部数据存放于 `.gitignore` 的 `knowledge_hub/`，绝不提交群聊原文或私有截图），支持 **API 多模态自动蒸馏 + 零费用离线包由 Antigravity 蒸馏** 双模式，并提供本地三栏学习站 + 可编辑 **6 阶段生命周期（`OBSERVED -> HYPOTHESIS -> BACKTEST_CHECK -> HUMAN_APPROVED -> DEPLOYED -> POST_MONITOR`）** RSI 引擎看板（`fcntl.flock` 并发锁 + 原子备份写入 + 损坏阻断），以及一键导出给朋友的**统一只读分享版**（RSI 看板自动剥离私人笔记、`stats` 与美元 PnL 字段；开启 `with_password_gate` 时在自动部署前强制校验 `functions/_middleware.js` 密码门存在）：
+仅收录 `junk_man` 的盘中发言与永久本地截图（全部数据存放于 `.gitignore` 的 `knowledge_hub/`，绝不提交群聊原文或私有截图），支持 **API 多模态自动蒸馏 + 零费用离线包由 Antigravity 蒸馏** 双模式，并提供本地三栏学习站 + 可编辑 **6 阶段生命周期（`OBSERVED -> HYPOTHESIS -> BACKTEST_CHECK -> HUMAN_APPROVED -> DEPLOYED -> POST_MONITOR`，内容指纹绑定防旧审批越权继承）** RSI 引擎看板（`fcntl.flock` 并发锁 + 原子备份写入 + 非法数组元素/损坏 JSON 阻断），以及一键导出给朋友的**统一只读分享版**（顶层及 `daily_records[].rsi_proposals[]` 均自动剥离私人笔记、`stats` 与美元 PnL 字段；分享发布强制启用并校验 `functions/_middleware.js` Cloudflare Pages 密码门）：
 
 ```bash
 # 1. 初始化专题体系底座（从 research_archive/ 导入）并导出统一分享站
@@ -80,7 +80,7 @@ python3 junkman_distiller.py --export-site knowledge_hub/exports/share --deploy-
 # 运行全部单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、Junkman蒸馏/RSI台、报价重试/告警防抖与防过拟合晋级门禁）
 python3 -m unittest discover -v
 
-# 离线查看 4 套影子账本的日频 DSR / 固定曲线块稳定性 / CVaR95 诊断（无 Walk-Forward OOS 时返回 DIAGNOSTIC_ONLY_NO_OOS_PROOF）
+# 离线查看 4 套影子账本的日频 DSR / 固定曲线块稳定性 / CVaR95 诊断（必须提供含训练测试边界、版本/参数与逐笔成本且日期不重叠的 Walk-Forward 样本外记录才可晋级 PROMOTE_READY）
 python3 strategy_eval_gate.py --all --trials 4
 
 # 单跑核心垂直价差研究测试与夹具评估

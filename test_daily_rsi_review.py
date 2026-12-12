@@ -102,6 +102,7 @@ class DailyRsiReviewTests(unittest.TestCase):
                 "knowledge_points": [{
                     "id": "kp1",
                     "title": "中午12:00未破前高迅速锁利防反抽回吐",
+                    "et_hhmm": "12:05",
                     "tickers": ["SPX"],
                     "summary": "午盘未破前高反抽极快，触发保护立刻锁利不扛回吐",
                 }],
@@ -181,66 +182,106 @@ class DailyRsiReviewTests(unittest.TestCase):
             self.assertEqual((hub / "rsi_proposals.json").read_text(encoding="utf-8"), initial_props)
 
     def test_vertical_loss_limit_and_strict_junkman_cross_match(self):
-        # P1-08: spx_vertical -100% 1xCredit stop is planned DIRECTION_WRONG, not -20% buyer slippage
+        # R1-03: spx_vertical LOSS_LIMIT compares against real min(2*credit, credit+1.25) threshold
+        # Low credit 0.90 -> threshold 1.80 -> exit 1.90 (-100% ROI) is planned DIRECTION_WRONG
         self.assertEqual(
-            drr.classify_loss_reflection("spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "roi_pct": -100.0, "pnl_usd": -110.0})[0],
+            drr.classify_loss_reflection("spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "entry_price": 0.90, "exit_price": 1.90, "roi_pct": -111.1, "pnl_usd": -104.0})[0],
             "DIRECTION_WRONG",
         )
-        # Extreme vertical slippage (-150%) IS EXECUTION_SLIPPAGE with credit wording
+        # High credit 2.50 -> threshold 3.75 (-50% ROI) -> exit 3.85 is normal trigger DIRECTION_WRONG;
+        # exit 4.90 (-96% ROI) materially exceeds 3.75 + 0.10 -> EXECUTION_SLIPPAGE
+        self.assertEqual(
+            drr.classify_loss_reflection("spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "entry_price": 2.50, "exit_price": 3.85, "roi_pct": -54.0, "pnl_usd": -139.0})[0],
+            "DIRECTION_WRONG",
+        )
         v_slip_bkt, v_slip_msg = drr.classify_loss_reflection(
-            "spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "roi_pct": -150.0, "pnl_usd": -165.0}
+            "spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "entry_price": 2.50, "exit_price": 4.90, "roi_pct": -96.0, "pnl_usd": -244.0}
         )
         self.assertEqual(v_slip_bkt, "EXECUTION_SLIPPAGE")
-        self.assertIn("Credit", v_slip_msg)
+        self.assertIn("3.75", v_slip_msg)
+        # Missing credit/debit -> marked unverified (never guesses slippage from ROI)
+        b_miss, m_miss = drr.classify_loss_reflection("spx_vertical", {"close_reason": "LOSS_LIMIT_1X_CLEAN_MID", "roi_pct": -150.0, "pnl_usd": -165.0})
+        self.assertEqual(b_miss, "DIRECTION_WRONG")
+        self.assertIn("待核实", m_miss)
 
-        # P1-09: Generic "午"/"tp" text without real bucket alignment must NOT match, and text-only != 图文已确认
-        day_distilled = {
-            "date_et": "2026-12-11",
-            "image_count": 0,
-            "knowledge_points": [
-                {"id": "kp_noise", "title": "下午市场闲聊", "tickers": ["SPX"], "summary": "中午吃个饭看看 tp"},
-                {"id": "kp_text_only", "title": "12:00 快速锁利", "tickers": ["SPX"], "summary": "反抽回吐极快"},
-            ],
-        }
-        refls = [
-            {"engine": "pulse_t3", "trade_id": "t1", "ticker": "SPX", "opened_at_et": "12:30", "pnl_usd": -60.0, "loss_bucket": "PROFIT_GIVEBACK"},
-        ]
-        matches = drr.cross_match_junkman(day_distilled, refls)
-        self.assertEqual(len(matches), 1)
-        self.assertEqual(matches[0]["kp_id"], "kp_text_only")
-        self.assertFalse(matches[0]["has_image_evidence"])
+        # R1-04: Post-trade 15:30 text + missing.png for 09:50 trade does NOT set has_image_evidence or upgrade tier;
+        # Pre-trade 12:05 text without image -> 文字证据; Pre-trade with existing image file -> 图文已确认
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_dir = Path(tmp) / "hub"
+            img_rel = "raw/images/2026-12-11/real_shot.png"
+            (hub_dir / "raw" / "images" / "2026-12-11").mkdir(parents=True, exist_ok=True)
+            (hub_dir / img_rel).write_bytes(b"\x89PNG\r\n\x1a\nfake")
 
-        props = drr.generate_auto_rsi_proposals(
-            "2026-12-11",
-            {
-                "pulse_t3": {
-                    "label": "Pulse",
-                    "cumulative": {
-                        "loss_buckets": {"PROFIT_GIVEBACK": {"count": 3, "distinct_days": 2, "total_pnl_usd": -180.0}},
+            day_distilled = {
+                "date_et": "2026-12-11",
+                "image_count": 5,  # must NOT leak onto unrelated knowledge points
+                "knowledge_points": [
+                    {"id": "kp_noise", "et_hhmm": "10:00", "title": "下午市场闲聊", "tickers": ["SPX"], "summary": "中午吃个饭看看 tp"},
+                    {"id": "kp_post_missing_img", "et_hhmm": "15:30", "title": "15:30 事后复盘 VWAP", "tickers": ["SPX"], "summary": "早盘高波动接飞刀", "local_images": ["raw/images/2026-12-11/missing.png"]},
+                    {"id": "kp_text_only", "et_hhmm": "12:05", "title": "12:00 快速锁利", "tickers": ["SPX"], "summary": "反抽回吐极快"},
+                    {"id": "kp_pre_img", "et_hhmm": "09:40", "title": "09:40 破位回收", "tickers": ["SPX"], "summary": "大紫假跌破防追", "local_images": [img_rel]},
+                ],
+            }
+            refls = [
+                {"engine": "pulse_t3", "trade_id": "t_early", "ticker": "SPX", "opened_at_et": "09:50", "pnl_usd": -60.0, "loss_bucket": "BAD_REGIME_ENTRY"},
+                {"engine": "pulse_t3", "trade_id": "t1", "ticker": "SPX", "opened_at_et": "12:30", "pnl_usd": -60.0, "loss_bucket": "PROFIT_GIVEBACK"},
+                {"engine": "spx_vertical", "trade_id": "t_dir", "ticker": "SPX", "opened_at_et": "10:05", "pnl_usd": -80.0, "loss_bucket": "DIRECTION_WRONG"},
+            ]
+            matches = drr.cross_match_junkman(day_distilled, refls, hub_dir=hub_dir)
+            m_post = next(m for m in matches if m["trade_id"] == "t_early")
+            self.assertEqual(m_post["timing_relation"], "POST_TRADE")
+            self.assertFalse(m_post["has_image_evidence"])  # missing.png + day image_count=5 must NOT count!
+
+            m_pre_txt = next(m for m in matches if m["trade_id"] == "t1")
+            self.assertEqual(m_pre_txt["kp_id"], "kp_text_only")
+            self.assertEqual(m_pre_txt["timing_relation"], "PRE_TRADE")
+            self.assertFalse(m_pre_txt["has_image_evidence"])
+
+            m_pre_img = next(m for m in matches if m["trade_id"] == "t_dir")
+            self.assertEqual(m_pre_img["timing_relation"], "PRE_TRADE")
+            self.assertTrue(m_pre_img["has_image_evidence"])
+
+            props = drr.generate_auto_rsi_proposals(
+                "2026-12-11",
+                {
+                    "pulse_t3": {
+                        "label": "Pulse",
+                        "cumulative": {
+                            "loss_buckets": {
+                                "BAD_REGIME_ENTRY": {"count": 3, "distinct_days": 2, "total_pnl_usd": -180.0},
+                                "PROFIT_GIVEBACK": {"count": 3, "distinct_days": 2, "total_pnl_usd": -180.0},
+                            },
+                        },
+                    },
+                    "spx_vertical": {
+                        "label": "SPX",
+                        "cumulative": {
+                            "loss_buckets": {"DIRECTION_WRONG": {"count": 3, "distinct_days": 2, "total_pnl_usd": -200.0}},
+                        },
                     },
                 },
-            },
-            matches,
-        )
-        self.assertEqual(len(props), 1)
-        self.assertEqual(props[0]["evidence_tier"], "文字证据")
-        self.assertEqual(props[0]["id"], "rsi-auto-pulse_t3-profit_giveback-v1")
+                matches,
+            )
+            by_id = {p["id"]: p for p in props}
+            self.assertEqual(by_id["rsi-auto-pulse_t3-bad_regime_entry-v1"]["evidence_tier"], "研究假设")
+            self.assertEqual(by_id["rsi-auto-pulse_t3-profit_giveback-v1"]["evidence_tier"], "文字证据")
+            self.assertEqual(by_id["rsi-auto-spx_vertical-direction_wrong-v1"]["evidence_tier"], "图文已确认")
 
-        # Count growth (3 -> 4) keeps exact same root-cause ID (no duplicate proposal churn)
-        props2 = drr.generate_auto_rsi_proposals(
-            "2026-12-12",
-            {
-                "pulse_t3": {
-                    "label": "Pulse",
-                    "cumulative": {
-                        "loss_buckets": {"PROFIT_GIVEBACK": {"count": 4, "distinct_days": 3, "total_pnl_usd": -240.0}},
+            # Count growth (3 -> 4) keeps exact same root-cause ID (no duplicate proposal churn)
+            props2 = drr.generate_auto_rsi_proposals(
+                "2026-12-12",
+                {
+                    "pulse_t3": {
+                        "label": "Pulse",
+                        "cumulative": {
+                            "loss_buckets": {"PROFIT_GIVEBACK": {"count": 4, "distinct_days": 3, "total_pnl_usd": -240.0}},
+                        },
                     },
                 },
-            },
-            [],
-        )
-        self.assertEqual(props2[0]["id"], props[0]["id"])
-        self.assertEqual(props2[0]["title"], props[0]["title"])
+                [],
+            )
+            self.assertEqual(props2[0]["id"], "rsi-auto-pulse_t3-profit_giveback-v1")
+            self.assertEqual(props2[0]["title"], by_id["rsi-auto-pulse_t3-profit_giveback-v1"]["title"])
 
 
 if __name__ == "__main__":

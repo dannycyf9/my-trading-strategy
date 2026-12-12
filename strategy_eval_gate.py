@@ -388,6 +388,16 @@ def cpcv_contiguous_oos(
     }
 
 
+def _parse_iso_date(raw: Any) -> date | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
 def evaluate_walkforward_folds(
     folds: list[dict[str, Any]],
     *,
@@ -396,8 +406,8 @@ def evaluate_walkforward_folds(
     min_positive_ratio: float = 0.60,
     extra_slippage_per_contract_usd: float = 10.0,
 ) -> dict[str, Any]:
-    """Validate genuine train->test walk-forward OOS folds where test-set degradation changes outcome."""
-    if not isinstance(folds, list) or len(folds) < min_folds:
+    """Validate genuine train->test walk-forward OOS folds with causal dates, frozen version, and trade costs."""
+    def _fail(reason: str, summaries: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         return {
             "mode": "TRUE_WALKFORWARD_OOS",
             "n_folds": len(folds) if isinstance(folds, list) else 0,
@@ -405,74 +415,104 @@ def evaluate_walkforward_folds(
             "median_oos_sharpe_annual": None,
             "positive_fold_ratio": 0.0,
             "passed": False,
-            "folds": [],
+            "error": reason,
+            "folds": summaries or [],
         }
+
+    if not isinstance(folds, list) or len(folds) < min_folds:
+        return _fail("insufficient_folds")
 
     fold_summaries: list[dict[str, Any]] = []
     sharpes: list[float] = []
     pos_count = 0
+    seen_test_dates: set[str] = set()
 
     for idx, fold in enumerate(folds):
         if not isinstance(fold, dict):
-            return {
-                "mode": "TRUE_WALKFORWARD_OOS",
-                "n_folds": len(folds),
-                "min_folds_required": int(min_folds),
-                "median_oos_sharpe_annual": None,
-                "positive_fold_ratio": 0.0,
-                "passed": False,
-                "folds": [],
-            }
-        sr_ann = 0.0
-        net_pnl = 0.0
-        stressed_pnl = 0.0
-        valid_fold = False
+            return _fail(f"fold_{idx + 1}_not_dict", fold_summaries)
 
-        if "test_trades" in fold and isinstance(fold["test_trades"], list):
-            t_trades = fold["test_trades"]
-            daily = aggregate_daily_pnl(t_trades, capital_usd=capital_usd)
-            rets = [r for _, _, r in daily]
-            tail = trade_tail_and_cost_metrics(
-                t_trades, extra_slippage_per_contract_usd=extra_slippage_per_contract_usd
-            )
-            mom = compute_moments(rets)
-            sr_ann = float(mom["sr_annual"])
-            net_pnl = float(tail["total_net_pnl_usd"])
-            stressed_pnl = float(tail["stressed_net_pnl_usd"])
-            valid_fold = len(rets) >= 2 and len(t_trades) > 0
-        elif "test_returns" in fold and isinstance(fold["test_returns"], list):
-            rets = [float(x) for x in fold["test_returns"]]
-            mom = compute_moments(rets)
-            sr_ann = float(mom["sr_annual"])
-            net_pnl = round(sum(rets) * float(capital_usd), 2)
-            stressed_pnl = net_pnl
-            valid_fold = len(rets) >= 2
-        elif "test_sharpe_annual" in fold and "test_net_pnl_usd" in fold:
-            sr_ann = float(fold["test_sharpe_annual"])
-            net_pnl = float(fold["test_net_pnl_usd"])
-            stressed_pnl = float(fold.get("test_stressed_pnl_usd", net_pnl))
-            valid_fold = True
+        tr_s = _parse_iso_date(fold.get("train_start_date"))
+        tr_e = _parse_iso_date(fold.get("train_end_date"))
+        te_s = _parse_iso_date(fold.get("test_start_date"))
+        te_e = _parse_iso_date(fold.get("test_end_date"))
+        if not (tr_s and tr_e and te_s and te_e and tr_s <= tr_e < te_s <= te_e):
+            return _fail(f"fold_{idx + 1}_invalid_or_leaky_train_test_dates", fold_summaries)
 
-        fold_ok = valid_fold and sr_ann > 0.0 and net_pnl > 0.0 and stressed_pnl > 0.0
-        if valid_fold:
-            sharpes.append(sr_ann)
+        strat_ver = str(fold.get("strategy_version") or "").strip()
+        params_id = str(fold.get("params_id") or "").strip()
+        sel_params = fold.get("selected_params")
+        has_params = bool(params_id) or (isinstance(sel_params, dict) and len(sel_params) > 0)
+        if not strat_ver or not has_params:
+            return _fail(f"fold_{idx + 1}_missing_strategy_version_or_params_id", fold_summaries)
+
+        t_trades = fold.get("test_trades")
+        if not isinstance(t_trades, list) or not t_trades:
+            return _fail(f"fold_{idx + 1}_test_trades_with_costs_required", fold_summaries)
+
+        fold_dates: set[str] = set()
+        for t in t_trades:
+            if not isinstance(t, dict):
+                return _fail(f"fold_{idx + 1}_invalid_trade_record", fold_summaries)
+            td = _parse_iso_date(t.get("session_date_et"))
+            if td is None or not (te_s <= td <= te_e):
+                return _fail(f"fold_{idx + 1}_trade_outside_test_window", fold_summaries)
+            pnl_raw = t.get("pnl_usd")
+            fee_raw = t.get("fees_usd")
+            qty_raw = t.get("quantity", 1)
+            if (
+                isinstance(pnl_raw, bool)
+                or pnl_raw is None
+                or not math.isfinite(float(pnl_raw))
+                or isinstance(fee_raw, bool)
+                or fee_raw is None
+                or not math.isfinite(float(fee_raw))
+                or float(fee_raw) < 0.0
+                or isinstance(qty_raw, bool)
+                or int(qty_raw) < 1
+            ):
+                return _fail(f"fold_{idx + 1}_trade_missing_explicit_cost_or_invalid_numbers", fold_summaries)
+            fold_dates.add(td.isoformat())
+
+        if fold_dates & seen_test_dates:
+            return _fail(f"fold_{idx + 1}_overlapping_test_dates", fold_summaries)
+        seen_test_dates.update(fold_dates)
+
+        daily = aggregate_daily_pnl(t_trades, capital_usd=capital_usd)
+        rets = [r for _, _, r in daily]
+        if len(rets) < 2:
+            return _fail(f"fold_{idx + 1}_insufficient_test_days", fold_summaries)
+
+        tail = trade_tail_and_cost_metrics(
+            t_trades, extra_slippage_per_contract_usd=extra_slippage_per_contract_usd
+        )
+        mom = compute_moments(rets)
+        sr_ann = float(mom["sr_annual"])
+        net_pnl = float(tail["total_net_pnl_usd"])
+        stressed_pnl = float(tail["stressed_net_pnl_usd"])
+
+        fold_ok = sr_ann > 0.0 and net_pnl > 0.0 and stressed_pnl > 0.0
+        sharpes.append(sr_ann)
         if fold_ok:
             pos_count += 1
         fold_summaries.append({
             "fold": fold.get("fold", idx + 1),
-            "valid": valid_fold,
+            "strategy_version": strat_ver,
+            "params_id": params_id or "custom",
+            "train_window": f"{tr_s.isoformat()}..{tr_e.isoformat()}",
+            "test_window": f"{te_s.isoformat()}..{te_e.isoformat()}",
+            "valid": True,
             "oos_sharpe_annual": round(sr_ann, 3),
             "oos_net_pnl_usd": round(net_pnl, 2),
+            "oos_fees_usd": round(float(tail["total_fees_usd"]), 2),
             "oos_stressed_pnl_usd": round(stressed_pnl, 2),
             "passed": fold_ok,
         })
 
-    n_valid = len(sharpes)
     med_sr = round(statistics.median(sharpes), 3) if sharpes else None
     pos_ratio = round(pos_count / len(folds), 4) if folds else 0.0
     passed = (
         len(folds) >= min_folds
-        and n_valid == len(folds)
+        and len(sharpes) == len(folds)
         and med_sr is not None
         and med_sr > 0.0
         and pos_ratio >= min_positive_ratio
@@ -574,10 +614,14 @@ def evaluate_promotion_gate(
             capital_usd=capital_usd,
             extra_slippage_per_contract_usd=extra_slippage_per_contract_usd,
         )
-    elif isinstance(oos_fold_results, dict):
-        oos_eval = dict(oos_fold_results)
+    elif isinstance(oos_fold_results, dict) and isinstance(oos_fold_results.get("folds"), list):
+        oos_eval = evaluate_walkforward_folds(
+            oos_fold_results["folds"],
+            capital_usd=capital_usd,
+            extra_slippage_per_contract_usd=extra_slippage_per_contract_usd,
+        )
     else:
-        oos_eval = {"passed": False, "error": "invalid_oos_fold_results"}
+        oos_eval = {"mode": "UNVERIFIED_SUMMARY", "passed": False, "error": "verifiable_walkforward_folds_required"}
 
     t_days = int(dsr_stats["t_days"])
     pf = tail_stats["profit_factor"]
@@ -593,7 +637,7 @@ def evaluate_promotion_gate(
         "G3_DSR": float(dsr_stats["dsr"]) >= 0.85,
         "G4_BLOCK_STABILITY": med_oos is not None and float(med_oos) > 0.0 and float(cpcv_stats["positive_oos_ratio"] or 0.0) >= 0.60,
         "G5_TAIL_CVAR": cvar is not None and abs(float(cvar)) <= 0.15 * float(capital_usd),
-        "G6_TRUE_OOS_EVIDENCE": bool(oos_eval and oos_eval.get("passed") is True),
+        "G6_TRUE_OOS_EVIDENCE": bool(oos_eval and oos_eval.get("mode") == "TRUE_WALKFORWARD_OOS" and oos_eval.get("passed") is True),
     }
 
     diag_ok = (
@@ -610,7 +654,7 @@ def evaluate_promotion_gate(
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"
     elif gates["G6_TRUE_OOS_EVIDENCE"]:
         verdict = "PROMOTE_READY"
-    elif oos_eval is None:
+    elif oos_eval is None or oos_eval.get("mode") == "UNVERIFIED_SUMMARY":
         verdict = "DIAGNOSTIC_ONLY_NO_OOS_PROOF"
     else:
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"

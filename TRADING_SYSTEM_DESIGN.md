@@ -145,6 +145,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
   2. **可执行报价与独立账户风控（P0-09..P0-10, P1-01..P1-05, P1-10..P1-12）**：SPX 垂直价差开仓前校验未交叉合法双腿报价、`net_credit >= $0.50`、最大亏损 `<= $500`，日内任意实亏 `< $0` 后全面锁定同日再入场；所有引擎持久化盯市行情时间戳按时间戳去重防重复计数止损确认；Flow 移动止盈先于硬止损评估、`round(..., 4)` 并行事务级 `$7,500` 资金占用校验；SPX 收盘优先平仓与有界重试（失败保留 OPEN + 紧急 `fault` 告警 + exit code 2）；Pulse 接入启动 `/v1/discover` 配额预检与持仓盯市错误隔离。
   3. **统计门禁、离线归因与跨进程弹性（P1-06..P1-09, P2-01..P2-04）**：`strategy_eval_gate.py` 统一默认 `DEFAULT_PROMOTION_TRIALS = 4`，区分固定曲线块稳定性（`FIXED_CURVE_BLOCK_STABILITY`）与真样本外 Walk-Forward（`evaluate_walkforward_folds` + `DIAGNOSTIC_ONLY_NO_OOS_PROOF`），并严格按 `closed_at < 次日 00:00 ET` 截止；`daily_rsi_review.py` 分化卖方/买方止损滑移归因、收紧 Junkman 词边界匹配并诚实标注证据等级；`nightwatch_client.py` + `nightwatch_stream.py` 新增跨进程 `fcntl.flock` `RateLimitCoordinator`（55 RPM / 快照 ≥1.05s / 完整 429 `Retry-After`）；`junkman_distiller.py` 引入稳定根因 ID、JSON 损坏阻断、原子备份写与 6 阶段生命周期状态机；`spx_pulse_desk.py` 暴露并重试同步 `nday_skew_baseline` 且在上下文切换时清零。
 
+### 2026-12-12 · 二轮复审 16 项边界深度加固（`review-2026-12-12-145911-8012107.md`）
+- **背景与复盘结论**：二轮独立复审验证出 12 项部分修复与 3 项新增边界条件（包括嵌套分享字段漏脱敏、Flow 倒序报价误触追踪止盈、SPX 现货单路断流及 GEX 权重字段修改偏离参数冻结）；本轮在不改变任何既有 Alpha 阈值的前提下完成全部 16 项（`R0-01..07`、`R1-01..06`、`R2-01..03`）闭环修补。
+- **已落地变更**：
+  1. **分享站零泄漏与强制密码门（R0-04, R0-05, R1-06, R2-02）**：`junkman_distiller.py` 同步对 `daily_records[].rsi_proposals[]` 执行白名单脱敏与文本金额擦除；`junkman_web.py` 与 CLI 发布入口缺省保留/强制启用 `with_password_gate=True` 且未写配置前先拒绝对外未受保护部署；`_read_rsi_proposals_strict` 精确报出损坏数组元素索引；导入提案强制进入 `HYPOTHESIS/OBSERVED`，已批准/部署版本的实质变更自动分叉新候选而不继承旧审批；`gex_buyer_strategy.py` 恢复冻结常量 `weight_node_new = +8.0`（保留注释说明未见节点统一映射 `"UNKNOWN"` 零加分，未变更实际信号权重）。
+  2. **实时行情时间因果、半日市与限流协同（R0-01..03, R0-06..07, R1-01, R1-05, R2-01）**：Flow `validate_completed_heatmap_payload` 强制存在有效 `bucket_at` 且禁止未来 `generated_at`；`flow_monitor.py` 丢弃早于入场或早于已处理时间戳的倒序报价（EOD 仍独立触发告警），并在取价完成后以 `quote_now` 二次复核 cutoff/hard_filter/Heatmap；`spx_pulse_desk.py` 强制核对 `self._last_spot_ts` 鲜度与权限/3000 配额阈值，将 `poll_gex_once` 拆入独立 30s 后台线程防止限流拖累 15s WS 盯仓，并将 `stream_token` 接入共享 `RateLimitCoordinator`；SPX 垂直价差联动 `market_calendar.py` 半日市 `12:10 / 12:40 ET`、唤醒优先检查强平与双腿/现货时间戳去重。
+  3. **真实样本外晋级与精准归因（R1-02..R1-04）**：`strategy_eval_gate.py` 拒绝布尔摘要或仅含收益数组的假 OOS，强制校验证明含不重叠测试日期、训练前序边界、策略版本号与逐笔费用/滑点的 `test_trades`；`daily_rsi_review.py` 复用 `min(2*credit, credit+1.25)` 真实止损线并区分事前提示/事后复盘，仅当引用本地实际存在的图片文件且为事前规则时才允许升为 `图文已确认`。
+
 ### 已知不可再犯的反例护栏（Anti-Patterns）
 1. **切勿在高频价格触发后叠加长周期多帧确认用于移动止盈**：60s 轮询 + 2-tick 确认等于强迫盈利单倒亏。
 2. **切勿按固定名额在 `09:35 ET` 无节流秒光日内预算**：开盘 5 分钟隔夜积压噪音会把 Flow 全天 5 个名额全部浪费在低质量合约上。

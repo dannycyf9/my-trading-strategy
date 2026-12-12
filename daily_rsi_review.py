@@ -56,6 +56,16 @@ def _safe_float(v: Any) -> float | None:
         return None
 
 
+def _safe_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(str(raw))
+        return obj if isinstance(obj, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
 def _et_hhmm_from_iso(raw: Any) -> str:
     s = str(raw or "").strip()
     if not s:
@@ -160,6 +170,7 @@ def load_detailed_closed_trades(
                 "structure_type": d.get("structure_type") or d.get("gex_structure") or "",
                 "trailing_stop_level_pct": _safe_float(d.get("trailing_stop_level_pct")),
                 "stored_loss_reflection": str(d.get("loss_reflection") or "").strip(),
+                "exit_diagnostics": _safe_json_dict(d.get("exit_diagnostics_json")),
             })
         return out
     finally:
@@ -203,15 +214,32 @@ def classify_loss_reflection(engine: str, trade: dict[str, Any]) -> tuple[str, s
 
     if any(k in reason for k in ("INITIAL_STOP", "HARD_STOP", "SPOT_STOP", "RATCHET_SOFT_STOP", "LOSS_LIMIT")):
         if engine == "spx_vertical":
-            if "LOSS_LIMIT" in reason and roi is not None and roi <= -135.0:
+            debit = _safe_float(trade.get("exit_price"))
+            diag = trade.get("exit_diagnostics") if isinstance(trade.get("exit_diagnostics"), dict) else {}
+            if "LOSS_LIMIT" in reason:
+                thresh = _safe_float(diag.get("loss_threshold"))
+                if thresh is None and ent is not None and ent > 0:
+                    thresh = min(ent * 2.0, ent + 1.25)
+                if ent is not None and ent > 0 and debit is not None and thresh is not None:
+                    expected_debit = thresh + 0.10
+                    excess = debit - expected_debit
+                    if excess >= max(0.35, 0.20 * ent):
+                        return (
+                            "EXECUTION_SLIPPAGE",
+                            f"信用价差止损穿仓滑移（真实阈值 {thresh:.2f} +0.10滑点={expected_debit:.2f}，实际平在 {debit:.2f}，净亏 ${pnl:.2f}）",
+                        )
+                    return (
+                        "DIRECTION_WRONG",
+                        f"信用价差按规则止损退出（阈值 {thresh:.2f}，实际平在 {debit:.2f}，属正常触发未超滑移容差）",
+                    )
                 return (
-                    "EXECUTION_SLIPPAGE",
-                    f"信用价差 1×Credit 止损穿仓滑移（预期约 -100%，实际平在 {roi:+.1f}%，净亏 ${pnl:.2f}）",
+                    "DIRECTION_WRONG",
+                    f"待核实：缺少完整信用/平仓借方记录，无法判定是否穿仓滑移（{reason}，净亏 ${pnl:.2f}）",
                 )
-            if "LOSS_LIMIT" not in reason and roi is not None and roi <= -125.0:
+            if roi is not None and roi <= -125.0 and ent is not None and debit is not None:
                 return (
                     "EXECUTION_SLIPPAGE",
-                    f"信用价差止损超预期滑移（实际 ROI {roi:+.1f}%，净亏 ${pnl:.2f}）",
+                    f"信用价差止损超预期滑移（Credit {ent:.2f} / Debit {debit:.2f}，净亏 ${pnl:.2f}）",
                 )
         else:
             if roi is not None and roi <= -25.0:
@@ -352,15 +380,53 @@ def _contains_token(text: str, phrases: tuple[str, ...]) -> bool:
     return False
 
 
+def _extract_kp_et_hhmm(kp: dict[str, Any]) -> str:
+    direct = str(kp.get("et_hhmm") or "").strip()
+    if re.fullmatch(r"\d{2}:\d{2}", direct):
+        return direct
+    times: list[str] = []
+    for rq in kp.get("raw_quotes") or []:
+        if isinstance(rq, dict):
+            hh = str(rq.get("et_hhmm") or "").strip()
+            if re.fullmatch(r"\d{2}:\d{2}", hh):
+                times.append(hh)
+    return min(times) if times else ""
+
+
+def _kp_has_verified_image(kp: dict[str, Any], hub_dir: Path | None) -> bool:
+    imgs: list[str] = []
+    for key in ("local_images", "evidence_images"):
+        raw = kp.get(key)
+        if isinstance(raw, list):
+            imgs.extend(str(x).strip() for x in raw if str(x).strip())
+    if not imgs or hub_dir is None:
+        return False
+    hub_resolved = Path(hub_dir).resolve()
+    for rel in imgs:
+        p = Path(rel)
+        cand = p if p.is_absolute() else (hub_resolved / p)
+        try:
+            cand_res = cand.resolve()
+        except OSError:
+            continue
+        if not cand_res.is_relative_to(hub_resolved):
+            continue
+        if cand_res.is_file() and cand_res.stat().st_size > 0:
+            return True
+    return False
+
+
 def cross_match_junkman(
     day_distilled: dict[str, Any] | None,
     day_reflections: list[dict[str, Any]],
+    *,
+    hub_dir: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Cross-reference day's losing trades against Junkman's same-day distilled rules."""
     if not day_distilled or not day_reflections:
         return []
     kps = day_distilled.get("knowledge_points") or []
-    day_has_images = int(day_distilled.get("image_count") or 0) > 0
+    hub_p = Path(hub_dir) if hub_dir is not None else None
     matches: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     for tr in day_reflections:
@@ -407,7 +473,13 @@ def cross_match_junkman(
             if hhmm >= "11:45" and _contains_token(kp_text, ("12:00", "12点", "午盘分水岭", "未破前高", "破前高")):
                 reasons.append("午盘时段契合 12:00 ET 破前高分水岭")
 
-            kp_has_images = bool(kp.get("local_images") or kp.get("evidence_images") or day_has_images)
+            kp_hhmm = _extract_kp_et_hhmm(kp)
+            if kp_hhmm and hhmm:
+                timing_rel = "PRE_TRADE" if kp_hhmm <= hhmm else "POST_TRADE"
+            else:
+                timing_rel = "UNKNOWN_TIME"
+
+            kp_has_images = _kp_has_verified_image(kp, hub_p)
             if ticker_matched and root_matched and len(reasons) >= 2:
                 pair = (str(tr.get("trade_id") or ""), str(kp.get("id") or kp.get("title") or ""))
                 if pair in seen_pairs:
@@ -418,6 +490,8 @@ def cross_match_junkman(
                     "trade_id": tr.get("trade_id"),
                     "ticker": tk,
                     "opened_at_et": hhmm,
+                    "kp_et_hhmm": kp_hhmm,
+                    "timing_relation": timing_rel,
                     "pnl_usd": tr.get("pnl_usd"),
                     "loss_bucket": bucket,
                     "kp_id": str(kp.get("id") or ""),
@@ -495,8 +569,10 @@ def generate_auto_rsi_proposals(
             if not ((cnt >= 3 and days >= 2) or cnt >= 5):
                 continue
             bkt_matches = matches_by_key.get((eng, bkt), [])
-            match_notes = [f"{m.get('kp_title')}({m.get('opened_at_et')})" for m in bkt_matches]
-            has_img = any(bool(m.get("has_image_evidence")) for m in bkt_matches)
+            pre_matches = [m for m in bkt_matches if m.get("timing_relation") == "PRE_TRADE"]
+            post_matches = [m for m in bkt_matches if m.get("timing_relation") != "PRE_TRADE"]
+            match_notes = [f"{m.get('kp_title')}({m.get('opened_at_et')})" for m in pre_matches]
+            has_img = any(bool(m.get("has_image_evidence")) for m in pre_matches)
             tpl = _BUCKET_PROPOSAL_TEMPLATES.get((eng, bkt))
             if tpl is None:
                 title = f"{rep.get('label', eng)} 重复根因 {bkt} 治理"
@@ -512,11 +588,13 @@ def generate_auto_rsi_proposals(
                 suggested = tpl["suggested_change"]
 
             if match_notes:
-                suggested += f" 当日 Junkman 交叉印证：{'; '.join(match_notes[:2])}。"
+                suggested += f" 事前 Junkman 交叉印证：{'; '.join(match_notes[:2])}。"
+            elif post_matches:
+                suggested += f" 事后复盘参考：{post_matches[0].get('kp_title')}。"
 
             if has_img:
                 ev_tier = "图文已确认"
-            elif bkt_matches:
+            elif pre_matches:
                 ev_tier = "文字证据"
             else:
                 ev_tier = "研究假设"
@@ -666,7 +744,7 @@ def run_daily_rsi_review(
         }
 
     distilled = _load_distilled_day(hub, target_date)
-    cross_matches = cross_match_junkman(distilled, daily_reflections)
+    cross_matches = cross_match_junkman(distilled, daily_reflections, hub_dir=hub)
     auto_proposals = generate_auto_rsi_proposals(target_date, engine_reports, cross_matches)
 
     if should_merge and auto_proposals:

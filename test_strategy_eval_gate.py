@@ -63,14 +63,21 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertGreater(res_diag["cpcv_oos"]["positive_oos_ratio"], 0.8)
         self.assertFalse(res_diag["gates"]["G6_TRUE_OOS_EVIDENCE"])
 
-        # True walk-forward OOS proof upgrades verdict to PROMOTE_READY
-        wf_folds = [
-            {
+        # True walk-forward OOS proof (with train/test split boundaries, version, and costs) upgrades verdict
+        wf_folds = []
+        for idx in range(3):
+            sl = good_trades[idx * 20:(idx + 1) * 20]
+            first_test = date.fromisoformat(sl[0]["session_date_et"])
+            wf_folds.append({
                 "fold": idx + 1,
-                "test_trades": good_trades[idx * 20:(idx + 1) * 20],
-            }
-            for idx in range(3)
-        ]
+                "train_start_date": (first_test - timedelta(days=30)).isoformat(),
+                "train_end_date": (first_test - timedelta(days=1)).isoformat(),
+                "test_start_date": sl[0]["session_date_et"],
+                "test_end_date": sl[-1]["session_date_et"],
+                "strategy_version": "spx_v2.3",
+                "params_id": "frozen_default",
+                "test_trades": sl,
+            })
         res_good = evaluate_promotion_gate(
             "spx_vertical",
             good_trades,
@@ -183,12 +190,41 @@ class StrategyEvalGateTests(unittest.TestCase):
             self.assertEqual(cli_out["daily_stats"]["dsr"], py_out["daily_stats"]["dsr"])
             self.assertEqual(cli_out["verdict"], py_out["verdict"])
 
-            # Mutating test fold returns negative must reject walk-forward promotion
-            mutated_folds = [
-                {"fold": 1, "test_returns": [-0.01, -0.02, -0.015, 0.002]},
-                {"fold": 2, "test_returns": [-0.01, -0.012, 0.001, -0.009]},
-                {"fold": 3, "test_returns": [0.005, -0.02, -0.01, -0.005]},
+            # R1-02: Raw {"passed": True} dict without verifiable folds cannot promote
+            res_bool = evaluate_promotion_gate(
+                "spx_vertical", trades, capital_usd=5000.0, min_days=60, oos_fold_results={"passed": True}
+            )
+            self.assertEqual(res_bool["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+            self.assertFalse(res_bool["gates"]["G6_TRUE_OOS_EVIDENCE"])
+
+            # R1-02: Raw test_returns without costs/dates/version, duplicate folds, or negative folds must reject
+            dup_returns_folds = [
+                {"fold": idx + 1, "test_returns": [0.0001, 0.0002]}
+                for idx in range(3)
             ]
+            wf_dup = evaluate_walkforward_folds(dup_returns_folds, capital_usd=5000.0)
+            self.assertFalse(wf_dup["passed"])
+            res_dup = evaluate_promotion_gate(
+                "spx_vertical", trades, capital_usd=5000.0, min_days=60, oos_fold_results=dup_returns_folds
+            )
+            self.assertEqual(res_dup["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+
+            # Mutating test trades negative / overlapping test windows / missing fees must reject
+            mutated_folds = []
+            for idx in range(3):
+                sl = trades[idx * 20:(idx + 1) * 20]
+                bad_sl = [{**t, "pnl_usd": -25.0} for t in sl]
+                first_test = date.fromisoformat(bad_sl[0]["session_date_et"])
+                mutated_folds.append({
+                    "fold": idx + 1,
+                    "train_start_date": (first_test - timedelta(days=30)).isoformat(),
+                    "train_end_date": (first_test - timedelta(days=1)).isoformat(),
+                    "test_start_date": bad_sl[0]["session_date_et"],
+                    "test_end_date": bad_sl[-1]["session_date_et"],
+                    "strategy_version": "spx_v2.3",
+                    "params_id": "frozen_default",
+                    "test_trades": bad_sl,
+                })
             wf_bad = evaluate_walkforward_folds(mutated_folds, capital_usd=5000.0)
             self.assertFalse(wf_bad["passed"])
             res_mut = evaluate_promotion_gate(
