@@ -354,6 +354,61 @@ class DailyRsiReviewTests(unittest.TestCase):
             m_overnight = next(m for m in matches if m["trade_id"] == "t_overnight" and m["kp_id"] == "kp_same_min")
             self.assertEqual(m_overnight["timing_relation"], "POST_TRADE")
 
+    def test_u1_05_distiller_roundtrip_preserves_quote_timestamps_and_blocks_late_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            jd.seed_knowledge_hub(hub)
+            img_dir = hub / "raw" / "images" / "2026-12-01"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            img_rel = "raw/images/2026-12-01/late_or_pre.png"
+            (hub / img_rel).write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+
+            ext = Path(tmp) / "d1201.json"
+            ext.write_text(json.dumps({
+                "date_et": "2026-12-01",
+                "title": "2026-12-01｜U1-05端到端时间保留",
+                "one_line_summary": "测试混合时间戳",
+                "knowledge_points": [
+                    {
+                        "id": "kp_iso_mix",
+                        "title": "早盘与盘后VWAP对比",
+                        "tickers": ["SPX"],
+                        "summary": "VWAP 均值回归约束",
+                        "raw_quotes": [
+                            {"et_hhmm": "09:31", "text": "开盘了先看量"},
+                            {"timestamp": "2026-12-01T15:30:00-05:00", "text": "VWAP 均值回归别逆势接飞刀"},
+                        ],
+                        "local_images": [img_rel],
+                    },
+                    {
+                        "id": "kp_no_ts",
+                        "title": "缺时间规则",
+                        "tickers": ["SPX"],
+                        "summary": "VWAP 均值回归",
+                        "raw_quotes": [
+                            {"et_hhmm": "09:31", "text": "开盘先等等"},
+                            {"text": "VWAP 均值回归不要追单"},
+                        ],
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            saved = jd.apply_distillation_file(hub, ext)
+            saved_q1 = saved["knowledge_points"][0]["raw_quotes"][1]
+            self.assertEqual(saved_q1["et_hhmm"], "15:30")
+            self.assertEqual(saved_q1["timestamp"], "2026-12-01T15:30:00-05:00")
+
+            matches = drr.cross_match_junkman(
+                saved,
+                [{"engine": "pulse_t3", "trade_id": "t_0950", "ticker": "SPX", "session_date_et": "2026-12-01", "opened_at_et": "09:50", "pnl_usd": -80.0, "loss_bucket": "BAD_REGIME_ENTRY"}],
+                hub_dir=hub,
+            )
+            m_iso = next(m for m in matches if m["kp_id"] == "kp_iso_mix")
+            self.assertEqual(m_iso["timing_relation"], "POST_TRADE")
+            self.assertFalse(m_iso["has_image_evidence"])
+
+            m_missing = next(m for m in matches if m["kp_id"] == "kp_no_ts")
+            self.assertEqual(m_missing["timing_relation"], "UNKNOWN_TIME")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -318,7 +318,8 @@ def _normalize_rsi_fp_text(text: Any) -> str:
     s = re.sub(r"\s*(?:当日|事前)\s*junkman\s*交叉印证：.*$", "", s)
     s = re.sub(r"\s*事后复盘参考：.*$", "", s)
     s = re.sub(r"[（(]\s*(?:修改|修订|补充|备注)[^)）]*[)）]", "", s)
-    s = re.sub(r"[\s\u3000·•|,，。；;:：\-_/]+", "", s)
+    # Collapse whitespace & non-semantic separators only; preserve +/- signs, <>= comparators, %, digits, units
+    s = re.sub(r"[\s\u3000·•|,，。；;:：_]+", "", s)
     return s
 
 
@@ -363,19 +364,44 @@ def normalize_distilled_record(
         summary = str(kp.get("summary") or kp.get("content") or "").strip()
         if not title and not summary:
             continue
-        quotes_out: list[dict[str, str]] = []
+        quotes_out: list[dict[str, Any]] = []
         for q in kp.get("raw_quotes") or []:
             if isinstance(q, dict):
                 qtext = str(q.get("text") or "").strip()
                 if qtext:
-                    quotes_out.append({
-                        "et_hhmm": str(q.get("et_hhmm") or "--:--").strip(),
+                    raw_ts = str(q.get("timestamp") or q.get("created_at") or q.get("ts") or "").strip()
+                    q_hhmm = str(q.get("et_hhmm") or "").strip()
+                    q_date = str(q.get("date_et") or "").strip()
+                    if raw_ts:
+                        try:
+                            ts_s = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+                            dt_q = datetime.fromisoformat(ts_s)
+                            if dt_q.tzinfo is not None:
+                                dt_et = dt_q.astimezone(ET)
+                                if not re.fullmatch(r"\d{2}:\d{2}", q_hhmm):
+                                    q_hhmm = dt_et.strftime("%H:%M")
+                                if not q_date:
+                                    q_date = dt_et.date().isoformat()
+                        except ValueError:
+                            pass
+                    if not q_hhmm:
+                        q_hhmm = "--:--"
+                    q_rec: dict[str, Any] = {
+                        "et_hhmm": q_hhmm,
                         "text": qtext,
                         "message_id": str(q.get("message_id") or "").strip(),
-                    })
+                    }
+                    if raw_ts:
+                        q_rec["timestamp"] = raw_ts
+                    if q_date:
+                        q_rec["date_et"] = q_date
+                    q_imgs = [str(x).strip() for x in (q.get("local_images") or []) if str(x).strip()]
+                    if q_imgs:
+                        q_rec["local_images"] = q_imgs
+                    quotes_out.append(q_rec)
             elif isinstance(q, str) and q.strip():
                 quotes_out.append({"et_hhmm": "--:--", "text": q.strip(), "message_id": ""})
-        kps_out.append({
+        kp_rec: dict[str, Any] = {
             "id": str(kp.get("id") or f"{date_et}-kp-{idx + 1}").strip(),
             "title": title,
             "category": str(kp.get("category") or "综合观察").strip(),
@@ -388,7 +414,14 @@ def normalize_distilled_record(
             "case_example": str(kp.get("case_example") or "").strip(),
             "raw_quotes": quotes_out,
             "local_images": [str(x).strip() for x in (kp.get("local_images") or []) if str(x).strip()],
-        })
+        }
+        if str(kp.get("et_hhmm") or "").strip():
+            kp_rec["et_hhmm"] = str(kp.get("et_hhmm")).strip()
+        if str(kp.get("timestamp") or "").strip():
+            kp_rec["timestamp"] = str(kp.get("timestamp")).strip()
+        if str(kp.get("date_et") or "").strip():
+            kp_rec["date_et"] = str(kp.get("date_et")).strip()
+        kps_out.append(kp_rec)
 
     ticker_rules: list[dict[str, str]] = []
     for tr in obj.get("ticker_rules") or []:
@@ -1623,20 +1656,23 @@ def _scrub_share_rsi_text(text: Any) -> str:
         return ""
     # Strip parenthesized private performance / PnL / dollar clauses
     s = re.sub(
-        r"[（(][^()（）]*(?:\$|USD|美元|盈亏|净赚|净亏|胜率|权益|回撤|实测累计|合计影响|净影响)[^()（）]*[）)]",
-        "",
-        s,
-    )
-    # Strip inline private PnL, win-rate, equity, and drawdown metric clauses
-    s = re.sub(
-        r"[，,；;]?\s*(?:实测|累计|合计|总|净|账户|组合)?(?:盈亏|净赚|净亏|净收益|回撤|权益|胜率|win[\s_-]*rate|pnl|equity)[:：\s=]*[+-]?\$?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|USD|美元|元)?[^。；;\n]*",
+        r"[（(][^()（）]*(?:\$|US\$|USD|美元|美金|盈亏|净赚|净亏|胜率|权益|回撤|实测累计|合计影响|净影响)[^()（）]*[）)]",
         "",
         s,
         flags=re.IGNORECASE,
     )
-    # Strip any remaining signed/unsigned currency amounts ($..., -$..., $-..., ... USD, ... 美元)
+    # Strip inline private PnL, win-rate, equity, and drawdown metric clauses (handles USD 812.25, -$320.50, 953.21 美元)
     s = re.sub(
-        r"(?:[+-]?\$\s*[+-]?\d[\d,]*(?:\.\d+)?|\b[+-]?\d[\d,]*(?:\.\d+)?\s*(?:USD|美元)\b)",
+        r"[，,；;]?\s*(?:实测|累计|合计|总|净|账户|组合)?(?:盈亏|亏损|净赚|净亏|收益|净收益|回撤|权益|胜率|win[\s_-]*rate|pnl|equity)[:：\s=]*"
+        r"(?:(?:[+-]?\s*(?:USD|US\$|\$)\s*[+-]?\s*\d[\d,]*(?:\.\d+)?)|(?:[+-]?\s*\d[\d,]*(?:\.\d+)?\s*(?:%|USD|美元|美金|元)?))"
+        r"[^。；;\n]*",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # Strip any remaining signed/unsigned currency amounts (prefix USD/US$/$ or suffix USD/美元/美金), including CJK-adjacent
+    s = re.sub(
+        r"(?:[+-]?\s*(?:USD|US\$|\$)\s*[+-]?\s*\d[\d,]*(?:\.\d+)?|[+-]?\d[\d,]*(?:\.\d+)?\s*(?:USD|美元|美金))",
         "[脱敏金额]",
         s,
         flags=re.IGNORECASE,
@@ -2048,6 +2084,30 @@ wrangler pages deploy "{out_dir}" --project-name junkman-study-share
 """
 
 
+EXPORT_MARKER_FILE = ".junkman_share_export.json"
+
+
+def _validate_safe_export_dest(hub: Path, dest: Path) -> None:
+    hub_res = hub.resolve()
+    dest_res = dest.resolve()
+    if dest_res == Path("/").resolve() or dest_res == Path.home().resolve():
+        raise DistillationError(f"拒绝导出到根目录或用户主目录: {dest}")
+    if dest_res == hub_res or dest_res in hub_res.parents:
+        raise DistillationError(f"拒绝导出到知识库根目录或其父目录: {dest}")
+    for protected in ("raw", "distilled", "bundles", "rsi_reviews", "cache"):
+        prot_res = (hub_res / protected).resolve()
+        if dest_res == prot_res or prot_res in dest_res.parents:
+            raise DistillationError(f"拒绝导出到知识库受保护子目录 {protected}: {dest}")
+    if dest.exists():
+        if not dest.is_dir():
+            raise DistillationError(f"导出目标存在且不是目录: {dest}")
+        has_entries = any(dest.iterdir())
+        if has_entries and not (dest / EXPORT_MARKER_FILE).is_file():
+            raise DistillationError(
+                f"目标目录非空且缺少导出标记文件 {EXPORT_MARKER_FILE}，拒绝覆盖以免误删无关文件: {dest}"
+            )
+
+
 def export_static_site(
     hub_dir: Path | str,
     out_dir: Path | str,
@@ -2061,6 +2121,7 @@ def export_static_site(
         raise ValueError("静态导出仅支持分享视图 'share'")
     hub = Path(hub_dir)
     dest = Path(out_dir)
+    _validate_safe_export_dest(hub, dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tpl = DEFAULT_UI_TEMPLATE if ui_template_path is None else Path(ui_template_path)
     if not tpl.exists():
@@ -2071,6 +2132,7 @@ def export_static_site(
 
     staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.staging.", dir=str(dest.parent)))
     old_backup: Path | None = None
+    swapped = False
     try:
         assets_copied = 0
         assets_dir = staging / "assets"
@@ -2106,22 +2168,31 @@ def export_static_site(
             _render_share_deploy_guide(dest, with_password_gate=with_password_gate),
             encoding="utf-8",
         )
+        (staging / EXPORT_MARKER_FILE).write_text(
+            json.dumps({"managed_by": "junkman_distiller.export_static_site", "profile": "share"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
         if dest.exists():
-            old_backup = Path(tempfile.mkdtemp(prefix=f".{dest.name}.old.", dir=str(dest.parent)))
-            shutil.rmtree(old_backup, ignore_errors=True)
+            old_backup = dest.parent / f".{dest.name}.old.{os.getpid()}.{int(datetime.now(timezone.utc).timestamp() * 1000)}"
             dest.rename(old_backup)
         staging.rename(dest)
-    except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
-        if old_backup is not None and old_backup.exists() and not dest.exists():
+        if not (dest / "index.html").is_file() or not (dest / "data.json").is_file():
+            raise DistillationError("导出目录切换后缺少关键静态产物")
+        swapped = True
+    except Exception as exc:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if not swapped and old_backup is not None and old_backup.exists() and not dest.exists():
             try:
                 old_backup.rename(dest)
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                raise DistillationError(
+                    f"导出目录替换失败且自动回滚失败，原目录完整保留于备份路径: {old_backup} ({rb_exc})"
+                ) from exc
         raise
     finally:
-        if old_backup is not None and old_backup.exists():
+        if swapped and old_backup is not None and old_backup.exists():
             shutil.rmtree(old_backup, ignore_errors=True)
 
     return {

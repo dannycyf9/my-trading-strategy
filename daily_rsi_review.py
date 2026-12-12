@@ -497,10 +497,13 @@ def _extract_kp_evidence_dt(
     day_date_et: str,
     bucket: str,
     opened_hhmm: str,
-) -> tuple[datetime | None, bool, str]:
+) -> tuple[datetime | None, bool, str, list[dict[str, Any]], bool]:
     raw_quotes = kp.get("raw_quotes") or []
     matching_dts: list[tuple[datetime, bool]] = []
+    matching_quotes: list[dict[str, Any]] = []
     all_dts: list[tuple[datetime, bool]] = []
+    matched_missing_ts = False
+    any_missing_ts = False
     for rq in raw_quotes:
         if not isinstance(rq, dict):
             continue
@@ -509,26 +512,101 @@ def _extract_kp_evidence_dt(
             date_et=str(rq.get("date_et") or day_date_et),
             hhmm_raw=rq.get("et_hhmm"),
         )
+        q_text = str(rq.get("text") or "").lower()
+        q_matched = False
+        if q_text:
+            q_matched, _ = _match_root_cause_reasons(q_text, bucket, opened_hhmm)
+        if q_matched:
+            matching_quotes.append(rq)
         if q_dt is not None:
             all_dts.append((q_dt, q_submin))
-            q_text = str(rq.get("text") or "").lower()
-            if q_text:
-                q_matched, _ = _match_root_cause_reasons(q_text, bucket, opened_hhmm)
-                if q_matched:
-                    matching_dts.append((q_dt, q_submin))
-    if matching_dts:
+            if q_matched:
+                matching_dts.append((q_dt, q_submin))
+        else:
+            any_missing_ts = True
+            if q_matched:
+                matched_missing_ts = True
+
+    if matching_quotes:
+        if matched_missing_ts or not matching_dts:
+            return None, False, "", matching_quotes, any_missing_ts
         chosen_dt, chosen_submin = min(matching_dts, key=lambda x: x[0])
-        return chosen_dt, chosen_submin, chosen_dt.strftime("%H:%M")
-    if all_dts:
-        # Summary blended across quotes without per-quote attribution -> conservatively bind to latest quote
+        return chosen_dt, chosen_submin, chosen_dt.strftime("%H:%M"), matching_quotes, any_missing_ts
+    if raw_quotes:
+        if any_missing_ts or not all_dts:
+            return None, False, "", matching_quotes, True
         chosen_dt, chosen_submin = max(all_dts, key=lambda x: x[0])
-        return chosen_dt, chosen_submin, chosen_dt.strftime("%H:%M")
+        return chosen_dt, chosen_submin, chosen_dt.strftime("%H:%M"), matching_quotes, False
+
     direct_dt, direct_submin = _parse_et_datetime_and_precision(
         iso_raw=kp.get("timestamp") or kp.get("created_at"),
         date_et=str(kp.get("date_et") or day_date_et),
         hhmm_raw=_extract_kp_et_hhmm(kp),
     )
-    return direct_dt, direct_submin, (direct_dt.strftime("%H:%M") if direct_dt is not None else "")
+    return direct_dt, direct_submin, (direct_dt.strftime("%H:%M") if direct_dt is not None else ""), matching_quotes, False
+
+
+def _compare_et_instants(
+    kp_dt: datetime | None,
+    kp_submin: bool,
+    trade_dt: datetime | None,
+    trade_submin: bool,
+) -> str:
+    if kp_dt is None or trade_dt is None:
+        return "UNKNOWN_TIME"
+    same_min = (
+        kp_dt.year == trade_dt.year
+        and kp_dt.month == trade_dt.month
+        and kp_dt.day == trade_dt.day
+        and kp_dt.hour == trade_dt.hour
+        and kp_dt.minute == trade_dt.minute
+    )
+    if same_min and not (kp_submin and trade_submin):
+        return "UNKNOWN_TIME"
+    if kp_dt < trade_dt:
+        return "PRE_TRADE"
+    if kp_dt > trade_dt:
+        return "POST_TRADE"
+    return "UNKNOWN_TIME"
+
+
+def _kp_has_verified_pretrade_image(
+    kp: dict[str, Any],
+    hub_dir: Path | None,
+    *,
+    day_date_et: str,
+    trade_open_dt: datetime | None,
+    trade_submin: bool,
+    timing_rel: str,
+    matching_quotes: list[dict[str, Any]],
+) -> bool:
+    if hub_dir is None or timing_rel != "PRE_TRADE":
+        return False
+    # Check per-quote attached images first when matched quotes declare local_images
+    quote_imgs = [
+        str(x).strip()
+        for q in matching_quotes
+        for x in (q.get("local_images") or [])
+        if str(x).strip()
+    ]
+    if quote_imgs:
+        for rel in quote_imgs:
+            if jd.resolve_safe_image_path(hub_dir, rel) is not None:
+                return True
+        return False
+    # Otherwise KP-level images only count if ALL quotes in this KP are pre-trade
+    raw_quotes = kp.get("raw_quotes") or []
+    for rq in raw_quotes:
+        if not isinstance(rq, dict):
+            continue
+        q_dt, q_sub = _parse_et_datetime_and_precision(
+            iso_raw=rq.get("timestamp") or rq.get("created_at") or rq.get("ts"),
+            date_et=str(rq.get("date_et") or day_date_et),
+            hhmm_raw=rq.get("et_hhmm"),
+        )
+        if _compare_et_instants(q_dt, q_sub, trade_open_dt, trade_submin) != "PRE_TRADE":
+            return False
+    return _kp_has_verified_image(kp, hub_dir)
 
 
 def cross_match_junkman(
@@ -572,32 +650,22 @@ def cross_match_junkman(
             root_matched, root_reasons = _match_root_cause_reasons(kp_text, bucket, hhmm)
             reasons.extend(root_reasons)
 
-            kp_dt, kp_submin, kp_hhmm = _extract_kp_evidence_dt(
+            kp_dt, kp_submin, kp_hhmm, matching_quotes, _ = _extract_kp_evidence_dt(
                 kp,
                 day_date_et=day_date_et,
                 bucket=bucket,
                 opened_hhmm=hhmm,
             )
-            if kp_dt is not None and trade_open_dt is not None:
-                same_min = (
-                    kp_dt.year == trade_open_dt.year
-                    and kp_dt.month == trade_open_dt.month
-                    and kp_dt.day == trade_open_dt.day
-                    and kp_dt.hour == trade_open_dt.hour
-                    and kp_dt.minute == trade_open_dt.minute
-                )
-                if same_min and not (kp_submin and trade_submin):
-                    timing_rel = "UNKNOWN_TIME"
-                elif kp_dt < trade_open_dt:
-                    timing_rel = "PRE_TRADE"
-                elif kp_dt > trade_open_dt:
-                    timing_rel = "POST_TRADE"
-                else:
-                    timing_rel = "UNKNOWN_TIME"
-            else:
-                timing_rel = "UNKNOWN_TIME"
-
-            kp_has_images = _kp_has_verified_image(kp, hub_p)
+            timing_rel = _compare_et_instants(kp_dt, kp_submin, trade_open_dt, trade_submin)
+            kp_has_images = _kp_has_verified_pretrade_image(
+                kp,
+                hub_p,
+                day_date_et=day_date_et,
+                trade_open_dt=trade_open_dt,
+                trade_submin=trade_submin,
+                timing_rel=timing_rel,
+                matching_quotes=matching_quotes,
+            )
             if ticker_matched and root_matched and len(reasons) >= 2:
                 pair = (str(tr.get("trade_id") or ""), str(kp.get("id") or kp.get("title") or ""))
                 if pair in seen_pairs:

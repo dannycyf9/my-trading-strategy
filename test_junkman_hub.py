@@ -810,6 +810,7 @@ class JunkmanHubTests(unittest.TestCase):
             share_dir = Path(tmp) / "share_atomic"
             stale_dir = share_dir / "assets"
             stale_dir.mkdir(parents=True, exist_ok=True)
+            (share_dir / jd.EXPORT_MARKER_FILE).write_text('{"managed_by":"junkman_distiller.export_static_site"}', encoding="utf-8")
             (stale_dir / "withdrawn_old.png").write_bytes(b"\x89PNG\r\n\x1a\nOLD")
             rec_with_bad = {
                 "date_et": "2026-12-11",
@@ -894,6 +895,87 @@ class JunkmanHubTests(unittest.TestCase):
             v1_kept = next(x for x in merged if x["id"] == "same")
             self.assertEqual(v1_kept["lifecycle_stage"], "HUMAN_APPROVED")
             self.assertEqual(v1_kept["suggested_change"], "t1")
+
+    def test_14_u0_01_u0_02_u1_06_safe_export_prefix_usd_and_sign_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+
+            # U0-01a: Non-empty unmanaged directory with unrelated.txt is rejected untouched
+            unmanaged = Path(tmp) / "unmanaged_dir"
+            unmanaged.mkdir()
+            (unmanaged / "unrelated.txt").write_text("KEEP_ME", encoding="utf-8")
+            with self.assertRaisesRegex(jd.DistillationError, "导出标记文件"):
+                jd.export_static_site(hub, unmanaged, profile="share", with_password_gate=True)
+            self.assertEqual((unmanaged / "unrelated.txt").read_text(encoding="utf-8"), "KEEP_ME")
+
+            # U0-01b: Refuses exporting into hub root or raw/
+            with self.assertRaisesRegex(jd.DistillationError, "知识库根目录"):
+                jd.export_static_site(hub, hub, profile="share", with_password_gate=True)
+            with self.assertRaisesRegex(jd.DistillationError, "受保护子目录"):
+                jd.export_static_site(hub, hub / "raw", profile="share", with_password_gate=True)
+
+            # U0-01c: Swap failure followed by rollback failure preserves backup and reports path
+            managed = Path(tmp) / "managed_export"
+            jd.export_static_site(hub, managed, profile="share", with_password_gate=True)
+            orig_rename = Path.rename
+            def failing_rename(self_p, target):
+                if ".staging." in str(self_p) or (str(self_p).endswith(".old." + str(self_p).split(".old.")[-1]) and target == managed):
+                    raise OSError("simulated rename failure")
+                return orig_rename(self_p, target)
+            with patch.object(Path, "rename", failing_rename):
+                with self.assertRaisesRegex(jd.DistillationError, "备份路径"):
+                    jd.export_static_site(hub, managed, profile="share", with_password_gate=True)
+            old_backups = list(Path(tmp).glob("*.old.*"))
+            self.assertEqual(len(old_backups), 1)
+            self.assertTrue((old_backups[0] / "index.html").is_file())
+
+            # U0-02: Prefix USD ("净亏 USD 812.25") & suffix ("累计亏损 953.21 美元") scrubbed in BOTH data.json & index.html
+            raw_u02 = {
+                "date_et": "2026-12-12",
+                "title": "2026-12-12｜前置USD脱敏反例",
+                "one_line_summary": "测试前置USD",
+                "knowledge_points": [{"title": "要点", "tickers": ["SPX"], "summary": "内容"}],
+                "rsi_proposals": [{
+                    "id": "rsi-u002-exact",
+                    "engine": "FLOW",
+                    "title": "限制回撤",
+                    "hypothesis": "净亏 USD 812.25 后必须收紧",
+                    "suggested_change": "累计亏损 953.21 美元后减仓；保留 |z_vwap| <= 1.0 参数",
+                    "note": "PRIVATE_U002_NOTE",
+                }],
+            }
+            ext_u02 = Path(tmp) / "u02.json"
+            ext_u02.write_text(json.dumps(raw_u02, ensure_ascii=False), encoding="utf-8")
+            jd.apply_distillation_file(hub, ext_u02)
+
+            clean_share = Path(tmp) / "clean_share"
+            jd.export_static_site(hub, clean_share, profile="share", with_password_gate=True)
+            d_txt = (clean_share / "data.json").read_text(encoding="utf-8")
+            h_txt = (clean_share / "index.html").read_text(encoding="utf-8")
+            for forbidden in ("812.25", "953.21", "PRIVATE_U002_NOTE"):
+                self.assertNotIn(forbidden, d_txt)
+                self.assertNotIn(forbidden, h_txt)
+            self.assertIn("z_vwap", d_txt)
+
+            # U1-06: Preserving '-' / '<' operators distinguishes "变化率 < -20%" from "变化率 < 20%"
+            p_neg = {
+                "id": "rsi-sign-test",
+                "engine": "PULSE",
+                "title": "负阈值门控",
+                "hypothesis": "回撤触发验证",
+                "suggested_change": "变化率 < -20%",
+            }
+            jd.merge_rsi_proposals(hub, [p_neg])
+            jd.update_rsi_proposal_status(hub, "rsi-sign-test", "BACKTEST_CHECK", "测")
+            jd.update_rsi_proposal_status(hub, "rsi-sign-test", "HUMAN_APPROVED", "批", approver="yifan")
+            cnt_before_pos = len(json.loads((hub / "rsi_proposals.json").read_text(encoding="utf-8")))
+            p_pos = dict(p_neg, suggested_change="变化率 < 20%")
+            after_pos = jd.merge_rsi_proposals(hub, [p_pos])
+            self.assertEqual(len(after_pos), cnt_before_pos + 1)
+            old_v = next(x for x in after_pos if x["id"] == "rsi-sign-test")
+            self.assertEqual(old_v["suggested_change"], "变化率 < -20%")
+            self.assertTrue(any(x["suggested_change"] == "变化率 < 20%" and x["lifecycle_stage"] == "HYPOTHESIS" for x in after_pos))
 
 
 if __name__ == "__main__":
