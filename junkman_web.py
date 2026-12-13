@@ -146,7 +146,7 @@ def make_handler(
                     with_gate = bool(body.get("with_password_gate"))
                 else:
                     with_gate = bool(saved_cfg.get("with_password_gate", False))
-                out_dir = hub / "exports" / "share"
+                out_dir = hub / jd.DEFAULT_SHARE_EXPORT_SUBDIR
                 try:
                     res = jd.export_static_site(
                         hub,
@@ -204,7 +204,7 @@ def make_handler(
                     if save_only:
                         self._send_json(HTTPStatus.OK, {"ok": True, "saved": True, "deploy_config": cfg})
                         return
-                    out_dir = hub / "exports" / "share"
+                    out_dir = hub / jd.DEFAULT_SHARE_EXPORT_SUBDIR
                     exp = jd.export_static_site(
                         hub,
                         out_dir,

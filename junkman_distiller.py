@@ -1609,6 +1609,9 @@ def _sanitize_record_for_profile(
         for kp in copy_rec.get("knowledge_points") or []:
             if not isinstance(kp, dict):
                 continue
+            for rq in kp.get("raw_quotes") or []:
+                if isinstance(rq, dict):
+                    rq.pop("local_images", None)
             mapped_imgs: list[str] = []
             for rel in kp.get("local_images") or []:
                 rel_s = str(rel).strip()
@@ -2059,6 +2062,7 @@ def _render_share_deploy_guide(out_dir: Path, with_password_gate: bool) -> str:
         if with_password_gate
         else ""
     )
+    display_dir = f"./{out_dir.name}" if out_dir.is_absolute() else str(out_dir)
     return f"""# 部署到 Cloudflare Pages（统一分享版 · 含只读 RSI 看板）
 
 此导出目录包含 `junk_man` 体系手册、每日蒸馏复盘（含原话与本地打包图解）以及**只读版 RSI 引擎优化看板**；已剥离你的全部本机绝对路径、API 状态与所有写入/修改按钮。
@@ -2073,7 +2077,7 @@ npm install -g wrangler
 wrangler login
 
 # 2. 部署静态站到 Cloudflare Pages（首次会自动创建项目）
-wrangler pages deploy "{out_dir}" --project-name junkman-study-share
+wrangler pages deploy "{display_dir}" --project-name junkman-study-share
 {pwd_cmd}```
 
 ## 方式二：Cloudflare Zero Trust Access（按好友邮箱白名单登录，50 人内免费）
@@ -2085,9 +2089,43 @@ wrangler pages deploy "{out_dir}" --project-name junkman-study-share
 
 
 EXPORT_MARKER_FILE = ".junkman_share_export.json"
+EXPORT_MARKER_MANAGED_BY = "junkman_distiller.export_static_site"
+EXPORT_MARKER_PROFILE = "share"
+DEFAULT_SHARE_EXPORT_SUBDIR = Path("exports") / "share_managed"
+_LEGACY_SHARE_TOP_ENTRIES = frozenset({"index.html", "data.json", "DEPLOY_CLOUDFLARE.md", "assets", "functions"})
 
 
-def _validate_safe_export_dest(hub: Path, dest: Path) -> None:
+def _read_valid_export_marker(dest: Path) -> bool:
+    if dest.is_symlink() or not dest.is_dir():
+        return False
+    marker = dest / EXPORT_MARKER_FILE
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        parsed = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    return (
+        isinstance(parsed, dict)
+        and parsed.get("managed_by") == EXPORT_MARKER_MANAGED_BY
+        and parsed.get("profile") == EXPORT_MARKER_PROFILE
+    )
+
+
+def _is_pure_legacy_share_dir(dest: Path) -> bool:
+    if dest.is_symlink() or not dest.is_dir():
+        return False
+    if (dest / EXPORT_MARKER_FILE).exists() or (dest / EXPORT_MARKER_FILE).is_symlink():
+        return False
+    if not (dest / "index.html").is_file() or not (dest / "data.json").is_file():
+        return False
+    entries = list(dest.iterdir())
+    return all(e.name in _LEGACY_SHARE_TOP_ENTRIES for e in entries)
+
+
+def _validate_export_target_base(hub: Path, dest: Path) -> None:
+    if dest.is_symlink():
+        raise DistillationError(f"拒绝导出到符号链接路径: {dest}")
     hub_res = hub.resolve()
     dest_res = dest.resolve()
     if dest_res == Path("/").resolve() or dest_res == Path.home().resolve():
@@ -2098,14 +2136,103 @@ def _validate_safe_export_dest(hub: Path, dest: Path) -> None:
         prot_res = (hub_res / protected).resolve()
         if dest_res == prot_res or prot_res in dest_res.parents:
             raise DistillationError(f"拒绝导出到知识库受保护子目录 {protected}: {dest}")
+
+
+def _validate_safe_export_dest(hub: Path, dest: Path) -> None:
+    _validate_export_target_base(hub, dest)
     if dest.exists():
         if not dest.is_dir():
             raise DistillationError(f"导出目标存在且不是目录: {dest}")
         has_entries = any(dest.iterdir())
-        if has_entries and not (dest / EXPORT_MARKER_FILE).is_file():
+        if has_entries and not _read_valid_export_marker(dest):
+            if _is_pure_legacy_share_dir(dest):
+                raise DistillationError(
+                    f"目标目录为缺少导出标记 {EXPORT_MARKER_FILE} 的旧版分享目录，拒绝覆盖删除；"
+                    f"请改用专用目录 knowledge_hub/{DEFAULT_SHARE_EXPORT_SUBDIR} 或显式使用 --upgrade-legacy-export 保留备份升级: {dest}"
+                )
             raise DistillationError(
-                f"目标目录非空且缺少导出标记文件 {EXPORT_MARKER_FILE}，拒绝覆盖以免误删无关文件: {dest}"
+                f"目标目录非空且导出标记文件 {EXPORT_MARKER_FILE} 缺失、损坏或归属无效（或混有无关文件），拒绝覆盖以免误删文件: {dest}"
             )
+
+
+def upgrade_legacy_share_export(
+    hub_dir: Path | str,
+    legacy_dir: Path | str,
+    *,
+    with_password_gate: bool = True,
+    ui_template_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Upgrade a pure pre-marker share export directory without losing old files."""
+    hub = Path(hub_dir)
+    dest = Path(legacy_dir)
+    _validate_export_target_base(hub, dest)
+    if _read_valid_export_marker(dest):
+        return {
+            "upgraded": False,
+            **export_static_site(
+                hub,
+                dest,
+                profile="share",
+                with_password_gate=with_password_gate,
+                ui_template_path=ui_template_path,
+            ),
+        }
+    if not _is_pure_legacy_share_dir(dest):
+        raise DistillationError(
+            f"目录不是纯净的旧版分享导出（含无关文件、符号链接或损坏标记），拒绝升级以免误删文件: {dest}"
+        )
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fresh_dir = Path(tempfile.mkdtemp(prefix=f".{dest.name}.upgrade_fresh.", dir=str(dest.parent)))
+    backup_dir = dest.parent / f"{dest.name}.legacy_backup.{int(datetime.now(timezone.utc).timestamp() * 1000)}_{os.getpid()}"
+    try:
+        fresh_dir.rmdir()
+        exp = export_static_site(
+            hub,
+            fresh_dir,
+            profile="share",
+            with_password_gate=with_password_gate,
+            ui_template_path=ui_template_path,
+        )
+        if not _read_valid_export_marker(fresh_dir):
+            raise DistillationError("新版升级目录缺少有效导出标记")
+        for req_name in ("index.html", "data.json", "DEPLOY_CLOUDFLARE.md"):
+            fp = fresh_dir / req_name
+            if not fp.is_file():
+                raise DistillationError(f"新版升级目录缺少 {req_name}")
+            txt = fp.read_text(encoding="utf-8")
+            if "/Users/" in txt or "raw/images/" in txt:
+                raise DistillationError(f"新版升级目录 {req_name} 仍含本地路径，中止切换")
+        if with_password_gate:
+            mw = fresh_dir / "functions" / "_middleware.js"
+            if not mw.is_file() or mw.read_text(encoding="utf-8") != _CLOUDFLARE_MIDDLEWARE_JS:
+                raise DistillationError("新版升级目录密码门中间件校验失败")
+
+        dest.rename(backup_dir)
+        try:
+            fresh_dir.rename(dest)
+        except Exception as exc:
+            try:
+                if backup_dir.exists() and not dest.exists():
+                    backup_dir.rename(dest)
+            except OSError as rb_exc:
+                raise DistillationError(
+                    f"旧版分享升级切换与自动回滚均失败，旧版完整保留于 {backup_dir} ({rb_exc})"
+                ) from exc
+            raise
+    except Exception:
+        if fresh_dir.exists():
+            shutil.rmtree(fresh_dir, ignore_errors=True)
+        raise
+
+    return {
+        "upgraded": True,
+        "verified": True,
+        "legacy_backup_dir": str(backup_dir),
+        **exp,
+        "out_dir": str(dest),
+        "index_html": str(dest / "index.html"),
+    }
 
 
 def export_static_site(
@@ -2169,7 +2296,10 @@ def export_static_site(
             encoding="utf-8",
         )
         (staging / EXPORT_MARKER_FILE).write_text(
-            json.dumps({"managed_by": "junkman_distiller.export_static_site", "profile": "share"}, ensure_ascii=False) + "\n",
+            json.dumps(
+                {"managed_by": EXPORT_MARKER_MANAGED_BY, "profile": EXPORT_MARKER_PROFILE},
+                ensure_ascii=False,
+            ) + "\n",
             encoding="utf-8",
         )
 
@@ -2227,6 +2357,7 @@ def main() -> int:
     parser.add_argument("--seed-archive", action="store_true", help="Initialize/update playbook & archive seed records from research_archive/")
     parser.add_argument("--apply-distillation", default="", help="Apply external/Antigravity distilled JSON file into knowledge_hub")
     parser.add_argument("--export-site", default="", help="Export unified read-only share static site directory for Cloudflare Pages")
+    parser.add_argument("--upgrade-legacy-export", action="store_true", help="Non-destructively upgrade a legacy pre-marker share export directory while keeping a backup")
     parser.add_argument("--profile", choices=("share", "public", "friends"), default="share", help=argparse.SUPPRESS)
     parser.add_argument("--with-password-gate", action="store_true", help="Include Cloudflare Pages Functions server-side SITE_PASSWORD gate")
     parser.add_argument("--deploy-cf-project", default="", help="Deploy exported share site to this Cloudflare Pages project via wrangler")
@@ -2317,12 +2448,19 @@ def main() -> int:
     exported_dir: Path | None = None
     if args.export_site:
         exported_dir = Path(args.export_site).expanduser()
-        exp = export_static_site(
-            hub,
-            exported_dir,
-            profile=args.profile,
-            with_password_gate=effective_password_gate,
-        )
+        if args.upgrade_legacy_export and _is_pure_legacy_share_dir(exported_dir):
+            exp = upgrade_legacy_share_export(
+                hub,
+                exported_dir,
+                with_password_gate=effective_password_gate,
+            )
+        else:
+            exp = export_static_site(
+                hub,
+                exported_dir,
+                profile=args.profile,
+                with_password_gate=effective_password_gate,
+            )
         print(json.dumps({"action": "export_site", **exp}, ensure_ascii=False, indent=2))
 
     target_proj = args.deploy_cf_project.strip().lower()
@@ -2344,7 +2482,7 @@ def main() -> int:
             print(json.dumps({"action": "deploy_cloudflare", "status": "skipped_not_configured"}, ensure_ascii=False, indent=2))
         else:
             if exported_dir is None:
-                exported_dir = hub / "exports" / "share"
+                exported_dir = hub / DEFAULT_SHARE_EXPORT_SUBDIR
                 exp = export_static_site(
                     hub,
                     exported_dir,

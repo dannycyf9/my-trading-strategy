@@ -352,7 +352,7 @@ class JunkmanHubTests(unittest.TestCase):
             exp_obj = json.loads(raw_exp.decode("utf-8"))
             self.assertTrue(exp_obj["ok"])
             self.assertEqual(exp_obj["profile"], "share")
-            self.assertTrue(Path(exp_obj["out_dir"]).name == "share")
+            self.assertEqual(Path(exp_obj["out_dir"]).name, Path(jd.DEFAULT_SHARE_EXPORT_SUBDIR).name)
 
             code_bad, _ = _invoke("GET", "/media/../../.env_fake")
             self.assertEqual(code_bad, 404)
@@ -515,11 +515,11 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertTrue(jd.load_hub_config(hub)["with_password_gate"])
 
             # R0-05: omitting with_password_gate on /api/export preserves True; explicit False on /api/deploy rejects 400 cleanly
-            (share_dir_web := hub / "exports" / "share" / "functions" / "_middleware.js").unlink(missing_ok=True)
+            (share_dir_web := hub / jd.DEFAULT_SHARE_EXPORT_SUBDIR / "functions" / "_middleware.js").unlink(missing_ok=True)
             code_exp_omit, res_exp_omit = _invoke_post("/api/export", {})
             self.assertEqual(code_exp_omit, 200)
             self.assertTrue(res_exp_omit["with_password_gate"])
-            self.assertTrue((hub / "exports" / "share" / "functions" / "_middleware.js").exists())
+            self.assertTrue((hub / jd.DEFAULT_SHARE_EXPORT_SUBDIR / "functions" / "_middleware.js").exists())
 
             with patch.object(jd, "deploy_to_cloudflare_pages") as mock_blocked_deploy:
                 code_no_gate, res_no_gate = _invoke_post("/api/deploy", {"project_name": "other-proj", "with_password_gate": False})
@@ -810,7 +810,10 @@ class JunkmanHubTests(unittest.TestCase):
             share_dir = Path(tmp) / "share_atomic"
             stale_dir = share_dir / "assets"
             stale_dir.mkdir(parents=True, exist_ok=True)
-            (share_dir / jd.EXPORT_MARKER_FILE).write_text('{"managed_by":"junkman_distiller.export_static_site"}', encoding="utf-8")
+            (share_dir / jd.EXPORT_MARKER_FILE).write_text(
+                '{"managed_by":"junkman_distiller.export_static_site","profile":"share"}',
+                encoding="utf-8",
+            )
             (stale_dir / "withdrawn_old.png").write_bytes(b"\x89PNG\r\n\x1a\nOLD")
             rec_with_bad = {
                 "date_et": "2026-12-11",
@@ -976,6 +979,106 @@ class JunkmanHubTests(unittest.TestCase):
             old_v = next(x for x in after_pos if x["id"] == "rsi-sign-test")
             self.assertEqual(old_v["suggested_change"], "变化率 < -20%")
             self.assertTrue(any(x["suggested_change"] == "变化率 < 20%" and x["lifecycle_stage"] == "HYPOTHESIS" for x in after_pos))
+
+    def test_15_v0_06_v0_07_v2_01_quote_image_scrub_strict_marker_and_legacy_upgrade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            valid_img_dir = hub / "raw" / "images" / "2026-12-12"
+            valid_img_dir.mkdir(parents=True, exist_ok=True)
+            valid_rel = "raw/images/2026-12-12/kp_ok.png"
+            (hub / valid_rel).write_bytes(b"\x89PNG\r\n\x1a\nOKPNG")
+
+            ext = Path(tmp) / "v06.json"
+            ext.write_text(json.dumps({
+                "date_et": "2026-12-12",
+                "title": "2026-12-12｜V0-06引文路径清理",
+                "one_line_summary": "测试引文路径擦除",
+                "knowledge_points": [{
+                    "title": "包含引文路径",
+                    "tickers": ["SPX"],
+                    "summary": "要点内容",
+                    "raw_quotes": [{
+                        "et_hhmm": "09:40",
+                        "text": "引文原文",
+                        "local_images": ["/Users/EXAMPLE/private.png"],
+                    }],
+                    "local_images": [valid_rel],
+                }],
+                "rsi_proposals": [{
+                    "id": "rsi-v06",
+                    "engine": "SPX",
+                    "title": "风控条目",
+                    "hypothesis": "净亏 USD 410.00 后收紧",
+                    "suggested_change": "保持参数一致",
+                    "note": "SECRET_NOTE",
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            jd.apply_distillation_file(hub, ext)
+
+            # V0-06: Exporting with an absolute out_dir must leave zero /Users/ or quote local_images or raw/images/ in ALL files
+            abs_out = Path(tmp) / "abs_share_out"
+            exp = jd.export_static_site(hub, abs_out, profile="share", with_password_gate=True)
+            self.assertEqual(exp["out_dir"], str(abs_out))
+            self.assertTrue((abs_out / "functions" / "_middleware.js").is_file())
+            self.assertTrue((abs_out / "assets" / "2026-12-12_kp_ok.png").is_file())
+            for fpath in abs_out.rglob("*"):
+                if fpath.is_file() and fpath.suffix in (".json", ".html", ".md", ".js"):
+                    content = fpath.read_text(encoding="utf-8")
+                    self.assertNotIn("/Users/", content, f"Leaked /Users/ in {fpath.name}")
+                    self.assertNotIn("private.png", content, f"Leaked private.png in {fpath.name}")
+                    self.assertNotIn("raw/images/", content, f"Leaked raw/images/ in {fpath.name}")
+                    self.assertNotIn("410.00", content, f"Leaked USD amount in {fpath.name}")
+                    self.assertNotIn("SECRET_NOTE", content, f"Leaked note in {fpath.name}")
+
+            # V0-07: Corrupted, wrong owner/profile, or symlinked marker must refuse overwrite BEFORE deleting sentinel file
+            for bad_case in ("corrupted_json", "wrong_owner", "symlink_marker"):
+                bad_dir = Path(tmp) / f"bad_marker_{bad_case}"
+                bad_dir.mkdir()
+                (bad_dir / "unrelated.txt").write_text("DO_NOT_DELETE", encoding="utf-8")
+                mpath = bad_dir / jd.EXPORT_MARKER_FILE
+                if bad_case == "corrupted_json":
+                    mpath.write_text("{", encoding="utf-8")
+                elif bad_case == "wrong_owner":
+                    mpath.write_text('{"managed_by":"other","profile":"private"}', encoding="utf-8")
+                else:
+                    real_m = Path(tmp) / f"real_{bad_case}.json"
+                    real_m.write_text('{"managed_by":"junkman_distiller.export_static_site","profile":"share"}', encoding="utf-8")
+                    mpath.symlink_to(real_m)
+                with self.assertRaisesRegex(jd.DistillationError, "导出标记文件"):
+                    jd.export_static_site(hub, bad_dir, profile="share", with_password_gate=True)
+                self.assertEqual((bad_dir / "unrelated.txt").read_text(encoding="utf-8"), "DO_NOT_DELETE")
+
+            # V2-01: Pure legacy export dir without marker fails normal export cleanly, upgrades preserving backup,
+            # while mixed dir (with unrelated.txt) refuses upgrade cleanly.
+            legacy_dir = Path(tmp) / "exports_legacy_share"
+            legacy_dir.mkdir()
+            (legacy_dir / "index.html").write_text("<html>LEGACY_V1</html>", encoding="utf-8")
+            (legacy_dir / "data.json").write_text('{"legacy": true}', encoding="utf-8")
+            with self.assertRaisesRegex(jd.DistillationError, "旧版分享目录"):
+                jd.export_static_site(hub, legacy_dir, profile="share", with_password_gate=True)
+            self.assertEqual((legacy_dir / "index.html").read_text(encoding="utf-8"), "<html>LEGACY_V1</html>")
+
+            up = jd.upgrade_legacy_share_export(hub, legacy_dir, with_password_gate=True)
+            self.assertTrue(up["upgraded"])
+            self.assertTrue(up["verified"])
+            backup_p = Path(up["legacy_backup_dir"])
+            self.assertTrue(backup_p.is_dir())
+            self.assertEqual((backup_p / "index.html").read_text(encoding="utf-8"), "<html>LEGACY_V1</html>")
+            self.assertTrue(jd._read_valid_export_marker(legacy_dir))
+            self.assertTrue((legacy_dir / "functions" / "_middleware.js").is_file())
+            # Subsequent normal export to upgraded directory succeeds cleanly
+            exp2 = jd.export_static_site(hub, legacy_dir, profile="share", with_password_gate=True)
+            self.assertTrue(exp2["with_password_gate"])
+
+            mixed_legacy = Path(tmp) / "mixed_legacy"
+            mixed_legacy.mkdir()
+            (mixed_legacy / "index.html").write_text("<html>MIXED</html>", encoding="utf-8")
+            (mixed_legacy / "data.json").write_text("{}", encoding="utf-8")
+            (mixed_legacy / "unrelated.txt").write_text("KEEP_SENTINEL", encoding="utf-8")
+            with self.assertRaisesRegex(jd.DistillationError, "不是纯净的旧版分享导出"):
+                jd.upgrade_legacy_share_export(hub, mixed_legacy, with_password_gate=True)
+            self.assertEqual((mixed_legacy / "unrelated.txt").read_text(encoding="utf-8"), "KEEP_SENTINEL")
 
 
 if __name__ == "__main__":
