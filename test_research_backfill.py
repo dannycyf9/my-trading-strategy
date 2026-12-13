@@ -5,6 +5,8 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from urllib.error import HTTPError
@@ -575,7 +577,7 @@ class ResearchBackfillTests(unittest.TestCase):
                     cands,
                     execute=True,
                 )
-                self.assertEqual(res["status"], "COMPLETED")
+                self.assertEqual(res["status"], "PARTIAL")
                 self.assertEqual(res["fetched_ok"], 2)
                 self.assertEqual(res["skipped_404_or_403"], 2)
 
@@ -664,6 +666,181 @@ class ResearchBackfillTests(unittest.TestCase):
                 self.assertEqual(len(fvs.visible_signals_at(as_of_utc=t1006, include_research_only=True)), 1)
             finally:
                 fvs.close()
+
+    def test_r1_03_atomic_reservation_concurrency_and_crash_pending_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            db_path = ws / "state/research/backfill_state.sqlite3"
+            cp1 = rb.BackfillCheckpointStore(db_path)
+            cp2 = rb.BackfillCheckpointStore(db_path)
+            arch = ra.ResearchArchive(ws / "state/research")
+            try:
+                pol = rb.BudgetPolicy(spx_pilot_cap=20, spx_cap=20, total_research_cap=20, online_reserve=0, emergency_reserve=0)
+                # Pre-spend 10 -> 10 remaining in pilot budget; two contenders race for 10 units each
+                r0 = cp1.reserve_units_atomic(run_id="r0", bucket="SPX", task_key="pre", units=10, monthly_remaining_snapshot=50, policy=pol, pilot=True)
+                self.assertTrue(r0["reserved"])
+                cp1.confirm_reservation(r0["entry_id"], actual_units=10, monthly_remaining_after=40)
+
+                r1 = cp1.reserve_units_atomic(run_id="r1", bucket="SPX", task_key="t1", units=10, monthly_remaining_snapshot=40, policy=pol, pilot=True)
+                r2 = cp2.reserve_units_atomic(run_id="r2", bucket="SPX", task_key="t2", units=10, monthly_remaining_snapshot=40, policy=pol, pilot=True)
+                self.assertTrue(r1["reserved"])
+                self.assertFalse(r2["reserved"])
+                self.assertEqual(r2["reason"], "BUDGET_EXHAUSTED")
+                self.assertEqual(cp1.spent_by_bucket()["SPX"], 20)
+                cp1.release_reservation(r1["entry_id"], notes="cleanup")
+
+                # Simulate crash after HTTP response received during archive write -> PENDING_RECONCILE
+                def fake_opener(req, timeout=15):
+                    url = req.full_url
+                    if url.endswith("/v1/discover"):
+                        return _FakeHTTPResponse({"data": {"available": True, "quota": {"monthly_remaining": 40}}})
+                    return _FakeHTTPResponse({"data": {"items": [{"minute_at": "2026-12-04T14:30:00Z"}]}})
+
+                cli = nightwatch_client.NightwatchClient(key="k", opener=fake_opener, min_interval_seconds=0.0, sleep_fn=lambda _: None)
+                runner = rb.BackfillRunner(cli, arch, cp1, policy=pol, sleep_fn=lambda _: None)
+                runner.preflight_discover(execute=True)
+
+                def exploding_record(_row, _p):
+                    raise RuntimeError("disk write failed after HTTP 200")
+
+                with self.assertRaises(RuntimeError):
+                    runner.run_paginated_task(
+                        execute=True,
+                        task_key="crash_task",
+                        bucket="SPX",
+                        dataset="spx_heatmap_5m_history",
+                        session_date_et="2026-12-04",
+                        ticker="SPX",
+                        fetch_page=lambda _cur: cli.heatmap_history("SPX", {}),
+                        estimated_units_per_page=10,
+                        make_record=exploding_record,
+                        pilot=True,
+                    )
+                pending = cp1.pending_reconcile_rows()
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0]["status"], "PENDING_RECONCILE")
+                plan = rb.plan_backfill("2026-12-04", "2026-12-04", monthly_remaining=None, local_root=ws)
+                self.assertTrue(any(x.startswith("UNRECONCILED_RESERVATIONS:1") for x in plan["unknown_or_pending_items"]))
+            finally:
+                cp1.close()
+                cp2.close()
+                arch.close()
+
+    def test_r1_04_endpoint_capabilities_403_pause_recovery_and_404_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            arch = ra.ResearchArchive(ws / "state/research")
+            cp = rb.BackfillCheckpointStore(ws / "state/research/backfill_state.sqlite3")
+            try:
+                state = {"cap_ok": False, "allow_quote": False}
+
+                def fake_opener(req, timeout=15):
+                    url = req.full_url
+                    if url.endswith("/v1/discover"):
+                        return _FakeHTTPResponse(
+                            {
+                                "data": {
+                                    "available": True,
+                                    "quota": {"monthly_remaining": 68_000},
+                                    "capabilities_detail": {
+                                        "options.options_contract_at_time": {"available": state["cap_ok"]},
+                                        "derived.dealer_heatmap_history": {"available": True},
+                                    },
+                                }
+                            }
+                        )
+                    if not state["allow_quote"]:
+                        raise _http_err(403, {"error": {"code": "FORBIDDEN", "message": "Upgrade tier required"}})
+                    return _FakeHTTPResponse(
+                        {
+                            "data": {
+                                "contract_symbol": "SPXW261204C07335000",
+                                "quoted_at": "2026-12-04T15:50:00Z",
+                                "bid_usd": 11.0,
+                                "ask_usd": 11.1,
+                            }
+                        }
+                    )
+
+                cli = nightwatch_client.NightwatchClient(key="k", opener=fake_opener, min_interval_seconds=0.0, sleep_fn=lambda _: None)
+                cands = [
+                    {
+                        "session_date_et": "2026-12-04",
+                        "bucket_at": "2026-12-04T15:45:00+00:00",
+                        "decision_now_utc": "2026-12-04T15:50:00+00:00",
+                        "chosen_side": "CALL_CREDIT",
+                        "short_symbol": "SPXW261204C07335000",
+                        "long_symbol": "SPXW261204C07340000",
+                    }
+                ]
+                # 1. Endpoint preflight rejects unavailable command
+                with self.assertRaises(rb.BackfillPermissionError):
+                    rb.execute_spx_pass2_entry_screen(cli, arch, cp, cands, execute=True)
+
+                # 2. Discover allows command, but endpoint itself returns 403 -> PAUSED_PERMISSION_403 (never COMPLETED)
+                state["cap_ok"] = True
+                r_403 = rb.execute_spx_pass2_entry_screen(cli, arch, cp, cands, execute=True)
+                self.assertEqual(r_403["status"], "PAUSED_PERMISSION_403")
+                self.assertEqual(cp.spent_by_bucket().get("SPX", 0), 0)
+
+                # 3. Without retry_paused_permission=True, rerun stays PAUSED_PERMISSION_403 without hitting API
+                r_still_paused = rb.execute_spx_pass2_entry_screen(cli, arch, cp, cands, execute=True)
+                self.assertEqual(r_still_paused["status"], "PAUSED_PERMISSION_403")
+                self.assertEqual(r_still_paused["fetched_ok"], 0)
+
+                # 4. After permission recovers + retry_paused_permission=True, it completes
+                state["allow_quote"] = True
+                r_rec = rb.execute_spx_pass2_entry_screen(cli, arch, cp, cands, execute=True, retry_paused_permission=True)
+                self.assertEqual(r_rec["status"], "COMPLETED")
+                self.assertEqual(r_rec["fetched_ok"], 2)
+            finally:
+                cp.close()
+                arch.close()
+
+    def test_r2_01_unknown_quota_and_incremental_archive_deduction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            plan_unk = rb.plan_backfill("2026-12-03", "2026-12-04", monthly_remaining=None, local_root=ws)
+            self.assertEqual(plan_unk["monthly_remaining_input"], "UNKNOWN_REQUIRES_DISCOVER")
+            self.assertIsNone(plan_unk["available_research_headroom"])
+            self.assertIn("UNKNOWN_MONTHLY_QUOTA_REQUIRES_DISCOVER", plan_unk["unknown_or_pending_items"])
+            md = rb.render_plan_markdown(plan_unk)
+            self.assertIn("UNKNOWN_REQUIRES_DISCOVER", md)
+
+            # Archive 1 full day of Heatmap + 1m bars -> incremental cost must drop below first_time_full_cost
+            arch = ra.ResearchArchive(ws / "state/research")
+            try:
+                day = "2026-12-03"
+                items = [
+                    {
+                        "record_key": f"spx_heatmap_5m_history:{day}:b{k}",
+                        "dataset": "spx_heatmap_5m_history",
+                        "session_date_et": day,
+                        "ticker": "SPX",
+                        "event_at_utc": (datetime(2026, 12, 3, 14, 30, tzinfo=UTC) + timedelta(minutes=5 * k)).isoformat(),
+                        "payload": {"spot_usd": 7400.0},
+                    }
+                    for k in range(42)
+                ] + [
+                    {
+                        "record_key": f"spx_bars_1m_history:{day}:m{k}",
+                        "dataset": "spx_bars_1m_history",
+                        "session_date_et": day,
+                        "ticker": "SPX",
+                        "event_at_utc": (datetime(2026, 12, 3, 14, 30, tzinfo=UTC) + timedelta(minutes=k)).isoformat(),
+                        "payload": {"close_usd": 7400.0},
+                    }
+                    for k in range(210)
+                ]
+                arch.append_records(items)
+            finally:
+                arch.close()
+
+            plan_inc = rb.plan_backfill("2026-12-03", "2026-12-04", monthly_remaining=67_732, local_root=ws)
+            self.assertLess(
+                plan_inc["incremental_remaining_cost"]["spx_pass1_total_gap_units"],
+                plan_inc["first_time_full_cost"],
+            )
 
 
 if __name__ == "__main__":

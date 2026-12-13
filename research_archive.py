@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import date, datetime, time as dtime, timedelta, timezone
+import fcntl
 import gzip
 import hashlib
 import json
@@ -115,17 +116,20 @@ class ResearchArchive:
         self.root_dir = Path(root_dir)
         self.shards_dir = self.root_dir / "shards"
         self.quarantine_dir = self.root_dir / "quarantine"
+        self.locks_dir = self.root_dir / "locks"
         self.index_path = self.root_dir / "index.sqlite3"
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.shards_dir.mkdir(parents=True, exist_ok=True)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(str(self.index_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(self.index_path), check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
 
     def _init_schema(self) -> None:
         with self._lock, self.conn:
+            self.conn.execute("PRAGMA busy_timeout=15000")
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.executescript(
@@ -226,30 +230,98 @@ class ResearchArchive:
                     ON archive_gaps (session_date_et, dataset, ticker, status);
                 """
             )
+            shard_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
+            if "owner_pid" not in shard_cols:
+                self.conn.execute("ALTER TABLE shards ADD COLUMN owner_pid INTEGER")
+            if "lease_expires_at_utc" not in shard_cols:
+                self.conn.execute("ALTER TABLE shards ADD COLUMN lease_expires_at_utc TEXT")
+            if "lock_rel_path" not in shard_cols:
+                self.conn.execute("ALTER TABLE shards ADD COLUMN lock_rel_path TEXT")
 
     def close(self) -> None:
         with self._lock:
             self.conn.close()
 
-    def recover_orphans(self, *, now: datetime | None = None) -> dict[str, Any]:
-        """Reconcile leftover `.tmp` shards and unfinished `WRITING` index entries."""
-        ts = _iso_utc(now)
+    def _shard_lock_path(self, shard_id: str) -> Path:
+        return self.locks_dir / f"{_sanitize_segment(shard_id)}.lock"
+
+    @contextmanager
+    def _hold_shard_lock(self, shard_id: str) -> Iterator[Path]:
+        lock_path = self._shard_lock_path(shard_id)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield lock_path
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _is_shard_locked_by_other(self, shard_id: str, lease_expires_at_utc: str | None = None, *, now: datetime | None = None) -> bool:
+        lock_path = self._shard_lock_path(shard_id)
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR)
+        except FileNotFoundError:
+            fd = -1
+        if fd >= 0:
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                finally:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
+        if lease_expires_at_utc:
+            exp_dt = _parse_iso_dt(lease_expires_at_utc)
+            if exp_dt is not None and exp_dt > _utc_now(now):
+                return True
+        return False
+
+    def recover_orphans(self, *, lease_grace_seconds: int = 300, now: datetime | None = None) -> dict[str, Any]:
+        """Reconcile leftover `.tmp` shards and unfinished `WRITING` index entries safely across processes."""
+        now_dt = _utc_now(now)
+        ts = now_dt.isoformat()
         quarantined_tmp: list[str] = []
         recovered_complete: list[str] = []
         aborted_shards: list[str] = []
+        skipped_active_locks: list[str] = []
 
         with self._lock:
+            writing_by_id = {
+                str(r["shard_id"]): dict(r)
+                for r in self.conn.execute("SELECT * FROM shards WHERE state = 'WRITING'").fetchall()
+            }
+
             for tmp_path in sorted(self.shards_dir.rglob("*.tmp")):
+                name = tmp_path.name
+                shard_id = name[:-len(".jsonl.gz.tmp")] if name.endswith(".jsonl.gz.tmp") else tmp_path.stem
+                w_row = writing_by_id.get(shard_id)
+                lease_exp = str(w_row["lease_expires_at_utc"]) if (w_row and w_row.get("lease_expires_at_utc")) else None
+                if self._is_shard_locked_by_other(shard_id, lease_exp, now=now_dt):
+                    skipped_active_locks.append(shard_id)
+                    continue
                 rel = str(tmp_path.relative_to(self.root_dir))
                 dest = self.quarantine_dir / f"{int(time.time() * 1000)}_{tmp_path.name}"
                 shutil.move(str(tmp_path), str(dest))
                 quarantined_tmp.append(rel)
 
-            writing_rows = self.conn.execute(
-                "SELECT * FROM shards WHERE state = 'WRITING'"
-            ).fetchall()
-            for row in writing_rows:
-                shard_id = str(row["shard_id"])
+            for shard_id, row in writing_by_id.items():
+                lease_exp = str(row["lease_expires_at_utc"]) if row.get("lease_expires_at_utc") else None
+                if self._is_shard_locked_by_other(shard_id, lease_exp, now=now_dt):
+                    if shard_id not in skipped_active_locks:
+                        skipped_active_locks.append(shard_id)
+                    continue
                 target = self.root_dir / str(row["rel_path"])
                 indexed_cnt = int(
                     self.conn.execute(
@@ -299,6 +371,8 @@ class ResearchArchive:
             "quarantined_tmp": quarantined_tmp,
             "recovered_complete": recovered_complete,
             "aborted_shards": aborted_shards,
+            "skipped_active_locks": skipped_active_locks,
+            "lease_grace_seconds": lease_grace_seconds,
             "checked_at_utc": ts,
         }
 
@@ -394,71 +468,79 @@ class ResearchArchive:
 
                 min_ev = min(e["event_at_utc"] for e in envs)
                 max_ev = max(e["event_at_utc"] for e in envs)
+                lease_exp = (now_dt + timedelta(minutes=5)).isoformat()
+                lock_rel = str(Path("locks") / f"{_sanitize_segment(shard_id)}.lock")
 
-                with self.conn:
-                    self.conn.execute(
-                        """
-                        INSERT INTO shards (
-                            shard_id, dataset, session_date_et, ticker, rel_path,
-                            state, record_count, min_event_at_utc, max_event_at_utc,
-                            sha256, byte_size, created_at_utc, finalized_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, 'WRITING', 0, ?, ?, NULL, 0, ?, NULL)
-                        """,
-                        (shard_id, dataset, session_date_et, ticker, str(rel_path), min_ev, max_ev, now_iso),
-                    )
-
-                with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
-                    for env in envs:
-                        gz.write(_canonical_json(env))
-                        gz.write("\n")
-                with tmp_path.open("rb") as fh:
-                    os.fsync(fh.fileno())
-                os.replace(str(tmp_path), str(final_path))
-                _fsync_dir(abs_dir)
-
-                sha = _file_sha256(final_path)
-                bsize = final_path.stat().st_size
-
-                with self.conn:
-                    self.conn.executemany(
-                        """
-                        INSERT INTO records (
-                            record_uid, record_key, version, revision_type, content_hash,
-                            dataset, session_date_et, ticker, event_at_utc, received_at_utc,
-                            shard_id, line_index, metadata_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [
+                with self._hold_shard_lock(shard_id):
+                    with self.conn:
+                        self.conn.execute(
+                            """
+                            INSERT INTO shards (
+                                shard_id, dataset, session_date_et, ticker, rel_path,
+                                state, record_count, min_event_at_utc, max_event_at_utc,
+                                sha256, byte_size, created_at_utc, finalized_at_utc,
+                                owner_pid, lease_expires_at_utc, lock_rel_path
+                            ) VALUES (?, ?, ?, ?, ?, 'WRITING', 0, ?, ?, NULL, 0, ?, NULL, ?, ?, ?)
+                            """,
                             (
-                                env["record_uid"],
-                                env["record_key"],
-                                env["version"],
-                                env["revision_type"],
-                                env["content_hash"],
-                                env["dataset"],
-                                env["session_date_et"],
-                                env["ticker"],
-                                env["event_at_utc"],
-                                env["received_at_utc"],
-                                shard_id,
-                                idx,
-                                _canonical_json(env["metadata"]),
-                            )
-                            for idx, env in enumerate(envs)
-                        ],
-                    )
-                    self.conn.execute(
-                        """
-                        UPDATE shards
-                           SET state = 'COMPLETE',
-                               record_count = ?,
-                               sha256 = ?,
-                               byte_size = ?,
-                               finalized_at_utc = ?
-                         WHERE shard_id = ?
-                        """,
-                        (len(envs), sha, bsize, _iso_utc(now), shard_id),
-                    )
+                                shard_id, dataset, session_date_et, ticker, str(rel_path),
+                                min_ev, max_ev, now_iso, os.getpid(), lease_exp, lock_rel,
+                            ),
+                        )
+
+                    with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
+                        for env in envs:
+                            gz.write(_canonical_json(env))
+                            gz.write("\n")
+                    with tmp_path.open("rb") as fh:
+                        os.fsync(fh.fileno())
+                    os.replace(str(tmp_path), str(final_path))
+                    _fsync_dir(abs_dir)
+
+                    sha = _file_sha256(final_path)
+                    bsize = final_path.stat().st_size
+
+                    with self.conn:
+                        self.conn.executemany(
+                            """
+                            INSERT INTO records (
+                                record_uid, record_key, version, revision_type, content_hash,
+                                dataset, session_date_et, ticker, event_at_utc, received_at_utc,
+                                shard_id, line_index, metadata_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            [
+                                (
+                                    env["record_uid"],
+                                    env["record_key"],
+                                    env["version"],
+                                    env["revision_type"],
+                                    env["content_hash"],
+                                    env["dataset"],
+                                    env["session_date_et"],
+                                    env["ticker"],
+                                    env["event_at_utc"],
+                                    env["received_at_utc"],
+                                    shard_id,
+                                    idx,
+                                    _canonical_json(env["metadata"]),
+                                )
+                                for idx, env in enumerate(envs)
+                            ],
+                        )
+                        self.conn.execute(
+                            """
+                            UPDATE shards
+                               SET state = 'COMPLETE',
+                                   record_count = ?,
+                                   sha256 = ?,
+                                   byte_size = ?,
+                                   lease_expires_at_utc = NULL,
+                                   finalized_at_utc = ?
+                             WHERE shard_id = ?
+                            """,
+                            (len(envs), sha, bsize, _iso_utc(now), shard_id),
+                        )
                 stats["shards_created"] += 1
                 for env in envs:
                     if env["revision_type"] == "INITIAL":

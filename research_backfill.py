@@ -24,7 +24,8 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
+import uuid
 from zoneinfo import ZoneInfo
 
 import market_calendar as mcal
@@ -48,6 +49,10 @@ class BackfillExecutionDisabledError(BackfillError):
 
 class BackfillCursorLoopError(BackfillError):
     """Raised when pagination returns a repeated or self-referential cursor."""
+
+
+class BackfillPermissionError(BackfillError):
+    """Raised when /v1/discover or endpoint reports missing command permission (403/disabled)."""
 
 
 @dataclass(frozen=True)
@@ -256,21 +261,113 @@ def plan_backfill(
             }
         )
 
-    spx_eff = effective_budget("SPX", monthly_remaining, {}, policy=policy, pilot=spx_pilot)
-    flow_eff = effective_budget("FLOW", monthly_remaining, {}, policy=policy)
-    pulse_eff = effective_budget("PULSE", monthly_remaining, {}, policy=policy)
-    gex_eff = effective_budget("GEX", monthly_remaining, {}, policy=policy)
+    # R2-01: inspect research archive + backfill checkpoints strictly read-only if present
+    research_index_path = Path(local_root) / "state/research/index.sqlite3"
+    research_cp_path = Path(local_root) / "state/research/backfill_state.sqlite3"
+    arch_hm_counts: dict[str, int] = {}
+    arch_1m_counts: dict[str, int] = {}
+    arch_pit_count = 0
+    missing_shard_files = 0
+    if research_index_path.is_file():
+        with ra._open_sqlite_ro(research_index_path) as iconn:
+            if iconn is not None:
+                itbls = ra._safe_table_names(iconn)
+                if "shards" in itbls:
+                    for srow in iconn.execute(
+                        "SELECT rel_path FROM shards WHERE state IN ('COMPLETE', 'RECOVERED_COMPLETE')"
+                    ):
+                        if not (Path(local_root) / "state/research" / str(srow["rel_path"])).is_file():
+                            missing_shard_files += 1
+                if "records" in itbls:
+                    for row in iconn.execute(
+                        """
+                        SELECT r.dataset, r.session_date_et, COUNT(DISTINCT r.record_key) AS cnt
+                          FROM records r
+                          JOIN shards s ON s.shard_id = r.shard_id
+                         WHERE s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                         GROUP BY r.dataset, r.session_date_et
+                        """
+                    ):
+                        ds_name = str(row["dataset"])
+                        sd_key = str(row["session_date_et"])
+                        cnt = int(row["cnt"])
+                        if ds_name in ("spx_heatmap_5m_history", "spx_heatmap_5m"):
+                            arch_hm_counts[sd_key] = max(arch_hm_counts.get(sd_key, 0), cnt)
+                        elif ds_name == "spx_bars_1m_history":
+                            arch_1m_counts[sd_key] = cnt
+                        elif ds_name == "spx_option_pit_quote":
+                            arch_pit_count += cnt
+
+    cp_spent_by_bucket: dict[str, int] = {}
+    cp_pending_reconcile: list[dict[str, Any]] = []
+    cp_completed_pages = 0
+    cp_paused_permission_pages = 0
+    cp_skipped_404_pages = 0
+    if research_cp_path.is_file():
+        with ra._open_sqlite_ro(research_cp_path) as cconn:
+            if cconn is not None:
+                tbls = ra._safe_table_names(cconn)
+                if "quota_ledger" in tbls:
+                    qcols = {str(r["name"]) for r in cconn.execute("PRAGMA table_info(quota_ledger)")}
+                    where_st = "WHERE status IN ('RESERVED', 'CONFIRMED', 'PENDING_RECONCILE')" if "status" in qcols else ""
+                    for row in cconn.execute(
+                        f"SELECT bucket, COALESCE(SUM(reserved_units), 0) AS total FROM quota_ledger {where_st} GROUP BY bucket"
+                    ):
+                        cp_spent_by_bucket[str(row["bucket"])] = int(row["total"])
+                    if "status" in qcols:
+                        for row in cconn.execute(
+                            "SELECT entry_id, bucket, task_key, reserved_units, status FROM quota_ledger WHERE status IN ('RESERVED', 'PENDING_RECONCILE')"
+                        ):
+                            cp_pending_reconcile.append(dict(row))
+                if "backfill_pages" in tbls:
+                    for prow in cconn.execute(
+                        "SELECT status, COUNT(*) AS cnt FROM backfill_pages GROUP BY status"
+                    ):
+                        pst = str(prow["status"])
+                        pcnt = int(prow["cnt"])
+                        if pst == "COMPLETED":
+                            cp_completed_pages += pcnt
+                        elif pst == "PAUSED_PERMISSION_403":
+                            cp_paused_permission_pages += pcnt
+                        elif pst == "SKIPPED_404":
+                            cp_skipped_404_pages += pcnt
+
+    # Incremental remaining cost calculation against archive & expected bucket sets
+    inc_hm_units = 0
+    inc_1m_units = 0
+    gap_days_list: list[dict[str, Any]] = []
+    for d in trading_days:
+        ds = d.isoformat()
+        fh, fm = mcal.spx_vertical_flat_by_hm(d)
+        exp_hm_cnt = int(((fh * 60 + fm) - (9 * 60 + 30)) // 5)
+        got_hm = arch_hm_counts.get(ds, 0)
+        got_1m = arch_1m_counts.get(ds, 0)
+        is_local_cached = ds in cached_full_spx
+        need_hm_missing = max(0, exp_hm_cnt - got_hm)
+        if not is_local_cached and need_hm_missing > 0:
+            pages_hm = math.ceil(need_hm_missing / 24)
+            inc_hm_units += pages_hm * 10
+            gap_days_list.append({"session_date_et": ds, "dataset": "spx_heatmap_5m_history", "missing_buckets": need_hm_missing, "estimated_units": pages_hm * 10})
+        if not is_local_cached and got_1m < _spx_strategy_minutes(d):
+            need_1m = _spx_strategy_minutes(d) - got_1m
+            pages_1m = math.ceil(need_1m / 20)
+            inc_1m_units += pages_1m
+            gap_days_list.append({"session_date_et": ds, "dataset": "spx_bars_1m_history", "missing_bars": need_1m, "estimated_units": pages_1m})
+
+    spx_eff = effective_budget("SPX", monthly_remaining, cp_spent_by_bucket, policy=policy, pilot=spx_pilot)
+    flow_eff = effective_budget("FLOW", monthly_remaining, cp_spent_by_bucket, policy=policy)
+    pulse_eff = effective_budget("PULSE", monthly_remaining, cp_spent_by_bucket, policy=policy)
+    gex_eff = effective_budget("GEX", monthly_remaining, cp_spent_by_bucket, policy=policy)
     headroom = (
         max(0, int(monthly_remaining) - policy.online_reserve - policy.emergency_reserve)
         if monthly_remaining is not None
-        else 0
+        else None
     )
 
     pulse_bars_est = len(trading_days) * 3 * 20 - 27  # ~4,353 matching spec (accounting for cached/half-day)
     pulse_gex_est = 5_080
     pulse_total_est = pulse_bars_est + pulse_gex_est
 
-    remaining_days = len(trading_days) - len(cached_full_spx)
     gex_15_single_exp_est = sum(
         15 * (42 if mcal.is_nyse_early_close(d) else 65) // 24 * 10 + 15 * 10
         for d in trading_days
@@ -278,10 +375,18 @@ def plan_backfill(
     )
 
     blockers: list[str] = []
+    unknown_items: list[str] = []
     if monthly_remaining is None:
         blockers.append("UNKNOWN_MONTHLY_QUOTA_REMAINING")
-    elif headroom <= 0:
+        unknown_items.append("UNKNOWN_MONTHLY_QUOTA_REQUIRES_DISCOVER")
+    elif headroom is not None and headroom <= 0:
         blockers.append("HEADROOM_BELOW_RESERVES")
+    if cp_pending_reconcile:
+        unknown_items.append(f"UNRECONCILED_RESERVATIONS:{len(cp_pending_reconcile)}")
+    if missing_shard_files > 0:
+        unknown_items.append(f"MISSING_SHARD_FILES:{missing_shard_files}")
+    if cp_paused_permission_pages > 0:
+        unknown_items.append(f"PAUSED_PERMISSION_PAGES:{cp_paused_permission_pages}")
     if not policy.allow_full_matrix_1m:
         blockers.append("FULL_MATRIX_1M_HEATMAP_BLOCKED_BY_POLICY (~282,900 single-ticker / ~4.24M 15-ticker)")
 
@@ -292,8 +397,9 @@ def plan_backfill(
         "requires_preflight_discover_before_execute": True,
         "date_range": {"start": start_date, "end": end_date, "trading_days_count": len(trading_days)},
         "budget_policy": asdict(policy),
-        "monthly_remaining_input": monthly_remaining,
+        "monthly_remaining_input": monthly_remaining if monthly_remaining is not None else "UNKNOWN_REQUIRES_DISCOVER",
         "available_research_headroom": headroom,
+        "cumulative_spent_by_bucket": cp_spent_by_bucket,
         "effective_budgets": {
             "SPX": spx_eff,
             "FLOW": flow_eff,
@@ -301,6 +407,19 @@ def plan_backfill(
             "GEX": gex_eff,
             "spx_mode": "PILOT_3000" if spx_pilot else "FULL_SPX_12000",
         },
+        "first_time_full_cost": spx_pass1_alternatives["reuse_9d_window"]["total_units"],
+        "incremental_remaining_cost": {
+            "spx_pass1_heatmap_gap_units": inc_hm_units,
+            "spx_pass1_bars_1m_gap_units": inc_1m_units,
+            "spx_pass1_total_gap_units": inc_hm_units + inc_1m_units,
+            "archived_pit_quotes_count": arch_pit_count,
+            "completed_pages_count": cp_completed_pages,
+            "paused_permission_pages": cp_paused_permission_pages,
+            "skipped_404_pages": cp_skipped_404_pages,
+            "missing_shard_files": missing_shard_files,
+            "gap_items": gap_days_list,
+        },
+        "unknown_or_pending_items": unknown_items,
         "spx_pass1_alternatives_non_additive": spx_pass1_alternatives,
         "spx_pass2_pit_quote_scenarios": {
             "formula": "2 * (1 + m) units per spread position",
@@ -357,6 +476,7 @@ def render_plan_markdown(plan: dict[str, Any]) -> str:
         f"- 输入月余配额 (`--monthly-remaining`): `{plan['monthly_remaining_input']}` units",
         f"- 在线预留: `{pol['online_reserve']}` · 应急储备: `{pol['emergency_reserve']}` · 可用于研究净空间: **{plan['available_research_headroom']}** units",
         f"- 当前分项可执行上限: SPX `{eff['SPX']}` (`{eff['spx_mode']}`), Flow `{eff['FLOW']}`, Pulse `{eff['PULSE']}`, GEX `{eff['GEX']}`",
+        f"- 首次全量 SPX Pass-1 成本: `{plan.get('first_time_full_cost')}` units · **当前归档后剩余增量补洞成本**: `{plan.get('incremental_remaining_cost', {}).get('spx_pass1_total_gap_units', 0)}` units · 已归档 PIT 报价数: `{plan.get('incremental_remaining_cost', {}).get('archived_pit_quotes_count', 0)}`",
         "",
         "## 1. SPX Pass-1 三种互斥替代方案 (不可累加)",
         "",
@@ -428,12 +548,13 @@ class BackfillCheckpointStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
 
     def _init_schema(self) -> None:
         with self._lock, self.conn:
+            self.conn.execute("PRAGMA busy_timeout=15000")
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.executescript(
                 """
@@ -454,8 +575,10 @@ class BackfillCheckpointStore:
 
                 CREATE TABLE IF NOT EXISTS quota_ledger (
                     entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL DEFAULT '',
                     bucket TEXT NOT NULL,
                     task_key TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'CONFIRMED',
                     reserved_units INTEGER NOT NULL DEFAULT 0,
                     actual_units_discover INTEGER,
                     monthly_remaining_after INTEGER,
@@ -464,6 +587,11 @@ class BackfillCheckpointStore:
                 );
                 """
             )
+            qcols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(quota_ledger)").fetchall()}
+            if "run_id" not in qcols:
+                self.conn.execute("ALTER TABLE quota_ledger ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
+            if "status" not in qcols:
+                self.conn.execute("ALTER TABLE quota_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'CONFIRMED'")
 
     def close(self) -> None:
         with self._lock:
@@ -472,9 +600,131 @@ class BackfillCheckpointStore:
     def spent_by_bucket(self) -> dict[str, int]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT bucket, COALESCE(SUM(reserved_units), 0) AS total FROM quota_ledger GROUP BY bucket"
+                """
+                SELECT bucket, COALESCE(SUM(reserved_units), 0) AS total
+                  FROM quota_ledger
+                 WHERE status IN ('RESERVED', 'CONFIRMED', 'PENDING_RECONCILE')
+                 GROUP BY bucket
+                """
             ).fetchall()
         return {str(r["bucket"]): int(r["total"]) for r in rows}
+
+    def open_reserved_total(self) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(reserved_units), 0) AS total FROM quota_ledger WHERE status = 'RESERVED'"
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def pending_reconcile_rows(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM quota_ledger WHERE status IN ('RESERVED', 'PENDING_RECONCILE') ORDER BY entry_id ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def reserve_units_atomic(
+        self,
+        *,
+        run_id: str,
+        bucket: str,
+        task_key: str,
+        units: int,
+        monthly_remaining_snapshot: int | None,
+        policy: BudgetPolicy,
+        pilot: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically check & lock budget units inside BEGIN IMMEDIATE BEFORE sending HTTP request (R1-03)."""
+        if monthly_remaining_snapshot is None:
+            return {"reserved": False, "reason": "UNKNOWN_MONTHLY_QUOTA", "available": 0}
+        bkey = bucket.upper()
+        req_units = max(0, int(units))
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self.conn.execute(
+                    """
+                    SELECT bucket, COALESCE(SUM(reserved_units), 0) AS total
+                      FROM quota_ledger
+                     WHERE status IN ('RESERVED', 'CONFIRMED', 'PENDING_RECONCILE')
+                     GROUP BY bucket
+                    """
+                ).fetchall()
+                spent = {str(r["bucket"]): int(r["total"]) for r in rows}
+                open_res_row = self.conn.execute(
+                    "SELECT COALESCE(SUM(reserved_units), 0) AS open_res FROM quota_ledger WHERE status = 'RESERVED'"
+                ).fetchone()
+                open_res = int(open_res_row["open_res"]) if open_res_row is not None else 0
+                eff_monthly = max(0, int(monthly_remaining_snapshot) - open_res)
+                avail = effective_budget(bkey, eff_monthly, spent, policy=policy, pilot=pilot)
+                if avail < req_units:
+                    self.conn.rollback()
+                    return {"reserved": False, "reason": "BUDGET_EXHAUSTED", "available": avail}
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO quota_ledger (
+                        run_id, bucket, task_key, status, reserved_units,
+                        actual_units_discover, monthly_remaining_after, notes, recorded_at_utc
+                    ) VALUES (?, ?, ?, 'RESERVED', ?, NULL, ?, 'atomic_reserve', ?)
+                    """,
+                    (run_id, bkey, task_key, req_units, max(0, eff_monthly - req_units), ra._iso_utc(now)),
+                )
+                self.conn.commit()
+                return {"reserved": True, "entry_id": int(cur.lastrowid), "available_after": avail - req_units}
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def confirm_reservation(
+        self,
+        entry_id: int,
+        *,
+        actual_units: int | None = None,
+        actual_units_discover: int | None = None,
+        monthly_remaining_after: int | None = None,
+        notes: str = "",
+    ) -> None:
+        with self._lock, self.conn:
+            if actual_units is not None:
+                self.conn.execute(
+                    """
+                    UPDATE quota_ledger
+                       SET status = 'CONFIRMED',
+                           reserved_units = ?,
+                           actual_units_discover = COALESCE(?, actual_units_discover),
+                           monthly_remaining_after = COALESCE(?, monthly_remaining_after),
+                           notes = CASE WHEN ? != '' THEN ? ELSE notes END
+                     WHERE entry_id = ?
+                    """,
+                    (int(actual_units), actual_units_discover, monthly_remaining_after, notes[:300], notes[:300], int(entry_id)),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE quota_ledger
+                       SET status = 'CONFIRMED',
+                           actual_units_discover = COALESCE(?, actual_units_discover),
+                           monthly_remaining_after = COALESCE(?, monthly_remaining_after),
+                           notes = CASE WHEN ? != '' THEN ? ELSE notes END
+                     WHERE entry_id = ?
+                    """,
+                    (actual_units_discover, monthly_remaining_after, notes[:300], notes[:300], int(entry_id)),
+                )
+
+    def release_reservation(self, entry_id: int, *, notes: str = "") -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE quota_ledger SET status = 'RELEASED', reserved_units = 0, notes = ? WHERE entry_id = ?",
+                (notes[:300], int(entry_id)),
+            )
+
+    def mark_pending_reconcile(self, entry_id: int, *, notes: str = "") -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE quota_ledger SET status = 'PENDING_RECONCILE', notes = ? WHERE entry_id = ?",
+                (notes[:300], int(entry_id)),
+            )
 
     def get_page(self, task_key: str, page_index: int) -> dict[str, Any] | None:
         with self._lock:
@@ -491,6 +741,14 @@ class BackfillCheckpointStore:
                 (task_key,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_paused_permission_page(self, task_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM backfill_pages WHERE task_key = ? AND status = 'PAUSED_PERMISSION_403' ORDER BY page_index ASC LIMIT 1",
+                (task_key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     def upsert_page(
         self,
@@ -539,17 +797,19 @@ class BackfillCheckpointStore:
         actual_units_discover: int | None = None,
         monthly_remaining_after: int | None = None,
         notes: str = "",
+        run_id: str = "",
         now: datetime | None = None,
     ) -> None:
         with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO quota_ledger (
-                    bucket, task_key, reserved_units, actual_units_discover,
+                    run_id, bucket, task_key, status, reserved_units, actual_units_discover,
                     monthly_remaining_after, notes, recorded_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, 'CONFIRMED', ?, ?, ?, ?, ?)
                 """,
                 (
+                    run_id,
                     bucket.upper(),
                     task_key,
                     int(reserved_units),
@@ -573,6 +833,7 @@ class BackfillRunner:
         policy: BudgetPolicy = BudgetPolicy(),
         reconcile_every_pages: int = 10,
         sleep_fn: Callable[[float], None] = time.sleep,
+        run_id: str | None = None,
     ) -> None:
         self.client = client
         self.archive = archive
@@ -580,11 +841,70 @@ class BackfillRunner:
         self.policy = policy
         self.reconcile_every_pages = max(1, int(reconcile_every_pages))
         self.sleep_fn = sleep_fn
+        self.run_id = run_id or f"run_{uuid.uuid4().hex[:10]}"
         self.discovered_monthly_remaining: int | None = None
         self.last_discover_at_pages = 0
         self.earliest_date_by_dataset: dict[str, str] = {}
+        self.capabilities_detail: dict[str, Any] = {}
+        self.paused_datasets: set[str] = set()
 
-    def preflight_discover(self, *, execute: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _parse_capabilities(data: dict[str, Any]) -> tuple[dict[str, bool], bool]:
+        """Extract command-level availability from capabilities_detail / capabilities."""
+        caps_avail: dict[str, bool] = {}
+        has_explicit = False
+        raw_detail = data.get("capabilities_detail")
+        if isinstance(raw_detail, dict):
+            has_explicit = True
+            for cmd, info in raw_detail.items():
+                key = str(cmd).strip()
+                if isinstance(info, dict):
+                    val = info.get("available", info.get("enabled", info.get("allowed", info.get("status"))))
+                    if isinstance(val, str):
+                        caps_avail[key] = val.strip().upper() in ("OK", "AVAILABLE", "ENABLED", "ALLOWED", "TRUE")
+                    elif val is not None:
+                        caps_avail[key] = bool(val)
+                    else:
+                        caps_avail[key] = True
+                else:
+                    caps_avail[key] = bool(info)
+        elif isinstance(raw_detail, list):
+            has_explicit = True
+            for item in raw_detail:
+                if not isinstance(item, dict):
+                    continue
+                cmd = str(item.get("command") or item.get("name") or "").strip()
+                if not cmd:
+                    continue
+                val = item.get("available", item.get("enabled", item.get("allowed", item.get("status"))))
+                if isinstance(val, str):
+                    caps_avail[cmd] = val.strip().upper() in ("OK", "AVAILABLE", "ENABLED", "ALLOWED", "TRUE")
+                elif val is not None:
+                    caps_avail[cmd] = bool(val)
+                else:
+                    caps_avail[cmd] = True
+
+        raw_caps = data.get("capabilities")
+        if isinstance(raw_caps, dict):
+            has_explicit = True
+            for cmd, val in raw_caps.items():
+                key = str(cmd).strip()
+                if key not in caps_avail:
+                    caps_avail[key] = bool(val.get("available", True)) if isinstance(val, dict) else bool(val)
+        elif isinstance(raw_caps, list):
+            has_explicit = True
+            for cmd in raw_caps:
+                key = str(cmd).strip()
+                if key and key not in caps_avail:
+                    caps_avail[key] = True
+        return caps_avail, has_explicit
+
+    def preflight_discover(
+        self,
+        *,
+        execute: bool = False,
+        required_commands: Sequence[str] = (),
+    ) -> dict[str, Any]:
         if not execute:
             raise BackfillExecutionDisabledError("Networked backfill requires execute=True")
         disc = self.client.discover()
@@ -593,6 +913,12 @@ class BackfillRunner:
         rem = quota.get("monthly_remaining") if isinstance(quota, dict) else None
         if rem is None or not bool(data.get("available", True)):
             raise BackfillError("Nightwatch /v1/discover unavailable or missing monthly_remaining")
+        caps_avail, has_explicit = self._parse_capabilities(data if isinstance(data, dict) else {})
+        self.capabilities_detail = dict(caps_avail)
+        if required_commands and has_explicit:
+            for cmd in required_commands:
+                if not caps_avail.get(cmd, False):
+                    raise BackfillPermissionError(f"Nightwatch /v1/discover command unavailable or denied: {cmd}")
         self.discovered_monthly_remaining = int(rem)
         return disc
 
@@ -634,6 +960,8 @@ class BackfillRunner:
         max_pages: int = 200,
         max_retries_per_page: int = 3,
         should_stop_after_page: Callable[[list[dict[str, Any]], int], bool] | None = None,
+        required_command: str | None = None,
+        retry_paused_permission: bool = False,
     ) -> dict[str, Any]:
         """Execute or resume a single cursor-paginated backfill task safely."""
         if not execute:
@@ -642,7 +970,23 @@ class BackfillRunner:
             raise BackfillError("full_matrix_1m dataset is blocked by BudgetPolicy")
 
         if self.discovered_monthly_remaining is None:
-            self.preflight_discover(execute=True)
+            req_cmds = (required_command,) if required_command else ()
+            self.preflight_discover(execute=True, required_commands=req_cmds)
+        elif required_command and self.capabilities_detail and not self.capabilities_detail.get(required_command, False):
+            raise BackfillPermissionError(f"Nightwatch /v1/discover command unavailable or denied: {required_command}")
+
+        # R1-04: Do not silently treat previous 403 permission failures as completed
+        paused_perm = self.checkpoints.get_paused_permission_page(task_key)
+        if paused_perm is not None and not retry_paused_permission:
+            self.paused_datasets.add(dataset)
+            return {
+                "task_key": task_key,
+                "status": "PAUSED_PERMISSION_403",
+                "reused_pages": len(self.checkpoints.completed_pages(task_key)),
+                "fetched_pages": 0,
+                "written_records": 0,
+                "monthly_remaining": self.discovered_monthly_remaining,
+            }
 
         # Resume after previously completed pages
         done_pages = self.checkpoints.completed_pages(task_key)
@@ -659,7 +1003,7 @@ class BackfillRunner:
             for dp in done_pages:
                 if dp["cursor_out"]:
                     seen_cursors.add(str(dp["cursor_out"]))
-            if not last_done["cursor_out"]:
+            if not last_done["cursor_out"] and paused_perm is None:
                 return {
                     "task_key": task_key,
                     "status": "COMPLETED_FROM_CHECKPOINT",
@@ -668,19 +1012,25 @@ class BackfillRunner:
                     "written_records": 0,
                     "monthly_remaining": self.discovered_monthly_remaining,
                 }
-            page_index = int(last_done["page_index"]) + 1
-            cursor = str(last_done["cursor_out"])
+            if last_done["cursor_out"]:
+                page_index = int(last_done["page_index"]) + 1
+                cursor = str(last_done["cursor_out"])
+        if paused_perm is not None and retry_paused_permission:
+            page_index = int(paused_perm["page_index"])
+            cursor = str(paused_perm["cursor_in"]) or cursor
 
         while page_index < max_pages:
-            spent = self.checkpoints.spent_by_bucket()
-            avail = effective_budget(
-                bucket,
-                self.discovered_monthly_remaining,
-                spent,
+            # R1-03: Atomically reserve budget inside SQLite BEGIN IMMEDIATE before issuing HTTP request
+            resv = self.checkpoints.reserve_units_atomic(
+                run_id=self.run_id,
+                bucket=bucket,
+                task_key=f"{task_key}:p{page_index}",
+                units=estimated_units_per_page,
+                monthly_remaining_snapshot=self.discovered_monthly_remaining,
                 policy=self.policy,
                 pilot=pilot,
             )
-            if avail < estimated_units_per_page:
+            if not resv["reserved"]:
                 self.checkpoints.upsert_page(
                     task_key=task_key,
                     page_index=page_index,
@@ -689,7 +1039,7 @@ class BackfillRunner:
                     cursor_in=cursor or "",
                     estimated_units=estimated_units_per_page,
                     error_code="BUDGET_CAP",
-                    error_message=f"effective_budget={avail} < page_est={estimated_units_per_page}",
+                    error_message=f"effective_budget={resv.get('available', 0)} < page_est={estimated_units_per_page}",
                 )
                 return {
                     "task_key": task_key,
@@ -699,172 +1049,210 @@ class BackfillRunner:
                     "written_records": written_records,
                     "monthly_remaining": self.discovered_monthly_remaining,
                 }
+            entry_id = int(resv["entry_id"])
 
             payload: dict[str, Any] | None = None
-            for attempt in range(max_retries_per_page):
-                try:
-                    payload = fetch_page(cursor)
-                    break
-                except NightwatchError as exc:
-                    status = getattr(exc, "status_code", None)
-                    code = getattr(exc, "error_code", "")
-                    if status == 429 and code == "QUOTA_EXHAUSTED":
-                        self.checkpoints.upsert_page(
-                            task_key=task_key,
-                            page_index=page_index,
-                            bucket=bucket,
-                            status="STOPPED_QUOTA_EXHAUSTED",
-                            cursor_in=cursor or "",
-                            error_code="QUOTA_EXHAUSTED",
-                            error_message=str(exc),
-                        )
-                        return {
-                            "task_key": task_key,
-                            "status": "STOPPED_QUOTA_EXHAUSTED",
-                            "reused_pages": reused_pages,
-                            "fetched_pages": fetched_pages,
-                            "written_records": written_records,
-                            "monthly_remaining": self.discovered_monthly_remaining,
-                        }
-                    if status == 429:
-                        wait = float(exc.retry_after_seconds or 5.0)
-                        if attempt + 1 < max_retries_per_page:
-                            self.sleep_fn(wait)
-                            continue
-                        self.checkpoints.upsert_page(
-                            task_key=task_key,
-                            page_index=page_index,
-                            bucket=bucket,
-                            status="ERROR_429",
-                            cursor_in=cursor or "",
-                            error_code=code or "RATE_LIMITED",
-                            error_message=str(exc),
-                        )
-                        return {
-                            "task_key": task_key,
-                            "status": "PAUSED_RATE_LIMIT",
-                            "reused_pages": reused_pages,
-                            "fetched_pages": fetched_pages,
-                            "written_records": written_records,
-                            "monthly_remaining": self.discovered_monthly_remaining,
-                        }
-                    if status in (202, 503):
-                        wait = float(exc.retry_after_seconds or 5.0)
-                        if status == 503 and (wait > 60.0 or "SHUTDOWN" in code.upper()):
+            try:
+                for attempt in range(max_retries_per_page):
+                    try:
+                        payload = fetch_page(cursor)
+                        break
+                    except NightwatchError as exc:
+                        status = getattr(exc, "status_code", None)
+                        code = getattr(exc, "error_code", "")
+                        if status == 429 and code == "QUOTA_EXHAUSTED":
+                            self.checkpoints.release_reservation(entry_id, notes="QUOTA_EXHAUSTED")
                             self.checkpoints.upsert_page(
                                 task_key=task_key,
                                 page_index=page_index,
                                 bucket=bucket,
-                                status="STOPPED_SERVICE_SHUTDOWN",
+                                status="STOPPED_QUOTA_EXHAUSTED",
                                 cursor_in=cursor or "",
-                                error_code=code or "SHUTDOWN",
+                                error_code="QUOTA_EXHAUSTED",
                                 error_message=str(exc),
                             )
                             return {
                                 "task_key": task_key,
-                                "status": "STOPPED_SERVICE_SHUTDOWN",
+                                "status": "STOPPED_QUOTA_EXHAUSTED",
                                 "reused_pages": reused_pages,
                                 "fetched_pages": fetched_pages,
                                 "written_records": written_records,
                                 "monthly_remaining": self.discovered_monthly_remaining,
                             }
-                        if attempt + 1 < max_retries_per_page:
-                            self.sleep_fn(wait)
-                            continue
-                        self.checkpoints.upsert_page(
-                            task_key=task_key,
-                            page_index=page_index,
-                            bucket=bucket,
-                            status=f"ERROR_{status}",
-                            cursor_in=cursor or "",
-                            error_code=code or str(status),
-                            error_message=str(exc),
-                        )
-                        return {
-                            "task_key": task_key,
-                            "status": f"PAUSED_HTTP_{status}",
-                            "reused_pages": reused_pages,
-                            "fetched_pages": fetched_pages,
-                            "written_records": written_records,
-                            "monthly_remaining": self.discovered_monthly_remaining,
-                        }
-                    if status in (403, 404):
-                        earliest = getattr(exc, "earliest_date", None)
-                        if earliest:
-                            self.earliest_date_by_dataset[dataset] = earliest
-                        self.checkpoints.upsert_page(
-                            task_key=task_key,
-                            page_index=page_index,
-                            bucket=bucket,
-                            status=f"SKIPPED_{status}",
-                            cursor_in=cursor or "",
-                            error_code=code or f"HTTP_{status}",
-                            error_message=str(exc),
-                        )
-                        return {
-                            "task_key": task_key,
-                            "status": f"SKIPPED_{status}",
-                            "earliest_date": earliest,
-                            "reused_pages": reused_pages,
-                            "fetched_pages": fetched_pages,
-                            "written_records": written_records,
-                            "monthly_remaining": self.discovered_monthly_remaining,
-                        }
-                    raise
+                        if status == 429:
+                            wait = float(exc.retry_after_seconds or 5.0)
+                            if attempt + 1 < max_retries_per_page:
+                                self.sleep_fn(wait)
+                                continue
+                            self.checkpoints.release_reservation(entry_id, notes="RATE_LIMIT")
+                            self.checkpoints.upsert_page(
+                                task_key=task_key,
+                                page_index=page_index,
+                                bucket=bucket,
+                                status="ERROR_429",
+                                cursor_in=cursor or "",
+                                error_code=code or "RATE_LIMITED",
+                                error_message=str(exc),
+                            )
+                            return {
+                                "task_key": task_key,
+                                "status": "PAUSED_RATE_LIMIT",
+                                "reused_pages": reused_pages,
+                                "fetched_pages": fetched_pages,
+                                "written_records": written_records,
+                                "monthly_remaining": self.discovered_monthly_remaining,
+                            }
+                        if status in (202, 503):
+                            wait = float(exc.retry_after_seconds or 5.0)
+                            if status == 503 and (wait > 60.0 or "SHUTDOWN" in code.upper()):
+                                self.checkpoints.release_reservation(entry_id, notes="SERVICE_SHUTDOWN")
+                                self.checkpoints.upsert_page(
+                                    task_key=task_key,
+                                    page_index=page_index,
+                                    bucket=bucket,
+                                    status="STOPPED_SERVICE_SHUTDOWN",
+                                    cursor_in=cursor or "",
+                                    error_code=code or "SHUTDOWN",
+                                    error_message=str(exc),
+                                )
+                                return {
+                                    "task_key": task_key,
+                                    "status": "STOPPED_SERVICE_SHUTDOWN",
+                                    "reused_pages": reused_pages,
+                                    "fetched_pages": fetched_pages,
+                                    "written_records": written_records,
+                                    "monthly_remaining": self.discovered_monthly_remaining,
+                                }
+                            if attempt + 1 < max_retries_per_page:
+                                self.sleep_fn(wait)
+                                continue
+                            self.checkpoints.release_reservation(entry_id, notes=f"HTTP_{status}")
+                            self.checkpoints.upsert_page(
+                                task_key=task_key,
+                                page_index=page_index,
+                                bucket=bucket,
+                                status=f"ERROR_{status}",
+                                cursor_in=cursor or "",
+                                error_code=code or str(status),
+                                error_message=str(exc),
+                            )
+                            return {
+                                "task_key": task_key,
+                                "status": f"PAUSED_HTTP_{status}",
+                                "reused_pages": reused_pages,
+                                "fetched_pages": fetched_pages,
+                                "written_records": written_records,
+                                "monthly_remaining": self.discovered_monthly_remaining,
+                            }
+                        if status == 403:
+                            self.checkpoints.release_reservation(entry_id, notes="HTTP_403_PERMISSION")
+                            self.paused_datasets.add(dataset)
+                            self.checkpoints.upsert_page(
+                                task_key=task_key,
+                                page_index=page_index,
+                                bucket=bucket,
+                                status="PAUSED_PERMISSION_403",
+                                cursor_in=cursor or "",
+                                error_code=code or "HTTP_403",
+                                error_message=str(exc),
+                            )
+                            return {
+                                "task_key": task_key,
+                                "status": "PAUSED_PERMISSION_403",
+                                "reused_pages": reused_pages,
+                                "fetched_pages": fetched_pages,
+                                "written_records": written_records,
+                                "monthly_remaining": self.discovered_monthly_remaining,
+                            }
+                        if status == 404:
+                            self.checkpoints.release_reservation(entry_id, notes="HTTP_404_RANGE")
+                            earliest = getattr(exc, "earliest_date", None)
+                            if earliest:
+                                self.earliest_date_by_dataset[dataset] = earliest
+                            self.checkpoints.upsert_page(
+                                task_key=task_key,
+                                page_index=page_index,
+                                bucket=bucket,
+                                status="SKIPPED_404",
+                                cursor_in=cursor or "",
+                                error_code=code or "HTTP_404",
+                                error_message=str(exc),
+                            )
+                            return {
+                                "task_key": task_key,
+                                "status": "SKIPPED_404",
+                                "earliest_date": earliest,
+                                "reused_pages": reused_pages,
+                                "fetched_pages": fetched_pages,
+                                "written_records": written_records,
+                                "monthly_remaining": self.discovered_monthly_remaining,
+                            }
+                        self.checkpoints.release_reservation(entry_id, notes=f"HTTP_{status}")
+                        raise
+            except Exception as pre_exc:
+                if payload is None:
+                    self.checkpoints.release_reservation(entry_id, notes=f"PRE_RESP_{type(pre_exc).__name__}")
+                raise
 
             assert payload is not None
-            rows, next_cursor = self._extract_rows_and_cursor(payload)
-            if next_cursor:
-                if next_cursor == (cursor or "") or next_cursor in seen_cursors:
-                    self.checkpoints.upsert_page(
-                        task_key=task_key,
-                        page_index=page_index,
-                        bucket=bucket,
-                        status="ERROR_CURSOR_LOOP",
-                        cursor_in=cursor or "",
-                        cursor_out=next_cursor,
-                        error_code="CURSOR_LOOP",
-                        error_message=f"repeated cursor {next_cursor}",
-                    )
-                    raise BackfillCursorLoopError(f"repeated pagination cursor for {task_key}: {next_cursor}")
-                seen_cursors.add(next_cursor)
+            try:
+                rows, next_cursor = self._extract_rows_and_cursor(payload)
+                if next_cursor:
+                    if next_cursor == (cursor or "") or next_cursor in seen_cursors:
+                        self.checkpoints.mark_pending_reconcile(entry_id, notes=f"CURSOR_LOOP:{next_cursor}")
+                        self.checkpoints.upsert_page(
+                            task_key=task_key,
+                            page_index=page_index,
+                            bucket=bucket,
+                            status="ERROR_CURSOR_LOOP",
+                            cursor_in=cursor or "",
+                            cursor_out=next_cursor,
+                            error_code="CURSOR_LOOP",
+                            error_message=f"repeated cursor {next_cursor}",
+                        )
+                        raise BackfillCursorLoopError(f"repeated pagination cursor for {task_key}: {next_cursor}")
+                    seen_cursors.add(next_cursor)
 
-            # Empty non-empty billing vs empty page with cursor: zero rows still consumes/proceeds cleanly
-            actual_est = estimated_units_per_page if rows else min(1, estimated_units_per_page)
-            if rows:
-                items = [make_record(r, page_index) for r in rows]
-                res = self.archive.append_records(items)
-                written_records += res["written_initial"] + res["written_revision"]
+                # Empty non-empty billing vs empty page with cursor: zero rows still consumes/proceeds cleanly
+                actual_est = estimated_units_per_page if rows else min(1, estimated_units_per_page)
+                if rows:
+                    items = [make_record(r, page_index) for r in rows]
+                    res = self.archive.append_records(items)
+                    written_records += res["written_initial"] + res["written_revision"]
 
-            fetched_pages += 1
-            self.last_discover_at_pages += 1
-            self.discovered_monthly_remaining = max(0, int(self.discovered_monthly_remaining) - actual_est)
-            actual_disc = None
-            if self.last_discover_at_pages % self.reconcile_every_pages == 0:
-                prev_rem = int(self.discovered_monthly_remaining)
-                self.preflight_discover(execute=True)
-                actual_disc = max(0, prev_rem - int(self.discovered_monthly_remaining) + actual_est)
+                fetched_pages += 1
+                self.last_discover_at_pages += 1
+                self.discovered_monthly_remaining = max(0, int(self.discovered_monthly_remaining) - actual_est)
+                actual_disc = None
+                if self.last_discover_at_pages % self.reconcile_every_pages == 0:
+                    prev_rem = int(self.discovered_monthly_remaining)
+                    self.preflight_discover(execute=True)
+                    actual_disc = max(0, prev_rem - int(self.discovered_monthly_remaining) + actual_est)
 
-            self.checkpoints.record_quota_spend(
-                bucket=bucket,
-                task_key=task_key,
-                reserved_units=actual_est,
-                actual_units_discover=actual_disc,
-                monthly_remaining_after=self.discovered_monthly_remaining,
-                notes=f"page={page_index} rows={len(rows)}",
-            )
-            stop_early = bool(should_stop_after_page and should_stop_after_page(rows, written_records))
-            stored_cursor_out = "" if stop_early else next_cursor
-            self.checkpoints.upsert_page(
-                task_key=task_key,
-                page_index=page_index,
-                bucket=bucket,
-                status="COMPLETED",
-                cursor_in=cursor or "",
-                cursor_out=stored_cursor_out,
-                estimated_units=actual_est,
-                rows_count=len(rows),
-            )
+                self.checkpoints.confirm_reservation(
+                    entry_id,
+                    actual_units=actual_est,
+                    actual_units_discover=actual_disc,
+                    monthly_remaining_after=self.discovered_monthly_remaining,
+                    notes=f"page={page_index} rows={len(rows)}",
+                )
+                stop_early = bool(should_stop_after_page and should_stop_after_page(rows, written_records))
+                stored_cursor_out = "" if stop_early else next_cursor
+                self.checkpoints.upsert_page(
+                    task_key=task_key,
+                    page_index=page_index,
+                    bucket=bucket,
+                    status="COMPLETED",
+                    cursor_in=cursor or "",
+                    cursor_out=stored_cursor_out,
+                    estimated_units=actual_est,
+                    rows_count=len(rows),
+                )
+            except BackfillCursorLoopError:
+                raise
+            except Exception as post_exc:
+                self.checkpoints.mark_pending_reconcile(entry_id, notes=f"POST_RESP_{type(post_exc).__name__}")
+                raise
 
             if stop_early or not next_cursor:
                 return {
@@ -895,12 +1283,13 @@ class FlowVersionStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
 
     def _init_schema(self) -> None:
         with self._lock, self.conn:
+            self.conn.execute("PRAGMA busy_timeout=15000")
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.executescript(
                 """
@@ -1174,6 +1563,7 @@ def execute_spx_pass1_window(
     pilot: bool = True,
     policy: BudgetPolicy = BudgetPolicy(),
     reconcile_every_days: int = 8,
+    retry_paused_permission: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Execute Plan 1: reuse verified local cache and backfill SPX 09:30-13:00 ET Pass-1 window."""
@@ -1200,11 +1590,15 @@ def execute_spx_pass1_window(
         reconcile_every_pages=max(10, reconcile_every_days * 3),
         sleep_fn=sleep_fn,
     )
-    disc_before = runner.preflight_discover(execute=True)
+    disc_before = runner.preflight_discover(
+        execute=True,
+        required_commands=("derived.dealer_heatmap_history", "stocks.stocks_bars"),
+    )
     quota_before = int(disc_before["data"]["quota"]["monthly_remaining"])
 
     day_results: list[dict[str, Any]] = []
     halted_status: str | None = None
+    had_partial = False
     reconcile_points: list[dict[str, Any]] = []
 
     def _stop_1m_after_1259(rows: list[dict[str, Any]], _written_total: int) -> bool:
@@ -1251,9 +1645,13 @@ def execute_spx_pass1_window(
             },
             pilot=pilot,
             max_pages=4,
+            required_command="derived.dealer_heatmap_history",
+            retry_paused_permission=retry_paused_permission,
         )
 
-        if hm_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT"):
+        if hm_res["status"] == "SKIPPED_404":
+            had_partial = True
+        if hm_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
             halted_status = hm_res["status"]
             day_results.append({"session_date_et": ds, "heatmap": hm_res, "bars_1m": None})
             break
@@ -1288,10 +1686,14 @@ def execute_spx_pass1_window(
             pilot=pilot,
             max_pages=2,
             should_stop_after_page=_stop_1m_after_1259,
+            required_command="stocks.stocks_bars",
+            retry_paused_permission=retry_paused_permission,
         )
 
+        if bar_res["status"] == "SKIPPED_404":
+            had_partial = True
         day_results.append({"session_date_et": ds, "heatmap": hm_res, "bars_1m": bar_res})
-        if bar_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT"):
+        if bar_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
             halted_status = bar_res["status"]
             break
 
@@ -1310,7 +1712,7 @@ def execute_spx_pass1_window(
 
     return {
         "action": "execute_spx_pass1_window",
-        "status": halted_status or "COMPLETED",
+        "status": halted_status or ("PARTIAL" if had_partial else "COMPLETED"),
         "start_date": start_date,
         "end_date": end_date,
         "trading_days_total": len(trading_days),
@@ -1337,6 +1739,7 @@ def execute_spx_pass2_entry_screen(
     pilot: bool = True,
     policy: BudgetPolicy = BudgetPolicy(),
     reconcile_every_calls: int = 50,
+    retry_paused_permission: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Fetch exact PIT entry quotes (`option_contract_at_time`) for Pass-1 candidate slots."""
@@ -1350,7 +1753,10 @@ def execute_spx_pass2_entry_screen(
         policy=policy,
         sleep_fn=sleep_fn,
     )
-    disc_before = runner.preflight_discover(execute=True)
+    disc_before = runner.preflight_discover(
+        execute=True,
+        required_commands=("options.options_contract_at_time",),
+    )
     quota_before = int(disc_before["data"]["quota"]["monthly_remaining"])
 
     # Deduplicate (session_date_et, time_et, contract_symbol) queries while preserving candidate context
@@ -1388,6 +1794,7 @@ def execute_spx_pass2_entry_screen(
     reused_count = 0
     fetched_ok = 0
     skipped_404 = 0
+    paused_403 = 0
     written_records = 0
     halted_status: str | None = None
     reconcile_points: list[dict[str, Any]] = []
@@ -1395,15 +1802,29 @@ def execute_spx_pass2_entry_screen(
     for q in unique_queries:
         tkey = q["task_key"]
         done = checkpoints.get_page(tkey, 0)
-        if done is not None and done["status"] in ("COMPLETED", "SKIPPED_404", "SKIPPED_403"):
-            reused_count += 1
+        if done is not None:
+            if done["status"] == "COMPLETED":
+                reused_count += 1
+                continue
             if done["status"] == "SKIPPED_404":
+                reused_count += 1
                 skipped_404 += 1
-            continue
+                continue
+            if done["status"] in ("PAUSED_PERMISSION_403", "SKIPPED_403") and not retry_paused_permission:
+                paused_403 += 1
+                halted_status = "PAUSED_PERMISSION_403"
+                break
 
-        spent = checkpoints.spent_by_bucket()
-        avail = effective_budget("SPX", runner.discovered_monthly_remaining, spent, policy=policy, pilot=pilot)
-        if avail < 1:
+        resv = checkpoints.reserve_units_atomic(
+            run_id=runner.run_id,
+            bucket="SPX",
+            task_key=tkey,
+            units=1,
+            monthly_remaining_snapshot=runner.discovered_monthly_remaining,
+            policy=policy,
+            pilot=pilot,
+        )
+        if not resv["reserved"]:
             checkpoints.upsert_page(
                 task_key=tkey,
                 page_index=0,
@@ -1411,11 +1832,13 @@ def execute_spx_pass2_entry_screen(
                 status="BLOCKED_BUDGET",
                 estimated_units=1,
                 error_code="BUDGET_CAP",
-                error_message=f"effective_budget={avail} < 1",
+                error_message=f"effective_budget={resv.get('available', 0)} < 1",
             )
             halted_status = "PAUSED_BUDGET"
             break
+        entry_id = int(resv["entry_id"])
 
+        payload: dict[str, Any] | None = None
         try:
             payload = client.option_contract_at_time(
                 q["symbol"],
@@ -1424,6 +1847,7 @@ def execute_spx_pass2_entry_screen(
         except NightwatchError as exc:
             st = getattr(exc, "status_code", None)
             code = getattr(exc, "error_code", "")
+            checkpoints.release_reservation(entry_id, notes=f"HTTP_{st or 'ERR'}")
             if st == 429 and code == "QUOTA_EXHAUSTED":
                 checkpoints.upsert_page(
                     task_key=tkey,
@@ -1446,62 +1870,73 @@ def execute_spx_pass2_entry_screen(
                 )
                 halted_status = f"PAUSED_HTTP_{st}"
                 break
-            if st in (403, 404):
-                skipped_404 += 1
-                checkpoints.record_quota_spend(
-                    bucket="SPX",
-                    task_key=tkey,
-                    reserved_units=0,
-                    monthly_remaining_after=runner.discovered_monthly_remaining,
-                    notes=f"status={st}",
-                )
+            if st == 403:
+                paused_403 += 1
                 checkpoints.upsert_page(
                     task_key=tkey,
                     page_index=0,
                     bucket="SPX",
-                    status=f"SKIPPED_{st}",
-                    error_code=code or f"HTTP_{st}",
+                    status="PAUSED_PERMISSION_403",
+                    error_code=code or "HTTP_403",
+                    error_message=str(exc),
+                )
+                halted_status = "PAUSED_PERMISSION_403"
+                break
+            if st == 404:
+                skipped_404 += 1
+                checkpoints.upsert_page(
+                    task_key=tkey,
+                    page_index=0,
+                    bucket="SPX",
+                    status="SKIPPED_404",
+                    error_code=code or "HTTP_404",
                     error_message=str(exc),
                 )
                 continue
             raise
+        except Exception as pre_exc:
+            checkpoints.release_reservation(entry_id, notes=f"PRE_RESP_{type(pre_exc).__name__}")
+            raise
 
-        res = archive.append_record(
-            {
-                "record_key": tkey,
-                "dataset": "spx_option_pit_quote",
-                "session_date_et": q["session_date_et"],
-                "ticker": q["symbol"],
-                "event_at_utc": q["decision_now_utc"],
-                "payload": payload,
-                "metadata": {
-                    "source": "backfill.option_contract_at_time",
-                    "date": q["session_date_et"],
-                    "time_et": q["time_et"],
-                    "bucket_at": q["bucket_at"],
-                    "chosen_side": q["chosen_side"],
-                    "leg_role": q["leg_role"],
-                },
-            }
-        )
-        written_records += res["written_initial"] + res["written_revision"]
-        fetched_ok += 1
-        runner.discovered_monthly_remaining = max(0, int(runner.discovered_monthly_remaining) - 1)
-        checkpoints.record_quota_spend(
-            bucket="SPX",
-            task_key=tkey,
-            reserved_units=1,
-            monthly_remaining_after=runner.discovered_monthly_remaining,
-            notes=f"{q['symbol']} {q['time_et']}",
-        )
-        checkpoints.upsert_page(
-            task_key=tkey,
-            page_index=0,
-            bucket="SPX",
-            status="COMPLETED",
-            estimated_units=1,
-            rows_count=1,
-        )
+        try:
+            res = archive.append_record(
+                {
+                    "record_key": tkey,
+                    "dataset": "spx_option_pit_quote",
+                    "session_date_et": q["session_date_et"],
+                    "ticker": q["symbol"],
+                    "event_at_utc": q["decision_now_utc"],
+                    "payload": payload,
+                    "metadata": {
+                        "source": "backfill.option_contract_at_time",
+                        "date": q["session_date_et"],
+                        "time_et": q["time_et"],
+                        "bucket_at": q["bucket_at"],
+                        "chosen_side": q["chosen_side"],
+                        "leg_role": q["leg_role"],
+                    },
+                }
+            )
+            written_records += res["written_initial"] + res["written_revision"]
+            fetched_ok += 1
+            runner.discovered_monthly_remaining = max(0, int(runner.discovered_monthly_remaining) - 1)
+            checkpoints.confirm_reservation(
+                entry_id,
+                actual_units=1,
+                monthly_remaining_after=runner.discovered_monthly_remaining,
+                notes=f"{q['symbol']} {q['time_et']}",
+            )
+            checkpoints.upsert_page(
+                task_key=tkey,
+                page_index=0,
+                bucket="SPX",
+                status="COMPLETED",
+                estimated_units=1,
+                rows_count=1,
+            )
+        except Exception as post_exc:
+            checkpoints.mark_pending_reconcile(entry_id, notes=f"POST_RESP_{type(post_exc).__name__}")
+            raise
 
         if reconcile_every_calls > 0 and fetched_ok % reconcile_every_calls == 0:
             disc_mid = runner.preflight_discover(execute=True)
@@ -1514,14 +1949,17 @@ def execute_spx_pass2_entry_screen(
 
     disc_after = runner.preflight_discover(execute=True)
     quota_after = int(disc_after["data"]["quota"]["monthly_remaining"])
+    final_status = halted_status or ("PARTIAL" if skipped_404 > 0 else "COMPLETED")
     return {
         "action": "execute_spx_pass2_entry_screen",
-        "status": halted_status or "COMPLETED",
+        "status": final_status,
         "candidates_input_count": len(candidates),
         "unique_leg_queries_count": len(unique_queries),
         "reused_from_checkpoint": reused_count,
         "fetched_ok": fetched_ok,
-        "skipped_404_or_403": skipped_404,
+        "skipped_404": skipped_404,
+        "paused_403": paused_403,
+        "skipped_404_or_403": skipped_404 + paused_403,
         "written_records": written_records,
         "quota_before_discover": quota_before,
         "quota_after_discover": quota_after,
@@ -1540,11 +1978,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidates-json", default=None, help="Path to Pass-1 summary JSON containing `candidates`")
     parser.add_argument("--start", default="2026-08-31", help="Start trading date YYYY-MM-DD")
     parser.add_argument("--end", default="2026-12-11", help="End trading date YYYY-MM-DD")
-    parser.add_argument("--monthly-remaining", type=int, default=70_180, help="Monthly remaining quota estimate for dry-run")
+    parser.add_argument("--monthly-remaining", type=int, default=None, help="Monthly remaining quota estimate for dry-run (None => unknown until /v1/discover)")
     parser.add_argument("--root-dir", default=".", help="Workspace root directory")
     parser.add_argument("--report-md", default=None, help="Optional Markdown report output path")
     parser.add_argument("--report-json", default=None, help="Optional JSON report output path")
     parser.add_argument("--full-spx", action="store_true", help="Use full SPX 12,000 cap instead of 3,000 pilot cap")
+    parser.add_argument("--retry-paused-permission", action="store_true", help="Retry pages previously paused on HTTP 403 permission error")
     args = parser.parse_args(argv)
 
     if (args.execute_spx_pass1 or args.execute_spx_entry_screen) and not args.execute:
@@ -1567,6 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
                     list(cands_list or []),
                     execute=True,
                     pilot=not args.full_spx,
+                    retry_paused_permission=bool(args.retry_paused_permission),
                 )
                 if args.report_json:
                     p_json = Path(args.report_json)
@@ -1584,6 +2024,7 @@ def main(argv: list[str] | None = None) -> int:
                     local_root=Path(args.root_dir),
                     execute=True,
                     pilot=not args.full_spx,
+                    retry_paused_permission=bool(args.retry_paused_permission),
                 )
                 if args.report_json:
                     p_json = Path(args.report_json)

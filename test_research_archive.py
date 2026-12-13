@@ -6,6 +6,8 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -385,6 +387,113 @@ class ResearchArchiveTests(unittest.TestCase):
                         except Exception:
                             pass
                 tap.close(timeout=2.0)
+                arch.close()
+
+    def test_r2_02_recover_orphans_respects_active_lock_and_two_process_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "state/research"
+            arch = ra.ResearchArchive(root)
+            try:
+                shard_id = "spx_heatmap_5m_2026-12-04_SPX_active"
+                tmp_dir = arch.shards_dir / "spx_heatmap_5m/2026-12-04/SPX"
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = tmp_dir / f"{shard_id}.jsonl.gz.tmp"
+                with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
+                    gz.write('{"partial": true}\n')
+
+                now_utc = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+                future_lease = (now_utc + timedelta(minutes=5)).isoformat()
+                with arch._hold_shard_lock(shard_id):
+                    with arch.conn:
+                        arch.conn.execute(
+                            """
+                            INSERT INTO shards (
+                                shard_id, dataset, session_date_et, ticker, rel_path,
+                                state, record_count, min_event_at_utc, max_event_at_utc,
+                                created_at_utc, lease_expires_at_utc
+                            ) VALUES (?, 'spx_heatmap_5m', '2026-12-04', 'SPX', ?, 'WRITING', 0, ?, ?, ?, ?)
+                            """,
+                            (
+                                shard_id,
+                                f"shards/spx_heatmap_5m/2026-12-04/SPX/{shard_id}.jsonl.gz",
+                                now_utc.isoformat(),
+                                now_utc.isoformat(),
+                                now_utc.isoformat(),
+                                future_lease,
+                            ),
+                        )
+                    rec1 = arch.recover_orphans(now=now_utc)
+                    self.assertIn(shard_id, rec1["skipped_active_locks"])
+                    self.assertTrue(tmp_path.is_file())
+                    self.assertEqual(rec1["quarantined_tmp"], [])
+
+                # Once lock released & lease expired, orphan is safely quarantined/aborted
+                rec2 = arch.recover_orphans(now=now_utc + timedelta(minutes=10))
+                self.assertFalse(tmp_path.is_file())
+                self.assertIn(shard_id, rec2["aborted_shards"])
+
+                # Two-process concurrent write + recover_orphans test
+                flag_file = Path(td) / "child_locked.flag"
+                script = (
+                    "import time, pathlib, sys\n"
+                    "import research_archive as ra\n"
+                    "arch = ra.ResearchArchive(sys.argv[1])\n"
+                    "sid = 'concurrent_tmp_shard'\n"
+                    "tp = arch.shards_dir / 'spx_heatmap_5m/2026-12-04/SPX' / f'{sid}.jsonl.gz.tmp'\n"
+                    "tp.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "tp.write_bytes(b'busy')\n"
+                    "with arch._hold_shard_lock(sid):\n"
+                    "    pathlib.Path(sys.argv[2]).write_text('1')\n"
+                    "    arch.append_record({'record_key':'k_child_1','dataset':'spx_heatmap_5m','session_date_et':'2026-12-04','ticker':'SPX','event_at_utc':'2026-12-04T15:05:00Z','payload':{'v':1}})\n"
+                    "    time.sleep(0.5)\n"
+                    "tp.unlink(missing_ok=True)\n"
+                    "arch.close()\n"
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", script, str(root), str(flag_file)],
+                    cwd=str(Path(__file__).resolve().parent),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    import time as _t
+                    for _ in range(250):
+                        if flag_file.is_file() or proc.poll() is not None:
+                            break
+                        _t.sleep(0.02)
+                    if not flag_file.is_file():
+                        out, err = proc.communicate(timeout=5)
+                        self.fail(f"child failed early rc={proc.returncode} out={out!r} err={err!r}")
+                    rec_mid = arch.recover_orphans(now=now_utc)
+                    self.assertIn("concurrent_tmp_shard", rec_mid["skipped_active_locks"])
+                    out, err = proc.communicate(timeout=15)
+                    self.assertEqual(proc.returncode, 0, msg=f"child stderr: {err}")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+                arch.append_record(
+                    {
+                        "record_key": "k_parent_1",
+                        "dataset": "spx_heatmap_5m",
+                        "session_date_et": "2026-12-04",
+                        "ticker": "SPX",
+                        "event_at_utc": "2026-12-04T15:10:00Z",
+                        "payload": {"v": 2},
+                    }
+                )
+                self.assertFalse(any("concurrent_tmp_shard" in p.name for p in arch.quarantine_dir.iterdir()))
+                bad_shards = arch.conn.execute(
+                    "SELECT COUNT(*) AS c FROM shards WHERE state != 'COMPLETE' AND shard_id != ?",
+                    (shard_id,),
+                ).fetchone()["c"]
+                self.assertEqual(bad_shards, 0)
+                rows = arch.read_latest_records(dataset="spx_heatmap_5m")
+                keys = {r["record_key"] for r in rows}
+                self.assertEqual(keys, {"k_child_1", "k_parent_1"})
+            finally:
                 arch.close()
 
 
