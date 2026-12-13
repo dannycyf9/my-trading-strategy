@@ -439,6 +439,116 @@ class DailyRsiReviewTests(unittest.TestCase):
         self.assertEqual(dir_with_diag[0], "DIRECTION_WRONG")
         self.assertEqual(dir_no_diag[0], "DIRECTION_WRONG")
 
+    def test_v1_04_and_v1_05_per_quote_image_binding_and_iso_minute_precision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            jd.seed_knowledge_hub(hub)
+            img_dir = hub / "raw" / "images" / "2026-12-01"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            late_img = "raw/images/2026-12-01/post_review.png"
+            early_img = "raw/images/2026-12-01/pre_setup.png"
+            (hub / late_img).write_bytes(b"\x89PNG\r\n\x1a\nLATEPNG")
+            (hub / early_img).write_bytes(b"\x89PNG\r\n\x1a\nEARLYPNG")
+
+            # V1-04a: 09:31:01 text quote + 15:30 quote carrying PNG -> PRE_TRADE text match ONLY (has_image_evidence=False -> "文字证据")
+            def _eval_kp(quotes_list):
+                raw_kp = {
+                    "date_et": "2026-12-01",
+                    "title": "2026-12-01｜引文图文时间绑定",
+                    "one_line_summary": "测试引文直属图片判断",
+                    "knowledge_points": [{
+                        "id": "kp_qimg",
+                        "title": "VWAP 约束与复盘",
+                        "tickers": ["SPX"],
+                        "summary": "VWAP 均值回归纪律",
+                        "raw_quotes": quotes_list,
+                    }],
+                }
+                ext_p = Path(tmp) / "tmp_v104.json"
+                ext_p.write_text(json.dumps(raw_kp, ensure_ascii=False), encoding="utf-8")
+                saved_day = jd.apply_distillation_file(hub, ext_p)
+                tr = {
+                    "engine": "pulse_t3", "trade_id": "t_0950", "ticker": "SPX",
+                    "session_date_et": "2026-12-01", "opened_at": "2026-12-01T09:50:45-05:00",
+                    "opened_at_et": "09:50", "pnl_usd": -80.0, "loss_bucket": "BAD_REGIME_ENTRY",
+                }
+                matches = drr.cross_match_junkman(saved_day, [tr], hub_dir=hub)
+                cum_trades = [
+                    {"engine": "pulse_t3", "session_date_et": "2026-11-28", "pnl_usd": -60.0, "loss_bucket": "BAD_REGIME_ENTRY", "close_reason": "SPOT_STOP", "z_vwap": 1.3},
+                    {"engine": "pulse_t3", "session_date_et": "2026-11-29", "pnl_usd": -70.0, "loss_bucket": "BAD_REGIME_ENTRY", "close_reason": "SPOT_STOP", "z_vwap": 1.3},
+                    {"engine": "pulse_t3", "session_date_et": "2026-12-01", "pnl_usd": -80.0, "loss_bucket": "BAD_REGIME_ENTRY", "close_reason": "SPOT_STOP", "z_vwap": 1.3},
+                    {"engine": "pulse_t3", "session_date_et": "2026-12-01", "pnl_usd": -90.0, "loss_bucket": "BAD_REGIME_ENTRY", "close_reason": "SPOT_STOP", "z_vwap": 1.3},
+                ]
+                m_cum = drr.compute_engine_metrics(cum_trades)
+                props = drr.generate_auto_rsi_proposals("2026-12-01", {"pulse_t3": {"label": "Pulse", "cumulative": m_cum}}, matches)
+                return matches[0], props[0]
+
+            m1, p1 = _eval_kp([
+                {"timestamp": "2026-12-01T09:31:01-05:00", "text": "VWAP 均值回归偏离禁止追单"},
+                {"timestamp": "2026-12-01T15:30:00-05:00", "text": "复盘继续强调 VWAP 纪律", "local_images": [late_img]},
+            ])
+            self.assertEqual(m1["timing_relation"], "PRE_TRADE")
+            self.assertFalse(m1["has_image_evidence"])
+            self.assertEqual(p1["evidence_tier"], "文字证据")
+
+            # Swapping quote order produces identical result
+            m_swap, p_swap = _eval_kp([
+                {"timestamp": "2026-12-01T15:30:00-05:00", "text": "复盘继续强调 VWAP 纪律", "local_images": [late_img]},
+                {"timestamp": "2026-12-01T09:31:01-05:00", "text": "VWAP 均值回归偏离禁止追单"},
+            ])
+            self.assertEqual(m_swap["timing_relation"], "PRE_TRADE")
+            self.assertFalse(m_swap["has_image_evidence"])
+            self.assertEqual(p_swap["evidence_tier"], "文字证据")
+
+            # Moving valid PNG to 09:31:01 pre-trade quote upgrades to "图文已确认"
+            m_pre_img, p_pre_img = _eval_kp([
+                {"timestamp": "2026-12-01T09:31:01-05:00", "text": "VWAP 均值回归偏离禁止追单", "local_images": [early_img]},
+                {"timestamp": "2026-12-01T15:30:00-05:00", "text": "复盘继续强调 VWAP 纪律"},
+            ])
+            self.assertEqual(m_pre_img["timing_relation"], "PRE_TRADE")
+            self.assertTrue(m_pre_img["has_image_evidence"])
+            self.assertEqual(p_pre_img["evidence_tier"], "图文已确认")
+
+            # V1-05: Minute-precision ISO timestamps must yield UNKNOWN_TIME on the same minute regardless of side
+            dt_q_min, sub_q_min = drr._parse_et_datetime_and_precision(iso_raw="2026-12-01T09:50-05:00")
+            dt_q_utc_min, sub_q_utc_min = drr._parse_et_datetime_and_precision(iso_raw="2026-12-01T14:50Z")
+            dt_q_sec0, sub_q_sec0 = drr._parse_et_datetime_and_precision(iso_raw="2026-12-01T09:50:00-05:00")
+            dt_t_sec45, sub_t_sec45 = drr._parse_et_datetime_and_precision(iso_raw="2026-12-01T09:50:45-05:00")
+            dt_t_min, sub_t_min = drr._parse_et_datetime_and_precision(iso_raw="2026-12-01T09:50-05:00")
+            dt_q_sec01, sub_q_sec01 = drr._parse_et_datetime_and_precision(iso_raw="2026-12-01T09:50:01-05:00")
+
+            self.assertFalse(sub_q_min)
+            self.assertFalse(sub_q_utc_min)
+            self.assertTrue(sub_q_sec0)
+            self.assertEqual(drr._compare_et_instants(dt_q_min, sub_q_min, dt_t_sec45, sub_t_sec45), "UNKNOWN_TIME")
+            self.assertEqual(drr._compare_et_instants(dt_q_utc_min, sub_q_utc_min, dt_t_sec45, sub_t_sec45), "UNKNOWN_TIME")
+            self.assertEqual(drr._compare_et_instants(dt_q_sec0, sub_q_sec0, dt_t_sec45, sub_t_sec45), "PRE_TRADE")
+            self.assertEqual(drr._compare_et_instants(dt_q_sec01, sub_q_sec01, dt_t_min, sub_t_min), "UNKNOWN_TIME")
+
+            # End-to-end cross_match_junkman with minute-only ISO quote vs 09:50:45 trade -> UNKNOWN_TIME & has_image_evidence=False
+            raw_v105 = {
+                "date_et": "2026-12-01",
+                "title": "2026-12-01｜ISO分钟精度测试",
+                "one_line_summary": "测试同分不确定",
+                "knowledge_points": [{
+                    "id": "kp_iso_min",
+                    "title": "VWAP 同分引文",
+                    "tickers": ["SPX"],
+                    "summary": "VWAP 均值回归",
+                    "raw_quotes": [{"timestamp": "2026-12-01T09:50-05:00", "text": "VWAP 均值回归勿追", "local_images": [early_img]}],
+                }],
+            }
+            ext105 = Path(tmp) / "v105.json"
+            ext105.write_text(json.dumps(raw_v105, ensure_ascii=False), encoding="utf-8")
+            saved105 = jd.apply_distillation_file(hub, ext105)
+            m105 = drr.cross_match_junkman(
+                saved105,
+                [{"engine": "pulse_t3", "trade_id": "t_095045", "ticker": "SPX", "session_date_et": "2026-12-01", "opened_at": "2026-12-01T09:50:45-05:00", "opened_at_et": "09:50", "pnl_usd": -80.0, "loss_bucket": "BAD_REGIME_ENTRY"}],
+                hub_dir=hub,
+            )
+            self.assertEqual(m105[0]["timing_relation"], "UNKNOWN_TIME")
+            self.assertFalse(m105[0]["has_image_evidence"])
+
 
 if __name__ == "__main__":
     unittest.main()

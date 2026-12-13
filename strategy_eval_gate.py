@@ -406,6 +406,48 @@ def _parse_iso_date(raw: Any) -> date | None:
         return None
 
 
+def _canonical_trade_identity(
+    trade: dict[str, Any],
+    *,
+    expected_ledger: str | None = None,
+    fold_ledger: str | None = None,
+) -> tuple[tuple[str, str] | None, str | None, bool, bool]:
+    """Normalize (ledger, raw_pk) provenance, stripping only one known ledger prefix."""
+    tid_raw = trade.get("trade_id") if trade.get("trade_id") is not None else trade.get("id")
+    if tid_raw is None or isinstance(tid_raw, bool) or not str(tid_raw).strip():
+        return None, "missing_trade_id", True, False
+    tid = str(tid_raw).strip()
+
+    pfx_ledger: str | None = None
+    raw_pk = tid
+    if ":" in tid:
+        cand_pfx, rest = tid.split(":", 1)
+        norm_pfx = cand_pfx.strip().lower()
+        if norm_pfx in LEDGER_SPECS and rest.strip():
+            pfx_ledger = norm_pfx
+            raw_pk = rest.strip()
+
+    t_ledger_raw = trade.get("ledger") if trade.get("ledger") is not None else trade.get("engine")
+    t_ledger = str(t_ledger_raw).strip().lower() if (t_ledger_raw is not None and str(t_ledger_raw).strip()) else None
+    exp_l = str(expected_ledger).strip().lower() if (expected_ledger and str(expected_ledger).strip()) else None
+    fld_l = str(fold_ledger).strip().lower() if (fold_ledger and str(fold_ledger).strip()) else None
+
+    if pfx_ledger and t_ledger and pfx_ledger != t_ledger:
+        return None, "trade_ledger_prefix_mismatch", False, False
+    if pfx_ledger and fld_l and pfx_ledger != fld_l:
+        return None, "trade_ledger_fold_mismatch", False, False
+    if t_ledger and fld_l and t_ledger != fld_l:
+        return None, "trade_ledger_fold_mismatch", False, False
+
+    resolved_ledger = t_ledger or pfx_ledger or fld_l
+    if exp_l is not None and resolved_ledger is not None and resolved_ledger != exp_l:
+        return None, "trade_ledger_mismatch", False, False
+
+    unverified = (exp_l is not None and resolved_ledger is None)
+    canon_key = (resolved_ledger or exp_l or "", raw_pk)
+    return canon_key, None, False, unverified
+
+
 def evaluate_walkforward_folds(
     folds: list[dict[str, Any]],
     *,
@@ -414,6 +456,8 @@ def evaluate_walkforward_folds(
     min_positive_ratio: float = 0.60,
     extra_slippage_per_contract_usd: float = 10.0,
     selection_rationale: str | None = None,
+    expected_ledger: str | None = None,
+    top_ledger: str | None = None,
 ) -> dict[str, Any]:
     """Validate genuine train->test walk-forward OOS folds with causal dates, frozen version, and trade costs."""
     def _fail(reason: str, summaries: list[dict[str, Any]] | None = None, *, diagnostic_only: bool = False) -> dict[str, Any]:
@@ -433,18 +477,24 @@ def evaluate_walkforward_folds(
     if not isinstance(folds, list) or len(folds) < min_folds:
         return _fail("insufficient_folds")
 
+    exp_l = str(expected_ledger).strip().lower() if (expected_ledger and str(expected_ledger).strip()) else None
+    top_l = str(top_ledger).strip().lower() if (top_ledger and str(top_ledger).strip()) else None
+    if exp_l is not None and top_l is not None and top_l != exp_l:
+        return _fail("oos_ledger_mismatch")
+
     fold_summaries: list[dict[str, Any]] = []
     sharpes: list[float] = []
     pos_count = 0
     seen_test_dates: set[str] = set()
     seen_test_intervals: list[tuple[date, date]] = []
-    seen_trade_ids: set[str] = set()
+    seen_trade_ids: set[tuple[str, str]] = set()
     pooled_trades: list[dict[str, Any]] = []
     cohort_versions: set[str] = set()
     params_by_id: dict[str, str] = {}
     cohort_param_configs: set[tuple[str, str]] = set()
     cohort_rationales: list[str] = []
     top_rationale = str(selection_rationale or "").strip()
+    has_unverified_ledger = False
 
     for idx, fold in enumerate(folds):
         if not isinstance(fold, dict):
@@ -479,6 +529,13 @@ def evaluate_walkforward_folds(
         cohort_param_configs.add((params_id or "custom", canon_params))
         cohort_rationales.append(fold_rationale)
 
+        fold_l_raw = fold.get("ledger") if fold.get("ledger") is not None else fold.get("engine")
+        fold_l = str(fold_l_raw).strip().lower() if (fold_l_raw is not None and str(fold_l_raw).strip()) else top_l
+        if exp_l is not None and fold_l is not None and fold_l != exp_l:
+            return _fail(f"fold_{idx + 1}_ledger_mismatch", fold_summaries)
+        if top_l is not None and fold_l is not None and fold_l != top_l:
+            return _fail(f"fold_{idx + 1}_ledger_mismatch", fold_summaries)
+
         t_trades = fold.get("test_trades")
         if not isinstance(t_trades, list) or not t_trades:
             return _fail(f"fold_{idx + 1}_test_trades_with_costs_required", fold_summaries)
@@ -488,15 +545,16 @@ def evaluate_walkforward_folds(
         for t in t_trades:
             if not isinstance(t, dict):
                 return _fail(f"fold_{idx + 1}_invalid_trade_record", fold_summaries)
-            tid_raw = t.get("trade_id") if t.get("trade_id") is not None else t.get("id")
-            if tid_raw is None or isinstance(tid_raw, bool) or not str(tid_raw).strip():
-                return _fail(f"fold_{idx + 1}_missing_trade_id", fold_summaries, diagnostic_only=True)
-            tid = str(tid_raw).strip()
-            ledger_pfx = str(t.get("ledger") or "").strip()
-            norm_tid = f"{ledger_pfx}:{tid}" if (ledger_pfx and ":" not in tid) else tid
-            if norm_tid in seen_trade_ids:
+            canon_key, id_err, id_diag_only, id_unverified = _canonical_trade_identity(
+                t, expected_ledger=exp_l, fold_ledger=fold_l
+            )
+            if id_err is not None or canon_key is None:
+                return _fail(f"fold_{idx + 1}_{id_err or 'missing_trade_id'}", fold_summaries, diagnostic_only=id_diag_only)
+            if id_unverified:
+                has_unverified_ledger = True
+            if canon_key in seen_trade_ids:
                 return _fail(f"fold_{idx + 1}_duplicate_trade_id", fold_summaries)
-            seen_trade_ids.add(norm_tid)
+            seen_trade_ids.add(canon_key)
 
             closed_at_raw = t.get("closed_at")
             closed_date_raw = t.get("closed_date_et")
@@ -596,6 +654,8 @@ def evaluate_walkforward_folds(
         and pos_ratio >= min_positive_ratio
         and pooled_ok
     )
+    if passed and has_unverified_ledger:
+        return _fail("unverified_trade_ledger", fold_summaries, diagnostic_only=True)
     return {
         "mode": "TRUE_WALKFORWARD_OOS",
         "n_folds": len(folds),
@@ -693,13 +753,17 @@ def evaluate_promotion_gate(
             oos_fold_results,
             capital_usd=capital_usd,
             extra_slippage_per_contract_usd=extra_slippage_per_contract_usd,
+            expected_ledger=ledger_name,
         )
     elif isinstance(oos_fold_results, dict) and isinstance(oos_fold_results.get("folds"), list):
+        top_l_raw = oos_fold_results.get("ledger") if oos_fold_results.get("ledger") is not None else oos_fold_results.get("engine")
         oos_eval = evaluate_walkforward_folds(
             oos_fold_results["folds"],
             capital_usd=capital_usd,
             extra_slippage_per_contract_usd=extra_slippage_per_contract_usd,
             selection_rationale=oos_fold_results.get("selection_rationale"),
+            expected_ledger=ledger_name,
+            top_ledger=str(top_l_raw).strip() if top_l_raw is not None else None,
         )
     else:
         oos_eval = {"mode": "UNVERIFIED_SUMMARY", "passed": False, "error": "verifiable_walkforward_folds_required"}

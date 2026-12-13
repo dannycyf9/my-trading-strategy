@@ -56,6 +56,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         good_trades = [
             {
                 "id": f"good-{i}",
+                "ledger": "spx_vertical",
                 "session_date_et": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}",
                 "closed_at": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}T12:00:00-05:00",
                 "pnl_usd": 75.0 if i % 4 != 0 else -35.0,
@@ -452,6 +453,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         base_trades = [
             {
                 "id": f"b-{i}",
+                "ledger": "spx_vertical",
                 "session_date_et": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}",
                 "closed_at": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}T12:00:00-05:00",
                 "pnl_usd": 80.0 if i % 4 != 0 else -30.0,
@@ -540,6 +542,146 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertEqual(conflict_oos["error"], "conflicting_selected_params_for_params_id")
         conflict_gate = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=conflict_folds)
         self.assertEqual(conflict_gate["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+
+    def test_v1_01_and_v1_02_canonical_pk_dedup_and_ledger_ownership(self) -> None:
+        # Build 60 passing Mon-Fri baseline trades starting 2026-01-05 (+90, +70, -20 cycle)
+        mon_fri_days: list[date] = []
+        d_cur = date(2026, 1, 5)
+        while len(mon_fri_days) < 60:
+            if d_cur.weekday() < 5:
+                mon_fri_days.append(d_cur)
+            d_cur += timedelta(days=1)
+        cycle = (90.0, 70.0, -20.0)
+        main_curve = [
+            {
+                "id": f"c-{i}",
+                "ledger": "spx_vertical",
+                "session_date_et": d_v.isoformat(),
+                "closed_at": f"{d_v.isoformat()}T11:00:00-04:00",
+                "pnl_usd": cycle[i % 3],
+                "fees_usd": 2.0,
+                "quantity": 1,
+            }
+            for i, d_v in enumerate(mon_fri_days)
+        ]
+
+        # Exact V1-01 folds: [30, 40], [30, 40], [-75, -85] -> net = -20 (< 0)
+        def _v1_fold(idx: int, days_pnls: list[tuple[str, float]], *, ledger: str | None = "spx_vertical", id_fn=None) -> dict:
+            trades_f = []
+            for j, (d_s, pnl_v) in enumerate(days_pnls):
+                pk = f"{d_s}T10:30:0{j}-04:00"
+                rec = {
+                    "id": id_fn(pk) if id_fn else pk,
+                    "session_date_et": d_s,
+                    "closed_at": f"{d_s}T11:00:00-04:00",
+                    "pnl_usd": pnl_v,
+                    "fees_usd": 2.0,
+                    "quantity": 1,
+                }
+                if ledger is not None:
+                    rec["ledger"] = ledger
+                trades_f.append(rec)
+            return {
+                "fold": idx + 1,
+                "train_start_date": "2026-01-05",
+                "train_end_date": "2026-04-01",
+                "test_start_date": days_pnls[0][0],
+                "test_end_date": days_pnls[-1][0],
+                "strategy_version": "frozen",
+                "params_id": "A",
+                "selected_params": {"a": 1},
+                "test_trades": trades_f,
+            }
+
+        orig_folds = [
+            _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)]),
+            _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)]),
+            _v1_fold(2, [("2026-04-20", -75.0), ("2026-04-21", -85.0)]),
+        ]
+        orig_res = evaluate_promotion_gate("spx_vertical", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=orig_folds)
+        self.assertEqual(orig_res["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+
+        # V1-01: Re-inserting winning fold trades with loader-style prefix ("spx_vertical:2026-04-06T10:30:00-04:00")
+        # alongside raw PKs ("2026-04-06T10:30:00-04:00") MUST collide & reject (both within fold and across folds)
+        mixed_within = [dict(f, test_trades=[dict(t) for t in f["test_trades"]]) for f in orig_folds]
+        dup_t = dict(mixed_within[0]["test_trades"][0], id="spx_vertical:" + mixed_within[0]["test_trades"][0]["id"])
+        mixed_within[0]["test_trades"].append(dup_t)
+        res_mix_within = evaluate_promotion_gate("spx_vertical", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=mixed_within)
+        self.assertEqual(res_mix_within["true_oos"]["error"], "fold_1_duplicate_trade_id")
+        self.assertEqual(res_mix_within["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+
+        # Same collision for GEX buyer compound ID ("NVDA:2026-..." vs "gex_buyer:NVDA:2026-...")
+        gex_f1 = _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)], ledger="gex_buyer", id_fn=lambda pk: f"NVDA:{pk}")
+        gex_f2 = _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger="gex_buyer", id_fn=lambda pk: f"gex_buyer:NVDA:2026-04-06T10:30:00-04:00" if "13" in pk else f"NVDA:{pk}")
+        gex_f3 = _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)], ledger="gex_buyer", id_fn=lambda pk: f"NVDA:{pk}")
+        gex_dup = evaluate_promotion_gate("gex_buyer", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=[gex_f1, gex_f2, gex_f3])
+        self.assertEqual(gex_dup["true_oos"]["error"], "fold_2_duplicate_trade_id")
+        self.assertEqual(gex_dup["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+
+        # Legitimate distinct trades on the same realized day with unique IDs still pass
+        spx_win_folds = [
+            _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)]),
+            _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)]),
+            _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)]),
+        ]
+        spx_win_folds[0]["test_trades"].append({
+            "id": "2026-04-06T14:15:00-04:00",
+            "ledger": "spx_vertical",
+            "session_date_et": "2026-04-06",
+            "closed_at": "2026-04-06T14:45:00-04:00",
+            "pnl_usd": 35.0,
+            "fees_usd": 2.0,
+            "quantity": 1,
+        })
+        self.assertEqual(
+            evaluate_promotion_gate("spx_vertical", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=spx_win_folds)["verdict"],
+            "PROMOTE_READY",
+        )
+
+        # V1-02: SPX folds passed to pulse_t3 MUST reject (list and wrapper dict)
+        res_cross_list = evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=spx_win_folds)
+        self.assertEqual(res_cross_list["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+        self.assertIn("mismatch", res_cross_list["true_oos"]["error"])
+
+        res_cross_dict = evaluate_promotion_gate(
+            "pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60,
+            oos_fold_results={"ledger": "spx_vertical", "folds": spx_win_folds},
+        )
+        self.assertEqual(res_cross_dict["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+        self.assertEqual(res_cross_dict["true_oos"]["error"], "oos_ledger_mismatch")
+
+        # Mixing 1 foreign trade into pulse_t3 folds MUST reject
+        pulse_mixed = [
+            _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)], ledger="pulse_t3"),
+            _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger="pulse_t3"),
+            _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)], ledger="pulse_t3"),
+        ]
+        pulse_mixed[1]["test_trades"][0]["ledger"] = "spx_vertical"
+        self.assertEqual(
+            evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=pulse_mixed)["verdict"],
+            "REJECT_OVERFIT_OR_NEGATIVE",
+        )
+
+        # Unattributed OOS trades without ledger provenance downgrade to DIAGNOSTIC_ONLY_NO_OOS_PROOF
+        unattr_folds = [
+            _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)], ledger=None),
+            _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger=None),
+            _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)], ledger=None),
+        ]
+        res_unattr = evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=unattr_folds)
+        self.assertEqual(res_unattr["true_oos"]["error"], "unverified_trade_ledger")
+        self.assertEqual(res_unattr["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+
+        # Pure pulse_t3 folds promote cleanly
+        pulse_ok = [
+            _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)], ledger="pulse_t3"),
+            _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger="pulse_t3"),
+            _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)], ledger="pulse_t3"),
+        ]
+        self.assertEqual(
+            evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=pulse_ok)["verdict"],
+            "PROMOTE_READY",
+        )
 
 
 if __name__ == "__main__":

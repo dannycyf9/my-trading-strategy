@@ -466,6 +466,9 @@ def _match_root_cause_reasons(text_lower: str, bucket: str, opened_hhmm: str) ->
     return root_matched, reasons
 
 
+_ISO_HAS_SECONDS_RE = re.compile(r"[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})$")
+
+
 def _parse_et_datetime_and_precision(
     *,
     iso_raw: Any = None,
@@ -476,7 +479,8 @@ def _parse_et_datetime_and_precision(
     if s_iso:
         try:
             dt = seg.parse_ts_tz_strict(s_iso).astimezone(ET)
-            return dt, True
+            has_seconds = bool(_ISO_HAS_SECONDS_RE.search(s_iso))
+            return dt, has_seconds
         except ValueError:
             pass
     d_str = str(date_et or "").strip()
@@ -581,17 +585,24 @@ def _kp_has_verified_pretrade_image(
 ) -> bool:
     if hub_dir is None or timing_rel != "PRE_TRADE":
         return False
-    # Check per-quote attached images first when matched quotes declare local_images
-    quote_imgs = [
-        str(x).strip()
-        for q in matching_quotes
-        for x in (q.get("local_images") or [])
-        if str(x).strip()
-    ]
-    if quote_imgs:
-        for rel in quote_imgs:
+    # Check per-quote attached images bound directly to pre-trade matching quotes
+    has_any_quote_imgs = False
+    for q in matching_quotes:
+        q_imgs = [str(x).strip() for x in (q.get("local_images") or []) if str(x).strip()]
+        if not q_imgs:
+            continue
+        has_any_quote_imgs = True
+        q_dt, q_sub = _parse_et_datetime_and_precision(
+            iso_raw=q.get("timestamp") or q.get("created_at") or q.get("ts"),
+            date_et=str(q.get("date_et") or day_date_et),
+            hhmm_raw=q.get("et_hhmm"),
+        )
+        if _compare_et_instants(q_dt, q_sub, trade_open_dt, trade_submin) != "PRE_TRADE":
+            continue
+        for rel in q_imgs:
             if jd.resolve_safe_image_path(hub_dir, rel) is not None:
                 return True
+    if has_any_quote_imgs:
         return False
     # Otherwise KP-level images only count if ALL quotes in this KP are pre-trade
     raw_quotes = kp.get("raw_quotes") or []
