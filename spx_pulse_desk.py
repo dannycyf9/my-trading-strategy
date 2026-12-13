@@ -447,6 +447,7 @@ class PulseDeskService:
         enable_t3_shadow: bool = False,
         t3_book_path: Path | None = None,
         now_fn: Callable[[], datetime] | None = None,
+        archive_tap: Any | None = None,
     ) -> None:
         self.store = DeskStore(db_path)
         self.enable_discord = enable_discord
@@ -457,6 +458,7 @@ class PulseDeskService:
         )
         self.client: NightwatchClient | None = None
         self.now_fn = now_fn
+        self.archive_tap = archive_tap
         self._lock = threading.RLock()
         self._t3_mark_lock = threading.Lock()
         self._sse_clients: list[queue.Queue[str]] = []
@@ -1291,6 +1293,23 @@ class PulseDeskService:
                         self.startup_quota_error = f"monthly quota {rem} below minimum {self.PULSE_MIN_QUOTA_REMAINING}"
                 if isinstance(body, dict) and isinstance(body.get("data"), dict):
                     self.gex_live = body["data"]
+                    if self.archive_tap is not None:
+                        now_dt = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
+                        ev_ts = str(
+                            self.gex_live.get("generated_at")
+                            or self.gex_live.get("as_of")
+                            or now_dt.astimezone(timezone.utc).isoformat()
+                        )
+                        self.archive_tap.tap_record(
+                            record_key=f"pulse_gex_live:{tk}:{ev_ts}",
+                            dataset="pulse_gex_live",
+                            session_date_et=self.session_date_et,
+                            ticker=tk,
+                            event_at_utc=ev_ts,
+                            received_at_utc=now_dt.astimezone(timezone.utc).isoformat(),
+                            payload=body,
+                            metadata={"source": "spx_pulse_desk.poll_gex_once"},
+                        )
                     if self.mode == "LIVE":
                         self._broadcast("state_patch", {
                             "gex_live": self.gex_live,
@@ -1370,6 +1389,17 @@ class PulseDeskService:
                 b["high"] = max(b["high"], price)
                 b["low"] = min(b["low"], price)
                 b["close"] = price
+            if self.archive_tap is not None:
+                self.archive_tap.tap_record(
+                    record_key=f"pulse_index_tick:{tk}:{ts_dt.astimezone(timezone.utc).isoformat()}:{self.spot}",
+                    dataset="pulse_index_tick",
+                    session_date_et=self.session_date_et,
+                    ticker=tk,
+                    event_at_utc=ts_dt.astimezone(timezone.utc).isoformat(),
+                    received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
+                    payload={"ticker": tk, "price": self.spot, "ts_utc": ts_dt.astimezone(timezone.utc).isoformat()},
+                    metadata={"source": "spx_pulse_desk.ingest_index_price"},
+                )
 
     def ingest_option_quote(
         self,
@@ -1422,6 +1452,17 @@ class PulseDeskService:
                 "bid_size": int(bsz) if isinstance(bsz, (int, float)) and not isinstance(bsz, bool) else None,
                 "ask_size": int(asz) if isinstance(asz, (int, float)) and not isinstance(asz, bool) else None,
             }
+            if self.archive_tap is not None:
+                self.archive_tap.tap_record(
+                    record_key=f"pulse_option_quote:{sym}:{q_dt.astimezone(timezone.utc).isoformat()}",
+                    dataset="pulse_option_quote",
+                    session_date_et=self.session_date_et,
+                    ticker=sym,
+                    event_at_utc=q_dt.astimezone(timezone.utc).isoformat(),
+                    received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
+                    payload=self.quotes_by_symbol[sym],
+                    metadata={"source": "spx_pulse_desk.ingest_option_quote"},
+                )
 
     def ingest_flow_trade(
         self,
@@ -1507,6 +1548,32 @@ class PulseDeskService:
                     fb["call_premium_usd"] += prem
                 else:
                     fb["put_premium_usd"] += prem
+            if self.archive_tap is not None:
+                self.archive_tap.tap_record(
+                    record_key=f"pulse_flow_ws:{sym}:{ts_dt.astimezone(timezone.utc).isoformat()}:{prem}",
+                    dataset="pulse_flow_ws",
+                    session_date_et=self.session_date_et,
+                    ticker=sym,
+                    event_at_utc=ts_dt.astimezone(timezone.utc).isoformat(),
+                    received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
+                    payload=trade,
+                    metadata={"source": "spx_pulse_desk.ingest_flow_trade"},
+                )
+
+    def update_ws_status(self, status: dict[str, Any]) -> None:
+        self.ws_status = dict(status)
+        if self.archive_tap is not None:
+            now_dt = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
+            self.archive_tap.tap_stream_health(
+                recorded_at_utc=now_dt.astimezone(timezone.utc).isoformat(),
+                session_date_et=self.session_date_et,
+                stream_kind="market_and_flow",
+                status=f"market={status.get('market_ws')}|flow={status.get('flow_ws')}",
+                active_ticker=str(status.get("active_ticker") or self.ticker),
+                subscribed_contracts=[],
+                error_text=str(status.get("last_error") or ""),
+                metadata=dict(status),
+            )
 
     def _maybe_refresh_sibling_bars(self, now: datetime) -> None:
         """Maintain QQQ 1m bars via WS ticks (0 REST quota); only backfill once or fallback when WS silent >=180s."""
@@ -2617,7 +2684,7 @@ def main() -> int:
                     on_index_price=service.ingest_index_price,
                     on_option_quote=service.ingest_option_quote,
                     on_flow_trade=service.ingest_flow_trade,
-                    on_status=lambda st: setattr(service, "ws_status", st),
+                    on_status=service.update_ws_status,
                     coordinator=getattr(client, "_coordinator", None),
                 )
                 service.ws_manager = ws_manager

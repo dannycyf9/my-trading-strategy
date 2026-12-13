@@ -199,6 +199,7 @@ def run_scan_cycle(
     *,
     allow_new_entries: bool = True,
     now_fn: Callable[[], datetime] | None = None,
+    archive_tap: object | None = None,
 ) -> dict:
     session = now.astimezone(ET).date().isoformat()
     open_rows = book.open_positions() if book else []
@@ -214,6 +215,18 @@ def run_scan_cycle(
         try:
             raw = client.heatmap_snapshot_for(tk)
             frame = store.save(tk, raw, now)
+            if archive_tap is not None:
+                bucket_iso = frame.bucket_at.astimezone(timezone.utc).isoformat()
+                archive_tap.tap_record(
+                    record_key=f"gex_heatmap_5m:{tk}:{bucket_iso}",
+                    dataset="gex_heatmap_5m",
+                    session_date_et=session,
+                    ticker=tk,
+                    event_at_utc=bucket_iso,
+                    received_at_utc=now.astimezone(timezone.utc).isoformat(),
+                    payload=raw,
+                    metadata={"source": "gex_buyer_monitor.run_scan_cycle"},
+                )
             bucket_end = completed_bucket_end(frame.bucket_at)
             now_utc = now.astimezone(timezone.utc)
             if bucket_end.astimezone(timezone.utc) <= now_utc and (now_utc - bucket_end.astimezone(timezone.utc)).total_seconds() <= 900.0:
@@ -269,7 +282,7 @@ def run_scan_cycle(
                     "reason": str(exc),
                 })
 
-    return {
+    result_payload = {
         "status": "SCAN_5M",
         "checked_at": now.isoformat(),
         "scanned_tickers": len(tickers) - len(ticker_errors),
@@ -289,6 +302,29 @@ def run_scan_cycle(
         ],
         "shadow_events": shadow_events,
     }
+    if archive_tap is not None:
+        q_now_iso = quote_now.astimezone(timezone.utc).isoformat()
+        for sym, q in quotes_map.items():
+            archive_tap.tap_record(
+                record_key=f"gex_option_quote:{sym}:{q.get('quoted_at') or q_now_iso}",
+                dataset="gex_option_quote",
+                session_date_et=session,
+                ticker=str(sym),
+                event_at_utc=str(q.get("quoted_at") or q_now_iso),
+                received_at_utc=q_now_iso,
+                payload=q,
+                metadata={"source": "gex_buyer_monitor.run_scan_cycle"},
+            )
+        archive_tap.tap_decision(
+            audit_id=f"gex_buyer:{now.astimezone(timezone.utc).isoformat()}",
+            engine="gex_buyer",
+            session_date_et=session,
+            ticker="MULTI",
+            decided_at_utc=now.astimezone(timezone.utc).isoformat(),
+            status="SCAN_5M",
+            payload=result_payload,
+        )
+    return result_payload
 
 
 def run_mark_cycle(

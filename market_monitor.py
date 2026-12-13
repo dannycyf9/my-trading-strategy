@@ -743,17 +743,54 @@ def fetch_spx_5m_bars(
 
 def run_once(client: NightwatchClient, store: Store, now: datetime,
              *, allow_candidate_quotes: bool = True,
-             now_fn: Callable[[], datetime] | None = None) -> dict:
+             now_fn: Callable[[], datetime] | None = None,
+             archive_tap: object | None = None) -> dict:
     session = now.astimezone(ET).date().isoformat()
     raw = client.heatmap_snapshot("SPX")
     bucket = store.save_snapshot(raw, now)
+    if archive_tap is not None:
+        now_utc_iso = now.astimezone(timezone.utc).isoformat()
+        archive_tap.tap_record(
+            record_key=f"spx_heatmap_5m:{bucket}",
+            dataset="spx_heatmap_5m",
+            session_date_et=session,
+            ticker="SPX",
+            event_at_utc=bucket,
+            received_at_utc=now_utc_iso,
+            payload=raw,
+            metadata={"source": "live.run_once"},
+        )
     old = store.snapshot((ts(bucket) - timedelta(minutes=30)).isoformat())
     if old is None:
-        return {"status": "WAITING", "bucket_at": bucket,
-                "spot_usd": float(raw["data"]["spot_usd"]),
-                "reason": "need an observed snapshot from 30 minutes earlier"}
+        waiting = {"status": "WAITING", "bucket_at": bucket,
+                   "spot_usd": float(raw["data"]["spot_usd"]),
+                   "reason": "need an observed snapshot from 30 minutes earlier"}
+        if archive_tap is not None:
+            archive_tap.tap_decision(
+                audit_id=f"spx:{bucket}",
+                engine="spx_vertical",
+                session_date_et=session,
+                ticker="SPX",
+                decided_at_utc=now.astimezone(timezone.utc).isoformat(),
+                status="WAITING",
+                payload=waiting,
+            )
+        return waiting
     bucket_end_et = ts(bucket).astimezone(ET) + timedelta(minutes=5)
     bars = fetch_spx_5m_bars(client, store, session, bucket_end_et, now)
+    if archive_tap is not None:
+        now_utc_iso = now.astimezone(timezone.utc).isoformat()
+        for bar in bars[-2:]:
+            archive_tap.tap_record(
+                record_key=f"spx_bars_5m_live:{session}:{bar['end_at']}",
+                dataset="spx_bars_5m_live",
+                session_date_et=session,
+                ticker="SPX",
+                event_at_utc=str(bar["end_at"]),
+                received_at_utc=now_utc_iso,
+                payload=bar,
+                metadata={"source": "live.run_once"},
+            )
     spot = float(raw["data"]["spot_usd"])
     if ts(bars[-1]["end_at"]) != bucket_end_et:
         raise DataUnavailable("SPX bars and Heatmap bucket are not aligned")
@@ -802,7 +839,28 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
         if q.get("defense_wall") is not None:
             output["quote"]["defense_wall"] = q["defense_wall"]
         output["invalidation_spot"] = compute_invalidation_spot(bars, float(q["short_strike"]), atr, chosen_side)
+        if archive_tap is not None:
+            archive_tap.tap_record(
+                record_key=f"spx_candidate_quote:{bucket}:{chosen_side}",
+                dataset="spx_candidate_quote",
+                session_date_et=session,
+                ticker="SPX",
+                event_at_utc=str(q.get("quoted_at") or eval_now.astimezone(timezone.utc).isoformat()),
+                received_at_utc=eval_now.astimezone(timezone.utc).isoformat(),
+                payload=q,
+                metadata={"bucket_at": bucket, "side": chosen_side},
+            )
     output["new_observation"] = store.record(bucket, output)
+    if archive_tap is not None:
+        archive_tap.tap_decision(
+            audit_id=f"spx:{bucket}",
+            engine="spx_vertical",
+            session_date_et=session,
+            ticker="SPX",
+            decided_at_utc=now.astimezone(timezone.utc).isoformat(),
+            status=str(output.get("status") or "UNKNOWN"),
+            payload=output,
+        )
     return output
 
 

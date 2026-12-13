@@ -280,6 +280,7 @@ def run_flow_scan_cycle(
     allow_new_entries: bool = True,
     decision_log_path: Path = DEFAULT_DECISION_LOG,
     now_fn: Callable[[], datetime] | None = None,
+    archive_tap: object | None = None,
 ) -> dict[str, Any]:
     et = now_et.astimezone(ET)
     session = et.date().isoformat()
@@ -294,6 +295,23 @@ def run_flow_scan_cycle(
     )
     if updated_newest and updated_newest != prior_newest:
         book.set_meta(newest_key, updated_newest)
+
+    if archive_tap is not None and raw_rows:
+        poll_vis_utc = (now_fn() if now_fn is not None else et).astimezone(timezone.utc).isoformat()
+        for row in raw_rows:
+            sym = str(row.get("contract_symbol") or row.get("option_symbol") or row.get("ticker") or "UNKNOWN")
+            occ = str(row.get("occurred_at") or row.get("occurredAt") or row.get("executed_at") or poll_vis_utc)
+            tid = str(row.get("id") or row.get("trade_id") or row.get("aggregate_id") or "")
+            archive_tap.tap_record(
+                record_key=f"flow_trades_poll:{session}:{tid or sym}:{occ}",
+                dataset="flow_trades_poll",
+                session_date_et=session,
+                ticker=sym,
+                event_at_utc=occ,
+                received_at_utc=poll_vis_utc,
+                payload=row,
+                metadata={"poll_visible_at_utc": poll_vis_utc, "source": "flow_monitor.run_flow_scan_cycle"},
+            )
 
     cutoff_hm = entry_cutoff_hm(et.date())
     shadow_events: list[dict[str, Any]] = []
@@ -565,12 +583,23 @@ def run_flow_scan_cycle(
                 decision_log_path,
             )
 
-    return {
+    result_payload = {
         "status": "FLOW_SCAN",
         "checked_at": et.isoformat(),
         **counts,
         "shadow_events": shadow_events,
     }
+    if archive_tap is not None:
+        archive_tap.tap_decision(
+            audit_id=f"flow_scan:{et.astimezone(timezone.utc).isoformat()}",
+            engine="flow_monitor",
+            session_date_et=session,
+            ticker="MULTI",
+            decided_at_utc=et.astimezone(timezone.utc).isoformat(),
+            status="FLOW_SCAN",
+            payload=result_payload,
+        )
+    return result_payload
 
 
 def _extract_fresh_bid(
