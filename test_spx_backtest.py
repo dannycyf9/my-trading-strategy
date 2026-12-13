@@ -322,6 +322,61 @@ class SpxBacktestTests(unittest.TestCase):
             self.assertEqual(be_sum["win_rate"], 0.0)
             self.assertEqual(be_sum["breakeven_rate"], 1.0)
 
+    def test_normalize_history_heatmap_item_and_run_pass1_from_archive(self) -> None:
+        import research_archive as ra
+
+        norm_null = sb.normalize_history_heatmap_item(
+            {"minute_at": "2026-11-30T14:30:00Z", "expiration": "2026-11-30", "spot_usd": None, "cells": []},
+            "2026-11-30",
+        )
+        self.assertIsNone(norm_null)
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "research"
+            arch = ra.ResearchArchive(rdir)
+            try:
+                snaps, bars_1m, _, _, _, _ = _build_call_candidate_session("2026-12-04", n_snaps=16)
+                items = []
+                for s in snaps:
+                    d = s["data"]
+                    items.append(
+                        {
+                            "record_key": f"spx_heatmap_5m_history:2026-12-04:{d['generated_at']}",
+                            "dataset": "spx_heatmap_5m_history",
+                            "session_date_et": "2026-12-04",
+                            "ticker": "SPX",
+                            "event_at_utc": d["generated_at"],
+                            "payload": {
+                                "minute_at": d["generated_at"],
+                                "expiration": "2026-12-04",
+                                "spot_usd": d["spot_usd"],
+                                "cells": [
+                                    {"strike_usd": c["strike_usd"], "net_dealer_gex_usd": c["net_dealer_gex_usd"]}
+                                    for c in d["cells"]
+                                ],
+                            },
+                        }
+                    )
+                for b in bars_1m:
+                    items.append(
+                        {
+                            "record_key": f"spx_bars_1m_history:2026-12-04:{b['bar_at']}",
+                            "dataset": "spx_bars_1m_history",
+                            "session_date_et": "2026-12-04",
+                            "ticker": "SPX",
+                            "event_at_utc": b["bar_at"],
+                            "payload": b,
+                        }
+                    )
+                arch.append_records(items)
+            finally:
+                arch.close()
+
+            rep = sb.run_pass1_from_research_archive(rdir, start_date="2026-12-04", end_date="2026-12-04")
+            self.assertEqual(rep["trading_days_total"], 1)
+            self.assertEqual(rep["days"]["2026-12-04"]["bars_source_mode"], "AGGREGATED_1M_STRICT")
+            self.assertEqual(rep["days"]["2026-12-04"]["snapshots"], 16)
+
 
 if __name__ == "__main__":
     unittest.main()

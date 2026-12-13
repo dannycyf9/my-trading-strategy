@@ -633,6 +633,7 @@ class BackfillRunner:
         pilot: bool = True,
         max_pages: int = 200,
         max_retries_per_page: int = 3,
+        should_stop_after_page: Callable[[list[dict[str, Any]], int], bool] | None = None,
     ) -> dict[str, Any]:
         """Execute or resume a single cursor-paginated backfill task safely."""
         if not execute:
@@ -852,18 +853,20 @@ class BackfillRunner:
                 monthly_remaining_after=self.discovered_monthly_remaining,
                 notes=f"page={page_index} rows={len(rows)}",
             )
+            stop_early = bool(should_stop_after_page and should_stop_after_page(rows, written_records))
+            stored_cursor_out = "" if stop_early else next_cursor
             self.checkpoints.upsert_page(
                 task_key=task_key,
                 page_index=page_index,
                 bucket=bucket,
                 status="COMPLETED",
                 cursor_in=cursor or "",
-                cursor_out=next_cursor,
+                cursor_out=stored_cursor_out,
                 estimated_units=actual_est,
                 rows_count=len(rows),
             )
 
-            if not next_cursor:
+            if stop_early or not next_cursor:
                 return {
                     "task_key": task_key,
                     "status": "COMPLETED",
@@ -1098,10 +1101,176 @@ class FlowVersionStore:
         ]
 
 
+def execute_spx_pass1_window(
+    client: NightwatchClient | Any,
+    archive: ra.ResearchArchive,
+    checkpoints: BackfillCheckpointStore,
+    *,
+    start_date: str = "2026-08-31",
+    end_date: str = "2026-12-11",
+    local_root: Path | str = Path("."),
+    execute: bool = False,
+    pilot: bool = True,
+    policy: BudgetPolicy = BudgetPolicy(),
+    reconcile_every_days: int = 8,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute Plan 1: reuse verified local cache and backfill SPX 09:30-13:00 ET Pass-1 window."""
+    if not execute:
+        raise BackfillExecutionDisabledError("execute_spx_pass1_window requires execute=True")
+
+    trading_days = _trading_days_between(start_date, end_date)
+    date_strs = [d.isoformat() for d in trading_days]
+    inv = ra.inventory_local_state(local_root, dates=date_strs)
+    cached_days = sorted(inv["summary"]["full_spx_snapshot_bar_days"])
+
+    local_import_stats: dict[str, Any] = {"skipped": True}
+    if cached_days:
+        local_import_stats = ra.import_local_state_to_archive(local_root, archive, dates=cached_days)
+
+    cached_set = set(cached_days)
+    target_days = [d for d in trading_days if d.isoformat() not in cached_set]
+
+    runner = BackfillRunner(
+        client,
+        archive,
+        checkpoints,
+        policy=policy,
+        reconcile_every_pages=max(10, reconcile_every_days * 3),
+        sleep_fn=sleep_fn,
+    )
+    disc_before = runner.preflight_discover(execute=True)
+    quota_before = int(disc_before["data"]["quota"]["monthly_remaining"])
+
+    day_results: list[dict[str, Any]] = []
+    halted_status: str | None = None
+    reconcile_points: list[dict[str, Any]] = []
+
+    def _stop_1m_after_1259(rows: list[dict[str, Any]], _written_total: int) -> bool:
+        if len(rows) >= 210:
+            return True
+        for row in rows:
+            raw_ts = row.get("bar_at") or row.get("t") or row.get("timestamp")
+            dt = ra._parse_iso_dt(raw_ts)
+            if dt is not None and dt.astimezone(ET).time() >= dtime(12, 59):
+                return True
+        return False
+
+    for idx, d in enumerate(target_days):
+        ds = d.isoformat()
+        from_iso = datetime.combine(d, dtime(9, 30), tzinfo=ET).isoformat()
+        to_iso = datetime.combine(d, dtime(13, 0), tzinfo=ET).isoformat()
+
+        hm_res = runner.run_paginated_task(
+            execute=True,
+            task_key=f"spx_hm_5m:{ds}",
+            bucket="SPX",
+            dataset="spx_heatmap_5m_history",
+            session_date_et=ds,
+            ticker="SPX",
+            fetch_page=lambda cur, exp=ds, f_iso=from_iso, t_iso=to_iso: client.heatmap_history(
+                "SPX",
+                {
+                    "expiration": exp,
+                    "from": f_iso,
+                    "to": t_iso,
+                    "limit": 24,
+                    **({"cursor": cur} if cur else {}),
+                },
+            ),
+            estimated_units_per_page=10,
+            make_record=lambda row, _p, exp=ds: {
+                "record_key": f"spx_heatmap_5m_history:{exp}:{row['minute_at']}",
+                "dataset": "spx_heatmap_5m_history",
+                "session_date_et": exp,
+                "ticker": "SPX",
+                "event_at_utc": str(row["minute_at"]),
+                "payload": row,
+                "metadata": {"source": "backfill.heatmap_history", "expiration": row.get("expiration", exp)},
+            },
+            pilot=pilot,
+            max_pages=4,
+        )
+
+        if hm_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT"):
+            halted_status = hm_res["status"]
+            day_results.append({"session_date_et": ds, "heatmap": hm_res, "bars_1m": None})
+            break
+
+        bar_res = runner.run_paginated_task(
+            execute=True,
+            task_key=f"spx_bars_1m:{ds}",
+            bucket="SPX",
+            dataset="spx_bars_1m_history",
+            session_date_et=ds,
+            ticker="SPX",
+            fetch_page=lambda cur, day=ds: client.stock_bars(
+                "SPX",
+                {
+                    "interval": "1m",
+                    "from": day,
+                    "to": day,
+                    "limit": 210,
+                    **({"cursor": cur} if cur else {}),
+                },
+            ),
+            estimated_units_per_page=11,
+            make_record=lambda row, _p, day=ds: {
+                "record_key": f"spx_bars_1m_history:{day}:{row['bar_at']}",
+                "dataset": "spx_bars_1m_history",
+                "session_date_et": day,
+                "ticker": "SPX",
+                "event_at_utc": str(row["bar_at"]),
+                "payload": row,
+                "metadata": {"source": "backfill.stock_bars_1m"},
+            },
+            pilot=pilot,
+            max_pages=2,
+            should_stop_after_page=_stop_1m_after_1259,
+        )
+
+        day_results.append({"session_date_et": ds, "heatmap": hm_res, "bars_1m": bar_res})
+        if bar_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT"):
+            halted_status = bar_res["status"]
+            break
+
+        if (idx + 1) % max(1, int(reconcile_every_days)) == 0:
+            disc_mid = runner.preflight_discover(execute=True)
+            reconcile_points.append(
+                {
+                    "after_day_index": idx + 1,
+                    "session_date_et": ds,
+                    "monthly_remaining": int(disc_mid["data"]["quota"]["monthly_remaining"]),
+                }
+            )
+
+    disc_after = runner.preflight_discover(execute=True)
+    quota_after = int(disc_after["data"]["quota"]["monthly_remaining"])
+
+    return {
+        "action": "execute_spx_pass1_window",
+        "status": halted_status or "COMPLETED",
+        "start_date": start_date,
+        "end_date": end_date,
+        "trading_days_total": len(trading_days),
+        "cached_days_reused": len(cached_days),
+        "target_days_count": len(target_days),
+        "processed_days_count": len(day_results),
+        "quota_before_discover": quota_before,
+        "quota_after_discover": quota_after,
+        "actual_units_spent_discover": max(0, quota_before - quota_after),
+        "estimated_units_spent_ledger": checkpoints.spent_by_bucket().get("SPX", 0),
+        "local_import_stats": local_import_stats.get("write_stats") if isinstance(local_import_stats, dict) else local_import_stats,
+        "reconcile_points": reconcile_points,
+        "day_results": day_results,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline historical backfill planner & quota runner (Phase B)")
     parser.add_argument("--dry-run", action="store_true", help="Run zero-network quota & coverage estimation")
     parser.add_argument("--execute", action="store_true", help="Allow networked backfill execution (requires confirmation)")
+    parser.add_argument("--execute-spx-pass1", action="store_true", help="Run Plan 1 SPX Pass-1 window download (requires --execute)")
     parser.add_argument("--start", default="2026-08-31", help="Start trading date YYYY-MM-DD")
     parser.add_argument("--end", default="2026-12-11", help="End trading date YYYY-MM-DD")
     parser.add_argument("--monthly-remaining", type=int, default=70_180, help="Monthly remaining quota estimate for dry-run")
@@ -1111,12 +1280,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--full-spx", action="store_true", help="Use full SPX 12,000 cap instead of 3,000 pilot cap")
     args = parser.parse_args(argv)
 
+    if args.execute_spx_pass1 and not args.execute:
+        parser.error("--execute-spx-pass1 requires explicit --execute")
+
     if args.execute and not args.dry_run:
-        # Preflight-only guard: never run unrequested bulk download implicitly from CLI without explicit target
         client = NightwatchClient(max_in_flight=5)
         arch = ra.ResearchArchive(Path(args.root_dir) / ra.DEFAULT_RESEARCH_DIR)
         cp = BackfillCheckpointStore(Path(args.root_dir) / DEFAULT_BACKFILL_DB)
         try:
+            if args.execute_spx_pass1:
+                summary = execute_spx_pass1_window(
+                    client,
+                    arch,
+                    cp,
+                    start_date=args.start,
+                    end_date=args.end,
+                    local_root=Path(args.root_dir),
+                    execute=True,
+                    pilot=not args.full_spx,
+                )
+                if args.report_json:
+                    p_json = Path(args.report_json)
+                    p_json.parent.mkdir(parents=True, exist_ok=True)
+                    p_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                compact = {k: v for k, v in summary.items() if k != "day_results"}
+                compact["day_results_count"] = len(summary["day_results"])
+                print(json.dumps(compact, ensure_ascii=False, indent=2))
+                return 0
             runner = BackfillRunner(client, arch, cp)
             disc = runner.preflight_discover(execute=True)
             print(json.dumps({"action": "execute_preflight_ok", "discover": disc}, ensure_ascii=False, indent=2))

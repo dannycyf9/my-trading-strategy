@@ -420,6 +420,92 @@ class ResearchBackfillTests(unittest.TestCase):
             finally:
                 fvs.close()
 
+    def test_execute_spx_pass1_window_stops_1m_after_1259_and_reuses_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            _create_9d_spx_cache(ws)
+            arch = ra.ResearchArchive(ws / "state/research")
+            cp = rb.BackfillCheckpointStore(ws / "state/research/backfill_state.sqlite3")
+            try:
+                api_calls: list[str] = []
+
+                def fake_opener(req, timeout=15):
+                    url = req.full_url
+                    api_calls.append(url)
+                    if url.endswith("/v1/discover"):
+                        return _FakeHTTPResponse({"data": {"available": True, "quota": {"monthly_remaining": 70_180}}})
+                    if "/v1/derived/heatmap/SPX/history" in url:
+                        return _FakeHTTPResponse(
+                            {
+                                "data": [
+                                    {
+                                        "minute_at": "2026-11-30T14:30:00Z",
+                                        "expiration": "2026-11-30",
+                                        "spot_usd": 7390.0,
+                                        "cells": [{"strike_usd": 7400.0, "net_dealer_gex_usd": 500_000.0}],
+                                    }
+                                ],
+                                "_meta": {},
+                            }
+                        )
+                    if "/v1/stocks/bars/SPX" in url:
+                        # 1m bars reaching 12:59 ET on page 0 -> stop early even though next_cursor exists for afternoon!
+                        base = datetime(2026, 11, 30, 9, 30, tzinfo=ET)
+                        bars = [
+                            {
+                                "bar_at": (base + timedelta(minutes=m)).astimezone(UTC).isoformat(),
+                                "open_usd": 7390.0,
+                                "high_usd": 7392.0,
+                                "low_usd": 7389.0,
+                                "close_usd": 7391.0,
+                            }
+                            for m in range(210)
+                        ]
+                        return _FakeHTTPResponse({"data": {"bars": bars, "next_cursor": "afternoon-should-skip"}})
+                    raise AssertionError(f"Unexpected URL: {url}")
+
+                cli = nightwatch_client.NightwatchClient(
+                    key="k",
+                    opener=fake_opener,
+                    min_interval_seconds=0.0,
+                    max_in_flight=5,
+                    sleep_fn=lambda _: None,
+                )
+                # Refuses without execute=True
+                with self.assertRaises(rb.BackfillExecutionDisabledError):
+                    rb.execute_spx_pass1_window(
+                        cli,
+                        arch,
+                        cp,
+                        start_date="2026-11-30",
+                        end_date="2026-12-01",
+                        local_root=ws,
+                        execute=False,
+                    )
+
+                res = rb.execute_spx_pass1_window(
+                    cli,
+                    arch,
+                    cp,
+                    start_date="2026-11-30",
+                    end_date="2026-12-01",
+                    local_root=ws,
+                    execute=True,
+                )
+                self.assertEqual(res["status"], "COMPLETED")
+                # Dec 1 is already in 9d cache -> only Nov 30 fetched!
+                self.assertEqual(res["cached_days_reused"], 1)
+                self.assertEqual(res["target_days_count"], 1)
+                self.assertEqual(res["processed_days_count"], 1)
+                # Afternoon 1m cursor must NOT be fetched (1 hm call + 1 bar call + 2 discover calls)
+                bar_calls = [u for u in api_calls if "/v1/stocks/bars/SPX" in u]
+                self.assertEqual(len(bar_calls), 1)
+                self.assertEqual(len(arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et="2026-11-30")), 1)
+                self.assertEqual(len(arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et="2026-11-30")), 210)
+            finally:
+                cp.close()
+                arch.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1056,11 +1056,232 @@ def compare_pass1_against_local_observations(
     }
 
 
+def normalize_history_heatmap_item(item: dict[str, Any], session_date_et: str) -> dict[str, Any] | None:
+    """Convert `/v1/derived/heatmap/SPX/history` row into canonical `spx_vertical` snapshot payload."""
+    if not isinstance(item, dict):
+        return None
+    minute_at = item.get("minute_at") or item.get("generated_at")
+    spot_raw = item.get("spot_usd")
+    if not minute_at or spot_raw is None or isinstance(spot_raw, bool):
+        return None
+    try:
+        spot = float(spot_raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(spot) or spot <= 0:
+        return None
+    exp = str(item.get("expiration") or session_date_et)
+    cells_out: list[dict[str, Any]] = []
+    for c in item.get("cells") or []:
+        if not isinstance(c, dict):
+            continue
+        k_raw = c.get("strike_usd")
+        g_raw = c.get("net_dealer_gex_usd")
+        if isinstance(k_raw, bool) or isinstance(g_raw, bool) or k_raw is None or g_raw is None:
+            continue
+        try:
+            k_f = float(k_raw)
+            g_f = float(g_raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(k_f) and math.isfinite(g_f):
+            cells_out.append(
+                {
+                    "expiration": str(c.get("expiration") or exp),
+                    "strike_usd": k_f,
+                    "net_dealer_gex_usd": g_f,
+                }
+            )
+    return {
+        "data": {
+            "ticker": "SPX",
+            "session_date_et": session_date_et,
+            "generated_at": str(minute_at),
+            "spot_usd": spot,
+            "cells": cells_out,
+        }
+    }
+
+
+def run_pass1_from_research_archive(
+    research_dir: Path | str = Path("state/research"),
+    *,
+    start_date: str = "2026-08-31",
+    end_date: str = "2026-12-11",
+) -> dict[str, Any]:
+    """Run offline Pass-1 causal signal evaluation across all days in `state/research/`."""
+    import research_archive as ra
+
+    start_d = date.fromisoformat(start_date)
+    end_d = date.fromisoformat(end_date)
+    if end_d < start_d:
+        raise ValueError("end_date must be >= start_date")
+
+    arch = ra.ResearchArchive(research_dir)
+    try:
+        trading_days: list[str] = []
+        cur = start_d
+        while cur <= end_d:
+            if mcal.is_nyse_trading_day(cur):
+                trading_days.append(cur.isoformat())
+            cur += timedelta(days=1)
+
+        days_out: dict[str, Any] = {}
+        all_candidates: list[dict[str, Any]] = []
+        complete_days = 0
+        gap_or_missing_days: list[str] = []
+        put_total = 0
+        call_total = 0
+        local_9d_candidates = 0
+        backfilled_candidates = 0
+
+        for ds in trading_days:
+            local_snaps_env = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
+            hist_snaps_env = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
+            bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
+            bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
+
+            source_origin = "LOCAL_9D_CACHE" if local_snaps_env else "BACKFILL_HISTORY"
+            if local_snaps_env:
+                snapshots = [env["payload"] for env in local_snaps_env]
+                skipped_null_spot = 0
+            else:
+                snapshots = []
+                skipped_null_spot = 0
+                for env in hist_snaps_env:
+                    norm = normalize_history_heatmap_item(env["payload"], ds)
+                    if norm is None:
+                        skipped_null_spot += 1
+                    else:
+                        snapshots.append(norm)
+
+            bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
+            bars_5m = [env["payload"] for env in bars_5m_env] if (bars_1m is None and bars_5m_env) else None
+
+            if not snapshots or (bars_1m is None and bars_5m is None):
+                gap_or_missing_days.append(ds)
+                days_out[ds] = {
+                    "status": "MISSING_DATA",
+                    "source_origin": source_origin,
+                    "snapshots": len(snapshots),
+                    "bars_1m_count": len(bars_1m or []),
+                    "bars_5m_cache_count": len(bars_5m or []),
+                    "candidates_count": 0,
+                }
+                continue
+
+            p1 = run_spx_pass1_signals(
+                session_date_et=ds,
+                snapshots=snapshots,
+                bars_1m=bars_1m,
+                bars_5m_cache=bars_5m,
+                evidence_tier="B_PIT_RECONSTRUCTED" if bars_1m is not None else "C_MINUTE_OR_SIGNAL_ONLY",
+            )
+            cands = [s for s in p1["signals"] if s["status"] == "CANDIDATE_NEEDS_QUOTE"]
+            unavail = [s for s in p1["signals"] if s["status"] == "DATA_UNAVAILABLE"]
+            no_trade = [s for s in p1["signals"] if s["status"] == "NO_TRADE"]
+            waiting = [s for s in p1["signals"] if s["status"] == "WAITING"]
+
+            d_put = sum(1 for c in cands if c.get("chosen_side") == "PUT_CREDIT")
+            d_call = sum(1 for c in cands if c.get("chosen_side") == "CALL_CREDIT")
+            put_total += d_put
+            call_total += d_call
+            if source_origin == "LOCAL_9D_CACHE":
+                local_9d_candidates += len(cands)
+            else:
+                backfilled_candidates += len(cands)
+
+            if unavail or len(snapshots) < 36:
+                gap_or_missing_days.append(ds)
+                day_status = "PARTIAL_OR_GAP"
+            else:
+                complete_days += 1
+                day_status = "COMPLETE"
+
+            slim_cands = [
+                {
+                    "session_date_et": ds,
+                    "source_origin": source_origin,
+                    "bucket_at": c["bucket_at"],
+                    "decision_now_utc": c["decision_now_utc"],
+                    "chosen_side": c["chosen_side"],
+                    "short_strike": c["short_strike"],
+                    "long_strike": c["long_strike"],
+                    "short_symbol": c["short_symbol"],
+                    "long_symbol": c["long_symbol"],
+                    "spot_usd": c["spot_usd"],
+                    "invalidation_spot": c["invalidation_spot"],
+                    "structures": c["structures"],
+                }
+                for c in cands
+            ]
+            all_candidates.extend(slim_cands)
+
+            days_out[ds] = {
+                "status": day_status,
+                "source_origin": source_origin,
+                "bars_source_mode": p1["bars_source_mode"],
+                "snapshots": len(snapshots),
+                "skipped_null_spot_snapshots": skipped_null_spot,
+                "bars_1m_count": len(bars_1m or []),
+                "bars_5m_cache_count": len(bars_5m or []),
+                "signals_total": len(p1["signals"]),
+                "waiting": len(waiting),
+                "no_trade": len(no_trade),
+                "data_unavailable": len(unavail),
+                "data_unavailable_reasons": sorted({str(u.get("reason") or "") for u in unavail})[:5],
+                "candidates_count": len(cands),
+                "put_candidates": d_put,
+                "call_candidates": d_call,
+                "candidates": slim_cands,
+            }
+
+        n_cand = len(all_candidates)
+        unique_cand_days = sorted({c["session_date_et"] for c in all_candidates})
+        return {
+            "version_tag": VERSION_TAG_CURRENT,
+            "research_dir": str(research_dir),
+            "start_date": start_date,
+            "end_date": end_date,
+            "trading_days_total": len(trading_days),
+            "complete_days": complete_days,
+            "partial_or_gap_days_count": len(gap_or_missing_days),
+            "partial_or_gap_days": gap_or_missing_days,
+            "candidates_summary": {
+                "total_candidates": n_cand,
+                "unique_candidate_days_count": len(unique_cand_days),
+                "unique_candidate_days": unique_cand_days,
+                "put_credit": put_total,
+                "call_credit": call_total,
+                "from_local_9d_cache": local_9d_candidates,
+                "from_backfilled_history": backfilled_candidates,
+            },
+            "pass2_pit_quote_cost_estimate": {
+                "formula": "2 * (1 + m) units per spread candidate evaluated",
+                "candidate_slots_to_screen_entry": n_cand,
+                "entry_quote_screening_units": 2 * n_cand,
+                "if_avg_20m_per_unique_day_trade": 42 * len(unique_cand_days),
+                "if_avg_60m_per_unique_day_trade": 122 * len(unique_cand_days),
+                "upper_bound_all_candidates_avg_20m": 42 * n_cand,
+                "upper_bound_all_candidates_avg_60m": 122 * n_cand,
+            },
+            "candidates": all_candidates,
+            "days": days_out,
+        }
+    finally:
+        arch.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline SPX Causal Two-Pass Backtest CLI (Phase C)")
     parser.add_argument("--root-dir", default=".", help="Workspace root directory")
+    parser.add_argument("--research-dir", default="state/research", help="Research archive directory")
     parser.add_argument("--dates", default=None, help="Comma-separated YYYY-MM-DD dates")
+    parser.add_argument("--start", default="2026-08-31", help="Start trading date YYYY-MM-DD")
+    parser.add_argument("--end", default="2026-12-11", help="End trading date YYYY-MM-DD")
     parser.add_argument("--pass1-local-9d", action="store_true", help="Run Pass 1 signal check against read-only local observations")
+    parser.add_argument("--pass1-archive", action="store_true", help="Run offline Pass 1 signals across archived days in state/research")
+    parser.add_argument("--report-json", default=None, help="Optional JSON report path")
     args = parser.parse_args(argv)
 
     dates = [d.strip() for d in args.dates.split(",") if d.strip()] if args.dates else None
@@ -1068,8 +1289,20 @@ def main(argv: list[str] | None = None) -> int:
         report = compare_pass1_against_local_observations(Path(args.root_dir), dates=dates)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
+    if args.pass1_archive:
+        r_dir = Path(args.research_dir)
+        if not r_dir.is_absolute():
+            r_dir = Path(args.root_dir) / r_dir
+        report = run_pass1_from_research_archive(r_dir, start_date=args.start, end_date=args.end)
+        if args.report_json:
+            p_out = Path(args.report_json)
+            p_out.parent.mkdir(parents=True, exist_ok=True)
+            p_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        compact = {k: v for k, v in report.items() if k not in ("days", "candidates")}
+        print(json.dumps(compact, ensure_ascii=False, indent=2))
+        return 0
 
-    parser.error("Specify --pass1-local-9d")
+    parser.error("Specify --pass1-local-9d or --pass1-archive")
     return 1
 
 

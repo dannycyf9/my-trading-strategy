@@ -230,7 +230,13 @@ python3 research_backfill.py --dry-run --start 2026-08-31 --end 2026-12-11 --mon
 # 3) 对本地只读 9 日库运行 Pass-1 信号复算与一致性比对
 python3 spx_backtest.py --pass1-local-9d
 
-# 4) 运行全量回归测试（含 Phase A/B/C 单元测试）
+# 4) 执行方案 1（SPX 09:30-13:00 ET 窗内 Pass-1 回补，需人工确认并显式 --execute）及归档 Pass-1 统计
+python3 research_backfill.py --execute --execute-spx-pass1 --start 2026-08-31 --end 2026-12-11 \
+  --report-json state/research/spx_pass1_backfill_run_2026-12-12.json
+python3 spx_backtest.py --pass1-archive --start 2026-08-31 --end 2026-12-11 \
+  --report-json state/research/spx_pass1_73d_summary_2026-12-12.json
+
+# 5) 运行全量回归测试（含 Phase A/B/C 单元测试）
 /opt/homebrew/opt/python@3.14/bin/python3.14 -B -m unittest discover -v
 ```
 
