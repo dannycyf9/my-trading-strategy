@@ -961,7 +961,7 @@ def handle_session_end_open_position(
                     if res.get("status") == "SHADOW_CLOSE" or book.open_position() is None:
                         return res
             last_err = str(res.get("reason") or res.get("status") or last_err)
-        except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
+        except (NightwatchError, DataUnavailable, ShadowError, sqlite3.OperationalError, KeyError, TypeError, ValueError) as exc:
             last_err = str(exc)
         if attempt + 1 < max(1, int(max_retries)):
             rem = deadline_mono - mono_fn()
@@ -1296,7 +1296,7 @@ def main() -> int:
                             if result.get("spot_usd") is not None:
                                 spot_for_obs = float(result["spot_usd"])
                                 last_spot_usd = spot_for_obs
-                        except (NightwatchError, DataUnavailable, ShadowError, KeyError, TypeError, ValueError) as exc:
+                        except (NightwatchError, DataUnavailable, ShadowError, sqlite3.OperationalError, KeyError, TypeError, ValueError) as exc:
                             result = {"status": "DATA_FAILURE", "reason": str(exc),
                                       "action": "NO_NEW_TRADE; URGENT_REVIEW_ANY_OPEN_SHADOW_POSITION"}
                             shadow_result = {"status": "SHADOW_URGENT_REVIEW", "reason": str(exc)}

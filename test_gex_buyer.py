@@ -301,6 +301,7 @@ class GexBuyerTests(unittest.TestCase):
                     {cand.contract_symbol: {"bid_usd": 7.00, "ask_usd": 7.20, "quoted_at": t2.isoformat()}},
                     {"NVDA": cand.target_spot},
                     t2,
+                    fallback_spot_times={"NVDA": t2},
                 )
                 self.assertEqual(marks2[0]["status"], "SHADOW_CLOSE")
                 self.assertEqual(marks2[0]["reason"], "STRUCTURE_TARGET")
@@ -791,6 +792,191 @@ class GexBuyerTests(unittest.TestCase):
                 self.assertEqual(r_new[0]["reason"], "TRAILING_STOP")
             finally:
                 book_sc.close()
+
+    def test_v0_01_v0_02_v0_05_scan_mark_bucket_spot_qualification_and_missing_quote_recovery(self) -> None:
+        from gex_buyer_monitor import SnapshotStore, run_mark_cycle, run_scan_cycle
+
+        hist = _springboard_history(self.now)
+        cand, _ = evaluate_gex_buyer("NVDA", hist, self.now)
+        assert cand is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # V0-01: Single completed 10:35 bucket shared across run_scan_cycle (10:40:15) and run_mark_cycle (10:41:35)
+            # must count at most ONCE (10:40:00 completion time), requiring a 2nd completed bucket for SPOT_STOP.
+            store = SnapshotStore(Path(tmp) / "snaps.sqlite3")
+            book = GexBuyerBook(Path(tmp) / "gex_v001.sqlite3")
+            try:
+                t_open = datetime(2026, 12, 3, 10, 34, 59, tzinfo=ET)
+                book.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": t_open.isoformat()}, t_open)
+                nodes_5m = [(139.0, 3.2e6), (140.0, 2.0e6), (141.0, -2.5e6), (142.0, 2.5e6)]
+                b1035 = _hm_payload(
+                    "NVDA",
+                    datetime(2026, 12, 3, 10, 35, tzinfo=ET),
+                    round(cand.stop_loss_spot - 2.0, 2),
+                    nodes_5m,
+                )
+                t_scan = datetime(2026, 12, 3, 10, 40, 15, tzinfo=ET)
+                t_mark = datetime(2026, 12, 3, 10, 41, 35, tzinfo=ET)
+
+                class _Client:
+                    def __init__(self):
+                        self.snap = b1035
+                        self.q_time = t_scan
+
+                    def heatmap_snapshot_for(self, tk):
+                        return self.snap
+
+                    def option_quotes_batch(self, symbols):
+                        return {"_meta": {"stale": False}, "data": {"quotes": [
+                            {"contract_symbol": cand.contract_symbol, "bid_usd": 3.10, "ask_usd": 3.20, "quoted_at": self.q_time.isoformat()}
+                        ]}}
+
+                cl = _Client()
+                r_scan = run_scan_cycle(cl, store, book, ("NVDA",), t_scan, allow_new_entries=False)
+                self.assertEqual(r_scan["ticker_errors"], {})
+                self.assertEqual(r_scan["shadow_events"][0]["status"], "SHADOW_HOLD")
+                self.assertEqual(book.open_positions()[0]["spot_stop_hits"], 1)
+
+                cl.q_time = t_mark
+                r_mark = run_mark_cycle(cl, store, book, t_mark)
+                self.assertEqual(r_mark["shadow_events"][0]["status"], "SHADOW_HOLD")
+                self.assertEqual(book.open_positions()[0]["spot_stop_hits"], 1)
+                self.assertEqual(len(book.open_positions()), 1)
+
+                # Independent 2nd completed bucket (10:40 bucket completing 10:45) triggers 2nd hit -> SPOT_STOP
+                b1040 = _hm_payload(
+                    "NVDA",
+                    datetime(2026, 12, 3, 10, 40, tzinfo=ET),
+                    round(cand.stop_loss_spot - 2.0, 2),
+                    nodes_5m,
+                )
+                cl.snap = b1040
+                t_scan2 = datetime(2026, 12, 3, 10, 45, 25, tzinfo=ET)
+                cl.q_time = t_scan2
+                r_scan2 = run_scan_cycle(cl, store, book, ("NVDA",), t_scan2, allow_new_entries=False)
+                self.assertEqual(r_scan2["shadow_events"][0]["status"], "SHADOW_CLOSE")
+                self.assertEqual(r_scan2["shadow_events"][0]["reason"], "SPOT_STOP")
+            finally:
+                store.close()
+                book.close()
+
+            # V0-02: Unqualified spot (pre-open, regressed, or missing timestamp) must NOT trigger STRUCTURE_TARGET,
+            # overwrite peak_spot, or report spot_verified=True; valid option TP still works independently.
+            book2 = GexBuyerBook(Path(tmp) / "gex_v002.sqlite3")
+            try:
+                t0 = self.now
+                book2.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": t0.isoformat()}, t0)
+                t20 = t0 + timedelta(seconds=20)
+                r_pre_spot = book2.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 3.10, "ask_usd": 3.20, "quoted_at": t20.isoformat()}},
+                    {"NVDA": cand.target_spot + 5.0},
+                    t20,
+                    fallback_spot_times={"NVDA": t0 - timedelta(minutes=5)},
+                )
+                self.assertEqual(r_pre_spot[0]["status"], "SHADOW_HOLD")
+                self.assertFalse(r_pre_spot[0]["spot_verified"])
+                self.assertEqual(book2.open_positions()[0]["peak_spot"], cand.spot_usd)
+
+                t30 = t0 + timedelta(seconds=30)
+                r_no_ts = book2.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 3.30, "ask_usd": 3.40, "quoted_at": t30.isoformat()}},
+                    {"NVDA": cand.target_spot + 5.0},
+                    t30,
+                    fallback_spot_times=None,
+                )
+                self.assertEqual(r_no_ts[0]["status"], "SHADOW_HOLD")
+                self.assertFalse(r_no_ts[0]["spot_verified"])
+                self.assertEqual(book2.open_positions()[0]["peak_spot"], cand.spot_usd)
+
+                t40 = t0 + timedelta(seconds=40)
+                r_ok = book2.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 3.35, "ask_usd": 3.45, "quoted_at": t40.isoformat()}},
+                    {"NVDA": cand.spot_usd + 1.0},
+                    t40,
+                    fallback_spot_times={"NVDA": t40},
+                )
+                self.assertEqual(r_ok[0]["status"], "SHADOW_HOLD")
+                self.assertTrue(r_ok[0]["spot_verified"])
+
+                t50 = t0 + timedelta(seconds=50)
+                r_reg_spot = book2.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 3.40, "ask_usd": 3.50, "quoted_at": t50.isoformat()}},
+                    {"NVDA": cand.target_spot + 5.0},
+                    t50,
+                    fallback_spot_times={"NVDA": t30},
+                )
+                self.assertEqual(r_reg_spot[0]["status"], "SHADOW_HOLD")
+                self.assertFalse(r_reg_spot[0]["spot_verified"])
+
+                # Valid option +80% SCALE_OUT_50 and +150% HARD_TP_CAP still exit independently without qualified spot
+                t60 = t0 + timedelta(seconds=60)
+                r_opt_scale = book2.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 6.10, "ask_usd": 6.25, "quoted_at": t60.isoformat()}},
+                    {"NVDA": cand.spot_usd},
+                    t60,
+                    fallback_spot_times=None,
+                )
+                self.assertEqual(r_opt_scale[0]["status"], "SHADOW_SCALE_OUT")
+                self.assertFalse(r_opt_scale[0]["spot_verified"])
+
+                t70 = t0 + timedelta(seconds=70)
+                r_opt_tp = book2.mark_open_positions(
+                    {cand.contract_symbol: {"bid_usd": 8.10, "ask_usd": 8.30, "quoted_at": t70.isoformat()}},
+                    {"NVDA": cand.spot_usd},
+                    t70,
+                    fallback_spot_times=None,
+                )
+                self.assertEqual(r_opt_tp[0]["status"], "SHADOW_CLOSE")
+                self.assertEqual(r_opt_tp[0]["reason"], "HARD_TP_CAP")
+                self.assertFalse(r_opt_tp[0]["spot_verified"])
+            finally:
+                book2.close()
+
+            # V0-05: Missing/stale/invalid option quote must still persist independent spot recovery (resetting hits to 0)
+            for label, bad_quotes in (
+                ("missing", lambda t: {}),
+                ("stale", lambda t: {cand.contract_symbol: {"bid_usd": 3.10, "ask_usd": 3.20, "quoted_at": (t - timedelta(minutes=5)).isoformat()}}),
+                ("bad_bid", lambda t: {cand.contract_symbol: {"bid_usd": -1.0, "ask_usd": 3.20, "quoted_at": t.isoformat()}}),
+            ):
+                db_v05 = Path(tmp) / f"gex_v05_{label}.sqlite3"
+                book5 = GexBuyerBook(db_v05)
+                try:
+                    t0 = self.now + timedelta(minutes=30)
+                    book5.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": t0.isoformat()}, t0)
+                    t20 = t0 + timedelta(seconds=20)
+                    r1 = book5.mark_open_positions(
+                        {cand.contract_symbol: {"bid_usd": 3.00, "ask_usd": 3.15, "quoted_at": t20.isoformat()}},
+                        {"NVDA": cand.stop_loss_spot - 2.0},
+                        t20,
+                        fallback_spot_times={"NVDA": t20},
+                    )
+                    self.assertEqual(r1[0]["spot_stop_hits"], 1)
+
+                    t40 = t0 + timedelta(seconds=40)
+                    r2 = book5.mark_open_positions(
+                        bad_quotes(t40),
+                        {"NVDA": cand.spot_usd},
+                        t40,
+                        fallback_spot_times={"NVDA": t40},
+                    )
+                    self.assertEqual(r2[0]["status"], "SHADOW_URGENT_REVIEW")
+                    self.assertEqual(r2[0]["spot_stop_hits"], 0)
+                    self.assertTrue(r2[0]["spot_verified"])
+                    book5.close()
+
+                    book5 = GexBuyerBook(db_v05)
+                    self.assertEqual(book5.open_positions()[0]["spot_stop_hits"], 0)
+                    t60 = t0 + timedelta(seconds=60)
+                    r3 = book5.mark_open_positions(
+                        {cand.contract_symbol: {"bid_usd": 3.00, "ask_usd": 3.15, "quoted_at": t60.isoformat()}},
+                        {"NVDA": cand.stop_loss_spot - 2.0},
+                        t60,
+                        fallback_spot_times={"NVDA": t60},
+                    )
+                    self.assertEqual(r3[0]["status"], "SHADOW_HOLD")
+                    self.assertEqual(r3[0]["spot_stop_hits"], 1)
+                finally:
+                    book5.close()
 
 
 if __name__ == "__main__":

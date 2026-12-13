@@ -475,6 +475,117 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(r_reg["hold_reason"], "out_of_order_or_duplicate_quote")
         self.assertIsNotNone(self.book.open_position())
 
+    def test_v0_03_requires_both_legs_advance_and_alternating_recovery_not_frozen(self):
+        class LegQuotes:
+            def __init__(self, sq_at, lq_at, *, short_ask=1.25, long_bid=1.00, short_bid=1.23, long_ask=1.02):
+                self.sq_at = sq_at
+                self.lq_at = lq_at
+                self.sa = short_ask
+                self.lb = long_bid
+                self.sb = short_bid
+                self.la = long_ask
+
+            def option_quotes(self, symbols):
+                return {"_meta": {"stale": False}, "data": {"quotes": [
+                    {"contract_symbol": symbols[0], "ask_usd": self.sa, "bid_usd": self.sb, "quoted_at": self.sq_at},
+                    {"contract_symbol": symbols[1], "ask_usd": self.la, "bid_usd": self.lb, "quoted_at": self.lq_at},
+                ], "unavailable": []}}
+
+        # 1) Short-only advance must NOT trigger TP 75% or LOSS_LIMIT 2nd hit
+        self.book.open_from_candidate(self.obs, self.now)
+        t5 = self.now + timedelta(seconds=5)
+        t8 = self.now + timedelta(seconds=8)
+        r_base = self.book.evaluate_open(LegQuotes(t5.isoformat(), t5.isoformat(), short_ask=1.25, long_bid=1.00, short_bid=1.23, long_ask=1.02), 6000.0, t5, spot_at=t5)
+        self.assertEqual(r_base["status"], "SHADOW_HOLD")
+
+        # Short leg advances to +8s with TP price (1.04-1.00+0.10 = 0.14 <= 0.225), long stays +5s -> MUST stay HOLD
+        r_short_tp = self.book.evaluate_open(LegQuotes(t8.isoformat(), t5.isoformat(), short_ask=1.04, long_bid=1.00, short_bid=1.02, long_ask=1.02), 6000.0, t8, spot_at=t8)
+        self.assertEqual(r_short_tp["status"], "SHADOW_HOLD")
+        self.assertEqual(r_short_tp["hold_reason"], "out_of_order_or_duplicate_quote")
+        self.assertIsNotNone(self.book.open_position())
+
+        # Regression below +8s on short leg (e.g. +6s even if long becomes +9s) must be rejected
+        t6 = self.now + timedelta(seconds=6)
+        t9 = self.now + timedelta(seconds=9)
+        r_short_reg = self.book.evaluate_open(LegQuotes(t6.isoformat(), t9.isoformat(), short_ask=1.04, long_bid=1.00, short_bid=1.02, long_ask=1.02), 6000.0, t9, spot_at=t9)
+        self.assertEqual(r_short_reg["status"], "SHADOW_HOLD")
+        self.assertEqual(r_short_reg["hold_reason"], "out_of_order_or_duplicate_quote")
+
+        # Alternating completion (+9s, +9s > +5s,+5s and >= seen +8s,+5s) succeeds
+        r_tp_both = self.book.evaluate_open(LegQuotes(t9.isoformat(), t9.isoformat(), short_ask=1.04, long_bid=1.00, short_bid=1.02, long_ask=1.02), 6000.0, t9, spot_at=t9)
+        self.assertEqual(r_tp_both["status"], "SHADOW_CLOSE")
+        self.assertEqual(r_tp_both["reason"], "TAKE_PROFIT_75_PERCENT_CREDIT")
+
+        # 2) Long-only update after loss hit 1 stays HOLD (never freezes recovery), and complete recovery pair resets hits to 0 + clears diag
+        with tempfile.TemporaryDirectory() as tmp2:
+            b2 = ShadowBook(Path(tmp2) / "v03_loss.sqlite3")
+            try:
+                b2.open_from_candidate(self.obs, self.now)
+                t5s = self.now + timedelta(seconds=5)
+                t8s = self.now + timedelta(seconds=8)
+                t11s = self.now + timedelta(seconds=11)
+                t15s = self.now + timedelta(seconds=15)
+                h1 = b2.evaluate_open(LegQuotes(t5s.isoformat(), t5s.isoformat(), short_ask=3.10, long_bid=1.00, short_bid=3.00, long_ask=1.10), 6000.0, t5s, spot_at=t5s)
+                self.assertEqual(h1["loss_breach_hits"], 1)
+
+                # Long-only update (+5s, +8s): neither triggers 2nd loss hit nor advances mark pair
+                h_long_only = b2.evaluate_open(LegQuotes(t5s.isoformat(), t8s.isoformat(), short_ask=3.10, long_bid=1.40, short_bid=3.00, long_ask=1.50), 6000.0, t8s, spot_at=t8s)
+                self.assertEqual(h_long_only["status"], "SHADOW_HOLD")
+                self.assertEqual(h_long_only["hold_reason"], "out_of_order_or_duplicate_quote")
+                self.assertEqual(h_long_only["loss_breach_hits"], 1)
+
+                # Alternating pair completes at (+11s, +11s) with recovered debit -> resets hits to 0 and clears diag
+                h_rec = b2.evaluate_open(LegQuotes(t11s.isoformat(), t11s.isoformat(), short_ask=1.10, long_bid=0.60, short_bid=1.00, long_ask=0.70), 6000.0, t11s, spot_at=t11s)
+                self.assertEqual(h_rec["status"], "SHADOW_HOLD")
+                self.assertEqual(h_rec["loss_breach_hits"], 0)
+                diag = json.loads(b2.open_position()["exit_diagnostics_json"])
+                self.assertNotIn("first_breach_clean_mid_debit", diag)
+
+                # Subsequent breach is ONLY hit 1, NOT close
+                h_again = b2.evaluate_open(LegQuotes(t15s.isoformat(), t15s.isoformat(), short_ask=3.10, long_bid=1.00, short_bid=3.00, long_ask=1.10), 6000.0, t15s, spot_at=t15s)
+                self.assertEqual(h_again["status"], "SHADOW_HOLD")
+                self.assertEqual(h_again["loss_breach_hits"], 1)
+                self.assertIsNotNone(b2.open_position())
+            finally:
+                b2.close()
+
+    def test_v0_04_exact_invalidation_boundary_consistent_when_option_quotes_duplicate(self):
+        # PUT_CREDIT exact boundary spot == invalidation_spot (5990.0)
+        self.book.open_from_candidate(self.obs, self.now)
+        t5 = self.now + timedelta(seconds=5)
+        t10 = self.now + timedelta(seconds=10)
+        q_put = Quotes(t5, short_ask=0.90, long_bid=0.0, short_bid=0.80, long_ask=0.05)
+        r1 = self.book.evaluate_open(q_put, 5990.0, t5, spot_at=t5)
+        self.assertEqual(r1["status"], "SHADOW_HOLD")
+        self.assertEqual(r1["spot_breach_hits"], 1)
+
+        # Duplicate option quotes + second exact boundary spot at t10 -> must preserve count=2 and raise ShadowError (no synthetic fill)
+        with self.assertRaisesRegex(ShadowError, "pre-open, regressed, or duplicate"):
+            self.book.evaluate_open(q_put, 5990.0, t10, spot_at=t10)
+        self.assertEqual(self.book.open_position()["spot_breach_hits"], 2)
+
+        # CALL_CREDIT exact boundary spot == invalidation_spot (6010.0)
+        with tempfile.TemporaryDirectory() as tmpc:
+            bc = ShadowBook(Path(tmpc) / "call.sqlite3")
+            try:
+                call_obs = dict(self.obs)
+                call_obs["side"] = "CALL_CREDIT"
+                call_obs["invalidation_spot"] = 6010.0
+                call_obs["quote"] = {
+                    "short_symbol": "SPXW261203C06010000", "long_symbol": "SPXW261203C06015000",
+                    "short_strike": 6010.0, "long_strike": 6015.0,
+                    "short_bid": 1.4, "short_ask": 1.5, "long_bid": 0.3, "long_ask": 0.4,
+                    "quoted_at": self.now.isoformat(),
+                }
+                bc.open_from_candidate(call_obs, self.now)
+                rc1 = bc.evaluate_open(q_put, 6010.0, t5, spot_at=t5)
+                self.assertEqual(rc1["spot_breach_hits"], 1)
+                with self.assertRaisesRegex(ShadowError, "pre-open, regressed, or duplicate"):
+                    bc.evaluate_open(q_put, 6010.0, t10, spot_at=t10)
+                self.assertEqual(bc.open_position()["spot_breach_hits"], 2)
+            finally:
+                bc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -832,6 +832,52 @@ class PulseT3PaperTests(unittest.TestCase):
             finally:
                 book.close()
 
+    def test_v0_05_and_v0_02_missing_stale_invalid_option_quotes_preserve_spot_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, bad_q_fn in (
+                ("missing", lambda t: None),
+                ("stale", lambda t: self._quote(9.5, 9.9, t - timedelta(minutes=5))),
+                ("invalid_bid", lambda t: self._quote(-1.0, 9.9, t)),
+            ):
+                db_p = Path(tmp) / f"t3_v05_{label}.sqlite3"
+                book = PulseT3Book(db_p)
+                try:
+                    t0 = datetime(2026, 12, 3, 10, 0, tzinfo=ET)
+                    sig = self._signal(t0, tier=3, price=7400.0)
+                    book.open_from_signal(sig, self._quote(10.0, 10.4, t0), t0, session_date_et="2026-12-03", atr_5m=19.46)
+                    stop_spot = float(book.open_position()["stop_loss_spot"])
+
+                    t20 = t0 + timedelta(seconds=20)
+                    h1 = book.mark_open_position(self._quote(9.0, 9.4, t20), stop_spot - 5.0, t20, spot_at=t20)
+                    self.assertEqual(h1["spot_stop_hits"], 1)
+
+                    # Recovery spot arrives alongside missing/stale/bad option quote -> reset spot_stop_hits to 0
+                    t35 = t0 + timedelta(seconds=35)
+                    r_bad = book.mark_open_position(bad_q_fn(t35), stop_spot + 10.0, t35, spot_at=t35)
+                    self.assertEqual(r_bad["status"], "SHADOW_URGENT_REVIEW")
+                    self.assertEqual(r_bad["spot_stop_hits"], 0)
+                    self.assertTrue(r_bad["spot_verified"])
+                    book.close()
+
+                    book = PulseT3Book(db_p)
+                    self.assertEqual(book.open_position()["spot_stop_hits"], 0)
+
+                    # Pre-open spot must be ignored (spot_verified=False) and not increment hits
+                    t42 = t0 + timedelta(seconds=42)
+                    r_pre_sp = book.mark_open_position(self._quote(9.5, 9.9, t42), stop_spot - 5.0, t42, spot_at=t0 - timedelta(seconds=10))
+                    self.assertEqual(r_pre_sp["status"], "SHADOW_HOLD")
+                    self.assertFalse(r_pre_sp["spot_verified"])
+                    self.assertEqual(r_pre_sp["spot_stop_hits"], 0)
+
+                    # Next valid breach stays OPEN at hit 1
+                    t50 = t0 + timedelta(seconds=50)
+                    h3 = book.mark_open_position(self._quote(9.2, 9.6, t50), stop_spot - 5.0, t50, spot_at=t50)
+                    self.assertEqual(h3["status"], "SHADOW_HOLD")
+                    self.assertEqual(h3["spot_stop_hits"], 1)
+                    self.assertIsNotNone(book.open_position())
+                finally:
+                    book.close()
+
 
 if __name__ == "__main__":
     unittest.main()

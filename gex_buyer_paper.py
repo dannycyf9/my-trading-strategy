@@ -222,71 +222,12 @@ class GexBuyerBook:
         """Evaluate every open shadow position against fresh bid quotes & parity spot."""
         results: list[dict] = []
         now_et = now.astimezone(ET)
+        now_utc = now.astimezone(timezone.utc)
         et_hhmm = (now_et.hour, now_et.minute)
+        req_hits = max(1, int(self.ew.required_stop_confirm_ticks))
         for row in self.open_positions():
             sym = row["contract_symbol"]
-            q = quotes_by_symbol.get(sym)
-            if not isinstance(q, dict):
-                results.append({
-                    "status": "SHADOW_URGENT_REVIEW",
-                    "simulation_id": row["id"],
-                    "ticker": row["ticker"],
-                    "contract_symbol": sym,
-                    "reason": "missing closing bid quote",
-                })
-                continue
-            try:
-                q_stamp = parse_ts(str(q.get("quoted_at", "")))
-                if (
-                    q_stamp.astimezone(ET).date() != now_et.date()
-                    or not (now - timedelta(seconds=120) <= q_stamp <= now + timedelta(seconds=5))
-                ):
-                    raise BuyerBookError("closing bid quote stale")
-                bid = float(q["bid_usd"])
-            except (ValueError, KeyError, TypeError) as exc:
-                results.append({
-                    "status": "SHADOW_URGENT_REVIEW",
-                    "simulation_id": row["id"],
-                    "ticker": row["ticker"],
-                    "contract_symbol": sym,
-                    "reason": str(exc),
-                })
-                continue
-            if not math.isfinite(bid) or bid < 0:
-                results.append({
-                    "status": "SHADOW_URGENT_REVIEW",
-                    "simulation_id": row["id"],
-                    "ticker": row["ticker"],
-                    "contract_symbol": sym,
-                    "reason": "invalid closing bid_usd",
-                })
-                continue
-            ask: float | None = None
-            if q.get("ask_usd") is not None:
-                try:
-                    ask_val = float(q["ask_usd"])
-                    if math.isfinite(ask_val) and ask_val >= 0:
-                        ask = ask_val
-                except (TypeError, ValueError):
-                    ask = None
-
-            parity_q = quotes_by_symbol.get(row["parity_symbol"])
-            call_q, put_q = (q, parity_q) if row["right"] == "C" else (parity_q, q)
-            spot = parity_spot_from_quotes(float(row["strike_usd"]), call_q, put_q, now)
-            spot_at: datetime | None = None
-            if spot is not None and isinstance(call_q, dict) and isinstance(put_q, dict):
-                try:
-                    spot_at = min(parse_ts(str(call_q["quoted_at"])), parse_ts(str(put_q["quoted_at"])))
-                except (KeyError, ValueError):
-                    spot_at = None
-            elif spot is None:
-                fb = fallback_spots.get(row["ticker"])
-                spot = float(fb) if fb is not None and math.isfinite(float(fb)) and float(fb) > 0 else None
-                if spot is not None and fallback_spot_times:
-                    spot_at = fallback_spot_times.get(row["ticker"])
-
             row_dict = dict(row)
-            q_utc = q_stamp.astimezone(timezone.utc)
             opened_utc = parse_ts(str(row["opened_at"])).astimezone(timezone.utc)
             open_q_utc = (
                 parse_ts(str(row_dict["open_quote_at"])).astimezone(timezone.utc)
@@ -306,19 +247,127 @@ class GexBuyerBook:
                     prev_s_at = parse_ts(str(row_dict["last_mark_spot_at"])).astimezone(timezone.utc)
                 except ValueError:
                     prev_s_at = None
-            spot_utc = spot_at.astimezone(timezone.utc) if spot_at is not None else None
-            allow_spot_stop = (
-                spot is not None
-                and spot_utc is not None
-                and spot_utc >= opened_utc
-                and (prev_s_at is None or spot_utc > prev_s_at)
-            )
-            next_s_iso = (
-                (max(prev_s_at, spot_utc) if prev_s_at is not None else spot_utc).isoformat()
-                if (spot is not None and spot_utc is not None)
-                else row_dict.get("last_mark_spot_at")
-            )
 
+            q = quotes_by_symbol.get(sym)
+            parity_q = quotes_by_symbol.get(row["parity_symbol"])
+            call_q, put_q = (q, parity_q) if row["right"] == "C" else (parity_q, q)
+            spot_raw: float | None = None
+            spot_at: datetime | None = None
+            spot_max_age_sec = 900.0
+            if isinstance(call_q, dict) and isinstance(put_q, dict):
+                parity_val = parity_spot_from_quotes(float(row["strike_usd"]), call_q, put_q, now)
+                if parity_val is not None:
+                    try:
+                        spot_at = min(parse_ts(str(call_q["quoted_at"])), parse_ts(str(put_q["quoted_at"])))
+                        spot_raw = parity_val
+                        spot_max_age_sec = 120.0
+                    except (KeyError, ValueError):
+                        spot_raw = None
+                        spot_at = None
+            if spot_raw is None:
+                fb = fallback_spots.get(row["ticker"])
+                if fb is not None and not isinstance(fb, bool):
+                    try:
+                        fb_val = float(fb)
+                        if math.isfinite(fb_val) and fb_val > 0.0:
+                            spot_raw = fb_val
+                            spot_at = fallback_spot_times.get(row["ticker"]) if fallback_spot_times else None
+                            spot_max_age_sec = 900.0
+                    except (TypeError, ValueError):
+                        spot_raw = None
+
+            spot_utc = spot_at.astimezone(timezone.utc) if isinstance(spot_at, datetime) else None
+            spot_valid = (
+                spot_raw is not None
+                and not isinstance(spot_raw, bool)
+                and math.isfinite(float(spot_raw))
+                and float(spot_raw) > 0.0
+                and spot_utc is not None
+                and spot_utc.astimezone(ET).date() == now_et.date()
+                and spot_utc <= now_utc + timedelta(seconds=5)
+                and (now_utc - spot_utc).total_seconds() <= spot_max_age_sec
+                and spot_utc >= opened_utc
+            )
+            spot_advanced = spot_valid and (prev_s_at is None or spot_utc > prev_s_at)
+            effective_spot: float | None = float(spot_raw) if spot_advanced else None
+            allow_spot_stop = spot_advanced
+            next_s_iso = spot_utc.isoformat() if spot_advanced else row_dict.get("last_mark_spot_at")
+
+            stop_loss_spot = float(row["stop_loss_spot"])
+            target_spot = float(row["target_spot"])
+            direction = str(row["direction"])
+
+            def _persist_independent_spot() -> tuple[int, bool]:
+                cur_hits = int(row["spot_stop_hits"] or 0)
+                hit_now = (
+                    effective_spot is not None
+                    and stop_loss_spot > 0
+                    and ((direction == "BULLISH" and effective_spot <= stop_loss_spot) or (direction == "BEARISH" and effective_spot >= stop_loss_spot))
+                )
+                if effective_spot is not None and stop_loss_spot > 0 and spot_advanced:
+                    cur_hits = (cur_hits + 1) if hit_now else 0
+                if cur_hits != int(row["spot_stop_hits"] or 0) or next_s_iso != row_dict.get("last_mark_spot_at"):
+                    self.db.execute(
+                        "UPDATE positions SET spot_stop_hits=?, last_mark_spot_at=? WHERE id=? AND status='OPEN'",
+                        (cur_hits, next_s_iso, row["id"]),
+                    )
+                    self.db.commit()
+                return cur_hits, hit_now
+
+            if not isinstance(q, dict):
+                cur_spot_hits, _ = _persist_independent_spot()
+                results.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "spot_stop_hits": cur_spot_hits,
+                    "spot_verified": spot_advanced,
+                    "reason": "missing closing bid quote",
+                })
+                continue
+            try:
+                q_stamp = parse_ts(str(q.get("quoted_at", "")))
+                if (
+                    q_stamp.astimezone(ET).date() != now_et.date()
+                    or not (now - timedelta(seconds=120) <= q_stamp <= now + timedelta(seconds=5))
+                ):
+                    raise BuyerBookError("closing bid quote stale")
+                bid = float(q["bid_usd"])
+            except (ValueError, KeyError, TypeError) as exc:
+                cur_spot_hits, _ = _persist_independent_spot()
+                results.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "spot_stop_hits": cur_spot_hits,
+                    "spot_verified": spot_advanced,
+                    "reason": str(exc),
+                })
+                continue
+            if not math.isfinite(bid) or bid < 0:
+                cur_spot_hits, _ = _persist_independent_spot()
+                results.append({
+                    "status": "SHADOW_URGENT_REVIEW",
+                    "simulation_id": row["id"],
+                    "ticker": row["ticker"],
+                    "contract_symbol": sym,
+                    "spot_stop_hits": cur_spot_hits,
+                    "spot_verified": spot_advanced,
+                    "reason": "invalid closing bid_usd",
+                })
+                continue
+            ask: float | None = None
+            if q.get("ask_usd") is not None:
+                try:
+                    ask_val = float(q["ask_usd"])
+                    if math.isfinite(ask_val) and ask_val >= 0:
+                        ask = ask_val
+                except (TypeError, ValueError):
+                    ask = None
+
+            q_utc = q_stamp.astimezone(timezone.utc)
             eod_flat_hm = nyse_flat_by_hm(
                 now_et.date(),
                 default_hm=self.ew.eod_0dte_force_close_hhmm,
@@ -326,37 +375,21 @@ class GexBuyerBook:
             )
             is_eod_window = bool(row["is_0dte"]) and et_hhmm >= eod_flat_hm
             if q_utc < opened_utc or q_utc <= open_q_utc or (prev_q_at is not None and q_utc <= prev_q_at):
-                stop_loss_spot = float(row["stop_loss_spot"])
-                target_spot = float(row["target_spot"])
-                direction = str(row["direction"])
-                stop_spot_hit = (
-                    spot is not None
-                    and stop_loss_spot > 0
-                    and ((direction == "BULLISH" and spot <= stop_loss_spot) or (direction == "BEARISH" and spot >= stop_loss_spot))
-                )
-                cur_spot_hits = int(row["spot_stop_hits"] or 0)
-                if spot is not None and stop_loss_spot > 0 and allow_spot_stop:
-                    cur_spot_hits = (cur_spot_hits + 1) if stop_spot_hit else 0
-                if cur_spot_hits != int(row["spot_stop_hits"] or 0) or next_s_iso != row_dict.get("last_mark_spot_at"):
-                    self.db.execute(
-                        "UPDATE positions SET spot_stop_hits=?, last_mark_spot_at=? WHERE id=? AND status='OPEN'",
-                        (cur_spot_hits, next_s_iso, row["id"]),
-                    )
-                    self.db.commit()
-                req_hits = max(1, int(self.ew.required_stop_confirm_ticks))
+                cur_spot_hits, stop_spot_hit = _persist_independent_spot()
                 target_hit = (
-                    spot is not None
+                    effective_spot is not None
                     and target_spot > 0
-                    and allow_spot_stop
-                    and ((direction == "BULLISH" and spot >= target_spot) or (direction == "BEARISH" and spot <= target_spot))
+                    and spot_advanced
+                    and ((direction == "BULLISH" and effective_spot >= target_spot) or (direction == "BEARISH" and effective_spot <= target_spot))
                 )
-                if is_eod_window or (stop_spot_hit and allow_spot_stop and cur_spot_hits >= req_hits) or target_hit:
+                if is_eod_window or (stop_spot_hit and spot_advanced and cur_spot_hits >= req_hits) or target_hit:
                     results.append({
                         "status": "SHADOW_URGENT_REVIEW",
                         "simulation_id": row["id"],
                         "ticker": row["ticker"],
                         "contract_symbol": sym,
                         "spot_stop_hits": cur_spot_hits,
+                        "spot_verified": spot_advanced,
                         "reason": "out-of-order or duplicate closing bid quote during exit window",
                     })
                     continue
@@ -378,7 +411,7 @@ class GexBuyerBook:
                     "stop_confirm_hits": int(row["stop_confirm_hits"] or 0),
                     "spot_stop_hits": cur_spot_hits,
                     "hold_reason": "out_of_order_or_duplicate_quote",
-                    "spot_verified": spot is not None and spot_utc is not None,
+                    "spot_verified": spot_advanced,
                 })
                 continue
 
@@ -411,7 +444,7 @@ class GexBuyerBook:
             held_min = max(0.0, (now - parse_ts(row["opened_at"])).total_seconds() / 60.0)
             action, reason, exit_px = evaluate_exit_tick(
                 pos,
-                current_spot=spot,
+                current_spot=effective_spot,
                 current_option_price=bid,
                 held_minutes=held_min,
                 current_et_hhmm=et_hhmm,
@@ -454,7 +487,7 @@ class GexBuyerBook:
                     "stop_confirm_hits": pos.stop_confirm_hits,
                     "spot_stop_hits": pos.spot_stop_hits,
                     "hold_reason": reason,
-                    "spot_verified": spot is not None,
+                    "spot_verified": spot_advanced,
                 })
                 continue
 
@@ -508,7 +541,7 @@ class GexBuyerBook:
                     "entry_price": pos.entry_option_price,
                     "exit_price": exit_px,
                     "entry_spot": pos.entry_spot,
-                    "exit_spot": spot,
+                    "exit_spot": effective_spot,
                     "target_spot": pos.target_spot,
                     "peak_roi_pct": pos.peak_roi_pct,
                     "trailing_stop_level_pct": pos.trailing_stop_level_pct,
@@ -518,6 +551,7 @@ class GexBuyerBook:
                     "roi_pct": roi_pct,
                     "realized_pnl_usd": part_pnl,
                     "reason": reason or "SCALE_OUT_50",
+                    "spot_verified": spot_advanced,
                 })
                 continue
 
@@ -569,7 +603,7 @@ class GexBuyerBook:
                 "entry_price": pos.entry_option_price,
                 "exit_price": exit_px,
                 "entry_spot": pos.entry_spot,
-                "exit_spot": spot,
+                "exit_spot": effective_spot,
                 "target_spot": pos.target_spot,
                 "peak_roi_pct": pos.peak_roi_pct,
                 "trailing_stop_level_pct": pos.trailing_stop_level_pct,
@@ -580,7 +614,7 @@ class GexBuyerBook:
                 "realized_pnl_usd": total_net_pnl,
                 "fees_usd": total_fees,
                 "reason": reason or "CLOSED",
-                "spot_verified": spot is not None,
+                "spot_verified": spot_advanced,
                 "note": "local hypothetical close at real bid; no broker order",
             })
         return results

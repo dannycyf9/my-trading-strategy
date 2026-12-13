@@ -38,6 +38,15 @@ class ExitDecision:
     loss_threshold: float | None = None
 
 
+def is_spot_invalidated(side: str, spot: float, invalidation_spot: float) -> bool:
+    """Return True when spot reaches or crosses the invalidation boundary."""
+    if side == "PUT_CREDIT":
+        return spot <= invalidation_spot
+    if side == "CALL_CREDIT":
+        return spot >= invalidation_spot
+    raise ValueError("invalid position")
+
+
 def evaluate_exit(pos: SpreadPosition, *, short_ask: float | None,
                   long_bid: float | None, spot: float | None, quote_age_seconds: float,
                   now: datetime, data_healthy: bool = True,
@@ -60,7 +69,7 @@ def evaluate_exit(pos: SpreadPosition, *, short_ask: float | None,
         crossed = False
         next_breach_hits = pos.spot_breach_hits
     else:
-        crossed = spot <= pos.invalidation_spot if pos.side == "PUT_CREDIT" else spot >= pos.invalidation_spot
+        crossed = is_spot_invalidated(pos.side, spot, pos.invalidation_spot)
         if allow_spot_increment:
             next_breach_hits = (pos.spot_breach_hits + 1) if crossed else 0
         else:

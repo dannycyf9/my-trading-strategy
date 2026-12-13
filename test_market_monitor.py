@@ -925,6 +925,95 @@ class MonitorTests(unittest.TestCase):
                 book.close()
                 store.close()
 
+    def test_v1_03_sqlite_write_lock_exceeding_deadline_rolls_back(self):
+        t_open = datetime(2026, 12, 3, 10, 5, tzinfo=ET)
+        t_end = datetime(2026, 12, 3, 13, 0, tzinfo=ET)
+        with tempfile.TemporaryDirectory() as td:
+            db_v103 = Path(td) / "v103_lock.sqlite3"
+            book_lock = ShadowBook(db_v103)
+            try:
+                obs_lock = {
+                    "status": "RESEARCH_CANDIDATE",
+                    "new_observation": True,
+                    "bucket_at": t_open.isoformat(),
+                    "side": "PUT_CREDIT",
+                    "invalidation_spot": 5990.0,
+                    "quote": {
+                        "short_symbol": "SPXW261203P05990000", "long_symbol": "SPXW261203P05985000",
+                        "short_strike": 5990.0, "long_strike": 5985.0,
+                        "short_bid": 1.4, "short_ask": 1.5, "long_bid": 0.3, "long_ask": 0.4,
+                        "quoted_at": t_open.isoformat(),
+                    },
+                }
+                book_lock.open_from_candidate(obs_lock, t_open)
+
+                class _FastQuoteClient:
+                    def option_quotes(self, symbols):
+                        return {"_meta": {"stale": False}, "data": {"quotes": [
+                            {"contract_symbol": "SPXW261203P05990000", "ask_usd": 0.40, "bid_usd": 0.30, "quoted_at": t_end.isoformat()},
+                            {"contract_symbol": "SPXW261203P05985000", "bid_usd": 0.0, "ask_usd": 0.10, "quoted_at": t_end.isoformat()},
+                        ], "unavailable": []}}
+
+                import sqlite3
+                import threading
+                import time as _real_time
+
+                blocker = sqlite3.connect(db_v103, check_same_thread=False)
+                blocker.execute("BEGIN IMMEDIATE")
+
+                def _release_later():
+                    _real_time.sleep(0.8)
+                    blocker.rollback()
+                    blocker.close()
+
+                th = threading.Thread(target=_release_later, daemon=True)
+                th.start()
+                alerts_lock: list[dict] = []
+                res_locked = handle_session_end_open_position(
+                    _FastQuoteClient(),
+                    book_lock,
+                    t_end,
+                    max_retries=1,
+                    max_total_seconds=0.5,
+                    sleep_fn=lambda _: None,
+                    deliver_fn=lambda ev: alerts_lock.append(ev),
+                    mono_fn=_real_time.monotonic,
+                )
+                th.join(timeout=2.0)
+                self.assertEqual(res_locked["status"], "UNRESOLVED_OPEN_POSITION")
+                self.assertIsNotNone(book_lock.open_position())
+                self.assertEqual(len(alerts_lock), 1)
+                self.assertEqual(alerts_lock[0]["event_type"], "fault")
+
+                # When lock releases within budget (0.15s < 1.5s budget), session-end cleanly closes once
+                blocker2 = sqlite3.connect(db_v103, check_same_thread=False)
+                blocker2.execute("BEGIN IMMEDIATE")
+
+                def _release_fast():
+                    _real_time.sleep(0.15)
+                    blocker2.rollback()
+                    blocker2.close()
+
+                th2 = threading.Thread(target=_release_fast, daemon=True)
+                th2.start()
+                alerts_ok: list[dict] = []
+                res_unlocked = handle_session_end_open_position(
+                    _FastQuoteClient(),
+                    book_lock,
+                    t_end,
+                    max_retries=2,
+                    max_total_seconds=1.5,
+                    sleep_fn=lambda _: None,
+                    deliver_fn=lambda ev: alerts_ok.append(ev),
+                    mono_fn=_real_time.monotonic,
+                )
+                th2.join(timeout=2.0)
+                self.assertEqual(res_unlocked["status"], "SHADOW_CLOSE")
+                self.assertIsNone(book_lock.open_position())
+                self.assertEqual(alerts_ok, [])
+            finally:
+                book_lock.close()
+
 
 if __name__ == "__main__":
     unittest.main()

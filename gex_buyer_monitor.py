@@ -42,6 +42,11 @@ QUOTA_WARN_THRESHOLD = 15000
 QUOTA_PAUSE_ENTRIES_THRESHOLD = 3000
 
 
+def completed_bucket_end(bucket_at: datetime) -> datetime:
+    """Return completion instant of a 5-minute Nightwatch Heatmap bucket."""
+    return bucket_at + timedelta(minutes=5)
+
+
 class SnapshotStore:
     def __init__(self, path: Path = SNAPSHOT_DB):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,7 +116,7 @@ class SnapshotStore:
                 continue
             try:
                 b_dt = parse_ts(str(bucket_raw))
-                bucket_end = b_dt + timedelta(minutes=5)
+                bucket_end = completed_bucket_end(b_dt)
                 if now is not None and (bucket_end > now or (now - bucket_end).total_seconds() > max_age_sec):
                     continue
                 spot = float(json.loads(raw_json)["data"]["spot_usd"])
@@ -209,8 +214,11 @@ def run_scan_cycle(
         try:
             raw = client.heatmap_snapshot_for(tk)
             frame = store.save(tk, raw, now)
-            latest_spots[tk] = frame.spot
-            latest_spot_times[tk] = frame.bucket_at
+            bucket_end = completed_bucket_end(frame.bucket_at)
+            now_utc = now.astimezone(timezone.utc)
+            if bucket_end.astimezone(timezone.utc) <= now_utc and (now_utc - bucket_end.astimezone(timezone.utc)).total_seconds() <= 900.0:
+                latest_spots[tk] = frame.spot
+                latest_spot_times[tk] = bucket_end
             if allow_new_entries and tk not in open_tickers:
                 history = store.session_frames(tk, session, now)
                 cand, _reasons = evaluate_gex_buyer(tk, history, now)

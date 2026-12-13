@@ -403,78 +403,9 @@ class PulseT3Book:
             return None
 
         now_et = now.astimezone(ET)
+        now_utc = now.astimezone(timezone.utc)
         sym = row["contract_symbol"]
-        if not isinstance(quote, dict):
-            return {
-                "status": "SHADOW_URGENT_REVIEW",
-                "simulation_id": row["id"],
-                "ticker": row["ticker"],
-                "contract_symbol": sym,
-                "reason": "missing closing bid quote",
-            }
-        try:
-            q_stamp = parse_ts(str(quote.get("quoted_at") or ""))
-            if (
-                q_stamp.astimezone(ET).date() != now_et.date()
-                or not (now - timedelta(seconds=120) <= q_stamp <= now + timedelta(seconds=5))
-            ):
-                raise PulseT3BookError("closing bid quote stale")
-            bid = float(quote["bid_usd"])
-        except (ValueError, KeyError, TypeError) as exc:
-            return {
-                "status": "SHADOW_URGENT_REVIEW",
-                "simulation_id": row["id"],
-                "ticker": row["ticker"],
-                "contract_symbol": sym,
-                "reason": str(exc),
-            }
-        if not math.isfinite(bid) or bid < 0:
-            return {
-                "status": "SHADOW_URGENT_REVIEW",
-                "simulation_id": row["id"],
-                "ticker": row["ticker"],
-                "contract_symbol": sym,
-                "reason": "invalid closing bid_usd",
-            }
-        ask: float | None = None
-        if quote.get("ask_usd") is not None:
-            try:
-                ask_val = float(quote["ask_usd"])
-                if math.isfinite(ask_val) and ask_val >= 0:
-                    ask = ask_val
-            except (TypeError, ValueError):
-                ask = None
-
-        spot_clean = (
-            float(current_spot)
-            if current_spot is not None and not isinstance(current_spot, bool) and math.isfinite(float(current_spot)) and float(current_spot) > 0
-            else None
-        )
-        pos = PositionState(
-            position_id=row["id"],
-            ticker=row["ticker"],
-            direction="BULLISH" if row["direction"] == "BULL" else "BEARISH",
-            entry_spot=float(row["entry_spot"]),
-            entry_option_price=float(row["entry_option_price"]),
-            initial_stop_loss_spot=float(row["initial_stop_loss_spot"] or 0.0),
-            stop_loss_spot=float(row["stop_loss_spot"] or 0.0),
-            target_spot=0.0,
-            is_0dte=True,
-            quantity=int(row["quantity"]),
-            partial_harvested=False,
-            peak_spot=float(row["peak_spot"]),
-            peak_option_price=float(row["peak_option_price"]),
-            peak_roi_pct=float(row["peak_roi_pct"]),
-            soft_stop_level_pct=float(row["soft_stop_level_pct"]),
-            trailing_stop_level_pct=float(row["trailing_stop_level_pct"]),
-            breakeven_locked=bool(row["breakeven_locked"]),
-            trailing_active=bool(row["trailing_active"]),
-            stop_confirm_hits=int(row["stop_confirm_hits"] or 0),
-            spot_stop_hits=int(row["spot_stop_hits"] or 0),
-            entry_atr_5m=float(row["entry_atr_5m"] or 0.0),
-        )
         row_dict = dict(row)
-        q_utc = q_stamp.astimezone(timezone.utc)
         opened_utc = parse_ts(str(row["opened_at"])).astimezone(timezone.utc)
         open_q_utc = (
             parse_ts(str(row_dict["open_quote_at"])).astimezone(timezone.utc)
@@ -494,47 +425,131 @@ class PulseT3Book:
                 prev_s_at = parse_ts(str(row_dict["last_mark_spot_at"])).astimezone(timezone.utc)
             except ValueError:
                 prev_s_at = None
-        spot_utc = spot_at.astimezone(timezone.utc) if spot_at is not None else None
-        allow_spot_stop = (
-            spot_clean is not None
-            and spot_utc is not None
-            and spot_utc >= opened_utc
-            and (prev_s_at is None or spot_utc > prev_s_at)
-        )
-        next_s_iso = (
-            (max(prev_s_at, spot_utc) if prev_s_at is not None else spot_utc).isoformat()
-            if (spot_clean is not None and spot_utc is not None)
-            else row_dict.get("last_mark_spot_at")
-        )
 
+        spot_utc = spot_at.astimezone(timezone.utc) if isinstance(spot_at, datetime) else None
+        spot_valid = (
+            current_spot is not None
+            and not isinstance(current_spot, bool)
+            and math.isfinite(float(current_spot))
+            and float(current_spot) > 0.0
+            and spot_utc is not None
+            and spot_utc.astimezone(ET).date() == now_et.date()
+            and spot_utc <= now_utc + timedelta(seconds=5)
+            and (now_utc - spot_utc).total_seconds() <= 120.0
+            and spot_utc >= opened_utc
+        )
+        spot_advanced = spot_valid and (prev_s_at is None or spot_utc > prev_s_at)
+        spot_clean: float | None = float(current_spot) if spot_advanced else None
+        allow_spot_stop = spot_advanced
+        next_s_iso = spot_utc.isoformat() if spot_advanced else row_dict.get("last_mark_spot_at")
+
+        stop_loss_spot_val = float(row["stop_loss_spot"] or 0.0)
+        dir_gex = "BULLISH" if row["direction"] == "BULL" else "BEARISH"
+
+        def _persist_independent_spot() -> tuple[int, bool]:
+            cur_hits = int(row["spot_stop_hits"] or 0)
+            hit_now = (
+                spot_clean is not None
+                and stop_loss_spot_val > 0
+                and ((dir_gex == "BULLISH" and spot_clean <= stop_loss_spot_val) or (dir_gex == "BEARISH" and spot_clean >= stop_loss_spot_val))
+            )
+            if spot_clean is not None and stop_loss_spot_val > 0 and spot_advanced:
+                cur_hits = (cur_hits + 1) if hit_now else 0
+            if cur_hits != int(row["spot_stop_hits"] or 0) or next_s_iso != row_dict.get("last_mark_spot_at"):
+                self.db.execute(
+                    "UPDATE positions SET spot_stop_hits=?, last_mark_spot_at=? WHERE id=? AND status='OPEN'",
+                    (cur_hits, next_s_iso, row["id"]),
+                )
+                self.db.commit()
+            return cur_hits, hit_now
+
+        if not isinstance(quote, dict):
+            cur_spot_hits, _ = _persist_independent_spot()
+            return {
+                "status": "SHADOW_URGENT_REVIEW",
+                "simulation_id": row["id"],
+                "ticker": row["ticker"],
+                "contract_symbol": sym,
+                "spot_stop_hits": cur_spot_hits,
+                "spot_verified": spot_advanced,
+                "reason": "missing closing bid quote",
+            }
+        try:
+            q_stamp = parse_ts(str(quote.get("quoted_at") or ""))
+            if (
+                q_stamp.astimezone(ET).date() != now_et.date()
+                or not (now - timedelta(seconds=120) <= q_stamp <= now + timedelta(seconds=5))
+            ):
+                raise PulseT3BookError("closing bid quote stale")
+            bid = float(quote["bid_usd"])
+        except (ValueError, KeyError, TypeError) as exc:
+            cur_spot_hits, _ = _persist_independent_spot()
+            return {
+                "status": "SHADOW_URGENT_REVIEW",
+                "simulation_id": row["id"],
+                "ticker": row["ticker"],
+                "contract_symbol": sym,
+                "spot_stop_hits": cur_spot_hits,
+                "spot_verified": spot_advanced,
+                "reason": str(exc),
+            }
+        if not math.isfinite(bid) or bid < 0:
+            cur_spot_hits, _ = _persist_independent_spot()
+            return {
+                "status": "SHADOW_URGENT_REVIEW",
+                "simulation_id": row["id"],
+                "ticker": row["ticker"],
+                "contract_symbol": sym,
+                "spot_stop_hits": cur_spot_hits,
+                "spot_verified": spot_advanced,
+                "reason": "invalid closing bid_usd",
+            }
+        ask: float | None = None
+        if quote.get("ask_usd") is not None:
+            try:
+                ask_val = float(quote["ask_usd"])
+                if math.isfinite(ask_val) and ask_val >= 0:
+                    ask = ask_val
+            except (TypeError, ValueError):
+                ask = None
+
+        pos = PositionState(
+            position_id=row["id"],
+            ticker=row["ticker"],
+            direction=dir_gex,
+            entry_spot=float(row["entry_spot"]),
+            entry_option_price=float(row["entry_option_price"]),
+            initial_stop_loss_spot=float(row["initial_stop_loss_spot"] or 0.0),
+            stop_loss_spot=stop_loss_spot_val,
+            target_spot=0.0,
+            is_0dte=True,
+            quantity=int(row["quantity"]),
+            partial_harvested=False,
+            peak_spot=float(row["peak_spot"]),
+            peak_option_price=float(row["peak_option_price"]),
+            peak_roi_pct=float(row["peak_roi_pct"]),
+            soft_stop_level_pct=float(row["soft_stop_level_pct"]),
+            trailing_stop_level_pct=float(row["trailing_stop_level_pct"]),
+            breakeven_locked=bool(row["breakeven_locked"]),
+            trailing_active=bool(row["trailing_active"]),
+            stop_confirm_hits=int(row["stop_confirm_hits"] or 0),
+            spot_stop_hits=int(row["spot_stop_hits"] or 0),
+            entry_atr_5m=float(row["entry_atr_5m"] or 0.0),
+        )
+        q_utc = q_stamp.astimezone(timezone.utc)
         flat_hhmm = nyse_flat_by_hm(now_et.date(), default_hm=(15, 40), lead_minutes=20)
         is_eod_window = (now_et.hour, now_et.minute) >= flat_hhmm
         if q_utc < opened_utc or q_utc <= open_q_utc or (prev_q_at is not None and q_utc <= prev_q_at):
-            cur_spot_hits = int(row["spot_stop_hits"] or 0)
-            stop_spot_hit = (
-                spot_clean is not None
-                and pos.stop_loss_spot > 0
-                and (
-                    (pos.direction == "BULLISH" and spot_clean <= pos.stop_loss_spot)
-                    or (pos.direction == "BEARISH" and spot_clean >= pos.stop_loss_spot)
-                )
-            )
-            if spot_clean is not None and pos.stop_loss_spot > 0 and allow_spot_stop:
-                cur_spot_hits = (cur_spot_hits + 1) if stop_spot_hit else 0
-            if cur_spot_hits != int(row["spot_stop_hits"] or 0) or next_s_iso != row_dict.get("last_mark_spot_at"):
-                self.db.execute(
-                    "UPDATE positions SET spot_stop_hits=?, last_mark_spot_at=? WHERE id=? AND status='OPEN'",
-                    (cur_spot_hits, next_s_iso, row["id"]),
-                )
-                self.db.commit()
+            cur_spot_hits, stop_spot_hit = _persist_independent_spot()
             req_hits = max(1, int(self.ew.required_stop_confirm_ticks))
-            if is_eod_window or (stop_spot_hit and allow_spot_stop and cur_spot_hits >= req_hits):
+            if is_eod_window or (stop_spot_hit and spot_advanced and cur_spot_hits >= req_hits):
                 return {
                     "status": "SHADOW_URGENT_REVIEW",
                     "simulation_id": row["id"],
                     "ticker": row["ticker"],
                     "contract_symbol": sym,
                     "spot_stop_hits": cur_spot_hits,
+                    "spot_verified": spot_advanced,
                     "reason": "out-of-order or duplicate closing bid quote during exit window",
                 }
             entry_px = float(row["entry_option_price"])
@@ -556,7 +571,7 @@ class PulseT3Book:
                 "stop_confirm_hits": int(row["stop_confirm_hits"] or 0),
                 "spot_stop_hits": cur_spot_hits,
                 "hold_reason": "out_of_order_or_duplicate_quote",
-                "spot_verified": spot_clean is not None and spot_utc is not None,
+                "spot_verified": spot_advanced,
             }
 
         allow_opt_stop = True

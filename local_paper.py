@@ -14,7 +14,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from market_calendar import spx_vertical_flat_by_hm
-from spread_exit import SpreadPosition, evaluate_exit
+from spread_exit import SpreadPosition, evaluate_exit, is_spot_invalidated
 from spx_vertical import (
     CLOSE_SLIPPAGE_POINTS,
     InvalidData,
@@ -99,7 +99,8 @@ class ShadowBook:
             spot_breach_hits INTEGER NOT NULL DEFAULT 0, loss_breach_hits INTEGER NOT NULL DEFAULT 0,
             decision_cot_json TEXT, loss_reflection TEXT,
             last_mark_quote_key TEXT, last_mark_short_quote_at TEXT, last_mark_long_quote_at TEXT,
-            last_mark_spot_at TEXT, exit_diagnostics_json TEXT)""")
+            last_mark_spot_at TEXT, last_seen_short_quote_at TEXT, last_seen_long_quote_at TEXT,
+            exit_diagnostics_json TEXT)""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "side" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
@@ -123,6 +124,10 @@ class ShadowBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_long_quote_at TEXT")
         if "last_mark_spot_at" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_spot_at TEXT")
+        if "last_seen_short_quote_at" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_seen_short_quote_at TEXT")
+        if "last_seen_long_quote_at" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN last_seen_long_quote_at TEXT")
         if "exit_diagnostics_json" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN exit_diagnostics_json TEXT")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_open_shadow ON positions(status) WHERE status = 'OPEN'")
@@ -333,6 +338,10 @@ class ShadowBook:
             prev_lq_raw = prev_lq_raw or p1
         prev_sq_utc = ts(str(prev_sq_raw)).astimezone(timezone.utc) if prev_sq_raw else None
         prev_lq_utc = ts(str(prev_lq_raw)).astimezone(timezone.utc) if prev_lq_raw else None
+        prev_seen_sq_raw = position.get("last_seen_short_quote_at")
+        prev_seen_lq_raw = position.get("last_seen_long_quote_at")
+        seen_sq_utc = ts(str(prev_seen_sq_raw)).astimezone(timezone.utc) if prev_seen_sq_raw else prev_sq_utc
+        seen_lq_utc = ts(str(prev_seen_lq_raw)).astimezone(timezone.utc) if prev_seen_lq_raw else prev_lq_utc
 
         not_pre_open = (
             short_q_utc >= opened_utc
@@ -341,26 +350,32 @@ class ShadowBook:
             and long_q_utc >= open_q_utc
         )
         not_regressed = (
-            (prev_sq_utc is None or short_q_utc >= prev_sq_utc)
-            and (prev_lq_utc is None or long_q_utc >= prev_lq_utc)
+            (seen_sq_utc is None or short_q_utc >= seen_sq_utc)
+            and (seen_lq_utc is None or long_q_utc >= seen_lq_utc)
         )
-        pair_advanced = (
-            prev_sq_utc is None
-            or prev_lq_utc is None
-            or short_q_utc > prev_sq_utc
-            or long_q_utc > prev_lq_utc
+        both_legs_advanced = (
+            (prev_sq_utc is None and prev_lq_utc is None)
+            or (
+                prev_sq_utc is not None
+                and prev_lq_utc is not None
+                and short_q_utc > prev_sq_utc
+                and long_q_utc > prev_lq_utc
+            )
         )
-        option_quotes_usable = (not_pre_open and not_regressed and pair_advanced)
-        if prev_sq_utc is None or prev_lq_utc is None:
-            allow_loss_inc = option_quotes_usable
-        else:
-            allow_loss_inc = (option_quotes_usable and short_q_utc > prev_sq_utc and long_q_utc >= prev_lq_utc)
+        option_quotes_usable = (not_pre_open and not_regressed and both_legs_advanced)
+        allow_loss_inc = option_quotes_usable
 
         next_sq_utc = max(prev_sq_utc, short_q_utc) if prev_sq_utc is not None else short_q_utc
         next_lq_utc = max(prev_lq_utc, long_q_utc) if prev_lq_utc is not None else long_q_utc
         next_sq_iso = next_sq_utc.isoformat()
         next_lq_iso = next_lq_utc.isoformat()
         q_key = f"{next_sq_iso}|{next_lq_iso}"
+        if not_pre_open and not_regressed:
+            next_seen_sq_iso = (max(seen_sq_utc, short_q_utc) if seen_sq_utc is not None else short_q_utc).isoformat()
+            next_seen_lq_iso = (max(seen_lq_utc, long_q_utc) if seen_lq_utc is not None else long_q_utc).isoformat()
+        else:
+            next_seen_sq_iso = prev_seen_sq_raw or (prev_sq_utc.isoformat() if prev_sq_utc is not None else None)
+            next_seen_lq_iso = prev_seen_lq_raw or (prev_lq_utc.isoformat() if prev_lq_utc is not None else None)
 
         prev_s_raw = position.get("last_mark_spot_at")
         prev_s_utc: datetime | None = ts(str(prev_s_raw)).astimezone(timezone.utc) if prev_s_raw else None
@@ -381,22 +396,63 @@ class ShadowBook:
         spot_breach_hits = int(position.get("spot_breach_hits") or 0)
         loss_breach_hits = int(position.get("loss_breach_hits") or 0)
 
+        def _exec_with_deadline(fn):
+            if deadline_mono is None:
+                try:
+                    return fn()
+                except sqlite3.OperationalError as exc:
+                    if self.db.in_transaction:
+                        self.db.rollback()
+                    raise ShadowError(f"shadow book sqlite error: {exc}") from exc
+            rem_ms = int((deadline_mono - mono_fn()) * 1000.0)
+            if rem_ms <= 0:
+                raise ShadowError("closing commit exceeded deadline")
+            try:
+                self.db.execute(f"PRAGMA busy_timeout = {rem_ms}")
+                return fn()
+            except sqlite3.OperationalError as exc:
+                if self.db.in_transaction:
+                    self.db.rollback()
+                raise ShadowError(f"shadow book sqlite error: {exc}") from exc
+            finally:
+                try:
+                    self.db.execute("PRAGMA busy_timeout = 5000")
+                except sqlite3.Error:
+                    pass
+
         if not option_quotes_usable:
             inv_spot = float(position["invalidation_spot"])
             spot_crossed = (
                 spot is not None
-                and ((position["side"] == "PUT_CREDIT" and spot < inv_spot) or (position["side"] == "CALL_CREDIT" and spot > inv_spot))
+                and is_spot_invalidated(str(position["side"]), float(spot), inv_spot)
             )
             if spot is not None and allow_spot_inc:
                 new_spot_hits = (spot_breach_hits + 1) if spot_crossed else 0
             else:
                 new_spot_hits = spot_breach_hits
-            if new_spot_hits != spot_breach_hits or next_s_iso != prev_s_raw:
-                self.db.execute(
-                    "UPDATE positions SET spot_breach_hits=?, last_mark_spot_at=? WHERE id=? AND status='OPEN'",
-                    (int(new_spot_hits), next_s_iso, position["id"]),
-                )
-                self.db.commit()
+            if (
+                new_spot_hits != spot_breach_hits
+                or next_s_iso != prev_s_raw
+                or next_seen_sq_iso != prev_seen_sq_raw
+                or next_seen_lq_iso != prev_seen_lq_raw
+            ):
+                def _write_non_usable_hold():
+                    self.db.execute("BEGIN IMMEDIATE")
+                    if deadline_mono is not None and mono_fn() > deadline_mono:
+                        raise ShadowError("closing commit exceeded deadline")
+                    self.db.execute(
+                        "UPDATE positions SET spot_breach_hits=?, last_mark_spot_at=?, last_seen_short_quote_at=?, last_seen_long_quote_at=? WHERE id=? AND status='OPEN'",
+                        (int(new_spot_hits), next_s_iso, next_seen_sq_iso, next_seen_lq_iso, position["id"]),
+                    )
+                    if deadline_mono is not None and mono_fn() > deadline_mono:
+                        raise ShadowError("closing commit exceeded deadline")
+                    self.db.commit()
+                try:
+                    _exec_with_deadline(_write_non_usable_hold)
+                except Exception:
+                    if self.db.in_transaction:
+                        self.db.rollback()
+                    raise
             eval_et = eval_now.astimezone(ZoneInfo("America/New_York"))
             flat_h, flat_m = spx_vertical_flat_by_hm(eval_et.date())
             expired_now = eval_et.time() >= dt_time(flat_h, flat_m)
@@ -465,18 +521,34 @@ class ShadowBook:
                 or next_sq_iso != prev_sq_raw
                 or next_lq_iso != prev_lq_raw
                 or next_s_iso != prev_s_raw
+                or next_seen_sq_iso != prev_seen_sq_raw
+                or next_seen_lq_iso != prev_seen_lq_raw
             ):
-                self.db.execute(
-                    """UPDATE positions SET trailing_armed=?, spot_breach_hits=?, loss_breach_hits=?,
-                       last_mark_quote_key=?, last_mark_short_quote_at=?, last_mark_long_quote_at=?,
-                       last_mark_spot_at=?, exit_diagnostics_json=?
-                       WHERE id=? AND status='OPEN'""",
-                    (
-                        int(new_armed), int(new_hits), int(new_loss_hits),
-                        q_key, next_sq_iso, next_lq_iso, next_s_iso, diag_json, position["id"],
-                    ),
-                )
-                self.db.commit()
+                def _write_hold():
+                    self.db.execute("BEGIN IMMEDIATE")
+                    if deadline_mono is not None and mono_fn() > deadline_mono:
+                        raise ShadowError("closing commit exceeded deadline")
+                    self.db.execute(
+                        """UPDATE positions SET trailing_armed=?, spot_breach_hits=?, loss_breach_hits=?,
+                           last_mark_quote_key=?, last_mark_short_quote_at=?, last_mark_long_quote_at=?,
+                           last_mark_spot_at=?, last_seen_short_quote_at=?, last_seen_long_quote_at=?,
+                           exit_diagnostics_json=?
+                           WHERE id=? AND status='OPEN'""",
+                        (
+                            int(new_armed), int(new_hits), int(new_loss_hits),
+                            q_key, next_sq_iso, next_lq_iso, next_s_iso,
+                            next_seen_sq_iso, next_seen_lq_iso, diag_json, position["id"],
+                        ),
+                    )
+                    if deadline_mono is not None and mono_fn() > deadline_mono:
+                        raise ShadowError("closing commit exceeded deadline")
+                    self.db.commit()
+                try:
+                    _exec_with_deadline(_write_hold)
+                except Exception:
+                    if self.db.in_transaction:
+                        self.db.rollback()
+                    raise
                 trailing_armed = new_armed
             return {"status": "SHADOW_HOLD", "simulation_id": position["id"],
                     "estimated_pnl_usd": decision.estimated_pnl_usd,
@@ -502,25 +574,34 @@ class ShadowBook:
             existing_cot = {}
         existing_cot["5_review_reflection"] = loss_refl
         updated_cot_json = json.dumps(existing_cot, ensure_ascii=False)
-        try:
+        def _write_close():
             if deadline_mono is not None and mono_fn() > deadline_mono:
                 raise ShadowError("closing commit exceeded deadline")
             self.db.execute("BEGIN IMMEDIATE")
+            if deadline_mono is not None and mono_fn() > deadline_mono:
+                raise ShadowError("closing commit exceeded deadline")
             updated = self.db.execute("""UPDATE positions SET status='CLOSED', closed_at=?,
                 close_quote_at=?, debit_points=?, realized_pnl_usd=?, close_reason=?, fees_usd=?,
                 decision_cot_json=?, loss_reflection=?, last_mark_quote_key=?,
                 last_mark_short_quote_at=?, last_mark_long_quote_at=?,
-                last_mark_spot_at=?, exit_diagnostics_json=?
+                last_mark_spot_at=?, last_seen_short_quote_at=?, last_seen_long_quote_at=?,
+                exit_diagnostics_json=?
                 WHERE id=? AND status='OPEN'""",
                 (eval_now.isoformat(), min(stamps).isoformat(), debit,
                  decision.estimated_pnl_usd, decision.reason, ROUND_TRIP_FEE_USD,
                  updated_cot_json, loss_refl, q_key, next_sq_iso, next_lq_iso,
-                 next_s_iso, diag_json, position["id"]))
+                 next_s_iso, next_seen_sq_iso, next_seen_lq_iso, diag_json, position["id"]))
             if updated.rowcount != 1:
                 raise ShadowError("shadow position changed during close")
+            if deadline_mono is not None and mono_fn() > deadline_mono:
+                raise ShadowError("closing commit exceeded deadline")
             self.db.commit()
+
+        try:
+            _exec_with_deadline(_write_close)
         except Exception:
-            self.db.rollback()
+            if self.db.in_transaction:
+                self.db.rollback()
             raise
         return {"status": "SHADOW_CLOSE", "simulation_id": position["id"],
                 "side": position["side"],
