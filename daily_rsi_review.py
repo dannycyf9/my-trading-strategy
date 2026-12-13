@@ -149,7 +149,10 @@ def load_detailed_closed_trades(
             opened_iso = ""
             if opened_raw:
                 try:
-                    opened_iso = seg.parse_ts_tz_strict(opened_raw).astimezone(ET).isoformat()
+                    opened_dt = seg.parse_ts_tz_strict(opened_raw).astimezone(ET)
+                    # Preserve minute precision across SQLite -> ET -> evidence matching.
+                    precise = _ISO_HAS_SECONDS_RE.search(str(opened_raw).strip())
+                    opened_iso = opened_dt.isoformat(timespec="auto" if precise else "minutes")
                 except ValueError:
                     opened_iso = ""
             out.append({
@@ -632,7 +635,7 @@ def cross_match_junkman(
     day_date_et = str(day_distilled.get("date_et") or "").strip()
     hub_p = Path(hub_dir) if hub_dir is not None else None
     matches: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_pairs: set[tuple[str, str, str]] = set()
     for tr in day_reflections:
         tk = str(tr.get("ticker") or "").upper()
         bucket = str(tr.get("loss_bucket") or "")
@@ -677,7 +680,11 @@ def cross_match_junkman(
                 matching_quotes=matching_quotes,
             )
             if ticker_matched and root_matched and len(reasons) >= 2:
-                pair = (str(tr.get("trade_id") or ""), str(kp.get("id") or kp.get("title") or ""))
+                pair = (
+                    str(tr.get("engine") or ""),
+                    str(tr.get("trade_id") or ""),
+                    str(kp.get("id") or kp.get("title") or ""),
+                )
                 if pair in seen_pairs:
                     continue
                 seen_pairs.add(pair)

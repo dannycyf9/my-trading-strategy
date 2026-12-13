@@ -1081,5 +1081,38 @@ class JunkmanHubTests(unittest.TestCase):
             self.assertEqual((mixed_legacy / "unrelated.txt").read_text(encoding="utf-8"), "KEEP_SENTINEL")
 
 
+    def test_upgrade_cli_preserves_gate_and_legacy_schedule_uses_managed_site(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "knowledge_hub"
+            jd.seed_knowledge_hub(hub)
+            old = hub / "exports" / "share"
+            old.mkdir(parents=True)
+            (old / "index.html").write_text("old")
+            (old / "data.json").write_text("{}")
+            (old / "functions").mkdir()
+            (old / "functions" / "_middleware.js").write_text(jd._CLOUDFLARE_MIDDLEWARE_JS)
+            args = ["jd", "--hub-dir", str(hub)]
+            review = dict(date_et="2026-12-01", day_trades_count=1, daily_loss_reflections=[],
+                          auto_proposals=[], md_path="offline")
+            legacy_args = ["--distill-today", "--skip-if-empty", "--run-rsi-review", "--export-site",
+                           "knowledge_hub/exports/share", "--auto-deploy"]
+            with patch.object(sys, "argv", args + legacy_args), patch("sys.stdout", io.StringIO()), \
+                    patch("daily_rsi_review.run_daily_rsi_review", return_value=review), \
+                    patch.object(jd, "deploy_to_cloudflare_pages") as deploy:
+                self.assertEqual(jd.main(), 0)
+                deploy.assert_not_called()
+            self.assertEqual((old / "index.html").read_text(), "old")
+            self.assertTrue((hub / jd.DEFAULT_SHARE_EXPORT_SUBDIR / "functions" / "_middleware.js").is_file())
+            with patch.object(sys, "argv", args + ["--export-site", str(old), "--upgrade-legacy-export"]), \
+                    patch("sys.stdout", new_callable=io.StringIO) as stream:
+                self.assertEqual(jd.main(), 0)
+            receipt = json.loads(stream.getvalue())
+            self.assertTrue(receipt["with_password_gate"])
+            self.assertEqual((old / "functions" / "_middleware.js").read_text(), jd._CLOUDFLARE_MIDDLEWARE_JS)
+            self.assertTrue(all(Path(path).is_file() for path in receipt["extras"]))
+            self.assertNotIn("upgrade_fresh", (old / "DEPLOY_CLOUDFLARE.md").read_text())
+            self.assertEqual((Path(receipt["legacy_backup_dir"]) / "index.html").read_text(), "old")
+
+
 if __name__ == "__main__":
     unittest.main()

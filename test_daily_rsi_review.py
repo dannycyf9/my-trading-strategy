@@ -550,5 +550,32 @@ class DailyRsiReviewTests(unittest.TestCase):
             self.assertFalse(m105[0]["has_image_evidence"])
 
 
+    def test_open_precision_survives_sqlite_to_quote_matching(self):
+        rec = jd.normalize_distilled_record({"knowledge_points": [
+            dict(title="SPX VWAP", tickers=["SPX"],
+                 raw_quotes=[dict(text="VWAP", timestamp="2026-12-01T09:50:20-05:00")])
+        ]}, date_et="2026-12-01", mode="offline")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pulse"
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute("CREATE TABLE positions(status, id, session_date_et, opened_at, closed_at)")
+                for opening, relation in [("14:50Z", "UNKNOWN_TIME"), ("14:50:00Z", "POST_TRADE"),
+                                          ("14:50:45Z", "PRE_TRADE")]:
+                    conn.execute("INSERT INTO positions VALUES ('CLOSED',?,'2026-12-01',?,'2026-12-01T10:30:00-05:00')",
+                                 (relation, "2026-12-01T" + opening))
+                conn.commit()
+            finally:
+                conn.close()
+            trades = drr.load_detailed_closed_trades("pulse_t3", path)
+            matches = drr.cross_match_junkman(rec, [dict(t, loss_bucket="BAD_REGIME_ENTRY") for t in trades])
+            self.assertEqual(len(matches), 3)
+            for m in matches:
+                self.assertEqual(m["timing_relation"], m["trade_id"])
+            same_id = dict(trades[0], loss_bucket="BAD_REGIME_ENTRY")
+            separate = drr.cross_match_junkman(rec, [same_id, same_id, dict(same_id, engine="spx_vertical")])
+            self.assertCountEqual([m["engine"] for m in separate], ["pulse_t3", "spx_vertical"])
+
+
 if __name__ == "__main__":
     unittest.main()

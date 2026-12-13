@@ -979,5 +979,74 @@ class GexBuyerTests(unittest.TestCase):
                     book5.close()
 
 
+    def test_batch_outage_preserves_recovery_in_scan_and_mark(self):
+        from nightwatch_client import NightwatchError
+
+        start = datetime(2026, 12, 3, 10, 34, 59, tzinfo=ET)
+        cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(start), start)
+        nodes = [(139., 3.2e6), (140., 2.e6), (141., -2.5e6), (142., 2.5e6)]
+
+        class Client:
+            def heatmap_snapshot_for(self, ticker):
+                return snapshot
+
+            def option_quotes_batch(self, symbols):
+                if minute in (45, 55):
+                    raise NightwatchError("test outage")
+                return {"data": {"quotes": [dict(contract_symbol=cand.contract_symbol,
+                                                  bid_usd=3.1, ask_usd=3.2, quoted_at=now.isoformat())]}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SnapshotStore(Path(tmp) / "snap")
+            book = GexBuyerBook(Path(tmp) / "book")
+            try:
+                book.open_from_candidate(cand, dict(bid_usd=3.05, ask_usd=3.2, quoted_at=start.isoformat()), start)
+                for minute, price in [(40, 136.), (45, 139.6), (50, 136.), (55, 139.6)]:
+                    now = start.replace(minute=minute, second=15)
+                    snapshot = _hm_payload("NVDA", now.replace(second=0) - timedelta(minutes=5), price, nodes)
+                    if minute == 55:
+                        store.save("NVDA", snapshot, now)
+                        result = run_mark_cycle(Client(), store, book, now)
+                    else:
+                        result = run_scan_cycle(Client(), store, book, ("NVDA",), now, allow_new_entries=False)
+                    event = result["shadow_events"][0]
+                    if price == 136.:
+                        self.assertEqual(event["status"], "SHADOW_HOLD")
+                    else:
+                        self.assertEqual(event["status"], "SHADOW_URGENT_REVIEW")
+                        self.assertEqual(event["reason"], "test outage")
+                    self.assertEqual(book.open_positions()[0]["spot_stop_hits"], int(price == 136.))
+            finally:
+                book.close()
+                store.close()
+
+    def test_bad_mark_and_pending_spot_stop_after_restart(self):
+        cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(self.now), self.now)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gex"
+            book = GexBuyerBook(path)
+
+            def mark(sec, bid_ask, spot, spot_sec):
+                now = self.now + timedelta(seconds=sec)
+                quotes = {} if not bid_ask else {cand.contract_symbol: dict(
+                    bid_usd=bid_ask[0], ask_usd=bid_ask[1], quoted_at=now.isoformat())}
+                return book.mark_open_positions(quotes, {"NVDA": spot}, now,
+                    fallback_spot_times={"NVDA": self.now + timedelta(seconds=spot_sec)})[0]
+
+            try:
+                book.open_from_candidate(cand, dict(bid_usd=3.05, ask_usd=3.2, quoted_at=self.now.isoformat()), self.now)
+                self.assertEqual(mark(20, (6.1, 3.05), 139.6, 20)["status"], "SHADOW_URGENT_REVIEW")
+                self.assertEqual(book.open_positions()[0]["peak_roi_pct"], 0.)
+                self.assertEqual(mark(35, (3.15, 3.25), 139.6, 35)["status"], "SHADOW_HOLD")
+                self.assertEqual(mark(60, (3.1, 3.2), 137., 60)["spot_stop_hits"], 1)
+                self.assertEqual(mark(120, None, 137., 120)["spot_stop_hits"], 2)
+                book.close()
+                book = GexBuyerBook(path)
+                self.assertEqual(mark(130, (3.1, 3.2), None, 120)["status"], "SHADOW_URGENT_REVIEW")
+                self.assertEqual(mark(140, (3.1, 3.2), 137., 120)["reason"], "SPOT_STOP")
+            finally:
+                book.close()
+
+
 if __name__ == "__main__":
     unittest.main()

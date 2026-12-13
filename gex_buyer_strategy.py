@@ -464,6 +464,28 @@ def compute_delta_chandelier_stop(
     return pos.stop_loss_spot
 
 
+def spot_stop_crossed(direction: str, stop: float, spot: float | None) -> bool:
+    return spot is not None and stop > 0 and (
+        (direction == "BULLISH" and spot <= stop) or (direction == "BEARISH" and spot >= stop)
+    )
+
+
+def validated_mark_prices(bid: Any, ask: Any) -> tuple[float, float | None]:
+    """A missing ask is allowed for a bid-only exit. Never discard a crossed ask."""
+    if isinstance(bid, bool) or isinstance(ask, bool):
+        raise BuyerDataError("invalid closing quote")
+    try:
+        bid_px = float(bid)
+        ask_px = None if ask is None else float(ask)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BuyerDataError("invalid closing quote") from exc
+    if not math.isfinite(bid_px) or bid_px < 0:
+        raise BuyerDataError("invalid closing bid_usd")
+    if ask_px is not None and (not math.isfinite(ask_px) or ask_px < bid_px):
+        raise BuyerDataError("invalid or crossed closing ask_usd")
+    return bid_px, ask_px
+
+
 def evaluate_exit_tick(
     pos: PositionState,
     current_spot: float | None,
@@ -480,6 +502,7 @@ def evaluate_exit_tick(
     allow_spot_stop_increment: bool = True,
 ) -> tuple[str, str | None, float]:
     """Dual-track mark-to-market exit engine: HOLD, SCALE_OUT_50, or CLOSE_ALL."""
+    current_option_price, current_option_ask = validated_mark_prices(current_option_price, current_option_ask)
     unrealized_roi_pct = round(((current_option_price - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
 
     if pos.peak_spot == 0.0:
@@ -524,14 +547,7 @@ def evaluate_exit_tick(
             pos.breakeven_locked = True
             pos.trailing_stop_level_pct = max(pos.trailing_stop_level_pct, w.breakeven_floor_roi_pct)
 
-    stop_spot_hit = (
-        current_spot is not None
-        and pos.stop_loss_spot > 0
-        and (
-            (pos.direction == "BULLISH" and current_spot <= pos.stop_loss_spot)
-            or (pos.direction == "BEARISH" and current_spot >= pos.stop_loss_spot)
-        )
-    )
+    stop_spot_hit = spot_stop_crossed(pos.direction, pos.stop_loss_spot, current_spot)
     if current_spot is not None and pos.stop_loss_spot > 0:
         if allow_spot_stop_increment:
             pos.spot_stop_hits = (pos.spot_stop_hits + 1) if stop_spot_hit else 0
@@ -1481,8 +1497,9 @@ def parity_spot_from_quotes(
             stamp = parse_ts(str(q.get("quoted_at", "")))
             if not (now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2)):
                 return None
-            bid = float(q["bid_usd"])
-            ask = float(q["ask_usd"])
+            bid, ask = validated_mark_prices(q["bid_usd"], q["ask_usd"])
+            if ask is None:
+                return None
         except (BuyerDataError, KeyError, TypeError, ValueError):
             return None
         if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid):

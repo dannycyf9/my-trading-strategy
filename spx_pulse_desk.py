@@ -1784,7 +1784,7 @@ class PulseDeskService:
                 return {
                     "contract_symbol": target,
                     "bid_usd": float(bid_val),
-                    "ask_usd": float(ask_val) if isinstance(ask_val, (int, float)) and ask_val >= bid_val else None,
+                    "ask_usd": ask_val,  # preserve invalid/crossed asks for ledger validation
                     "quoted_at": q_stamp.isoformat(),
                 }
         return self._fetch_single_option_quote(target)

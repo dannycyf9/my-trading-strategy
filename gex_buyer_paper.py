@@ -23,6 +23,8 @@ from gex_buyer_strategy import (
     PositionState,
     contracts_for,
     evaluate_exit_tick,
+    spot_stop_crossed,
+    validated_mark_prices,
     parity_spot_from_quotes,
     parse_ts,
     validate_buyer_quote,
@@ -276,7 +278,7 @@ class GexBuyerBook:
                     except (TypeError, ValueError):
                         spot_raw = None
 
-            spot_utc = spot_at.astimezone(timezone.utc) if isinstance(spot_at, datetime) else None
+            spot_utc = spot_at.astimezone(timezone.utc) if isinstance(spot_at, datetime) and spot_at.tzinfo is not None else None
             spot_valid = (
                 spot_raw is not None
                 and not isinstance(spot_raw, bool)
@@ -297,13 +299,9 @@ class GexBuyerBook:
             target_spot = float(row["target_spot"])
             direction = str(row["direction"])
 
-            def _persist_independent_spot() -> tuple[int, bool]:
+            def _persist_independent_spot() -> int:
                 cur_hits = int(row["spot_stop_hits"] or 0)
-                hit_now = (
-                    effective_spot is not None
-                    and stop_loss_spot > 0
-                    and ((direction == "BULLISH" and effective_spot <= stop_loss_spot) or (direction == "BEARISH" and effective_spot >= stop_loss_spot))
-                )
+                hit_now = spot_stop_crossed(direction, stop_loss_spot, effective_spot)
                 if effective_spot is not None and stop_loss_spot > 0 and spot_advanced:
                     cur_hits = (cur_hits + 1) if hit_now else 0
                 if cur_hits != int(row["spot_stop_hits"] or 0) or next_s_iso != row_dict.get("last_mark_spot_at"):
@@ -312,10 +310,10 @@ class GexBuyerBook:
                         (cur_hits, next_s_iso, row["id"]),
                     )
                     self.db.commit()
-                return cur_hits, hit_now
+                return cur_hits
 
             if not isinstance(q, dict):
-                cur_spot_hits, _ = _persist_independent_spot()
+                cur_spot_hits = _persist_independent_spot()
                 results.append({
                     "status": "SHADOW_URGENT_REVIEW",
                     "simulation_id": row["id"],
@@ -333,9 +331,9 @@ class GexBuyerBook:
                     or not (now - timedelta(seconds=120) <= q_stamp <= now + timedelta(seconds=5))
                 ):
                     raise BuyerBookError("closing bid quote stale")
-                bid = float(q["bid_usd"])
+                bid, ask = validated_mark_prices(q["bid_usd"], q.get("ask_usd"))
             except (ValueError, KeyError, TypeError) as exc:
-                cur_spot_hits, _ = _persist_independent_spot()
+                cur_spot_hits = _persist_independent_spot()
                 results.append({
                     "status": "SHADOW_URGENT_REVIEW",
                     "simulation_id": row["id"],
@@ -346,27 +344,6 @@ class GexBuyerBook:
                     "reason": str(exc),
                 })
                 continue
-            if not math.isfinite(bid) or bid < 0:
-                cur_spot_hits, _ = _persist_independent_spot()
-                results.append({
-                    "status": "SHADOW_URGENT_REVIEW",
-                    "simulation_id": row["id"],
-                    "ticker": row["ticker"],
-                    "contract_symbol": sym,
-                    "spot_stop_hits": cur_spot_hits,
-                    "spot_verified": spot_advanced,
-                    "reason": "invalid closing bid_usd",
-                })
-                continue
-            ask: float | None = None
-            if q.get("ask_usd") is not None:
-                try:
-                    ask_val = float(q["ask_usd"])
-                    if math.isfinite(ask_val) and ask_val >= 0:
-                        ask = ask_val
-                except (TypeError, ValueError):
-                    ask = None
-
             q_utc = q_stamp.astimezone(timezone.utc)
             eod_flat_hm = nyse_flat_by_hm(
                 now_et.date(),
@@ -375,14 +352,14 @@ class GexBuyerBook:
             )
             is_eod_window = bool(row["is_0dte"]) and et_hhmm >= eod_flat_hm
             if q_utc < opened_utc or q_utc <= open_q_utc or (prev_q_at is not None and q_utc <= prev_q_at):
-                cur_spot_hits, stop_spot_hit = _persist_independent_spot()
+                cur_spot_hits = _persist_independent_spot()
                 target_hit = (
                     effective_spot is not None
                     and target_spot > 0
                     and spot_advanced
                     and ((direction == "BULLISH" and effective_spot >= target_spot) or (direction == "BEARISH" and effective_spot <= target_spot))
                 )
-                if is_eod_window or (stop_spot_hit and spot_advanced and cur_spot_hits >= req_hits) or target_hit:
+                if is_eod_window or cur_spot_hits >= req_hits or target_hit:
                     results.append({
                         "status": "SHADOW_URGENT_REVIEW",
                         "simulation_id": row["id"],
@@ -441,6 +418,12 @@ class GexBuyerBook:
                 spot_stop_hits=int(row["spot_stop_hits"] or 0),
                 entry_atr_5m=float(row["entry_atr_5m"] or 0.0),
             )
+            # A confirmed stop survives an unavailable bid. A repeat may execute it,
+            # but must never add a vote or update the peak from stale evidence.
+            pending_stop = pos.spot_stop_hits >= req_hits and not spot_advanced
+            if (pending_stop and spot_valid and spot_utc == prev_s_at
+                    and spot_stop_crossed(pos.direction, pos.stop_loss_spot, float(spot_raw))):
+                effective_spot = spot_raw
             held_min = max(0.0, (now - parse_ts(row["opened_at"])).total_seconds() / 60.0)
             action, reason, exit_px = evaluate_exit_tick(
                 pos,
@@ -456,7 +439,7 @@ class GexBuyerBook:
             )
             roi_pct = round(((exit_px - pos.entry_option_price) / pos.entry_option_price) * 100.0, 2)
 
-            if action == "HOLD":
+            if action == "HOLD" or (pending_stop and action != "CLOSE_ALL"):
                 self.db.execute(
                     """UPDATE positions SET
                         peak_spot=?, peak_option_price=?, peak_roi_pct=?,
@@ -477,7 +460,8 @@ class GexBuyerBook:
                 )
                 self.db.commit()
                 results.append({
-                    "status": "SHADOW_HOLD",
+                    "status": "SHADOW_URGENT_REVIEW" if pending_stop else "SHADOW_HOLD",
+                    **({"reason": "confirmed spot stop awaiting fresh evidence"} if pending_stop else {}),
                     "simulation_id": row["id"],
                     "ticker": row["ticker"],
                     "contract_symbol": sym,
@@ -614,7 +598,7 @@ class GexBuyerBook:
                 "realized_pnl_usd": total_net_pnl,
                 "fees_usd": total_fees,
                 "reason": reason or "CLOSED",
-                "spot_verified": spot_advanced,
+                "spot_verified": effective_spot is not None,
                 "note": "local hypothetical close at real bid; no broker order",
             })
         return results

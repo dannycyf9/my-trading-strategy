@@ -53,6 +53,12 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 - 初始实盘设计上限：每次一组 5/10 点价差，整个策略同时只允许一组；净 credit 须 ≥ `$0.50` 且买卖摩擦可控，单组最大理论亏损不超过 `$500`，账户内至少保留 `$1,000` 的策略专用现金。日内亏损达到 `$250` 停止新仓；**同日止损或亏损后硬锁定禁止反手开反向 Spread 与同日再入场**（不补仓、不滚仓、不反手追损）。
 - 卖方价差使用实际可执行报价计算：开仓净 credit = 短腿 bid − 长腿 ask；平仓净 debit = 短腿 ask − 长腿 bid。双腿时间戳与现货时间戳均统一规范化为 UTC 独立单调校验（要求短长两腿相对上次已消费完整组合均严格推进且分开记录单腿最高已见戳防交替更新死等；拦截盘前/倒序/单腿推进报价的一切期权侧追踪武装与 TP/止损退出并在完整组合恢复时清零计数与 `first_breach_*`，同时在期权不可用时仍允许独立新鲜现货按含等号边界更新 `spot_breach_hits` 并触发紧急复核；禁用期权时间戳代偿现货），收盘末轮强平优先在有界截止时刻（`deadline_ts`）内直接查询双腿报价、以剩余预算限制 SQLite `busy_timeout` 并在获取写锁后与 `commit` 前二次复核截止时刻（超预算回滚并发 `UNRESOLVED_OPEN_POSITION`），所有唤醒出口统一收敛至收盘记录与通知流程。退出规则含 **+50% 激活追踪棘轮 → 回撤至 +25% 锁利（`TRAILING_PROFIT_LOCK_25_PERCENT`）或 +75% 止盈（`TAKE_PROFIT_75_PERCENT_CREDIT`，若长腿 bid = `$0.00` 则标记 `close_short_only` 单平空头腿）**、**宽点差 `Stops-on-Hold` 暂停止损**（短腿 bid=0 或相对价差 >15% / 组合点差比 >35% 时挂起期权端止损）、**Clean-Mid 净止损 `min(1.0× credit, $125)`（`LOSS_LIMIT_1X_CLEAN_MID`，需连续 2 轮询确认）**、现货结构失效（最近两根 5m K 线极值叠加 `0.25 × ATR` 缓冲且限于短腿内侧 `2` 点、需连续 **2 分钟** 确认，过滤单根毛刺）或 `13:00 ET` 强平。持仓期间自动切换 **1 分钟** 盯盘，且在现货端点短暂不可用时仍继续用新鲜双腿期权报价执行止盈/止损/时间平仓兜底。滑点与跳价可能使实际亏损超过预设线。
 
+### 影子仓位的数据故障处理
+
+- SPX 按开仓时的短腿和长腿时间分别记录。即使另一腿缺失、过期或倒序，有效腿的最新时间仍会保存。两腿都超过上次已用组合、且均未倒退时才允许按新组合退出。
+- SPX、GEX 和 Pulse 在期权请求失败时继续处理独立、有效的现货。新现货恢复会清零确认次数。若止损已经确认，恢复报价时仍须有有效的越线证据，重复时间不增加票数。证据缺失或过期则继续紧急复核，独立的期权退出和到期强平仍可使用合格报价。
+- GEX 和 Pulse 拒绝倒挂报价，避免错误高点启动追踪。合法宽点差仍按原来的 Stops-on-Hold 规则处理。
+
 ## 5. Junkman 知识蒸馏站与 RSI 演进台 (`junkman_distiller.py` / `junkman_web.py`)
 
 仅收录 `junk_man` 的盘中发言与永久本地截图（全部数据存放于 `.gitignore` 的 `knowledge_hub/`，绝不提交群聊原文或私有截图），支持 **API 多模态自动蒸馏 + 零费用离线包由 Antigravity 蒸馏** 双模式，并提供本地三栏学习站 + 可编辑 **6 阶段生命周期（`OBSERVED -> HYPOTHESIS -> BACKTEST_CHECK -> HUMAN_APPROVED -> DEPLOYED -> POST_MONITOR`，规范化内容指纹保留正负号、比较符与单位以区分相反阈值并防 `[事前/事后]` 注释或同修订多次导入产生重复 `-2/-3` 候选）** RSI 引擎看板（`fcntl.flock` 并发锁 + 原子备份写入 + 非法数组元素/损坏 JSON 阻断），以及一键导出给朋友的**统一只读分享版**（默认由脚本与 Web 托管导出至 `knowledge_hub/exports/share_managed`，保留既有无标记旧目录不破坏；强校验 `.junkman_share_export.json` 的 `managed_by`/`profile` 归属且拒绝损坏/外源/符号链接目录，升级纯旧目录可用 `--upgrade-legacy-export` 保留完整备份后迁移；分享产物清理引文 `raw_quotes[].local_images` 与绝对部署路径，顶层及 `daily_records[].rsi_proposals[]` 均深度擦除前后置正负美元/USD/美金/胜率与权益字段；分享发布强制启用并校验 `functions/_middleware.js` 完整模板内容后方可执行 Cloudflare Pages 部署）：
@@ -75,6 +81,8 @@ python3 junkman_distiller.py --apply-distillation knowledge_hub/bundles/2026-12-
 python3 junkman_distiller.py --export-site knowledge_hub/exports/share_managed --deploy-cf-project junkman-study-share
 ```
 
+旧版蒸馏 LaunchAgent 若仍使用默认的 `knowledge_hub/exports/share`，脚本会在原有的自动蒸馏、复盘和发布参数组合下改用 `share_managed`，旧目录保持原样。手动升级始终生成并核验密码门，回执和部署指南指向最终目录。
+
 ## 运行测试
 
 ```bash
@@ -92,6 +100,10 @@ python3 spx_vertical.py /path/to/fixture.json
 `fixture.json` 包含 `bars`（至少 6 根、每根含 `end_at/open/high/low/close`）、`session_high_usd`（当日真实最高价）、`heatmap_30m_ago`、`heatmap_now`、`side`、`quote`、`sleeve_equity_usd`、`day_pnl_usd`。快照使用 Nightwatch `GET /v1/derived/heatmap/SPX/snapshot` 格式。测试文件 `fixture()` 是最小完整样例。所有时间必须有时区。
 
 `nightwatch_client.py` 是只读 REST 客户端，用 `YEHANGSHE_API_KEY` 环境变量鉴权，支持 `discover`、Heatmap snapshot、SPX 5 分钟 K 线和 SPXW 批量报价；处理 202、429、503 的有限退避。仓库不保存 Key。当前桌面运行环境没有该变量，尚未完成实测连通和配额读取。
+
+### 离线验收的数据要求
+
+主样本和样本外各层的 `ledger`、`engine`、交易 ID 账本前缀必须相符。SPX 和 GEX 的时间型主键按同一 UTC 时刻去重。GEX 和 Flow 必须提供真实开仓张数，GEX 分批平仓使用初始数量。数量不明时压力收益显示 `unverified`，没有晋级资格。固定单张的 SPX 和 Pulse 可从策略约束推导数量。RSI 按引擎区分不同账本的同名交易，从 SQLite 加载时保留开仓时间的原始精度，同一分钟缺秒的证据记为 `UNKNOWN_TIME`。
 
 ## 定时取数与本地模拟
 

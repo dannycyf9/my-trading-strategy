@@ -587,5 +587,70 @@ class ShadowTests(unittest.TestCase):
                 bc.close()
 
 
+    def test_entry_and_mixed_leg_watermarks_survive_restart(self):
+        self.book.open_from_candidate(self.obs, self.now)
+
+        def mark(n, short, long, take_profit=False):
+            sq = self.now + timedelta(seconds=short)
+            lq = self.now + timedelta(seconds=long)
+
+            class Legs:
+                def option_quotes(self, symbols):
+                    q = Quotes(sq, 1.01 if take_profit else 2, .90, False,
+                               .99 if take_profit else 1.90, 1.).option_quotes(symbols)
+                    q["data"]["quotes"][1]["quoted_at"] = lq.isoformat()
+                    return q
+            return self.book.evaluate_open(Legs(), None, self.now + timedelta(seconds=n))
+
+        self.assertEqual(mark(4, 4, 0, True)["status"], "SHADOW_HOLD")
+        self.assertFalse(self.book.open_position()["trailing_armed"])
+        self.assertEqual(mark(5, 5, 5)["status"], "SHADOW_HOLD")
+        self.assertEqual(mark(12, 12, 4)["status"], "SHADOW_HOLD")
+        self.book.close()
+        self.book = ShadowBook(Path(self.temp.name) / "shadow.sqlite3")
+        self.assertEqual(mark(13, 10, 13, True)["status"], "SHADOW_HOLD")
+        self.assertEqual(mark(14, 14, 11, True)["status"], "SHADOW_HOLD")
+        with self.assertRaisesRegex(ShadowError, "stale"):
+            mark(21, 21, 4)
+        self.assertEqual(mark(22, 20, 22, True)["status"], "SHADOW_HOLD")
+        self.assertEqual(mark(23, 21, 23, True)["reason"], "TAKE_PROFIT_75_PERCENT_CREDIT")
+
+    def test_independent_spot_recovery_on_unavailable_options(self):
+        from nightwatch_client import NightwatchError
+
+        class Failed:
+            def option_quotes(self, symbols):
+                raise NightwatchError("request failed")
+
+        self.book.open_from_candidate(self.obs, self.now)
+        for n in range(1, 5):
+            tm = self.now + timedelta(minutes=n)
+            if n in (2, 4):
+                client = Quotes(tm, stale=True) if n == 2 else Failed()
+                with self.assertRaises((ShadowError, NightwatchError)):
+                    self.book.evaluate_open(client, 6001, tm, spot_at=tm)
+                self.assertEqual(self.book.open_position()["spot_breach_hits"], 0)
+            else:
+                result = self.book.evaluate_open(Quotes(tm, 2., .9), 5988, tm, spot_at=tm)
+                self.assertEqual(result["spot_breach_hits"], 1)
+        self.assertIsNotNone(self.book.open_position())
+
+
+    def test_confirmed_spot_stop_requires_fresh_evidence_after_outage(self):
+        self.book.open_from_candidate(self.obs, self.now)
+        first = self.now + timedelta(minutes=1)
+        second = first + timedelta(minutes=1)
+        self.book.evaluate_open(Quotes(first, 2, .9), 5988., first, spot_at=first)
+        with self.assertRaisesRegex(ShadowError, "stale"):
+            self.book.evaluate_open(Quotes(second, stale=True), 5988., second, spot_at=second)
+        self.assertEqual(self.book.open_position()["spot_breach_hits"], 2)
+        third = second + timedelta(seconds=5)
+        with self.assertRaisesRegex(ShadowError, "confirmed spot"):
+            self.book.evaluate_open(Quotes(third, 2, .9), None, third)
+        fourth = third + timedelta(seconds=5)
+        event = self.book.evaluate_open(Quotes(fourth, 2, .9), 5988., fourth, spot_at=second)
+        self.assertEqual(event["reason"], "SPOT_INVALIDATION")
+
+
 if __name__ == "__main__":
     unittest.main()

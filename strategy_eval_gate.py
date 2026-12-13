@@ -19,7 +19,7 @@ import json
 import math
 import sqlite3
 import statistics
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -48,7 +48,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
         "pnl_col": "realized_pnl_usd",
         "fee_expr": "COALESCE(fees_usd, 0.0)",
         "where": "status = 'CLOSED'",
-        "qty_expr": "COALESCE(initial_qty, 1)",
+        "qty_expr": "initial_qty",
     },
     "flow": {
         "db_path": "state/flow_book.sqlite3",
@@ -57,7 +57,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
         "pnl_col": "net_pnl_usd",
         "fee_expr": "COALESCE(entry_fee_usd, 0.0) + COALESCE(exit_fee_usd, 0.0)",
         "where": "status = 'CLOSED' AND ledger = 'MAIN'",
-        "qty_expr": "COALESCE(quantity, 1)",
+        "qty_expr": "quantity",
     },
     "pulse_t3": {
         "db_path": "state/pulse_t3_book.sqlite3",
@@ -66,7 +66,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
         "pnl_col": "realized_pnl_usd",
         "fee_expr": "COALESCE(fees_usd, 0.0)",
         "where": "status = 'CLOSED'",
-        "qty_expr": "COALESCE(quantity, 1)",
+        "qty_expr": "quantity",
     },
 }
 
@@ -152,11 +152,10 @@ def load_ledger_trades(
         if "closed_at" not in cols:
             raise ValueError(f"positions table missing closed_at column in {ledger_name}")
         order_col = "closed_at"
-        qty_expr = spec["qty_expr"] if all(k in cols for k in ("quantity",) if "quantity" in spec["qty_expr"]) or "initial_qty" in cols else "1"
-        if ledger_name == "gex_buyer" and "initial_qty" not in cols:
-            qty_expr = "1"
-        if ledger_name in ("flow", "pulse_t3") and "quantity" not in cols:
-            qty_expr = "1"
+        qty_expr = spec["qty_expr"]
+        if qty_expr not in cols:
+            # Only SPX vertical and Pulse have an invariant one-contract quantity.
+            qty_expr = "1" if ledger_name in ("spx_vertical", "pulse_t3") else "NULL"
         id_col = spec["id_col"] if spec["id_col"] in cols else "rowid"
         query = (
             f"SELECT {id_col} AS pk_id, session_date_et, closed_at, {spec['pnl_col']} AS pnl_usd, "
@@ -183,7 +182,7 @@ def load_ledger_trades(
                 "closed_date_et": closed_et.date().isoformat(),
                 "pnl_usd": float(r["pnl_usd"] or 0.0),
                 "fees_usd": float(r["fees_usd"] or 0.0),
-                "quantity": max(1, int(r["qty"] or 1)),
+                "quantity": r["qty"],
             })
         out.sort(key=lambda tr: (tr["closed_at"], tr["session_date_et"]))
         return out
@@ -406,6 +405,45 @@ def _parse_iso_date(raw: Any) -> date | None:
         return None
 
 
+def _ledger_declaration(record: dict[str, Any]) -> str | None:
+    labels = {str(record[k]).strip().lower() for k in ("ledger", "engine")
+              if record.get(k) is not None and str(record[k]).strip()}
+    if len(labels) > 1:
+        raise ValueError("ledger_engine_mismatch")
+    return next(iter(labels), None)
+
+
+def _trade_quantity(trade: dict[str, Any], ledger: str | None) -> int | None:
+    qty = trade.get("quantity")
+    if qty is None:
+        return 1 if ledger in ("spx_vertical", "pulse_t3") else None
+    if isinstance(qty, str) and qty.isascii() and qty.isdecimal() and len(qty) <= 18:
+        qty = int(qty)
+    if isinstance(qty, float) and qty.is_integer():
+        qty = int(qty)
+    if type(qty) is not int or not 1 <= qty <= 2**63 - 1:
+        raise ValueError("invalid_quantity")
+    return qty
+
+
+def _normalize_time_key(ledger: str | None, raw_pk: str) -> str:
+    # Preserve opaque IDs. Only the two bucket-keyed ledgers encode an instant.
+    if ledger == "gex_buyer":
+        ticker, sep, stamp = raw_pk.partition(":")
+        if not sep or not ticker:
+            return raw_pk
+        prefix = ticker + sep
+    elif ledger == "spx_vertical":
+        prefix, stamp = "", raw_pk
+    else:
+        return raw_pk
+    try:
+        moment = parse_ts_tz_strict(stamp)
+    except (ValueError, OverflowError):
+        return raw_pk
+    return prefix + moment.astimezone(timezone.utc).isoformat()
+
+
 def _canonical_trade_identity(
     trade: dict[str, Any],
     *,
@@ -416,6 +454,8 @@ def _canonical_trade_identity(
     tid_raw = trade.get("trade_id") if trade.get("trade_id") is not None else trade.get("id")
     if tid_raw is None or isinstance(tid_raw, bool) or not str(tid_raw).strip():
         return None, "missing_trade_id", True, False
+    if not isinstance(tid_raw, (str, int)):
+        return None, "invalid_trade_id", False, False
     tid = str(tid_raw).strip()
 
     pfx_ledger: str | None = None
@@ -423,12 +463,16 @@ def _canonical_trade_identity(
     if ":" in tid:
         cand_pfx, rest = tid.split(":", 1)
         norm_pfx = cand_pfx.strip().lower()
-        if norm_pfx in LEDGER_SPECS and rest.strip():
+        if norm_pfx in LEDGER_SPECS:
             pfx_ledger = norm_pfx
             raw_pk = rest.strip()
+            if not raw_pk or (":" in raw_pk and raw_pk.split(":", 1)[0].strip().lower() in LEDGER_SPECS):
+                return None, "invalid_trade_id_prefix", False, False
 
-    t_ledger_raw = trade.get("ledger") if trade.get("ledger") is not None else trade.get("engine")
-    t_ledger = str(t_ledger_raw).strip().lower() if (t_ledger_raw is not None and str(t_ledger_raw).strip()) else None
+    try:
+        t_ledger = _ledger_declaration(trade)
+    except ValueError:
+        return None, "trade_ledger_engine_mismatch", False, False
     exp_l = str(expected_ledger).strip().lower() if (expected_ledger and str(expected_ledger).strip()) else None
     fld_l = str(fold_ledger).strip().lower() if (fold_ledger and str(fold_ledger).strip()) else None
 
@@ -444,7 +488,7 @@ def _canonical_trade_identity(
         return None, "trade_ledger_mismatch", False, False
 
     unverified = (exp_l is not None and resolved_ledger is None)
-    canon_key = (resolved_ledger or exp_l or "", raw_pk)
+    canon_key = (resolved_ledger or exp_l or "", _normalize_time_key(resolved_ledger or exp_l, raw_pk))
     return canon_key, None, False, unverified
 
 
@@ -529,8 +573,10 @@ def evaluate_walkforward_folds(
         cohort_param_configs.add((params_id or "custom", canon_params))
         cohort_rationales.append(fold_rationale)
 
-        fold_l_raw = fold.get("ledger") if fold.get("ledger") is not None else fold.get("engine")
-        fold_l = str(fold_l_raw).strip().lower() if (fold_l_raw is not None and str(fold_l_raw).strip()) else top_l
+        try:
+            fold_l = _ledger_declaration(fold) or top_l
+        except ValueError:
+            return _fail(f"fold_{idx + 1}_ledger_engine_mismatch", fold_summaries)
         if exp_l is not None and fold_l is not None and fold_l != exp_l:
             return _fail(f"fold_{idx + 1}_ledger_mismatch", fold_summaries)
         if top_l is not None and fold_l is not None and fold_l != top_l:
@@ -578,22 +624,22 @@ def evaluate_walkforward_folds(
 
             pnl_raw = t.get("pnl_usd")
             fee_raw = t.get("fees_usd")
-            qty_raw = t.get("quantity", 1)
-            if (
-                isinstance(pnl_raw, bool)
-                or pnl_raw is None
-                or not math.isfinite(float(pnl_raw))
-                or isinstance(fee_raw, bool)
-                or fee_raw is None
-                or not math.isfinite(float(fee_raw))
-                or float(fee_raw) < 0.0
-                or isinstance(qty_raw, bool)
-                or int(qty_raw) < 1
-            ):
+            try:
+                qty = _trade_quantity(t, canon_key[0])
+                if qty is None:
+                    return _fail(f"fold_{idx + 1}_missing_quantity", fold_summaries, diagnostic_only=True)
+                valid_cost = (
+                    not isinstance(pnl_raw, bool) and math.isfinite(float(pnl_raw))
+                    and not isinstance(fee_raw, bool) and math.isfinite(float(fee_raw))
+                    and float(fee_raw) >= 0.0
+                )
+            except (TypeError, ValueError, OverflowError):
+                valid_cost = False
+            if not valid_cost:
                 return _fail(f"fold_{idx + 1}_trade_missing_explicit_cost_or_invalid_numbers", fold_summaries)
             rd_iso = realized_d.isoformat()
             fold_dates.add(rd_iso)
-            clean_fold_trades.append({**t, "closed_date_et": rd_iso})
+            clean_fold_trades.append({**t, "closed_date_et": rd_iso, "quantity": qty})
 
         if fold_dates & seen_test_dates:
             return _fail(f"fold_{idx + 1}_overlapping_test_dates", fold_summaries)
@@ -688,7 +734,10 @@ def trade_tail_and_cost_metrics(
         }
     pnls = [float(t["pnl_usd"]) for t in trades]
     fees = sum(float(t.get("fees_usd") or 0.0) for t in trades)
-    qtys = [max(1, int(t.get("quantity") or 1)) for t in trades]
+    try:
+        qtys = [_trade_quantity(t, _ledger_declaration(t)) for t in trades]
+    except ValueError:
+        qtys = [None]
 
     wins = sum(1 for p in pnls if p > 0)
     gross_win = sum(p for p in pnls if p > 0)
@@ -711,7 +760,9 @@ def trade_tail_and_cost_metrics(
     sorted_pnls = sorted(pnls)
     tail_k = max(1, int(math.ceil(0.05 * n)))
     cvar_95 = statistics.mean(sorted_pnls[:tail_k])
-    stressed_pnl = sum(p - extra_slippage_per_contract_usd * q for p, q in zip(pnls, qtys))
+    stressed_pnl = None if None in qtys else sum(
+        p - extra_slippage_per_contract_usd * q for p, q in zip(pnls, qtys)
+    )
 
     return {
         "closed_trades": n,
@@ -722,7 +773,7 @@ def trade_tail_and_cost_metrics(
         "max_drawdown_usd": round(max_dd, 2),
         "cvar_95_usd": round(cvar_95, 2),
         "worst_trade_usd": round(sorted_pnls[0], 2),
-        "stressed_net_pnl_usd": round(stressed_pnl, 2),
+        "stressed_net_pnl_usd": round(stressed_pnl, 2) if stressed_pnl is not None else None,
     }
 
 
@@ -738,6 +789,27 @@ def evaluate_promotion_gate(
 ) -> dict[str, Any]:
     """Run offline diagnostic audit plus strict true-OOS promotion gate (Doc 07 + Doc 09)."""
     eff_trials = max(1, int(n_trials))
+    main_error = None
+    main_unverified = False
+    normalized_trades = []
+    for trade in trades:
+        try:
+            source = _ledger_declaration(trade)
+            if trade.get("trade_id") is not None or trade.get("id") is not None:
+                key, error, _, unverified = _canonical_trade_identity(trade, expected_ledger=ledger_name)
+                if error:
+                    raise ValueError(error)
+                source = key[0] if not unverified else None
+            if source is not None and source != ledger_name:
+                raise ValueError("ledger_mismatch")
+            qty = _trade_quantity(trade, ledger_name)
+            main_unverified |= source is None or qty is None
+            normalized_trades.append({**trade, "quantity": qty})
+        except ValueError as exc:
+            main_error = f"main_{exc}"
+            break
+    if main_error is None:
+        trades = normalized_trades
     daily = aggregate_daily_pnl(trades, capital_usd=capital_usd)
     returns = [r for _, _, r in daily]
     dsr_stats = deflated_sharpe_ratio(returns, n_trials=eff_trials)
@@ -756,15 +828,19 @@ def evaluate_promotion_gate(
             expected_ledger=ledger_name,
         )
     elif isinstance(oos_fold_results, dict) and isinstance(oos_fold_results.get("folds"), list):
-        top_l_raw = oos_fold_results.get("ledger") if oos_fold_results.get("ledger") is not None else oos_fold_results.get("engine")
-        oos_eval = evaluate_walkforward_folds(
-            oos_fold_results["folds"],
-            capital_usd=capital_usd,
-            extra_slippage_per_contract_usd=extra_slippage_per_contract_usd,
-            selection_rationale=oos_fold_results.get("selection_rationale"),
-            expected_ledger=ledger_name,
-            top_ledger=str(top_l_raw).strip() if top_l_raw is not None else None,
-        )
+        try:
+            top_l = _ledger_declaration(oos_fold_results)
+        except ValueError:
+            oos_eval = {"mode": "TRUE_WALKFORWARD_OOS", "passed": False, "error": "oos_ledger_engine_mismatch"}
+        else:
+            oos_eval = evaluate_walkforward_folds(
+                oos_fold_results["folds"],
+                capital_usd=capital_usd,
+                extra_slippage_per_contract_usd=extra_slippage_per_contract_usd,
+                selection_rationale=oos_fold_results.get("selection_rationale"),
+                expected_ledger=ledger_name,
+                top_ledger=top_l,
+            )
     else:
         oos_eval = {"mode": "UNVERIFIED_SUMMARY", "passed": False, "error": "verifiable_walkforward_folds_required"}
 
@@ -776,12 +852,14 @@ def evaluate_promotion_gate(
     gates = {
         "G0_MIN_DAYS": t_days >= min_days,
         "G1_POSITIVE_NET_AND_STRESSED": (
-            tail_stats["total_net_pnl_usd"] > 0.0 and tail_stats["stressed_net_pnl_usd"] > 0.0
+            tail_stats["total_net_pnl_usd"] > 0.0 and tail_stats["stressed_net_pnl_usd"] is not None
+            and tail_stats["stressed_net_pnl_usd"] > 0.0
         ),
         "G2_PROFIT_FACTOR": pf is not None and pf >= 1.25,
         "G3_DSR": float(dsr_stats["dsr"]) >= 0.85,
         "G4_BLOCK_STABILITY": med_oos is not None and float(med_oos) > 0.0 and float(cpcv_stats["positive_oos_ratio"] or 0.0) >= 0.60,
         "G5_TAIL_CVAR": cvar is not None and abs(float(cvar)) <= 0.15 * float(capital_usd),
+        "G7_MAIN_PROVENANCE_AND_QUANTITY": main_error is None and not main_unverified,
         "G6_TRUE_OOS_EVIDENCE": bool(oos_eval and oos_eval.get("mode") == "TRUE_WALKFORWARD_OOS" and oos_eval.get("passed") is True),
     }
 
@@ -793,13 +871,19 @@ def evaluate_promotion_gate(
         and gates["G4_BLOCK_STABILITY"]
         and gates["G5_TAIL_CVAR"]
     )
-    if not gates["G0_MIN_DAYS"]:
+    if main_error:
+        verdict = "REJECT_OVERFIT_OR_NEGATIVE"
+    elif not gates["G0_MIN_DAYS"]:
         verdict = "INSUFFICIENT_SAMPLE"
+    elif (tail_stats["stressed_net_pnl_usd"] is None
+          and tail_stats["total_net_pnl_usd"] > 0
+          and (oos_eval is None or oos_eval.get("passed") or oos_eval.get("diagnostic_only"))):
+        verdict = "DIAGNOSTIC_ONLY_NO_OOS_PROOF"
     elif not diag_ok:
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"
-    elif gates["G6_TRUE_OOS_EVIDENCE"]:
+    elif gates["G6_TRUE_OOS_EVIDENCE"] and gates["G7_MAIN_PROVENANCE_AND_QUANTITY"]:
         verdict = "PROMOTE_READY"
-    elif oos_eval is None or oos_eval.get("mode") == "UNVERIFIED_SUMMARY" or oos_eval.get("diagnostic_only"):
+    elif oos_eval is None or oos_eval.get("mode") == "UNVERIFIED_SUMMARY" or oos_eval.get("diagnostic_only") or (main_unverified and oos_eval.get("passed")):
         verdict = "DIAGNOSTIC_ONLY_NO_OOS_PROOF"
     else:
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"
@@ -807,6 +891,7 @@ def evaluate_promotion_gate(
     return {
         "ledger": ledger_name,
         "verdict": verdict,
+        "main_input_error": main_error or ("unverified_ledger_or_quantity" if main_unverified else None),
         "capital_usd": float(capital_usd),
         "min_days_required": int(min_days),
         "gates": gates,
@@ -829,8 +914,10 @@ def _format_report(results: list[dict[str, Any]]) -> str:
             f"(days={ds['t_days']}/{res['min_days_required']}, t_eff={ds['t_eff']}, "
             f"trades={tc['closed_trades']}, trials={ds['n_trials']})"
         )
+        stressed = tc["stressed_net_pnl_usd"]
+        stress_text = f"${stressed:+.2f}" if stressed is not None else "unverified"
         lines.append(
-            f"  PnL=${tc['total_net_pnl_usd']:+.2f} | StressedPnL=${tc['stressed_net_pnl_usd']:+.2f} | "
+            f"  PnL=${tc['total_net_pnl_usd']:+.2f} | StressedPnL={stress_text} | "
             f"Fees=${tc['total_fees_usd']:.2f} | PF={tc['profit_factor']} | MaxDD=${tc['max_drawdown_usd']:.2f} | "
             f"CVaR95={tc['cvar_95_usd']}"
         )

@@ -2163,6 +2163,8 @@ def upgrade_legacy_share_export(
     ui_template_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Upgrade a pure pre-marker share export directory without losing old files."""
+    if not with_password_gate:
+        raise DistillationError("升级分享目录必须保留密码门")
     hub = Path(hub_dir)
     dest = Path(legacy_dir)
     _validate_export_target_base(hub, dest)
@@ -2193,6 +2195,10 @@ def upgrade_legacy_share_export(
             profile="share",
             with_password_gate=with_password_gate,
             ui_template_path=ui_template_path,
+        )
+        # The guide and receipt must refer to the destination after the atomic swap.
+        (fresh_dir / "DEPLOY_CLOUDFLARE.md").write_text(
+            _render_share_deploy_guide(dest, with_password_gate=True), encoding="utf-8"
         )
         if not _read_valid_export_marker(fresh_dir):
             raise DistillationError("新版升级目录缺少有效导出标记")
@@ -2232,6 +2238,7 @@ def upgrade_legacy_share_export(
         **exp,
         "out_dir": str(dest),
         "index_html": str(dest / "index.html"),
+        "extras": [str(dest / Path(path).relative_to(fresh_dir)) for path in exp["extras"]],
     }
 
 
@@ -2443,11 +2450,19 @@ def main() -> int:
 
     cfg = load_hub_config(hub)
     deploy_requested = bool(args.deploy_cf_project or args.auto_deploy)
-    effective_password_gate = True if deploy_requested else bool(args.with_password_gate or cfg.get("with_password_gate"))
+    effective_password_gate = bool(
+        deploy_requested or args.upgrade_legacy_export or args.with_password_gate or cfg.get("with_password_gate")
+    )
 
     exported_dir: Path | None = None
     if args.export_site:
         exported_dir = Path(args.export_site).expanduser()
+        # Previously installed LaunchAgents embed the old relative path in their plist.
+        # Redirect only that default unattended invocation. Never move a user's old site.
+        if (args.auto_deploy and args.distill_today and args.run_rsi_review
+                and not args.upgrade_legacy_export
+                and exported_dir == Path("knowledge_hub/exports/share")):
+            exported_dir = hub / DEFAULT_SHARE_EXPORT_SUBDIR
         if args.upgrade_legacy_export and _is_pure_legacy_share_dir(exported_dir):
             exp = upgrade_legacy_share_export(
                 hub,

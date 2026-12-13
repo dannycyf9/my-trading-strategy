@@ -879,5 +879,49 @@ class PulseT3PaperTests(unittest.TestCase):
                     book.close()
 
 
+    def test_crossed_ws_quote_cannot_arm_trailing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = PulseDeskService(db_path=Path(tmp) / "desk", enable_discord=False,
+                                   enable_t3_shadow=True, t3_book_path=Path(tmp) / "t3")
+            svc.session_date_et = "2026-12-03"
+            try:
+                svc.t3_book.open_from_signal(self._signal(self.t_entry), self._quote(10, 10.4, self.t_entry),
+                                             self.t_entry, session_date_et=svc.session_date_et)
+                for sec, bid, ask, status in [(20, 16., 8., "SHADOW_URGENT_REVIEW"), (35, 10., 10.1, "SHADOW_HOLD")]:
+                    tm = self.t_entry + timedelta(seconds=sec)
+                    svc.ingest_option_quote(self._quote(bid, ask, tm))
+                    event = svc.maybe_mark_t3_shadow(tm, now_fn=lambda: tm)
+                    self.assertEqual(event["status"], status)
+                    self.assertEqual(svc.t3_book.open_position()["peak_roi_pct"], 0.)
+            finally:
+                svc.t3_book.close()
+                svc.store.close()
+
+    def test_pending_stop_repeat_expiry_and_recovery(self):
+        for mode in ("repeat", "expired", "recovered"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                book = PulseT3Book(Path(tmp) / "t3")
+                try:
+                    book.open_from_signal(self._signal(self.t_entry), self._quote(10, 10.4, self.t_entry),
+                                          self.t_entry, session_date_et="2026-12-03", atr_5m=5)
+                    for n in (20, 35):
+                        tm = self.t_entry + timedelta(seconds=n)
+                        q = self._quote(10, 10.1, tm) if n == 20 else None
+                        ev = book.mark_open_position(q, 7360., tm, spot_at=tm, atr_5m=5)
+                    self.assertEqual(ev["spot_stop_hits"], 2)
+                    self.assertEqual(ev["status"], "SHADOW_URGENT_REVIEW")
+                    now = tm + timedelta(seconds=125 if mode == "expired" else 15)
+                    ev = book.mark_open_position(self._quote(10, 10.1, now), 7385. if mode == "recovered" else 7360.,
+                                                 now, spot_at=now if mode == "recovered" else tm, atr_5m=5)
+                    if mode == "repeat":
+                        self.assertEqual(ev["reason"], "SPOT_STOP")
+                    elif mode == "expired":
+                        self.assertEqual(ev["status"], "SHADOW_URGENT_REVIEW")
+                    else:
+                        self.assertEqual(ev["spot_stop_hits"], 0)
+                finally:
+                    book.close()
+
+
 if __name__ == "__main__":
     unittest.main()

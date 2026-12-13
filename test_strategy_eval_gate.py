@@ -614,7 +614,8 @@ class StrategyEvalGateTests(unittest.TestCase):
         gex_f1 = _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)], ledger="gex_buyer", id_fn=lambda pk: f"NVDA:{pk}")
         gex_f2 = _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger="gex_buyer", id_fn=lambda pk: f"gex_buyer:NVDA:2026-04-06T10:30:00-04:00" if "13" in pk else f"NVDA:{pk}")
         gex_f3 = _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)], ledger="gex_buyer", id_fn=lambda pk: f"NVDA:{pk}")
-        gex_dup = evaluate_promotion_gate("gex_buyer", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=[gex_f1, gex_f2, gex_f3])
+        gex_curve = [dict(t, ledger="gex_buyer") for t in main_curve]
+        gex_dup = evaluate_promotion_gate("gex_buyer", gex_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=[gex_f1, gex_f2, gex_f3])
         self.assertEqual(gex_dup["true_oos"]["error"], "fold_2_duplicate_trade_id")
         self.assertEqual(gex_dup["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
 
@@ -638,13 +639,14 @@ class StrategyEvalGateTests(unittest.TestCase):
             "PROMOTE_READY",
         )
 
+        pulse_curve = [dict(t, ledger="pulse_t3") for t in main_curve]
         # V1-02: SPX folds passed to pulse_t3 MUST reject (list and wrapper dict)
-        res_cross_list = evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=spx_win_folds)
+        res_cross_list = evaluate_promotion_gate("pulse_t3", pulse_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=spx_win_folds)
         self.assertEqual(res_cross_list["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
         self.assertIn("mismatch", res_cross_list["true_oos"]["error"])
 
         res_cross_dict = evaluate_promotion_gate(
-            "pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60,
+            "pulse_t3", pulse_curve, capital_usd=5000.0, n_trials=4, min_days=60,
             oos_fold_results={"ledger": "spx_vertical", "folds": spx_win_folds},
         )
         self.assertEqual(res_cross_dict["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
@@ -658,7 +660,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         ]
         pulse_mixed[1]["test_trades"][0]["ledger"] = "spx_vertical"
         self.assertEqual(
-            evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=pulse_mixed)["verdict"],
+            evaluate_promotion_gate("pulse_t3", pulse_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=pulse_mixed)["verdict"],
             "REJECT_OVERFIT_OR_NEGATIVE",
         )
 
@@ -668,7 +670,7 @@ class StrategyEvalGateTests(unittest.TestCase):
             _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger=None),
             _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)], ledger=None),
         ]
-        res_unattr = evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=unattr_folds)
+        res_unattr = evaluate_promotion_gate("pulse_t3", pulse_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=unattr_folds)
         self.assertEqual(res_unattr["true_oos"]["error"], "unverified_trade_ledger")
         self.assertEqual(res_unattr["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
 
@@ -678,10 +680,95 @@ class StrategyEvalGateTests(unittest.TestCase):
             _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger="pulse_t3"),
             _v1_fold(2, [("2026-04-20", 30.0), ("2026-04-21", 40.0)], ledger="pulse_t3"),
         ]
+        # The same clean folds cannot validate a main sample from SPX.
+        wrong_main = evaluate_promotion_gate("pulse_t3", main_curve, oos_fold_results=pulse_ok)
+        self.assertEqual(wrong_main["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+        self.assertIn("mismatch", wrong_main["main_input_error"])
         self.assertEqual(
-            evaluate_promotion_gate("pulse_t3", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=pulse_ok)["verdict"],
+            evaluate_promotion_gate("pulse_t3", pulse_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=pulse_ok)["verdict"],
             "PROMOTE_READY",
         )
+
+
+    def test_gex_ledger_identity_and_quantity_evidence(self):
+        import copy
+        main = [
+            dict(ledger="gex_buyer", trade_id=f"m{i}", quantity=1, fees_usd=2,
+                 session_date_et=(date(2026, 1, 5) + timedelta(days=i // 5 * 7 + i % 5)).isoformat(),
+                 pnl_usd=[90., 70., -20.][i % 3])
+            for i in range(60)
+        ]
+        folds = []
+        for day in (6, 13, 20):
+            days = [f"2026-04-{n:02}" for n in (day, day + 1)]
+            folds.append(dict(
+                train_start_date="2025-01-01", train_end_date="2026-04-01",
+                test_start_date=days[0], test_end_date=days[1],
+                strategy_version="frozen", params_id="A", ledger="gex_buyer",
+                test_trades=[dict(ledger="gex_buyer", trade_id=f"NVDA:{d}T10:30:00-04:00",
+                                  session_date_et=d, closed_at=d+"T11:00:00-04:00",
+                                  pnl_usd=net, quantity=1, fees_usd=2)
+                             for d, net in zip(days, (15., 18.))]
+            ))
+
+        def gate(oos, curve=main):
+            return evaluate_promotion_gate("gex_buyer", curve, oos_fold_results=oos)
+
+        self.assertEqual(gate(folds)["verdict"], "PROMOTE_READY")
+        self.assertEqual(gate(folds, [dict(t, ledger="flow") for t in main])["verdict"],
+                         "REJECT_OVERFIT_OR_NEGATIVE")
+        for layer in ("wrapper", "fold", "trade"):
+            package = dict(ledger="gex_buyer", folds=copy.deepcopy(folds))
+            first = package["folds"][0]
+            item = {"wrapper": package, "fold": first, "trade": first["test_trades"][0]}[layer]
+            item["engine"] = "spx_vertical"
+            self.assertEqual(gate(package)["verdict"], "REJECT_OVERFIT_OR_NEGATIVE", layer)
+        for qty in (2, None, 1.9, "", True, 0):
+            sample = copy.deepcopy(folds)
+            for fold in sample:
+                for t in fold["test_trades"]:
+                    if qty is None:
+                        del t["quantity"]
+                    else:
+                        t["quantity"] = qty
+            res = gate(sample)
+            if qty is None:
+                self.assertEqual(res["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+            else:
+                self.assertEqual(res["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+            if qty == 2:
+                self.assertEqual(res["true_oos"]["pooled_oos"]["stressed_net_pnl_usd"], -21.)
+        for alias in ("double", "utc"):
+            sample = copy.deepcopy(folds)
+            for i, fold in enumerate(sample):
+                for t, pnl in zip(fold["test_trades"], (30, 40) if i < 2 else (-75, -85)):
+                    t["pnl_usd"] = pnl
+                if i < 2:
+                    for t in list(fold["test_trades"]):
+                        pk = t["trade_id"]
+                        other = ("gex_buyer:gex_buyer:" + pk if alias == "double"
+                                 else pk.replace("10:30:00-04:00", "14:30:00Z"))
+                        fold["test_trades"].append(dict(t, trade_id=other))
+            self.assertEqual(gate(sample)["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+            self.assertIn("trade_id", gate(sample)["true_oos"]["error"])
+        missing = gate(folds, [dict(t, quantity=None) for t in main])
+        self.assertIsNone(missing["trade_tail_and_cost"]["stressed_net_pnl_usd"])
+        self.assertEqual(missing["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+        self.assertIn("StressedPnL=unverified", seg._format_report([missing]))
+
+    def test_old_multicontract_table_has_unknown_quantity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gex"
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute("CREATE TABLE positions(id, session_date_et, status, closed_at, realized_pnl_usd, fees_usd)")
+                conn.execute("INSERT INTO positions VALUES ('n','2026-04-06','CLOSED','2026-04-06T11:00:00-04:00',42,2)")
+                conn.commit()
+            finally:
+                conn.close()
+            rows = load_ledger_trades("gex_buyer", path)
+            self.assertIsNone(rows[0]["quantity"])
+            self.assertIsNone(trade_tail_and_cost_metrics(rows)["stressed_net_pnl_usd"])
 
 
 if __name__ == "__main__":

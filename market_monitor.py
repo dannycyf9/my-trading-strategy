@@ -673,6 +673,7 @@ def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
     out = {"root": "SPXW", "right": right, "short_strike": short,
            "long_strike": long, "short_bid": short_bid, "short_ask": short_ask,
            "long_bid": long_bid, "long_ask": long_ask,
+           "short_quoted_at": qshort["quoted_at"], "long_quoted_at": qlong["quoted_at"],
            "quoted_at": min(ts(qshort["quoted_at"]), ts(qlong["quoted_at"])).isoformat(),
            "indicative_credit_usd": round(credit * 100, 2),
            "indicative_max_loss_usd": round((5 - credit) * 100, 2)}
@@ -1350,6 +1351,7 @@ def main() -> int:
                                         float(result["spot_usd"]),
                                         datetime.now(timezone.utc),
                                         spot_at=b_ts,
+                                        spot_max_age_sec=11 * 60,  # same bucket-start limit as snapshot_bucket
                                         now_fn=lambda: datetime.now(timezone.utc),
                                     )
                                 elif result["status"] == "RESEARCH_CANDIDATE" and allow_new_entries:

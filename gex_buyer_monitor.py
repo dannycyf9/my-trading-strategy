@@ -245,21 +245,12 @@ def run_scan_cycle(
     quote_now = now_fn() if now_fn is not None else now
     shadow_events: list[dict] = []
     if book and open_rows:
+        shadow_events = book.mark_open_positions(
+            quotes_map, latest_spots, quote_now, fallback_spot_times=latest_spot_times
+        )
         if quote_error:
-            for row in open_rows:
-                shadow_events.append({
-                    "status": "SHADOW_URGENT_REVIEW",
-                    "simulation_id": row["id"],
-                    "ticker": row["ticker"],
-                    "contract_symbol": row["contract_symbol"],
-                    "reason": quote_error,
-                })
-        else:
-            shadow_events.extend(
-                book.mark_open_positions(
-                    quotes_map, latest_spots, quote_now, fallback_spot_times=latest_spot_times
-                )
-            )
+            for event in shadow_events:
+                event["reason"] = quote_error
 
     candidates.sort(key=lambda c: c.score, reverse=True)
     if book and allow_new_entries and candidates and not quote_error:
@@ -319,23 +310,19 @@ def run_mark_cycle(
     latest_spot_recs = store.latest_spot_records(session, now)
     latest_spots = {tk: v[0] for tk, v in latest_spot_recs.items()}
     latest_spot_times = {tk: v[1] for tk, v in latest_spot_recs.items()}
+    quote_error = None
     try:
         quotes_map = _fetch_quotes_map(client, symbols)
-        quote_now = now_fn() if now_fn is not None else now
-        shadow_events = book.mark_open_positions(
-            quotes_map, latest_spots, quote_now, fallback_spot_times=latest_spot_times
-        )
     except (NightwatchError, ValueError) as exc:
-        shadow_events = [
-            {
-                "status": "SHADOW_URGENT_REVIEW",
-                "simulation_id": row["id"],
-                "ticker": row["ticker"],
-                "contract_symbol": row["contract_symbol"],
-                "reason": str(exc),
-            }
-            for row in open_rows
-        ]
+        quotes_map = {}
+        quote_error = str(exc)
+    quote_now = now_fn() if now_fn is not None else now
+    shadow_events = book.mark_open_positions(
+        quotes_map, latest_spots, quote_now, fallback_spot_times=latest_spot_times
+    )
+    if quote_error:
+        for event in shadow_events:
+            event["reason"] = quote_error
     return {
         "status": "MARK_1M",
         "checked_at": now.isoformat(),

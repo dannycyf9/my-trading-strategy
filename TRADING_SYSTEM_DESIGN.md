@@ -173,6 +173,14 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
   2. **Batch B（Commit `0788516` — 分享产物清洁与非破坏升级，`V0-06, V0-07, V2-01`）**：`junkman_distiller.py` 在分享输出中剔除 `raw_quotes[].local_images` 与绝对部署目录字符串；为 `.junkman_share_export.json` 校验 `managed_by`/`profile` 归属并拦截损坏 JSON、外源标记与符号链接；新增非破坏性的 `upgrade_legacy_share_export`（先在新临时目录导出并验证脱敏与 `_middleware.js`，保留带时间戳 `*.legacy_backup.*` 目录不删除后原子切换），并将默认托管目录在 `junkman_web.py`/`manage_schedule.py`/`junkman_distiller.py` 切至 `knowledge_hub/exports/share_managed`，保持工作区既有 `knowledge_hub/exports/share` 完整不动。
   3. **Batch C（指标规范化、时间精度与文档，`V1-01..02, V1-04..05`）**：`strategy_eval_gate.py` 仅剥离一次匹配已知账本前缀以保留主键内部冒号，统一 `(ledger, raw_pk)` 唯一身份去重，并校验目标账本 provenance（冲突直接拒收 `REJECT_OVERFIT_OR_NEGATIVE`，无归属仅降级 `DIAGNOSTIC_ONLY_NO_OOS_PROOF`）；`daily_rsi_review.py` 在 `_parse_et_datetime_and_precision` 按原文秒位正则区分分钟级 ISO（同分判 `UNKNOWN_TIME`），并在 `_kp_has_verified_pretrade_image` 逐条绑定引文时刻与直属图片，杜绝事后引文截图污染事前提案升级。
 
+### 2026-12-12 · 第六轮复审后的行情故障处理与离线验收
+
+- **依据**　`review-2026-12-12-163639-1808fe0.md`。本轮保持 Alpha 参数、四本独立影子账本、资金上限以及费用和滑点假设不变。
+- **交易事件**　SPX 分开保存开仓消耗的腿时间与之后独立观察到的最大时间。完整组合须严格前进。现货处理独立于期权请求成败，包括 GEX 批量请求失败。Pulse 与 GEX 对倒挂报价先拒绝，再等待有效报价，避免虚假峰值改变追踪。
+- **已确认止损**　沿用 SQLite 中的确认次数和现货时间。报价缺失时不计假设成交，重复现货不再投票。合格报价恢复后，若同一现货证据仍有效且处于止损线外或线上，可据此退出。无有效证据继续复核，新鲜恢复则清零。独立价格和时间退出保持原规则。
+- **统计证据**　主样本和 Walk-Forward 折均校验来源，禁止同层互相矛盾的账本声明和重复前缀，时间型交易主键统一到 UTC。多张引擎缺失初始数量时不得以一张估算压力收益来晋级。SQLite 到 RSI 的时间转换保留分钟或秒精度，引文匹配按引擎、交易 ID 和知识点联合去重。
+- **运行兼容**　旧版定时参数在脚本内转到新托管目录。显式升级旧分享站保留密码门、可恢复的备份和最终路径。无需改动已安装任务。
+
 ### 已知不可再犯的反例护栏（Anti-Patterns）
 1. **切勿在高频价格触发后叠加长周期多帧确认用于移动止盈**：60s 轮询 + 2-tick 确认等于强迫盈利单倒亏。
 2. **切勿按固定名额在 `09:35 ET` 无节流秒光日内预算**：开盘 5 分钟隔夜积压噪音会把 Flow 全天 5 个名额全部浪费在低质量合约上。

@@ -13,6 +13,7 @@ from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from nightwatch_client import NightwatchError
 from market_calendar import spx_vertical_flat_by_hm
 from spread_exit import SpreadPosition, evaluate_exit, is_spot_invalidated
 from spx_vertical import (
@@ -161,6 +162,11 @@ class ShadowBook:
                 raise ShadowError(f"opening quote stale: {msg}") from None
             raise ShadowError(f"opening quote invalid: {msg}") from None
         stamp = ts(q["quoted_at"])
+        # The entry consumed both quotes. Older observations only carried their minimum.
+        entry_legs = [ts(q.get(f"{leg}_quoted_at", q["quoted_at"])).astimezone(timezone.utc)
+                      for leg in ("short", "long")]
+        if min(entry_legs) != stamp or max(entry_legs) > now + timedelta(seconds=2):
+            raise ShadowError("opening leg quote timestamps inconsistent")
         width = vq["width"]
         right = "P" if side == "PUT_CREDIT" else "C"
         econ = compute_vertical_economics(
@@ -216,11 +222,14 @@ class ShadowBook:
                 raise ShadowError("same-day re-entry blocked after realized loss")
             self.db.execute("""INSERT INTO positions
                 (id,session_date_et,status,side,short_symbol,long_symbol,short_strike,long_strike,
-                 credit_points,width_points,invalidation_spot,opened_at,open_quote_at,trailing_armed,fees_usd,decision_cot_json)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 credit_points,width_points,invalidation_spot,opened_at,open_quote_at,trailing_armed,fees_usd,decision_cot_json,
+                 last_mark_short_quote_at,last_mark_long_quote_at,last_seen_short_quote_at,last_seen_long_quote_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (signal_id, session, "OPEN", side, short_symbol, long_symbol,
                  float(q["short_strike"]), float(q["long_strike"]), credit, width,
-                 float(observation["invalidation_spot"]), now.isoformat(), stamp.isoformat(), 0, OPEN_FEE_USD, cot_json))
+                 float(observation["invalidation_spot"]), now.isoformat(), stamp.isoformat(), 0, OPEN_FEE_USD, cot_json,
+                 entry_legs[0].isoformat(), entry_legs[1].isoformat(),
+                 entry_legs[0].isoformat(), entry_legs[1].isoformat()))
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -237,27 +246,12 @@ class ShadowBook:
                 "decision_cot": cot,
                 "note": "local hypothetical fill; no Nightwatch or broker order"}
 
-    def evaluate_open(
-        self,
-        client,
-        spot: float | None,
-        now: datetime,
-        *,
-        spot_at: datetime | None = None,
-        now_fn: Callable[[], datetime] | None = None,
-        retry_delay_sec: float = 1.5,
-        sleep_fn: Callable[[float], None] = wall_time.sleep,
-        deadline_mono: float | None = None,
-        mono_fn: Callable[[], float] = wall_time.monotonic,
-    ) -> dict:
-        position = self.open_position()
-        if position is None:
-            return {"status": "NO_SHADOW_POSITION"}
-        if spot is not None and (isinstance(spot, bool) or not math.isfinite(spot) or spot < 0):
-            raise ShadowError("closing spot invalid")
+    @staticmethod
+    def _read_exit_pair(client, position, now, now_fn, retry_delay_sec, sleep_fn, deadline_mono, mono_fn,
+                        observed: dict[str, datetime]):
+        """Collect independent leg times even when only one leg of a response is usable."""
         symbols = [position["short_symbol"], position["long_symbol"]]
         quotes: dict = {}
-        attempt_used = 0
         oq_fn = client.option_quotes
         try:
             oq_params = inspect.signature(oq_fn).parameters
@@ -266,7 +260,6 @@ class ShadowBook:
         for attempt in range(2):
             if deadline_mono is not None and mono_fn() >= deadline_mono:
                 raise ShadowError("closing quote deadline reached")
-            attempt_used = attempt
             try:
                 kwargs: dict = {}
                 if deadline_mono is not None and "deadline_ts" in oq_params:
@@ -283,11 +276,41 @@ class ShadowBook:
                 if not isinstance(response, dict) or response.get("_meta", {}).get("stale"):
                     raise ShadowError("closing quote response stale")
                 data = response.get("data")
-                if not isinstance(data, dict) or not isinstance(data.get("quotes"), list) or data.get("unavailable"):
+                if not isinstance(data, dict) or not isinstance(data.get("quotes"), list):
                     raise ShadowError("closing quote unavailable")
                 quotes = {q.get("contract_symbol"): q for q in data["quotes"] if isinstance(q, dict)}
-                if set(symbols) != set(quotes):
-                    raise ShadowError("closing leg quote missing")
+                eval_now = now_fn() if now_fn is not None else now
+                eval_utc = eval_now.astimezone(timezone.utc)
+                max_future_skew = 2.0 + (retry_delay_sec if attempt else 0.0)
+                valid = {}
+                problem = "closing leg quote missing"
+                for symbol, required in zip(symbols, ("ask_usd", "bid_usd")):
+                    if symbol not in quotes:
+                        continue
+                    q = quotes[symbol]
+                    try:
+                        stamp = ts(q["quoted_at"]).astimezone(timezone.utc)
+                        if not eval_utc - timedelta(seconds=15) <= stamp <= eval_utc + timedelta(seconds=max_future_skew):
+                            problem = "closing leg quote stale"
+                            continue
+                        prices = {}
+                        for key in ("bid_usd", "ask_usd"):
+                            value = q.get(key)
+                            if value is None and key != required:
+                                continue
+                            if isinstance(value, bool) or not math.isfinite(float(value)) or float(value) < 0:
+                                raise ValueError("invalid price")
+                            prices[key] = float(value)
+                        if len(prices) == 2 and prices["bid_usd"] > prices["ask_usd"]:
+                            problem = "inverted closing leg quote"
+                            continue
+                    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                        problem = "closing bid/ask or timestamp invalid"
+                        continue
+                    observed[symbol] = max(stamp, observed.get(symbol, stamp))
+                    valid[symbol] = (stamp, prices)
+                if data.get("unavailable") or set(symbols) != set(quotes):
+                    raise ShadowError("closing quote unavailable" if data.get("unavailable") else "closing leg quote missing")
                 break
             except ShadowError:
                 if attempt == 0:
@@ -297,34 +320,43 @@ class ShadowBook:
                         sleep_fn(retry_delay_sec)
                     continue
                 raise
-        eval_now = now_fn() if now_fn is not None else now
-        eval_utc = eval_now.astimezone(timezone.utc)
-        stamps = [ts(quotes[s]["quoted_at"]).astimezone(timezone.utc) for s in symbols]
-        max_future_skew = 2.0 + (retry_delay_sec if attempt_used > 0 else 0.0)
-        if any(not eval_utc - timedelta(seconds=15) <= stamp <= eval_utc + timedelta(seconds=max_future_skew) for stamp in stamps):
-            raise ShadowError("closing leg quote stale")
+        if len(valid) != 2:
+            raise ShadowError(problem)
+        short_at, short = valid[symbols[0]]
+        long_at, long = valid[symbols[1]]
+        return (eval_now, (short_at, long_at), short["ask_usd"], long["bid_usd"],
+                short.get("bid_usd"), long.get("ask_usd"))
+
+    def evaluate_open(
+        self,
+        client,
+        spot: float | None,
+        now: datetime,
+        *,
+        spot_at: datetime | None = None,
+        spot_max_age_sec: float = 120.0,
+        now_fn: Callable[[], datetime] | None = None,
+        retry_delay_sec: float = 1.5,
+        sleep_fn: Callable[[float], None] = wall_time.sleep,
+        deadline_mono: float | None = None,
+        mono_fn: Callable[[], float] = wall_time.monotonic,
+    ) -> dict:
+        position = self.open_position()
+        if position is None:
+            return {"status": "NO_SHADOW_POSITION"}
+        if spot is not None and (isinstance(spot, bool) or not math.isfinite(spot) or spot < 0):
+            raise ShadowError("closing spot invalid")
+        observed: dict[str, datetime] = {}
+        quote_failure = None
         try:
-            short_ask = float(quotes[symbols[0]]["ask_usd"])
-            long_bid = float(quotes[symbols[1]]["bid_usd"])
-        except (KeyError, ValueError, TypeError) as exc:
-            raise ShadowError("closing bid/ask invalid") from exc
-        if not all(math.isfinite(v) and v >= 0 for v in (short_ask, long_bid)):
-            raise ShadowError("closing bid/ask invalid")
-        short_bid: float | None = None
-        long_ask: float | None = None
-        raw_sb = quotes[symbols[0]].get("bid_usd")
-        raw_la = quotes[symbols[1]].get("ask_usd")
-        if raw_sb is not None and raw_la is not None:
-            try:
-                sb_val = float(raw_sb)
-                la_val = float(raw_la)
-                if math.isfinite(sb_val) and sb_val >= 0 and math.isfinite(la_val) and la_val >= 0:
-                    short_bid = sb_val
-                    long_ask = la_val
-            except (TypeError, ValueError):
-                pass
-        debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
-        short_q_utc, long_q_utc = stamps[0], stamps[1]
+            eval_now, stamps, short_ask, long_bid, short_bid, long_ask = self._read_exit_pair(
+                client, position, now, now_fn, retry_delay_sec, sleep_fn, deadline_mono, mono_fn, observed
+            )
+        except (NightwatchError, ValueError, KeyError, TypeError, OSError) as exc:
+            # Even on a failed request an independent spot may reset a stale breach.
+            quote_failure = exc
+            eval_now = now_fn() if now_fn is not None else now
+        eval_utc = eval_now.astimezone(timezone.utc)
         opened_utc = ts(str(position["opened_at"])).astimezone(timezone.utc)
         open_q_raw = position.get("open_quote_at") or position["opened_at"]
         open_q_utc = ts(str(open_q_raw)).astimezone(timezone.utc)
@@ -336,60 +368,40 @@ class ShadowBook:
             p0, p1 = str(prev_q_key).split("|", 1)
             prev_sq_raw = prev_sq_raw or p0
             prev_lq_raw = prev_lq_raw or p1
-        prev_sq_utc = ts(str(prev_sq_raw)).astimezone(timezone.utc) if prev_sq_raw else None
-        prev_lq_utc = ts(str(prev_lq_raw)).astimezone(timezone.utc) if prev_lq_raw else None
+        prev_sq_utc = ts(str(prev_sq_raw)).astimezone(timezone.utc) if prev_sq_raw else open_q_utc
+        prev_lq_utc = ts(str(prev_lq_raw)).astimezone(timezone.utc) if prev_lq_raw else open_q_utc
         prev_seen_sq_raw = position.get("last_seen_short_quote_at")
         prev_seen_lq_raw = position.get("last_seen_long_quote_at")
-        seen_sq_utc = ts(str(prev_seen_sq_raw)).astimezone(timezone.utc) if prev_seen_sq_raw else prev_sq_utc
-        seen_lq_utc = ts(str(prev_seen_lq_raw)).astimezone(timezone.utc) if prev_seen_lq_raw else prev_lq_utc
-
-        not_pre_open = (
-            short_q_utc >= opened_utc
-            and long_q_utc >= opened_utc
-            and short_q_utc >= open_q_utc
-            and long_q_utc >= open_q_utc
-        )
-        not_regressed = (
-            (seen_sq_utc is None or short_q_utc >= seen_sq_utc)
-            and (seen_lq_utc is None or long_q_utc >= seen_lq_utc)
-        )
-        both_legs_advanced = (
-            (prev_sq_utc is None and prev_lq_utc is None)
-            or (
-                prev_sq_utc is not None
-                and prev_lq_utc is not None
-                and short_q_utc > prev_sq_utc
-                and long_q_utc > prev_lq_utc
+        seen_sq = ts(prev_seen_sq_raw).astimezone(timezone.utc) if prev_seen_sq_raw else prev_sq_utc
+        seen_lq = ts(prev_seen_lq_raw).astimezone(timezone.utc) if prev_seen_lq_raw else prev_lq_utc
+        seen_sq = max(seen_sq, observed.get(position["short_symbol"], seen_sq))
+        seen_lq = max(seen_lq, observed.get(position["long_symbol"], seen_lq))
+        option_quotes_usable = False
+        if quote_failure is None:
+            short_q_utc, long_q_utc = stamps
+            option_quotes_usable = (
+                min(stamps) >= opened_utc
+                and short_q_utc == seen_sq and long_q_utc == seen_lq
+                and short_q_utc > prev_sq_utc and long_q_utc > prev_lq_utc
             )
-        )
-        option_quotes_usable = (not_pre_open and not_regressed and both_legs_advanced)
-        allow_loss_inc = option_quotes_usable
-
-        next_sq_utc = max(prev_sq_utc, short_q_utc) if prev_sq_utc is not None else short_q_utc
-        next_lq_utc = max(prev_lq_utc, long_q_utc) if prev_lq_utc is not None else long_q_utc
-        next_sq_iso = next_sq_utc.isoformat()
-        next_lq_iso = next_lq_utc.isoformat()
-        q_key = f"{next_sq_iso}|{next_lq_iso}"
-        if not_pre_open and not_regressed:
-            next_seen_sq_iso = (max(seen_sq_utc, short_q_utc) if seen_sq_utc is not None else short_q_utc).isoformat()
-            next_seen_lq_iso = (max(seen_lq_utc, long_q_utc) if seen_lq_utc is not None else long_q_utc).isoformat()
-        else:
-            next_seen_sq_iso = prev_seen_sq_raw or (prev_sq_utc.isoformat() if prev_sq_utc is not None else None)
-            next_seen_lq_iso = prev_seen_lq_raw or (prev_lq_utc.isoformat() if prev_lq_utc is not None else None)
+        next_seen_sq_iso = seen_sq.isoformat()
+        next_seen_lq_iso = seen_lq.isoformat()
 
         prev_s_raw = position.get("last_mark_spot_at")
         prev_s_utc: datetime | None = ts(str(prev_s_raw)).astimezone(timezone.utc) if prev_s_raw else None
-        if spot is not None and spot_at is not None:
+        if spot is not None and spot_at is not None and spot_at.tzinfo is not None:
             spot_utc = spot_at.astimezone(timezone.utc)
-            allow_spot_inc = (
-                spot_utc >= opened_utc
+            spot_fresh = (
+                eval_utc - timedelta(seconds=spot_max_age_sec) <= spot_utc <= eval_utc + timedelta(seconds=15)
+                and spot_utc >= opened_utc
                 and spot_utc >= open_q_utc
-                and (prev_s_utc is None or spot_utc > prev_s_utc)
             )
-            next_s_iso = (max(prev_s_utc, spot_utc) if prev_s_utc is not None else spot_utc).isoformat()
+            allow_spot_inc = spot_fresh and (prev_s_utc is None or spot_utc > prev_s_utc)
+            repeat_spot = spot_fresh and spot_utc == prev_s_utc
+            next_s_iso = spot_utc.isoformat() if allow_spot_inc else prev_s_raw
         else:
             # Never borrow option quote timestamps for spot invalidation counting.
-            allow_spot_inc = False
+            allow_spot_inc = repeat_spot = False
             next_s_iso = prev_s_raw
 
         trailing_armed = bool(position["trailing_armed"])
@@ -453,10 +465,12 @@ class ShadowBook:
                     if self.db.in_transaction:
                         self.db.rollback()
                     raise
+            if quote_failure is not None:
+                raise quote_failure
             eval_et = eval_now.astimezone(ZoneInfo("America/New_York"))
             flat_h, flat_m = spx_vertical_flat_by_hm(eval_et.date())
             expired_now = eval_et.time() >= dt_time(flat_h, flat_m)
-            if expired_now or (spot_crossed and new_spot_hits >= 2):
+            if expired_now or new_spot_hits >= SpreadPosition.required_spot_breach_hits:
                 raise ShadowError("closing leg quote pre-open, regressed, or duplicate")
             return {
                 "status": "SHADOW_HOLD",
@@ -469,19 +483,24 @@ class ShadowBook:
                 "spot_verified": spot is not None and allow_spot_inc,
                 "hold_reason": "out_of_order_or_duplicate_quote",
             }
+        next_sq_iso, next_lq_iso = next_seen_sq_iso, next_seen_lq_iso
+        q_key = f"{next_sq_iso}|{next_lq_iso}"
+        debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
         spread = SpreadPosition(credit_usd=position["credit_points"],
                                 width_points=position["width_points"], quantity=1,
                                 side=position["side"], invalidation_spot=position["invalidation_spot"],
                                 trailing_armed=trailing_armed,
                                 spot_breach_hits=spot_breach_hits,
                                 loss_breach_hits=loss_breach_hits)
-        decision = evaluate_exit(spread, short_ask=short_ask, long_bid=long_bid, spot=spot,
+        pending = spot_breach_hits >= spread.required_spot_breach_hits
+        spot_usable = allow_spot_inc or (pending and repeat_spot)
+        decision = evaluate_exit(spread, short_ask=short_ask, long_bid=long_bid, spot=spot if spot_usable else None,
                                  quote_age_seconds=max(0.0, (eval_utc - min(stamps)).total_seconds()), now=eval_now,
                                  round_trip_fee_usd=ROUND_TRIP_FEE_USD,
                                  short_bid=short_bid, long_ask=long_ask,
                                  slippage_points=SLIPPAGE_POINTS,
                                  allow_spot_increment=allow_spot_inc,
-                                 allow_loss_increment=allow_loss_inc)
+                                 allow_loss_increment=True)
         diag: dict = {}
         if position.get("exit_diagnostics_json"):
             try:
@@ -550,13 +569,15 @@ class ShadowBook:
                         self.db.rollback()
                     raise
                 trailing_armed = new_armed
+            if new_hits >= spread.required_spot_breach_hits:
+                raise ShadowError("confirmed spot invalidation awaiting fresh spot or executable quotes")
             return {"status": "SHADOW_HOLD", "simulation_id": position["id"],
                     "estimated_pnl_usd": decision.estimated_pnl_usd,
                     "trailing_armed": trailing_armed,
                     "spot_breach_hits": new_hits,
                     "loss_breach_hits": new_loss_hits,
                     "stops_on_hold": decision.stops_on_hold,
-                    "spot_verified": spot is not None}
+                    "spot_verified": spot_usable}
         if decision.estimated_pnl_usd is None:
             raise ShadowError(decision.reason)
         loss_refl = build_vertical_loss_reflection(
@@ -608,7 +629,7 @@ class ShadowBook:
                 "debit_points": debit, "realized_pnl_usd": decision.estimated_pnl_usd,
                 "fees_usd": ROUND_TRIP_FEE_USD,
                 "close_short_only": decision.close_short_only,
-                "spot_verified": spot is not None,
+                "spot_verified": spot_usable,
                 "short_strike": position["short_strike"],
                 "long_strike": position["long_strike"],
                 "short_symbol": position["short_symbol"],
