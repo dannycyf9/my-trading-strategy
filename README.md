@@ -209,40 +209,48 @@ python3 local_paper.py --summary
 python3 local_paper.py --summary --session 2026-11-11
 ```
 
-## 离线研究归档、额度预估与 SPX 因果回放（Phase A–C）
+## 离线研究归档、额度预估与 SPX 因果回放（Phase A–C & 复审加固）
 
-在不改动任何现有策略 Alpha 参数、四本独立影子账本、风控上限、脱敏分享站及自动调度路径的前提下，新增以下零副作用离线研究模块：
+在不改动任何现有策略 Alpha 参数、四本独立影子账本、风控上限、脱敏分享站及自动调度路径的前提下，提供以下零副作用离线研究模块与实盘默认旁路归档：
 
-- `research_archive.py` + `test_research_archive.py`（Phase A）：将实时原始行情与决策经非阻塞有界队列（`AsyncArchiveTap`，队列满或磁盘异常不阻塞持仓监控）写入被 Git 忽略的 `state/research/shards/` 分区压缩 JSONL 与 `state/research/index.sqlite3` 索引；支持 `.tmp` 孤立分片恢复（`--recover`）、内容哈希幂等去重与 `REVISION` 版本追加，以及对本地既有 SQLite 的只读（`?mode=ro`）9 日盘点与导入（`--inventory` / `--import-local`）。
-- `research_backfill.py` + `test_research_backfill.py`（Phase B）：扩展 `nightwatch_client.py` 历史端点与结构化错误边界（`202`/`429`/`503`/`403`/`404` `earliest_date`、最高 5 并发 / Flow 严格串行），提供默认零网络调用的 `--dry-run` 额度测算报告，并通过 `--execute` 硬门槛与独立配额预算上限（SPX `12,000` 含试点 `3,000`、Flow `5,000`、Pulse `10,000`、GEX `5,000`、总研究上限 `32,000`、在线预留 `25,000`、应急储备 `13,180`，禁用全矩阵 `history-1m`）与 `FlowVersionStore` 因果可见时间控制（`poll_visible_at_utc`）。
-- `spx_backtest.py` + `test_spx_backtest.py`（Phase C）：离线两遍式（Pass 1 信号与选腿需求 → Pass 2 精确时点报价 + 1 分钟独立盯市回放）SPX 0DTE 信用价差因果回测引擎，复用 `market_monitor.py`、`spx_vertical.py`、`spread_exit.py` 与隔离的 `ShadowBook`（显式拒绝写入任何实盘或在线影子账本），分离 A/B/C 证据层级并校验全链截断与 `-30m` / `received_at_utc` 因果门禁。
+- `research_archive.py` + `test_research_archive.py`（Phase A）：四引擎（`market_monitor.py`、`gex_buyer_monitor.py`、`flow_monitor.py`、`spx_pulse_desk.py`）常规启动**默认开启**非阻塞旁路归档（可通过 `--no-research-archive` 关闭或 `--research-archive-dir` 指定目录），将实时行情、持仓盯市报价、WS 报价/断流区间及决策经 `AsyncArchiveTap`（队列满自动写入 `archive_gaps`）写入 `state/research/shards/` 与 `state/research/index.sqlite3`；支持跨进程 `fcntl` 分片锁与写租约保护的 `.tmp` 恢复（`--recover`）、内容哈希幂等去重与 `REVISION` 版本追加、严格 `?mode=ro` 本地 9 日盘点导入，以及按发布时段严格隔离盘前/盘后的因果低频缓存 `LowFreqMetadataCache`（严禁盘后字段回填盘中）。
+- `nightwatch_stream.py`：新增 `pin_strategy_contracts` / `unpin_strategy_contracts` 在看板切换或中心点迁移时锁定保护策略必需合约不被退订，持久化 WS 报价（含 `quote_mode` `live`/`snapshot` 与订阅确认/断线缺口）与 `compute_ws_dual_leg_freshness` 15 秒双腿鲜度统计，并在 `volatility_bundle` 支持可选 `low_freq_cache` 因果复用。
+- `research_backfill.py` + `test_research_backfill.py`（Phase B）：支持读取既有归档与完成页检查点的零联网 `--dry-run` 增量测算（未传 `--monthly-remaining` 时显式标记 `UNKNOWN_REQUIRES_DISCOVER`）、基于预期窗口集合差的 `plan_gap_repair_tasks` 缺口补洞任务、SQLite `BEGIN IMMEDIATE` 原子预算预留与 `PENDING_RECONCILE` 核账恢复、`/v1/discover` `capabilities_detail` 逐端点预检与 `403 PAUSED_PERMISSION_403` 可恢复重跑（`--retry-paused-permission`）、串行 Flow 历史回补入口 `--execute-flow-history`（强制 `research_only_no_early_entry=True`）、`FlowVersionStore` 先取可见最新版本再筛阈值，以及 Junkman 建议的 `simulate_peripheral_tiered_sampling` 外围观察池 10m/15m 离线降频模拟（`SPX` 与持仓除外）。
+- `spx_backtest.py` + `test_spx_backtest.py`（Phase C）：离线两遍式（Pass 1 信号与选腿 → Pass 2 精确时点报价 + 独立 1 分钟盯市与 `spread_exit.py` 强平映射）SPX 0DTE 因果回测引擎；支持按交易日历预期窗口精确识别缺失桶/异常 `WAITING`、`bar_at + 1m` 严格可见性与无现货时仍触发期权退出检查、最新状态优先报价校验（绝不回退旧好价）、逐腿独立 15s 鲜度/OCC/毫秒时间戳与重算选腿校验、按独立 `run_id` 目录隔离的 `--replay-backtest`，以及基于单持仓串行约束且严禁 5m 拆假 1m 的 `--plan-exit-quotes` 增量退出补价清单。
 
 ```bash
 # 1) 只读盘点本地 9 日状态与缺口（不改写源库、0 API 消耗）
 python3 research_archive.py --inventory --dates 2026-12-01,2026-12-04,2026-12-09
 python3 research_archive.py --inventory
 
-# 2) 生成零联网 Dry-Run 历史回补额度预估报告
-python3 research_backfill.py --dry-run --start 2026-08-31 --end 2026-12-11 --monthly-remaining 70180 \
-  --report-md state/research/dry_run_quota_plan_2026-12-12.md \
-  --report-json state/research/dry_run_quota_plan_2026-12-12.json
+# 2) 生成零联网 Dry-Run 历史回补与增量补洞预估报告（未传 --monthly-remaining 输出 UNKNOWN_REQUIRES_DISCOVER）
+python3 research_backfill.py --dry-run --start 2026-08-31 --end 2026-12-11 --monthly-remaining 67732 \
+  --report-md state/research/next_stage_quota_plan_2026-12-13.md \
+  --report-json state/research/next_stage_quota_plan_2026-12-13.json
 
 # 3) 对本地只读 9 日库运行 Pass-1 信号复算与一致性比对
 python3 spx_backtest.py --pass1-local-9d
 
-# 4) 执行方案 1（SPX 09:30-13:00 ET 窗内 Pass-1 回补，需人工确认并显式 --execute）及归档 Pass-1 统计
+# 4) 零联网 Pass-1 完整性检查、入场筛选评估、串行退出补价清单与隔离闭环回放
+python3 spx_backtest.py --pass1-archive --start 2026-08-31 --end 2026-12-11 \
+  --report-json state/research/spx_integrity_report_2026-12-13.json
+python3 spx_backtest.py --screen-entries \
+  --pass1-json state/research/spx_integrity_report_2026-12-13.json \
+  --report-json state/research/spx_entry_screen_eval_2026-12-13.json
+python3 spx_backtest.py --plan-exit-quotes \
+  --entry-eval-json state/research/spx_entry_screen_eval_2026-12-13.json \
+  --report-json state/research/spx_exit_quote_plan_2026-12-13.json
+python3 spx_backtest.py --replay-backtest --start 2026-12-04 --end 2026-12-04 \
+  --out-dir state/backtest_runs --latency-profile 0,3 \
+  --report-json state/research/spx_replay_sample.json
+
+# 5) 联网历史回补（需人工确认并显式 --execute；含 --execute-spx-pass1 / --execute-spx-entry-screen / --execute-flow-history）
 python3 research_backfill.py --execute --execute-spx-pass1 --start 2026-08-31 --end 2026-12-11 \
   --report-json state/research/spx_pass1_backfill_run_2026-12-12.json
-python3 spx_backtest.py --pass1-archive --start 2026-08-31 --end 2026-12-11 \
-  --report-json state/research/spx_pass1_73d_summary_2026-12-12.json
-python3 research_backfill.py --execute --execute-spx-entry-screen \
-  --candidates-json state/research/spx_pass1_73d_summary_2026-12-12.json \
-  --report-json state/research/spx_entry_screen_run_2026-12-12.json
-python3 spx_backtest.py --screen-entries \
-  --pass1-json state/research/spx_pass1_73d_summary_2026-12-12.json \
-  --report-json state/research/spx_entry_screen_eval_2026-12-12.json
+python3 research_backfill.py --execute --execute-flow-history --start 2026-10-02 --end 2026-12-11 \
+  --report-json state/research/flow_backfill_run.json
 
-# 5) 运行全量回归测试（含 Phase A/B/C 单元测试）
+# 6) 运行全量回归测试（含 250 项单元测试与反例验证）
 /opt/homebrew/opt/python@3.14/bin/python3.14 -B -m unittest discover -v
 ```
 
