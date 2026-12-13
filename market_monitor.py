@@ -26,6 +26,7 @@ from discord_notifier import DeliveryError, deliver
 from local_paper import ShadowBook, ShadowError
 from market_calendar import is_nyse_trading_day, spx_vertical_flat_by_hm
 from nightwatch_client import NightwatchClient, NightwatchError
+import research_archive as ra
 from spx_vertical import evaluate, ts
 
 ET = ZoneInfo("America/New_York")
@@ -1157,6 +1158,7 @@ def mark_open_position_1m(
     now: datetime,
     *,
     now_fn: Callable[[], datetime] | None = None,
+    archive_tap: object | None = None,
 ) -> tuple[dict, dict]:
     spot_error: str | None = None
     spot_ts: datetime | None = None
@@ -1174,6 +1176,30 @@ def mark_open_position_1m(
     }
     if spot_error is not None:
         mark_output["spot_error"] = spot_error
+    if archive_tap is not None:
+        session = now.astimezone(ET).date().isoformat()
+        recv_iso = eval_now.astimezone(timezone.utc).isoformat()
+        if spot is not None:
+            spot_ev_iso = (spot_ts or eval_now).astimezone(timezone.utc).isoformat()
+            archive_tap.tap_record(
+                record_key=f"spx_spot_1m_live:SPX:{spot_ev_iso}",
+                dataset="spx_spot_1m_live",
+                session_date_et=session,
+                ticker="SPX",
+                event_at_utc=spot_ev_iso,
+                received_at_utc=recv_iso,
+                payload={"spot_usd": spot, "spot_at": spot_ev_iso},
+                metadata={"source": "market_monitor.mark_open_position_1m"},
+            )
+        archive_tap.tap_decision(
+            audit_id=f"spx_vertical_mark:{recv_iso}",
+            engine="spx_vertical",
+            session_date_et=session,
+            ticker="SPX",
+            decided_at_utc=recv_iso,
+            status=str(mark_output["status"]),
+            payload={"mark": mark_output, "shadow": shadow_result},
+        )
     return mark_output, shadow_result
 
 
@@ -1190,6 +1216,8 @@ def main() -> int:
     group.add_argument("--watch", action="store_true", help="poll every completed 5m bucket until 13:00 ET")
     parser.add_argument("--discord", action="store_true", help="send research candidates to Discord")
     parser.add_argument("--shadow", action="store_true", help="record hypothetical local spread opens and closes")
+    parser.add_argument("--no-research-archive", action="store_true", help="disable automatic passive research archive tap")
+    parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="research archive root directory")
     args = parser.parse_args()
     lock = Path("state/market_monitor.lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
@@ -1224,6 +1252,11 @@ def main() -> int:
                 })
             store = Store()
             book = ShadowBook() if args.shadow else None
+            research_arch, research_tap = ra.create_engine_archive_tap(
+                "market_monitor",
+                root_dir=args.research_archive_dir,
+                enabled=not args.no_research_archive,
+            )
             quota_warned = False
             quota_paused = False
 
@@ -1358,6 +1391,7 @@ def main() -> int:
                                 book,
                                 now,
                                 now_fn=lambda: datetime.now(timezone.utc),
+                                archive_tap=research_tap,
                             )
                             if result.get("spot_usd") is not None:
                                 spot_for_obs = float(result["spot_usd"])
@@ -1377,6 +1411,7 @@ def main() -> int:
                                 now,
                                 allow_candidate_quotes=(not had_open and allow_new_entries),
                                 now_fn=lambda: datetime.now(timezone.utc),
+                                archive_tap=research_tap,
                             )
                             if result.get("spot_usd") is not None:
                                 spot_for_obs = float(result["spot_usd"])
@@ -1527,6 +1562,10 @@ def main() -> int:
                     except (DeliveryError, ValueError) as exc:
                         print(json.dumps({"discord": "FAILED", "reason": str(exc)}), file=sys.stderr)
             finally:
+                if research_tap is not None:
+                    research_tap.close()
+                if research_arch is not None:
+                    research_arch.close()
                 store.close()
                 if book:
                     book.close()

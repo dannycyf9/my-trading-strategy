@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -16,6 +17,7 @@ from zoneinfo import ZoneInfo
 import flow_monitor
 import gex_buyer_monitor
 import market_monitor
+import nightwatch_stream
 import research_archive as ra
 import spx_pulse_desk
 
@@ -495,6 +497,428 @@ class ResearchArchiveTests(unittest.TestCase):
                 self.assertEqual(keys, {"k_child_1", "k_parent_1"})
             finally:
                 arch.close()
+
+    def test_async_archive_tap_queue_full_records_archive_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            arch = ra.ResearchArchive(Path(td) / "state/research")
+            tap = ra.AsyncArchiveTap(arch, max_queue_size=16, poll_interval_seconds=0.05)
+            try:
+                import time as _t
+                orig_append = arch.append_records
+
+                def _slow_append(items, *, now=None):
+                    _t.sleep(0.05)
+                    return orig_append(items, now=now)
+
+                with patch.object(arch, "append_records", side_effect=_slow_append):
+                    for i in range(60):
+                        tap.tap_record(
+                            record_key=f"qd:{i}",
+                            dataset="spx_heatmap_5m",
+                            session_date_et="2026-12-04",
+                            ticker="SPX",
+                            event_at_utc="2026-12-04T15:00:00+00:00",
+                            payload={"i": i},
+                        )
+                    self.assertGreater(tap.dropped_full_count, 0)
+                    tap.flush(timeout=5.0)
+                gap_rows = arch.conn.execute("SELECT * FROM archive_gaps WHERE gap_kind = 'QUEUE_DROP'").fetchall()
+                self.assertGreaterEqual(len(gap_rows), 1)
+                self.assertEqual(gap_rows[0]["status"], "OPEN")
+            finally:
+                tap.close(timeout=2.0)
+                arch.close()
+
+    def test_low_freq_metadata_cache_anti_lookahead(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lfc = ra.LowFreqMetadataCache(Path(td) / "low_freq.sqlite3")
+            try:
+                self.assertEqual(ra.classify_volatility_field("iv_rank"), "LOW_FREQ_DAILY")
+                self.assertEqual(ra.classify_volatility_field("daily_oi"), "LOW_FREQ_DAILY")
+                self.assertEqual(ra.classify_volatility_field("live_skew"), "LIVE_INTRADAY")
+
+                # POSTMARKET timestamp before NYSE close (16:00 ET = 21:00Z) must be rejected
+                with self.assertRaises(ValueError):
+                    lfc.put_entry(
+                        ticker="SPX",
+                        field_group="iv_rank",
+                        effective_date_et="2026-12-04",
+                        release_phase="POSTMARKET",
+                        first_visible_at_utc="2026-12-04T19:00:00+00:00",
+                        payload={"iv_rank": 55.0},
+                    )
+
+                lfc.put_entry(
+                    ticker="SPX",
+                    field_group="iv_rank",
+                    effective_date_et="2026-12-04",
+                    release_phase="PREMARKET",
+                    first_visible_at_utc="2026-12-04T13:00:00+00:00",
+                    payload={"iv_rank": 40.0},
+                )
+                lfc.put_entry(
+                    ticker="SPX",
+                    field_group="iv_rank",
+                    effective_date_et="2026-12-04",
+                    release_phase="POSTMARKET",
+                    first_visible_at_utc="2026-12-04T21:15:00+00:00",
+                    payload={"iv_rank": 62.0},
+                )
+
+                # Intraday 10:00 ET (15:00Z) sees PREMARKET, never POSTMARKET
+                intra = lfc.get_visible(
+                    ticker="SPX",
+                    field_group="iv_rank",
+                    as_of_utc="2026-12-04T15:00:00+00:00",
+                    session_date_et="2026-12-04",
+                )
+                self.assertIsNotNone(intra)
+                self.assertEqual(intra["payload"]["iv_rank"], 40.0)
+                self.assertEqual(intra["release_phase"], "PREMARKET")
+
+                # Post-close 16:20 ET (21:20Z) sees POSTMARKET
+                post = lfc.get_visible(
+                    ticker="SPX",
+                    field_group="iv_rank",
+                    as_of_utc="2026-12-04T21:20:00+00:00",
+                    session_date_et="2026-12-04",
+                )
+                self.assertIsNotNone(post)
+                self.assertEqual(post["payload"]["iv_rank"], 62.0)
+                self.assertEqual(post["release_phase"], "POSTMARKET")
+            finally:
+                lfc.close()
+
+    def test_ws_stream_contract_protection_quote_mode_gaps_and_low_freq_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            arch = ra.ResearchArchive(ws / "state/research")
+            tap = ra.AsyncArchiveTap(arch, max_queue_size=256, poll_interval_seconds=0.02)
+            lfc = ra.LowFreqMetadataCache(ws / "state/research/low_freq.sqlite3")
+            try:
+                sent_packets: list[dict] = []
+
+                class _FakeWS:
+                    def send_json(self, obj: dict) -> None:
+                        sent_packets.append(obj)
+
+                mgr = nightwatch_stream.NightwatchStreamManager(
+                    api_key="k",
+                    session_date_et="2026-12-04",
+                    active_ticker="SPX",
+                    initial_spot=7400.0,
+                    on_index_price=lambda *_a: None,
+                    on_option_quote=lambda *_a: None,
+                    on_flow_trade=lambda *_a: None,
+                    archive_tap=tap,
+                )
+                mgr._market_ws = _FakeWS()
+                mgr._subscribed_contracts = ["SPXW261204C07400000", "SPXW261204C07410000"]
+                pinned = mgr.pin_strategy_contracts(["SPXW261204C07410000", "SPXW261204P07380000"])
+                self.assertEqual(pinned, ["SPXW261204C07410000", "SPXW261204P07380000"])
+
+                # Switch ticker from SPX -> QQQ and re-center spot: pinned contracts MUST NOT be unsubscribed!
+                mgr.switch_ticker("QQQ", "2026-12-04", 510.0)
+                mgr.update_center_spot(525.0)
+                unsub_contracts = {
+                    c
+                    for pkt in sent_packets
+                    if pkt.get("type") == "unsubscribe" and pkt.get("channel") == "option-quotes"
+                    for c in (pkt.get("contracts") or [])
+                }
+                self.assertNotIn("SPXW261204C07410000", unsub_contracts)
+                self.assertNotIn("SPXW261204P07380000", unsub_contracts)
+                self.assertIn("SPXW261204C07410000", mgr._subscribed_contracts)
+                self.assertIn("SPXW261204P07380000", mgr._subscribed_contracts)
+
+                # Dispatch live and snapshot quotes via WS
+                mgr._dispatch_message(
+                    "market",
+                    {
+                        "channel": "option-quotes",
+                        "data": {
+                            "contract_symbol": "SPXW261204C07410000",
+                            "bid_usd": 4.2,
+                            "ask_usd": 4.4,
+                            "bid_size": 12,
+                            "ask_size": 15,
+                            "quoted_at": "2026-12-04T15:49:55Z",
+                            "quote_mode": "live",
+                        },
+                    },
+                )
+                mgr._dispatch_message(
+                    "market",
+                    {
+                        "channel": "option-quotes",
+                        "data": {
+                            "contract_symbol": "SPXW261204C07415000",
+                            "bid_usd": 2.9,
+                            "ask_usd": 3.1,
+                            "quoted_at": "2026-12-04T15:49:56Z",
+                            "mode": "snapshot",
+                        },
+                    },
+                )
+                self.assertTrue(tap.flush(timeout=2.0))
+                ws_recs = arch.read_latest_records(dataset="ws_option_quote")
+                self.assertEqual(len(ws_recs), 2)
+                modes = {r["ticker"]: r["metadata"]["quote_mode"] for r in ws_recs}
+                self.assertEqual(modes["SPXW261204C07410000"], "live")
+                self.assertEqual(modes["SPXW261204C07415000"], "snapshot")
+
+                # Verify compute_ws_dual_leg_freshness
+                # Adjust decision time >= received_at so causality check passes
+                slot_t = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+                ws_eval_recs = [
+                    {
+                        "ticker": r["ticker"],
+                        "event_at_utc": slot_t,
+                        "received_at_utc": slot_t,
+                        "payload": {**r["payload"], "quoted_at": slot_t, "received_at_utc": slot_t},
+                    }
+                    for r in ws_recs
+                ]
+                fresh = nightwatch_stream.compute_ws_dual_leg_freshness(
+                    ws_eval_recs,
+                    [
+                        {"decision_now_utc": slot_t, "short_symbol": "SPXW261204C07410000", "long_symbol": "SPXW261204C07415000"},
+                        {"decision_now_utc": slot_t, "short_symbol": "SPXW261204C07410000", "long_symbol": "MISSING"},
+                    ],
+                )
+                self.assertEqual(fresh["decision_slots_total"], 2)
+                self.assertEqual(fresh["dual_leg_fresh_slots"], 1)
+                self.assertEqual(fresh["snapshot_degraded_slots"], 1)
+                self.assertEqual(fresh["estimated_rest_units_saved"], 2)
+
+                # Verify volatility_bundle hits causal low-freq cache without fetching iv-rank
+                lfc.put_entry(
+                    ticker="SPX",
+                    field_group="iv_rank",
+                    effective_date_et="2026-12-04",
+                    release_phase="PREMARKET",
+                    first_visible_at_utc="2026-12-04T13:00:00Z",
+                    payload={"iv_rank": 38.5},
+                )
+                called_paths: list[str] = []
+
+                class _FakeVolCli:
+                    def get(self, path: str) -> dict:
+                        called_paths.append(path)
+                        return {"data": {}}
+
+                vb = nightwatch_stream.volatility_bundle(
+                    _FakeVolCli(),
+                    "SPX",
+                    low_freq_cache=lfc,
+                    as_of_utc="2026-12-04T15:00:00Z",
+                    session_date_et="2026-12-04",
+                )
+                self.assertEqual(vb["iv_rank"], {"iv_rank": 38.5})
+                self.assertIn("iv_rank", vb["low_freq_cache_hits"])
+                self.assertFalse(any("iv-rank" in p for p in called_paths))
+            finally:
+                lfc.close()
+                tap.close(timeout=2.0)
+                arch.close()
+
+    def test_r1_01_four_engines_cli_auto_archive_and_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            orig_cwd = Path.cwd()
+            fixed_now_utc = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+            fixed_prev_utc = datetime(2026, 12, 4, 14, 30, tzinfo=UTC)
+            spx_cells = [
+                {"expiration": "2026-12-04", "strike_usd": 7375.0 + 25.0 * k, "net_dealer_gex_usd": 100.0 * (k + 1)}
+                for k in range(5)
+            ]
+            bars_5m = [
+                {
+                    "end_at": (fixed_now_utc - timedelta(minutes=5 * k)).astimezone(ET).isoformat(),
+                    "open": 7400.0,
+                    "high": 7406.0,
+                    "low": 7398.0,
+                    "close": 7404.0,
+                }
+                for k in range(5, -1, -1)
+            ]
+
+            class _FakeMMCli:
+                def __init__(self, calls: list[str]) -> None:
+                    self.calls = calls
+                    self.monthly_remaining = 60_000
+
+                def discover(self) -> dict:
+                    self.calls.append("discover")
+                    return {"data": {"user": {"access_scope": ["data-api:read"]}, "quota": {"monthly_remaining": 60_000}}}
+
+                def heatmap_snapshot(self, ticker: str) -> dict:
+                    self.calls.append(f"hm:{ticker}")
+                    return {
+                        "data": {
+                            "ticker": ticker,
+                            "session_date_et": "2026-12-04",
+                            "spot_usd": 7405.0,
+                            "generated_at": (fixed_now_utc - timedelta(minutes=5)).isoformat(),
+                            "cells": spx_cells,
+                        }
+                    }
+
+            os.chdir(ws)
+            try:
+                (ws / "state").mkdir(exist_ok=True)
+                mm_store = market_monitor.Store(ws / "state/market_monitor.sqlite3")
+                mm_store.save_snapshot(
+                    {
+                        "data": {
+                            "ticker": "SPX",
+                            "session_date_et": "2026-12-04",
+                            "spot_usd": 7400.0,
+                            "generated_at": (fixed_prev_utc - timedelta(minutes=5)).isoformat(),
+                            "cells": spx_cells,
+                        }
+                    },
+                    fixed_prev_utc,
+                )
+                mm_store.close()
+
+                calls_on: list[str] = []
+                calls_off: list[str] = []
+
+                class _FixedDT(datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return fixed_now_utc.astimezone(tz) if tz is not None else fixed_now_utc.replace(tzinfo=None)
+
+                # 1. market_monitor.main ON vs OFF
+                arch_on_dir = ws / "arch_on"
+                arch_off_dir = ws / "arch_off"
+                with (
+                    patch.object(market_monitor, "NightwatchClient", side_effect=lambda **_kw: _FakeMMCli(calls_on)),
+                    patch.object(market_monitor, "fetch_spx_5m_bars", return_value=bars_5m),
+                    patch.object(market_monitor, "datetime", _FixedDT),
+                    patch.object(sys, "argv", ["market_monitor.py", "--once", "--research-archive-dir", str(arch_on_dir)]),
+                ):
+                    self.assertEqual(market_monitor.main(), 0)
+                with (
+                    patch.object(market_monitor, "NightwatchClient", side_effect=lambda **_kw: _FakeMMCli(calls_off)),
+                    patch.object(market_monitor, "fetch_spx_5m_bars", return_value=bars_5m),
+                    patch.object(market_monitor, "datetime", _FixedDT),
+                    patch.object(sys, "argv", ["market_monitor.py", "--once", "--no-research-archive", "--research-archive-dir", str(arch_off_dir)]),
+                ):
+                    self.assertEqual(market_monitor.main(), 0)
+                self.assertEqual(calls_on, calls_off)
+                self.assertFalse(arch_off_dir.exists())
+                arch_check = ra.ResearchArchive(arch_on_dir)
+                try:
+                    self.assertGreaterEqual(len(arch_check.read_latest_records(dataset="spx_heatmap_5m")), 1)
+                finally:
+                    arch_check.close()
+
+                # 2. gex_buyer_monitor.main ON vs OFF
+                class _FakeGexCli:
+                    def __init__(self, calls: list[str]) -> None:
+                        self.calls = calls
+                        self.monthly_remaining = 60_000
+
+                    def discover(self) -> dict:
+                        self.calls.append("discover")
+                        return {"data": {"user": {"access_scope": ["data-api:read"]}, "quota": {"monthly_remaining": 60_000}}}
+
+                    def heatmap_snapshot_for(self, ticker: str) -> dict:
+                        self.calls.append(f"hm:{ticker}")
+                        return {
+                            "data": {
+                                "ticker": ticker,
+                                "session_date_et": "2026-12-04",
+                                "spot_usd": 520.0,
+                                "generated_at": (fixed_now_utc - timedelta(minutes=5)).isoformat(),
+                                "expirations": ["2026-12-04"],
+                                "cells": [
+                                    {"expiration": "2026-12-04", "strike_usd": 518.0 + k, "net_dealer_gex_usd": 50.0}
+                                    for k in range(4)
+                                ],
+                            }
+                        }
+
+                gcalls_on: list[str] = []
+                gcalls_off: list[str] = []
+                with (
+                    patch.object(gex_buyer_monitor, "NightwatchClient", side_effect=lambda **_kw: _FakeGexCli(gcalls_on)),
+                    patch.object(gex_buyer_monitor, "datetime", _FixedDT),
+                    patch.object(sys, "argv", ["gex_buyer_monitor.py", "--once", "--tickers", "QQQ", "--research-archive-dir", str(arch_on_dir)]),
+                ):
+                    self.assertEqual(gex_buyer_monitor.main(), 0)
+                with (
+                    patch.object(gex_buyer_monitor, "NightwatchClient", side_effect=lambda **_kw: _FakeGexCli(gcalls_off)),
+                    patch.object(gex_buyer_monitor, "datetime", _FixedDT),
+                    patch.object(sys, "argv", ["gex_buyer_monitor.py", "--once", "--tickers", "QQQ", "--no-research-archive", "--research-archive-dir", str(arch_off_dir)]),
+                ):
+                    self.assertEqual(gex_buyer_monitor.main(), 0)
+                self.assertEqual(gcalls_on, gcalls_off)
+                arch_check = ra.ResearchArchive(arch_on_dir)
+                try:
+                    self.assertGreaterEqual(len(arch_check.read_latest_records(dataset="gex_heatmap_5m")), 1)
+                finally:
+                    arch_check.close()
+
+                # 3. flow_monitor.main ON vs OFF
+                class _FakeFlowCli:
+                    def __init__(self, calls: list[str]) -> None:
+                        self.calls = calls
+                        self.monthly_remaining = 60_000
+
+                    def discover(self) -> dict:
+                        self.calls.append("discover")
+                        return {"data": {"user": {"access_scope": ["data-api:read"]}, "quota": {"monthly_remaining": 60_000}}}
+
+                    def flow_trades(self, _params: dict) -> dict:
+                        self.calls.append("flow_trades")
+                        return {"data": {"items": []}}
+
+                fcalls_on: list[str] = []
+                fcalls_off: list[str] = []
+                with (
+                    patch.object(flow_monitor, "NightwatchClient", side_effect=lambda **_kw: _FakeFlowCli(fcalls_on)),
+                    patch.object(flow_monitor, "datetime", _FixedDT),
+                    patch.object(sys, "argv", ["flow_monitor.py", "--once", "--research-archive-dir", str(arch_on_dir)]),
+                ):
+                    self.assertEqual(flow_monitor.main(), 0)
+                with (
+                    patch.object(flow_monitor, "NightwatchClient", side_effect=lambda **_kw: _FakeFlowCli(fcalls_off)),
+                    patch.object(flow_monitor, "datetime", _FixedDT),
+                    patch.object(sys, "argv", ["flow_monitor.py", "--once", "--no-research-archive", "--research-archive-dir", str(arch_off_dir)]),
+                ):
+                    self.assertEqual(flow_monitor.main(), 0)
+                self.assertEqual(fcalls_on, fcalls_off)
+                self.assertFalse(arch_off_dir.exists())
+                arch_check = ra.ResearchArchive(arch_on_dir)
+                try:
+                    flow_audits = arch_check.conn.execute("SELECT COUNT(*) AS c FROM decision_audit WHERE engine = 'flow_monitor'").fetchone()["c"]
+                    self.assertGreaterEqual(flow_audits, 1)
+                finally:
+                    arch_check.close()
+
+                # 4. spx_pulse_desk.main passive tap wiring (no-stream shutdown immediately via ThreadingHTTPServer mock)
+                class _StubHTTPServer:
+                    def __init__(self, *_a, **_kw) -> None:
+                        pass
+
+                    def serve_forever(self) -> None:
+                        return None
+
+                    def shutdown(self) -> None:
+                        return None
+
+                pulse_arch_dir = ws / "pulse_arch"
+                with (
+                    patch.object(spx_pulse_desk, "ThreadingHTTPServer", _StubHTTPServer),
+                    patch.object(sys, "argv", ["spx_pulse_desk.py", "--demo", "--no-stream", "--research-archive-dir", str(pulse_arch_dir)]),
+                ):
+                    self.assertEqual(spx_pulse_desk.main(), 0)
+                self.assertTrue((pulse_arch_dir / "index.sqlite3").is_file())
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

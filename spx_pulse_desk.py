@@ -43,6 +43,7 @@ from desk_overlays import (
     format_heatmap_grid,
 )
 from discord_notifier import deliver as deliver_event
+import research_archive as ra
 from flow_strategy import parse_occ_symbol
 from market_calendar import is_nyse_trading_day, nyse_close_hm, nyse_session_boundaries
 from nightwatch_client import NightwatchClient, NightwatchError
@@ -2639,6 +2640,8 @@ def main() -> int:
     parser.add_argument("--discord-min-tier", type=int, default=2, choices=(2, 3), help="Min resonance tier for Discord alerts (2 or 3, default 2)")
     parser.add_argument("--t3-shadow", action="store_true", help="Simulate buying 1 ATM 0DTE SPXW Call/Put on T3+ SPX signals with GEX-0DTE ratchet exits")
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
+    parser.add_argument("--no-research-archive", action="store_true", help="Disable automatic passive research archive tap")
+    parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="Research archive root directory")
     args = parser.parse_args()
 
     if args.auto_exit_close:
@@ -2647,11 +2650,17 @@ def main() -> int:
             print(json.dumps({"status": "MARKET_CLOSED_HOLIDAY", "session_date_et": today_et.isoformat()}, ensure_ascii=False), flush=True)
             return 0
 
+    research_arch, research_tap = ra.create_engine_archive_tap(
+        "spx_pulse_desk",
+        root_dir=args.research_archive_dir,
+        enabled=not args.no_research_archive,
+    )
     service = PulseDeskService(
         enable_discord=args.discord,
         discord_min_tier=args.discord_min_tier,
         enable_t3_shadow=args.t3_shadow,
         now_fn=lambda: datetime.now(timezone.utc),
+        archive_tap=research_tap,
     )
     ws_manager: NightwatchStreamManager | None = None
     client: NightwatchClient | None = None
@@ -2686,6 +2695,7 @@ def main() -> int:
                     on_flow_trade=service.ingest_flow_trade,
                     on_status=service.update_ws_status,
                     coordinator=getattr(client, "_coordinator", None),
+                    archive_tap=research_tap,
                 )
                 service.ws_manager = ws_manager
                 ws_manager.start()
@@ -2786,6 +2796,10 @@ def main() -> int:
         if service.t3_book is not None:
             service.t3_book.close()
         service.store.close()
+        if research_tap is not None:
+            research_tap.close()
+        if research_arch is not None:
+            research_arch.close()
     return 0
 
 

@@ -775,6 +775,8 @@ class AsyncArchiveTap:
         self._stop_event = threading.Event()
         self._idle_cond = threading.Condition()
         self._in_flight = 0
+        self._drop_lock = threading.Lock()
+        self._drop_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.dropped_full_count = 0
         self.error_count = 0
         self.last_error: str | None = None
@@ -790,11 +792,48 @@ class AsyncArchiveTap:
             return True
         except queue.Full:
             self.dropped_full_count += 1
+            ds = str(data.get("dataset") or kind or "unknown")
+            sd = str(data.get("session_date_et") or _utc_now().astimezone(ET).date().isoformat())
+            tk = str(data.get("ticker") or "UNKNOWN").upper()
+            ev_ts = str(data.get("event_at_utc") or data.get("decided_at_utc") or data.get("recorded_at_utc") or _iso_utc())
+            with self._drop_lock:
+                bucket = self._drop_agg.setdefault(
+                    (ds, sd, tk),
+                    {"count": 0, "start_utc": ev_ts, "end_utc": ev_ts},
+                )
+                bucket["count"] += 1
+                if ev_ts < bucket["start_utc"]:
+                    bucket["start_utc"] = ev_ts
+                if ev_ts > bucket["end_utc"]:
+                    bucket["end_utc"] = ev_ts
             return False
         except Exception as exc:
             self.error_count += 1
             self.last_error = str(exc)[:200]
             return False
+
+    def _drain_drop_gaps(self) -> None:
+        with self._drop_lock:
+            if not self._drop_agg:
+                return
+            items = list(self._drop_agg.items())
+            self._drop_agg.clear()
+        for (ds, sd, tk), info in items:
+            try:
+                self.archive.record_gap(
+                    gap_id=f"queue_drop:{ds}:{sd}:{tk}:{info['start_utc']}",
+                    session_date_et=sd,
+                    dataset=ds,
+                    ticker=tk,
+                    gap_kind="QUEUE_DROP",
+                    window_start_utc=info["start_utc"],
+                    window_end_utc=info["end_utc"],
+                    status="OPEN",
+                    notes=f"dropped_full_count={info['count']}",
+                )
+            except Exception as exc:
+                self.error_count += 1
+                self.last_error = str(exc)[:200]
 
     def tap_record(
         self,
@@ -878,8 +917,10 @@ class AsyncArchiveTap:
             while not self._queue.empty() or self._in_flight > 0:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
+                    self._drain_drop_gaps()
                     return False
                 self._idle_cond.wait(timeout=min(0.05, rem))
+        self._drain_drop_gaps()
         return True
 
     def close(self, timeout: float = 5.0) -> None:
@@ -890,12 +931,14 @@ class AsyncArchiveTap:
         except queue.Full:
             pass
         self._worker.join(timeout=timeout)
+        self._drain_drop_gaps()
 
     def _run(self) -> None:
         while True:
             try:
                 first = self._queue.get(timeout=self._poll_interval_seconds)
             except queue.Empty:
+                self._drain_drop_gaps()
                 if self._stop_event.is_set():
                     break
                 continue
@@ -937,6 +980,7 @@ class AsyncArchiveTap:
                         self.archive.record_decision_audit(**data)
                     elif kind == "stream_health":
                         self.archive.record_stream_health(**data)
+                self._drain_drop_gaps()
             except Exception as exc:
                 self.error_count += 1
                 self.last_error = str(exc)[:200]
@@ -947,6 +991,174 @@ class AsyncArchiveTap:
 
             if stop_seen:
                 break
+
+
+LOW_FREQ_FIELD_GROUPS = frozenset({"daily_oi", "iv_rank", "iv_percentile", "prior_day_rv", "term_structure_eod"})
+LIVE_INTRADAY_FIELD_GROUPS = frozenset({"live_iv", "live_skew", "live_liquidity", "nbbo_quote"})
+
+
+def classify_volatility_field(field_name: str) -> str:
+    """Distinguish daily/premarket/postmarket low-frequency inputs from live intraday signals."""
+    key = str(field_name or "").strip().lower()
+    if key in LOW_FREQ_FIELD_GROUPS or key in ("oi", "open_interest", "ivr", "iv_stats_daily"):
+        return "LOW_FREQ_DAILY"
+    if key in LIVE_INTRADAY_FIELD_GROUPS or key.startswith("live_"):
+        return "LIVE_INTRADAY"
+    return "LIVE_INTRADAY"
+
+
+class LowFreqMetadataCache:
+    """Causal store separating PREMARKET/POSTMARKET low-frequency daily fields from intraday feeds."""
+
+    def __init__(self, db_path: Path | str = DEFAULT_RESEARCH_DIR / "low_freq_cache.sqlite3") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("PRAGMA busy_timeout=15000")
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS low_freq_metadata (
+                    ticker TEXT NOT NULL,
+                    field_group TEXT NOT NULL,
+                    effective_date_et TEXT NOT NULL,
+                    release_phase TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    first_visible_at_utc TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    recorded_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (ticker, field_group, effective_date_et, release_phase, revision)
+                );
+                CREATE INDEX IF NOT EXISTS idx_low_freq_lookup
+                    ON low_freq_metadata (ticker, field_group, first_visible_at_utc, effective_date_et);
+                """
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+    def put_entry(
+        self,
+        *,
+        ticker: str,
+        field_group: str,
+        effective_date_et: str,
+        release_phase: str,
+        first_visible_at_utc: str | datetime,
+        payload: Any,
+        revision: int = 1,
+        now: datetime | None = None,
+    ) -> None:
+        phase = str(release_phase or "").strip().upper()
+        if phase not in ("PREMARKET", "POSTMARKET"):
+            raise ValueError(f"release_phase must be PREMARKET or POSTMARKET, got {release_phase!r}")
+        vis_dt = _parse_iso_dt(
+            first_visible_at_utc.isoformat() if isinstance(first_visible_at_utc, datetime) else first_visible_at_utc
+        )
+        if vis_dt is None:
+            raise ValueError("first_visible_at_utc must be a valid timestamp")
+        eff_d = date.fromisoformat(effective_date_et)
+        ch, cm = mcal.nyse_close_hm(eff_d)
+        close_dt_utc = datetime.combine(eff_d, dtime(ch, cm), tzinfo=ET).astimezone(UTC)
+        if phase == "POSTMARKET" and vis_dt < close_dt_utc:
+            raise ValueError(
+                f"POSTMARKET low-freq entry cannot have first_visible_at_utc={vis_dt.isoformat()} before market close {close_dt_utc.isoformat()}"
+            )
+        tk = ticker.strip().upper()
+        fg = field_group.strip().lower()
+        with self._lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT OR REPLACE INTO low_freq_metadata (
+                    ticker, field_group, effective_date_et, release_phase, revision,
+                    first_visible_at_utc, payload_json, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tk,
+                    fg,
+                    effective_date_et,
+                    phase,
+                    int(revision),
+                    vis_dt.isoformat(),
+                    _canonical_json(payload),
+                    _iso_utc(now),
+                ),
+            )
+
+    def get_visible(
+        self,
+        *,
+        ticker: str,
+        field_group: str,
+        as_of_utc: str | datetime,
+        session_date_et: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return latest causally visible entry; never backfills POSTMARKET into intraday."""
+        as_of_dt = _parse_iso_dt(as_of_utc.isoformat() if isinstance(as_of_utc, datetime) else as_of_utc)
+        if as_of_dt is None:
+            raise ValueError("as_of_utc must be valid timestamp")
+        as_of_et = as_of_dt.astimezone(ET)
+        cur_sd = session_date_et or as_of_et.date().isoformat()
+        eff_d = date.fromisoformat(cur_sd)
+        ch, cm = mcal.nyse_close_hm(eff_d)
+        is_intraday = as_of_et < datetime.combine(eff_d, dtime(ch, cm), tzinfo=ET)
+        tk = ticker.strip().upper()
+        fg = field_group.strip().lower()
+
+        clauses = ["ticker = ?", "field_group = ?", "first_visible_at_utc <= ?"]
+        params: list[Any] = [tk, fg, as_of_dt.isoformat()]
+        if is_intraday:
+            clauses.append("NOT (effective_date_et = ? AND release_phase = 'POSTMARKET')")
+            params.append(cur_sd)
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            row = self.conn.execute(
+                f"""
+                SELECT * FROM low_freq_metadata
+                 WHERE {where_sql}
+                 ORDER BY effective_date_et DESC, first_visible_at_utc DESC, revision DESC
+                 LIMIT 1
+                """,
+                params,
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "ticker": str(row["ticker"]),
+            "field_group": str(row["field_group"]),
+            "effective_date_et": str(row["effective_date_et"]),
+            "release_phase": str(row["release_phase"]),
+            "revision": int(row["revision"]),
+            "first_visible_at_utc": str(row["first_visible_at_utc"]),
+            "payload": json.loads(row["payload_json"]),
+        }
+
+
+def create_engine_archive_tap(
+    engine_name: str,
+    *,
+    root_dir: Path | str = DEFAULT_RESEARCH_DIR,
+    enabled: bool = True,
+    max_queue_size: int = 4096,
+) -> tuple[ResearchArchive | None, AsyncArchiveTap | None]:
+    """Instantiate archive & non-blocking tap for live engines (`--no-research-archive` opts out)."""
+    if not enabled:
+        return None, None
+    arch = ResearchArchive(root_dir)
+    try:
+        arch.recover_orphans()
+    except Exception:
+        pass
+    tap = AsyncArchiveTap(arch, max_queue_size=max_queue_size)
+    return arch, tap
 
 
 @contextmanager

@@ -1725,6 +1725,305 @@ def evaluate_pass2_entry_screen(
         arch.close()
 
 
+def _trading_dates_in_range(start_date: str, end_date: str) -> list[date]:
+    d_cur = date.fromisoformat(start_date)
+    d_end = date.fromisoformat(end_date)
+    if d_end < d_cur:
+        raise ValueError("end_date must be >= start_date")
+    days: list[date] = []
+    while d_cur <= d_end:
+        if mcal.is_nyse_trading_day(d_cur):
+            days.append(d_cur)
+        d_cur += timedelta(days=1)
+    return days
+
+
+def plan_exit_quote_backfill(
+    research_dir: Path | str,
+    entry_eval_json_path: Path | str,
+    *,
+    avg_hold_minutes: int = 20,
+) -> dict[str, Any]:
+    """Generate serialized, deduplicated PIT exit-quote plan starting at first eligible trade without 5m->1m splitting (R1-02)."""
+    import research_archive as ra
+
+    eval_doc = json.loads(Path(entry_eval_json_path).read_text(encoding="utf-8"))
+    passed = list(eval_doc.get("passed_candidates") or [])
+    if not passed:
+        passed = [c for c in (eval_doc.get("evaluated") or []) if c.get("passed")]
+    if not passed:
+        passed = list(eval_doc.get("candidates") or [])
+
+    passed_by_day: dict[str, list[dict[str, Any]]] = {}
+    for cand in passed:
+        ds = str(cand.get("session_date_et") or "")
+        if not ds and cand.get("decision_now_utc"):
+            ds = _to_utc(str(cand["decision_now_utc"])).astimezone(ET).date().isoformat()
+        if ds:
+            passed_by_day.setdefault(ds, []).append(cand)
+    for ds in passed_by_day:
+        passed_by_day[ds].sort(key=lambda c: str(c.get("decision_now_utc") or ""))
+
+    arch = ra.ResearchArchive(research_dir)
+    try:
+        archived_exact: set[tuple[str, str, str]] = set()
+        for ds_name in ("spx_option_pit_quote", "ws_option_quote"):
+            for env in arch.read_latest_records(dataset=ds_name):
+                sd = str(env.get("session_date_et") or "")
+                sym = str(env.get("ticker") or "").strip().upper()
+                p = env.get("payload") if isinstance(env.get("payload"), dict) else {}
+                data = p.get("data", p) if isinstance(p, dict) else {}
+                q_raw = (data.get("quoted_at") if isinstance(data, dict) else None) or env.get("event_at_utc")
+                if sd and sym and q_raw:
+                    try:
+                        q_et = _to_utc(str(q_raw)).astimezone(ET)
+                        archived_exact.add((sd, _format_et_time_param(q_et), sym))
+                        archived_exact.add((sd, q_et.strftime("%H:%M:00"), sym))
+                    except Exception:
+                        pass
+
+        refused_5m_to_1m_split_days: list[str] = []
+        missing_spot_1m_days: list[str] = []
+        eligible_day_plans: list[dict[str, Any]] = []
+        planned_keys: set[tuple[str, str, str]] = set()
+        reused_archived_quotes_count = 0
+        exit_queries: list[dict[str, Any]] = []
+        hold_m = max(1, int(avg_hold_minutes))
+
+        for ds in sorted(passed_by_day):
+            first_cand = passed_by_day[ds][0]
+            bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
+            if not bars_1m_env:
+                missing_spot_1m_days.append(ds)
+                has_5m = bool(
+                    arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
+                    or arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
+                )
+                if has_5m:
+                    refused_5m_to_1m_split_days.append(ds)
+                continue
+
+            spot_vis_minutes: set[str] = set()
+            for env in bars_1m_env:
+                p = env.get("payload") or {}
+                raw_t = p.get("bar_at") or env.get("event_at_utc")
+                if raw_t:
+                    spot_vis_minutes.add((_to_utc(str(raw_t)) + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M"))
+
+            dec_utc = _to_utc(str(first_cand["decision_now_utc"]))
+            flat_utc = _session_flat_cutoff_utc(ds)
+            s_sym = str(first_cand["short_symbol"]).strip().upper()
+            l_sym = str(first_cand["long_symbol"]).strip().upper()
+
+            day_new_units = 0
+            day_reused = 0
+            day_missing_spot: list[str] = []
+            max_mark_utc = min(flat_utc, dec_utc + timedelta(minutes=hold_m))
+            cur_t = dec_utc + timedelta(minutes=1)
+            minutes_until_flat = max(0, int((flat_utc - dec_utc).total_seconds() // 60))
+
+            while cur_t <= max_mark_utc:
+                if cur_t.strftime("%Y-%m-%dT%H:%M") not in spot_vis_minutes:
+                    day_missing_spot.append(cur_t.isoformat())
+                t_et = _format_et_time_param(cur_t.astimezone(ET))
+                for leg_role, sym in (("short", s_sym), ("long", l_sym)):
+                    key = (ds, t_et, sym)
+                    if key in archived_exact:
+                        reused_archived_quotes_count += 1
+                        day_reused += 1
+                        continue
+                    if key in planned_keys:
+                        continue
+                    planned_keys.add(key)
+                    day_new_units += 1
+                    exit_queries.append(
+                        {
+                            "task_key": f"spx_pit_exit:{ds}:{t_et}:{sym}",
+                            "session_date_et": ds,
+                            "time_et": t_et,
+                            "at_utc": cur_t.isoformat(),
+                            "contract_symbol": sym,
+                            "leg_role": leg_role,
+                            "entry_bucket_at": first_cand.get("bucket_at"),
+                        }
+                    )
+                cur_t += timedelta(minutes=1)
+
+            eligible_day_plans.append(
+                {
+                    "session_date_et": ds,
+                    "first_candidate_decision_utc": dec_utc.isoformat(),
+                    "short_symbol": s_sym,
+                    "long_symbol": l_sym,
+                    "minutes_until_flat": minutes_until_flat,
+                    "planned_hold_minutes": min(hold_m, minutes_until_flat),
+                    "new_exit_units": day_new_units,
+                    "reused_archived_quotes": day_reused,
+                    "missing_spot_1m_in_hold_window": day_missing_spot,
+                }
+            )
+
+        total_units = len(exit_queries)
+        first_pilot = eligible_day_plans[0] if eligible_day_plans else None
+        return {
+            "action": "plan_exit_quote_backfill",
+            "version_tag": VERSION_TAG_CURRENT,
+            "network_calls_made": 0,
+            "serialization_rule": "first_eligible_candidate_per_1m_day_single_spread_only",
+            "avg_hold_minutes": hold_m,
+            "passed_days_total": len(passed_by_day),
+            "eligible_1m_days_count": len(eligible_day_plans),
+            "missing_spot_1m_days": missing_spot_1m_days,
+            "refused_5m_to_1m_split_days": refused_5m_to_1m_split_days,
+            "reused_archived_quotes_count": reused_archived_quotes_count,
+            "deduplicated_new_exit_units_total": total_units,
+            "one_trade_pilot_units": first_pilot["new_exit_units"] if first_pilot else 0,
+            "first_trade_pilot": first_pilot,
+            "per_day_plans": eligible_day_plans,
+            "sample_exit_queries": exit_queries[:40],
+        }
+    finally:
+        arch.close()
+
+
+def run_replay_backtest_from_archive(
+    research_dir: Path | str,
+    *,
+    start_date: str,
+    end_date: str,
+    out_dir: Path | str,
+    run_id: str | None = None,
+    delay_seconds_list: tuple[int, ...] = (0,),
+    root_dir: Path | str = Path("."),
+) -> dict[str, Any]:
+    """Run closed-loop isolated Pass-1 + Pass-2 replay directly from archived market/quote data (zero network)."""
+    import research_archive as ra
+
+    days = _trading_dates_in_range(start_date, end_date)
+    arch = ra.ResearchArchive(research_dir)
+    try:
+        sessions: dict[str, dict[str, Any]] = {}
+        refused_5m_split_days: list[str] = []
+        for d in days:
+            ds = d.isoformat()
+            local_snaps = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
+            hist_snaps = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
+            if local_snaps:
+                snapshots = [_unwrap_archived_snapshot(env) for env in local_snaps]
+                ev_tier = "B_PIT_RECONSTRUCTED"
+            elif hist_snaps:
+                snapshots = []
+                for env in hist_snaps:
+                    norm = normalize_history_heatmap_item(env["payload"], ds)
+                    if norm is not None:
+                        meta = dict(env.get("metadata") or {})
+                        meta.setdefault("received_at_known", False)
+                        norm["_archive_metadata"] = meta
+                        snapshots.append(norm)
+                ev_tier = "B_PIT_RECONSTRUCTED"
+            else:
+                continue
+
+            bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
+            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
+            bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
+            live_spot_env = arch.read_latest_records(dataset="spx_spot_1m_live", session_date_et=ds, ticker="SPX")
+
+            bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
+            if bars_1m is None and bars_5m_live_env:
+                bars_5m = [env["payload"] for env in bars_5m_live_env]
+            elif bars_1m is None and bars_5m_env:
+                bars_5m = [env["payload"] for env in bars_5m_env]
+            else:
+                bars_5m = None
+            if bars_1m is None and bars_5m is not None:
+                refused_5m_split_days.append(ds)
+
+            spot_ticks_1m: list[dict[str, Any]] = []
+            if bars_1m:
+                spot_ticks_1m.extend(bars_1m)
+            for env in live_spot_env:
+                p = env.get("payload") or {}
+                if p.get("spot_usd") is not None and (p.get("spot_at") or env.get("event_at_utc")):
+                    spot_ticks_1m.append({"at": p.get("spot_at") or env.get("event_at_utc"), "spot_usd": p["spot_usd"]})
+
+            q_store = OfflineQuoteStore()
+            for q_ds in ("spx_option_pit_quote", "ws_option_quote"):
+                for env in arch.read_latest_records(dataset=q_ds, session_date_et=ds):
+                    p = env.get("payload") or {}
+                    data = p.get("data", p) if isinstance(p, dict) else {}
+                    if not isinstance(data, dict):
+                        continue
+                    sym = str(data.get("contract_symbol") or data.get("symbol") or env.get("ticker") or "").strip().upper()
+                    q_raw = data.get("quoted_at")
+                    if not sym or not q_raw:
+                        continue
+                    meta = env.get("metadata") or {}
+                    recv_at = env.get("received_at_utc") if meta.get("received_at_known", True) else q_raw
+                    q_store.add_quote(
+                        contract_symbol=sym,
+                        quoted_at=str(q_raw),
+                        bid_usd=data.get("bid_usd"),
+                        ask_usd=data.get("ask_usd"),
+                        received_at_utc=str(recv_at) if recv_at else None,
+                    )
+
+            sessions[ds] = {
+                "snapshots": snapshots,
+                "bars_1m": bars_1m,
+                "bars_5m_cache": bars_5m,
+                "spot_ticks_1m": spot_ticks_1m,
+                "quote_store": q_store,
+                "evidence_tier": ev_tier,
+            }
+    finally:
+        arch.close()
+
+    if not sessions:
+        return {
+            "action": "run_replay_backtest_from_archive",
+            "status": "NO_SESSIONS",
+            "start_date": start_date,
+            "end_date": end_date,
+            "network_calls_made": 0,
+            "by_delay": {},
+            "incremental_quote_plan": [],
+            "missing_spot_minutes": [],
+            "refused_5m_to_1m_split_days": refused_5m_split_days,
+        }
+
+    out_path = Path(out_dir)
+    if not out_path.is_absolute():
+        out_path = Path(root_dir) / out_path
+    out_path.mkdir(parents=True, exist_ok=True)
+    res = run_spx_backtest(
+        sessions=sessions,
+        isolated_book_path=out_path / "spx_replay_book.sqlite3",
+        delay_seconds_list=delay_seconds_list,
+        root_dir=root_dir,
+        run_id=run_id,
+    )
+    inc_plan: list[dict[str, Any]] = []
+    miss_spot: list[str] = []
+    for d_info in res["by_delay"].values():
+        for ds, s_res in d_info["sessions"].items():
+            for q_item in s_res["pass2"]["incremental_quote_plan"]:
+                inc_plan.append({"session_date_et": ds, **q_item})
+            miss_spot.extend(s_res["pass2"]["missing_spot_minutes"])
+    return {
+        "action": "run_replay_backtest_from_archive",
+        "status": "COMPLETED",
+        "start_date": start_date,
+        "end_date": end_date,
+        "network_calls_made": 0,
+        "sessions_count": len(sessions),
+        "refused_5m_to_1m_split_days": refused_5m_split_days,
+        "incremental_quote_plan": inc_plan,
+        "missing_spot_minutes": miss_spot,
+        **res,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline SPX Causal Two-Pass Backtest CLI (Phase C)")
     parser.add_argument("--root-dir", default=".", help="Workspace root directory")
@@ -1735,7 +2034,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pass1-local-9d", action="store_true", help="Run Pass 1 signal check against read-only local observations")
     parser.add_argument("--pass1-archive", action="store_true", help="Run offline Pass 1 signals across archived days in state/research")
     parser.add_argument("--screen-entries", action="store_true", help="Evaluate archived Pass-1 candidates against PIT entry quotes")
+    parser.add_argument("--plan-exit-quotes", action="store_true", help="Plan deduplicated serialized PIT exit quotes (zero network)")
+    parser.add_argument("--replay-backtest", action="store_true", help="Run isolated closed-loop Pass-1 + Pass-2 replay from archive (zero network)")
     parser.add_argument("--pass1-json", default="state/research/spx_pass1_73d_summary_2026-12-12.json", help="Pass-1 summary JSON path")
+    parser.add_argument("--entry-eval-json", default="state/research/spx_entry_screen_eval_2026-12-13.json", help="Entry screen evaluation JSON path")
+    parser.add_argument("--avg-hold-minutes", type=int, default=20, help="Average hold minutes for exit quote planning (default 20)")
+    parser.add_argument("--out-dir", default="state/backtest_runs", help="Isolated output directory root for --replay-backtest")
+    parser.add_argument("--run-id", default=None, help="Explicit isolated run_id for --replay-backtest")
+    parser.add_argument("--latency-profile", default="0", help="Comma-separated delay seconds for --replay-backtest (e.g. '0,3')")
     parser.add_argument("--report-json", default=None, help="Optional JSON report path")
     args = parser.parse_args(argv)
 
@@ -1771,8 +2077,54 @@ def main(argv: list[str] | None = None) -> int:
         compact = {k: v for k, v in report.items() if k not in ("passed_candidates", "evaluated")}
         print(json.dumps(compact, ensure_ascii=False, indent=2))
         return 0
+    if args.plan_exit_quotes:
+        r_dir = Path(args.research_dir)
+        if not r_dir.is_absolute():
+            r_dir = Path(args.root_dir) / r_dir
+        ev_path = Path(args.entry_eval_json)
+        if not ev_path.is_absolute():
+            ev_path = Path(args.root_dir) / ev_path
+        report = plan_exit_quote_backfill(r_dir, ev_path, avg_hold_minutes=args.avg_hold_minutes)
+        if args.report_json:
+            p_out = Path(args.report_json)
+            p_out.parent.mkdir(parents=True, exist_ok=True)
+            p_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        compact = {k: v for k, v in report.items() if k not in ("per_day_plans", "sample_exit_queries")}
+        print(json.dumps(compact, ensure_ascii=False, indent=2))
+        return 0
+    if args.replay_backtest:
+        r_dir = Path(args.research_dir)
+        if not r_dir.is_absolute():
+            r_dir = Path(args.root_dir) / r_dir
+        delays = tuple(int(x.strip()) for x in str(args.latency_profile).split(",") if x.strip()) or (0,)
+        report = run_replay_backtest_from_archive(
+            r_dir,
+            start_date=args.start,
+            end_date=args.end,
+            out_dir=args.out_dir,
+            run_id=args.run_id,
+            delay_seconds_list=delays,
+            root_dir=args.root_dir,
+        )
+        if args.report_json:
+            p_out = Path(args.report_json)
+            p_out.parent.mkdir(parents=True, exist_ok=True)
+            p_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        compact = {
+            "action": report["action"],
+            "status": report["status"],
+            "sessions_count": report.get("sessions_count", 0),
+            "refused_5m_to_1m_split_days": report.get("refused_5m_to_1m_split_days", []),
+            "incremental_quote_plan_count": len(report.get("incremental_quote_plan") or []),
+            "missing_spot_minutes_count": len(report.get("missing_spot_minutes") or []),
+            "by_delay_aggregates": {
+                k: v.get("aggregate_summary") for k, v in (report.get("by_delay") or {}).items()
+            },
+        }
+        print(json.dumps(compact, ensure_ascii=False, indent=2))
+        return 0
 
-    parser.error("Specify --pass1-local-9d, --pass1-archive, or --screen-entries")
+    parser.error("Specify --pass1-local-9d, --pass1-archive, --screen-entries, --plan-exit-quotes, or --replay-backtest")
     return 1
 
 

@@ -34,6 +34,7 @@ from gex_buyer_strategy import (
 from market_calendar import is_nyse_trading_day, nyse_session_boundaries
 from market_monitor import DataUnavailable, assert_discover
 from nightwatch_client import NightwatchClient, NightwatchError
+import research_archive as ra
 
 ET = ZoneInfo("America/New_York")
 SNAPSHOT_DB = Path("state/gex_buyer_snapshots.sqlite3")
@@ -334,6 +335,7 @@ def run_mark_cycle(
     now: datetime,
     *,
     now_fn: Callable[[], datetime] | None = None,
+    archive_tap: object | None = None,
 ) -> dict:
     session = now.astimezone(ET).date().isoformat()
     open_rows = book.open_positions()
@@ -359,11 +361,34 @@ def run_mark_cycle(
     if quote_error:
         for event in shadow_events:
             event["reason"] = quote_error
-    return {
+    result_payload = {
         "status": "MARK_1M",
         "checked_at": now.isoformat(),
         "shadow_events": shadow_events,
     }
+    if archive_tap is not None:
+        q_now_iso = quote_now.astimezone(timezone.utc).isoformat()
+        for sym, q in quotes_map.items():
+            archive_tap.tap_record(
+                record_key=f"gex_option_quote:{sym}:{q.get('quoted_at') or q_now_iso}",
+                dataset="gex_option_quote",
+                session_date_et=session,
+                ticker=str(sym),
+                event_at_utc=str(q.get("quoted_at") or q_now_iso),
+                received_at_utc=q_now_iso,
+                payload=q,
+                metadata={"source": "gex_buyer_monitor.run_mark_cycle"},
+            )
+        archive_tap.tap_decision(
+            audit_id=f"gex_buyer_mark:{q_now_iso}",
+            engine="gex_buyer",
+            session_date_et=session,
+            ticker="MULTI",
+            decided_at_utc=q_now_iso,
+            status="MARK_1M",
+            payload=result_payload,
+        )
+    return result_payload
 
 
 def _fault_bucket_id(prefix: str, now: datetime, bucket_minutes: int = 15) -> str:
@@ -633,6 +658,8 @@ def main() -> int:
     parser.add_argument("--shadow", action="store_true", help="enable local shadow ledger")
     parser.add_argument("--discord", action="store_true", help="send notifications to Discord")
     parser.add_argument("--tickers", help="comma-separated watchlist override")
+    parser.add_argument("--no-research-archive", action="store_true", help="disable automatic passive research archive tap")
+    parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="research archive root directory")
     args = parser.parse_args()
 
     tickers = _parse_tickers(args.tickers)
@@ -679,6 +706,11 @@ def main() -> int:
 
             store = SnapshotStore()
             book = GexBuyerBook() if args.shadow else None
+            research_arch, research_tap = ra.create_engine_archive_tap(
+                "gex_buyer_monitor",
+                root_dir=args.research_archive_dir,
+                enabled=not args.no_research_archive,
+            )
             quota_warned = False
             quota_paused = False
 
@@ -750,7 +782,14 @@ def main() -> int:
                     )
                     if args.watch and open_count > 0 and (et.minute % 5 != 0 or et.time() >= entry_end_t):
                         assert book is not None
-                        out = run_mark_cycle(client, store, book, now, now_fn=lambda: datetime.now(timezone.utc))
+                        out = run_mark_cycle(
+                            client,
+                            store,
+                            book,
+                            now,
+                            now_fn=lambda: datetime.now(timezone.utc),
+                            archive_tap=research_tap,
+                        )
                     else:
                         out = run_scan_cycle(
                             client,
@@ -760,6 +799,7 @@ def main() -> int:
                             now,
                             allow_new_entries=allow_new,
                             now_fn=lambda: datetime.now(timezone.utc),
+                            archive_tap=research_tap,
                         )
                     _check_quota(client.monthly_remaining)
                     print(json.dumps(out, ensure_ascii=False), flush=True)
@@ -795,6 +835,10 @@ def main() -> int:
                         print(json.dumps({"discord": "FAILED", "channel": "report", "reason": str(exc)}),
                               file=sys.stderr)
             finally:
+                if research_tap is not None:
+                    research_tap.close()
+                if research_arch is not None:
+                    research_arch.close()
                 store.close()
                 if book:
                     book.close()

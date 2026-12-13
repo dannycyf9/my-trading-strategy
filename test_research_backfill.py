@@ -842,6 +842,112 @@ class ResearchBackfillTests(unittest.TestCase):
                 plan_inc["first_time_full_cost"],
             )
 
+    def test_r1_02_flow_history_backfill_and_peripheral_tiered_sampling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            arch = ra.ResearchArchive(ws / "state/research")
+            cp = rb.BackfillCheckpointStore(ws / "state/research/backfill_state.sqlite3")
+            fvs = rb.FlowVersionStore(ws / "state/research/flow_versions.sqlite3")
+            try:
+                flow_calls: list[str] = []
+
+                def fake_opener(req, timeout=15):
+                    url = req.full_url
+                    flow_calls.append(url)
+                    if url.endswith("/v1/discover"):
+                        return _FakeHTTPResponse(
+                            {
+                                "data": {
+                                    "available": True,
+                                    "quota": {"monthly_remaining": 67_000},
+                                    "capabilities_detail": {"flow.flow_trades": {"available": True}},
+                                }
+                            }
+                        )
+                    if "date=2026-10-01" in url or "date=2026-10-02" in url:
+                        if "date=2026-10-01" in url:
+                            raise _http_err(404, {"error": {"code": "DATA_UNAVAILABLE", "message": "before earliest", "earliest_date": "2026-10-02"}})
+                    return _FakeHTTPResponse(
+                        {
+                            "data": {
+                                "items": [
+                                    {
+                                        "aggregate_id": "agg-hist-1",
+                                        "contract_symbol": "QQQ261009C00500000",
+                                        "premium_usd": 310_000.0,
+                                        "occurred_at_utc": "2026-10-02T14:40:00+00:00",
+                                        "poll_visible_at_utc": "2026-10-02T14:41:00+00:00",
+                                    }
+                                ]
+                            }
+                        }
+                    )
+
+                cli = nightwatch_client.NightwatchClient(
+                    key="k",
+                    opener=fake_opener,
+                    min_interval_seconds=0.0,
+                    max_in_flight=1,
+                    sleep_fn=lambda _: None,
+                )
+                bf_res = rb.execute_flow_history_backfill(
+                    cli,
+                    arch,
+                    cp,
+                    fvs,
+                    start_date="2026-10-01",
+                    end_date="2026-10-02",
+                    execute=True,
+                )
+                self.assertEqual(bf_res["status"], "PARTIAL")
+                self.assertEqual(bf_res["earliest_date_discovered"], "2026-10-02")
+                self.assertEqual(bf_res["flow_versions_written"], 1)
+                # Backfill rows marked research_only_no_early_entry=True
+                self.assertEqual(fvs.visible_signals_at(as_of_utc="2026-10-02T15:00:00+00:00"), [])
+                self.assertEqual(len(fvs.visible_signals_at(as_of_utc="2026-10-02T15:00:00+00:00", include_research_only=True)), 1)
+
+                # Junkman #3 offline peripheral tiered sampling simulator
+                # Archive SPX (must be excluded), NVDA (open position -> excluded), QQQ & META (peripheral)
+                sim_recs = []
+                base_et = datetime(2026, 12, 4, 11, 30, tzinfo=ET)
+                for m in range(0, 30, 5):  # 11:30..11:55 (6 buckets)
+                    ev = (base_et + timedelta(minutes=m)).astimezone(UTC).isoformat()
+                    for tk, gex in (("SPX", 9_000_000.0), ("NVDA", 5_000_000.0), ("QQQ", 2_000_000.0 if m != 5 else 8_000_000.0), ("META", 3_000_000.0)):
+                        sim_recs.append(
+                            {
+                                "ticker": tk,
+                                "event_at_utc": ev,
+                                "payload": {
+                                    "ticker": tk,
+                                    "generated_at": ev,
+                                    "cells": [{"strike_usd": 100.0, "net_dealer_gex_usd": gex}],
+                                },
+                            }
+                        )
+                sim10 = rb.simulate_peripheral_tiered_sampling(
+                    sim_recs,
+                    midday_interval_min=10,
+                    open_position_tickers=("NVDA",),
+                )
+                self.assertEqual(sim10["excluded_core_tickers"], ["NVDA", "SPX"])
+                self.assertEqual(sim10["skipped_core_records"], 12)
+                self.assertEqual(sim10["baseline_calls"], 12)
+                self.assertEqual(sim10["tiered_calls"], 6)
+                self.assertEqual(sim10["calls_saved"], 6)
+                self.assertGreater(sim10["missed_signal_candidates"], 0)
+                self.assertGreater(sim10["rank_changes"], 0)
+
+                sim15 = rb.simulate_peripheral_tiered_sampling(
+                    sim_recs,
+                    midday_interval_min=15,
+                    open_position_tickers=("NVDA",),
+                )
+                self.assertEqual(sim15["tiered_calls"], 4)
+            finally:
+                fvs.close()
+                cp.close()
+                arch.close()
+
 
 if __name__ == "__main__":
     unittest.main()

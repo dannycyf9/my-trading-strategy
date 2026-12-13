@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from local_paper import ShadowBook
+import research_archive as ra
 import spx_backtest as sb
 from spx_vertical import compute_vertical_economics
 
@@ -685,6 +687,227 @@ class SpxBacktestTests(unittest.TestCase):
         unwrapped = sb._unwrap_archived_snapshot(env)
         _, _, vis = sb.snapshot_visible_at(unwrapped)
         self.assertEqual(vis, datetime(2026, 12, 4, 14, 35, 7, tzinfo=UTC))
+
+    def test_r1_02_exit_quote_plan_and_closed_loop_replay_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            arch_dir = ws / "state/research"
+            arch = ra.ResearchArchive(arch_dir)
+            try:
+                # Day 1 (2026-12-03): 5m-only cache day -> MUST refuse 5m->1m split
+                d1 = "2026-12-03"
+                snaps_5m, _, _, _, _, _ = _build_call_candidate_session(d1, n_snaps=8)
+                bars_5m = [
+                    {
+                        "end_at": (datetime(2026, 12, 3, 14, 35, tzinfo=UTC) + timedelta(minutes=5 * k)).isoformat(),
+                        "open": 7400.0,
+                        "high": 7401.0,
+                        "low": 7399.0,
+                        "close": 7400.0,
+                    }
+                    for k in range(8)
+                ]
+                arch.append_records(
+                    [
+                        {
+                            "record_key": f"spx_bars_5m_local_cache:{d1}:{b['end_at']}",
+                            "dataset": "spx_bars_5m_local_cache",
+                            "session_date_et": d1,
+                            "ticker": "SPX",
+                            "event_at_utc": b["end_at"],
+                            "payload": b,
+                        }
+                        for b in bars_5m
+                    ]
+                )
+
+                # Day 2 (2026-12-04): full 1m bars + snapshots + PIT quotes (with 1 missing spot minute & force-close missing quote)
+                d2 = "2026-12-04"
+                snaps2, bars_1m2, _, _, _, _ = _build_call_candidate_session(d2, n_snaps=16)
+                p1_d2 = sb.run_spx_pass1_signals(session_date_et=d2, snapshots=snaps2, bars_1m=bars_1m2)
+                cand0 = [s for s in p1_d2["signals"] if s["status"] == "CANDIDATE_NEEDS_QUOTE"][0]
+                dec_t = datetime.fromisoformat(cand0["decision_now_utc"])
+                # Remove two consecutive 1m bars (>90s gap) while position open so missing_spot_minutes triggers!
+                miss_targets = {
+                    (dec_t + timedelta(minutes=2)).replace(second=0, microsecond=0),
+                    (dec_t + timedelta(minutes=3)).replace(second=0, microsecond=0),
+                }
+                bars_with_gap = [
+                    b for b in bars_1m2
+                    if (datetime.fromisoformat(b["bar_at"]) + timedelta(minutes=1)).replace(second=0, microsecond=0) not in miss_targets
+                ]
+                arch.append_records(
+                    [
+                        {
+                            "record_key": f"spx_heatmap_5m_history:{d2}:{k}",
+                            "dataset": "spx_heatmap_5m_history",
+                            "session_date_et": d2,
+                            "ticker": "SPX",
+                            "event_at_utc": s["data"]["generated_at"],
+                            "payload": {
+                                "minute_at": s["data"]["generated_at"],
+                                "spot_usd": s["data"]["spot_usd"],
+                                "cells": s["data"]["cells"],
+                            },
+                            "metadata": {"received_at_known": False},
+                        }
+                        for k, s in enumerate(snaps2)
+                    ]
+                    + [
+                        {
+                            "record_key": f"spx_bars_1m_history:{d2}:{b['bar_at']}",
+                            "dataset": "spx_bars_1m_history",
+                            "session_date_et": d2,
+                            "ticker": "SPX",
+                            "event_at_utc": b["bar_at"],
+                            "payload": b,
+                        }
+                        for b in bars_with_gap
+                    ]
+                    + [
+                        {
+                            "record_key": f"spx_pit_entry:{d2}:{sb._format_et_time_param(dec_t.astimezone(ET))}:{cand0['short_symbol']}",
+                            "dataset": "spx_option_pit_quote",
+                            "session_date_et": d2,
+                            "ticker": cand0["short_symbol"],
+                            "event_at_utc": dec_t.isoformat(),
+                            "received_at_utc": dec_t.isoformat(),
+                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "quoted_at": dec_t.isoformat(), "bid_usd": 3.0, "ask_usd": 3.1}},
+                            "metadata": {"received_at_known": False},
+                        },
+                        {
+                            "record_key": f"spx_pit_entry:{d2}:{sb._format_et_time_param(dec_t.astimezone(ET))}:{cand0['long_symbol']}",
+                            "dataset": "spx_option_pit_quote",
+                            "session_date_et": d2,
+                            "ticker": cand0["long_symbol"],
+                            "event_at_utc": dec_t.isoformat(),
+                            "received_at_utc": dec_t.isoformat(),
+                            "payload": {"data": {"contract_symbol": cand0["long_symbol"], "quoted_at": dec_t.isoformat(), "bid_usd": 1.3, "ask_usd": 1.4}},
+                            "metadata": {"received_at_known": False},
+                        },
+                        # Already-archived exit quote for +1m (should be deduplicated/reused by plan_exit_quote_backfill)
+                        {
+                            "record_key": f"spx_pit_exit:{d2}:{sb._format_et_time_param((dec_t + timedelta(minutes=1)).astimezone(ET))}:{cand0['short_symbol']}",
+                            "dataset": "spx_option_pit_quote",
+                            "session_date_et": d2,
+                            "ticker": cand0["short_symbol"],
+                            "event_at_utc": (dec_t + timedelta(minutes=1)).isoformat(),
+                            "received_at_utc": (dec_t + timedelta(minutes=1)).isoformat(),
+                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "quoted_at": (dec_t + timedelta(minutes=1)).isoformat(), "bid_usd": 2.9, "ask_usd": 3.0}},
+                            "metadata": {"received_at_known": False},
+                        },
+                    ]
+                )
+            finally:
+                arch.close()
+
+            eval_path = ws / "entry_eval.json"
+            eval_path.write_text(
+                json.dumps(
+                    {
+                        "passed_candidates": [
+                            {
+                                "session_date_et": d1,
+                                "decision_now_utc": "2026-12-03T15:05:00+00:00",
+                                "short_symbol": "SPXW261203C07410000",
+                                "long_symbol": "SPXW261203C07415000",
+                            },
+                            {
+                                "session_date_et": d2,
+                                "bucket_at": cand0["bucket_at"],
+                                "decision_now_utc": dec_t.isoformat(),
+                                "short_symbol": cand0["short_symbol"],
+                                "long_symbol": cand0["long_symbol"],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            exit_plan_path = ws / "exit_plan.json"
+            rc_plan = sb.main(
+                [
+                    "--root-dir", str(ws),
+                    "--research-dir", str(arch_dir),
+                    "--plan-exit-quotes",
+                    "--entry-eval-json", str(eval_path),
+                    "--avg-hold-minutes", "5",
+                    "--report-json", str(exit_plan_path),
+                ]
+            )
+            self.assertEqual(rc_plan, 0)
+            ep = json.loads(exit_plan_path.read_text(encoding="utf-8"))
+            self.assertEqual(ep["refused_5m_to_1m_split_days"], [d1])
+            self.assertEqual(ep["eligible_1m_days_count"], 1)
+            self.assertEqual(ep["reused_archived_quotes_count"], 1)
+            # 5 minutes * 2 legs - 1 reused = 9 units
+            self.assertEqual(ep["deduplicated_new_exit_units_total"], 9)
+
+            # Closed-loop --replay-backtest CLI: covers missing spot minute + missing force-close quote at 13:00 ET
+            replay_out = ws / "replay_report.json"
+            rc_rep = sb.main(
+                [
+                    "--root-dir", str(ws),
+                    "--research-dir", str(arch_dir),
+                    "--replay-backtest",
+                    "--start", d2,
+                    "--end", d2,
+                    "--run-id", "cli_test_1",
+                    "--out-dir", str(ws / "bt_runs"),
+                    "--report-json", str(replay_out),
+                ]
+            )
+            self.assertEqual(rc_rep, 0)
+            rep = json.loads(replay_out.read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "COMPLETED")
+            self.assertEqual(rep["sessions_count"], 1)
+            self.assertGreaterEqual(len(rep["missing_spot_minutes"]), 1)
+            self.assertGreater(len(rep["incremental_quote_plan"]), 0)
+            d0 = rep["by_delay"]["delay_0s"]
+            self.assertGreaterEqual(d0["aggregate_summary"]["unresolved_open_count"], 1)
+            self.assertGreaterEqual(len(d0["sessions"][d2]["pass2"]["unresolved_open_positions"]), 1)
+
+            # Test normal TP exit in closed-loop archive replay when exit quote hits take-profit
+            arch2 = ra.ResearchArchive(arch_dir)
+            try:
+                exit_t = dec_t + timedelta(minutes=1)
+                arch2.append_records(
+                    [
+                        {
+                            "record_key": f"spx_pit_exit:{d2}:{sb._format_et_time_param(exit_t.astimezone(ET))}:{cand0['short_symbol']}",
+                            "dataset": "spx_option_pit_quote",
+                            "session_date_et": d2,
+                            "ticker": cand0["short_symbol"],
+                            "event_at_utc": exit_t.isoformat(),
+                            "received_at_utc": exit_t.isoformat(),
+                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "quoted_at": exit_t.isoformat(), "bid_usd": 0.2, "ask_usd": 0.3}},
+                            "metadata": {"received_at_known": False},
+                        },
+                        {
+                            "record_key": f"spx_pit_exit:{d2}:{sb._format_et_time_param(exit_t.astimezone(ET))}:{cand0['long_symbol']}",
+                            "dataset": "spx_option_pit_quote",
+                            "session_date_et": d2,
+                            "ticker": cand0["long_symbol"],
+                            "event_at_utc": exit_t.isoformat(),
+                            "received_at_utc": exit_t.isoformat(),
+                            "payload": {"data": {"contract_symbol": cand0["long_symbol"], "quoted_at": exit_t.isoformat(), "bid_usd": 0.1, "ask_usd": 0.1}},
+                            "metadata": {"received_at_known": False},
+                        },
+                    ]
+                )
+            finally:
+                arch2.close()
+            rep_tp = sb.run_replay_backtest_from_archive(
+                arch_dir,
+                start_date=d2,
+                end_date=d2,
+                out_dir=ws / "bt_runs",
+                run_id="cli_test_tp",
+                root_dir=ws,
+            )
+            agg_tp = rep_tp["by_delay"]["delay_0s"]["aggregate_summary"]
+            self.assertEqual(agg_tp["closed_count"], 1)
+            self.assertEqual(agg_tp["exit_buckets"]["TP_TARGET"], 1)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import research_archive as ra
 from discord_notifier import DeliveryError, deliver
 from flow_paper import (
     DEFAULT_DECISION_LOG,
@@ -646,6 +647,7 @@ def run_flow_mark_cycle(
     *,
     ledgers: tuple[str, ...] | None = None,
     now_fn: Callable[[], datetime] | None = None,
+    archive_tap: Any | None = None,
 ) -> dict[str, Any]:
     et = now_et.astimezone(ET)
     all_open = book.open_positions()
@@ -766,13 +768,37 @@ def run_flow_mark_cycle(
             if row["ledger"] == "MAIN":
                 shadow_events.append({**closed, "status": "SHADOW_CLOSE"})
 
-    return {
+    result_payload = {
         "status": "FLOW_MARK",
         "checked_at": quote_now.isoformat(),
         "open_count": len(book.open_positions()),
         "marked_count": len(open_rows),
         "shadow_events": shadow_events,
     }
+    if archive_tap is not None:
+        q_now_iso = quote_now.astimezone(timezone.utc).isoformat()
+        session = quote_now.astimezone(ET).date().isoformat()
+        for sym, q in quotes.items():
+            archive_tap.tap_record(
+                record_key=f"flow_option_quote:{sym}:{q.get('quoted_at') or q_now_iso}",
+                dataset="flow_option_quote",
+                session_date_et=session,
+                ticker=str(sym),
+                event_at_utc=str(q.get("quoted_at") or q_now_iso),
+                received_at_utc=q_now_iso,
+                payload=q,
+                metadata={"source": "flow_monitor.run_flow_mark_cycle"},
+            )
+        archive_tap.tap_decision(
+            audit_id=f"flow_mark:{q_now_iso}",
+            engine="flow_monitor",
+            session_date_et=session,
+            ticker="MULTI",
+            decided_at_utc=q_now_iso,
+            status="FLOW_MARK",
+            payload=result_payload,
+        )
+    return result_payload
 
 
 def _safe_deliver(event: dict[str, Any], *, channel: str | None = None) -> None:
@@ -1009,6 +1035,8 @@ def main() -> int:
     group.add_argument("--summary", action="store_true", help="print FlowBook JSON summary")
     parser.add_argument("--shadow", action="store_true", help="use durable local shadow ledger")
     parser.add_argument("--discord", action="store_true", help="send notifications to Discord")
+    parser.add_argument("--no-research-archive", action="store_true", help="disable automatic passive research archive tap")
+    parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="research archive root directory")
     args = parser.parse_args()
 
     if args.summary:
@@ -1062,6 +1090,11 @@ def main() -> int:
 
             book = FlowBook()
             hm_cache = HeatmapCache()
+            research_arch, research_tap = ra.create_engine_archive_tap(
+                "flow_monitor",
+                root_dir=args.research_archive_dir,
+                enabled=not args.no_research_archive,
+            )
             quota_warned = False
             quota_paused = False
 
@@ -1117,6 +1150,7 @@ def main() -> int:
                                     et,
                                     ledgers=None,
                                     now_fn=lambda: datetime.now(ET),
+                                    archive_tap=research_tap,
                                 )
                                 print(json.dumps(final_mark, ensure_ascii=False), flush=True)
                                 if args.discord and final_mark.get("shadow_events"):
@@ -1169,6 +1203,7 @@ def main() -> int:
                             et,
                             ledgers=tuple(ledgers_to_mark),
                             now_fn=lambda: datetime.now(ET),
+                            archive_tap=research_tap,
                         )
                         if "F1_SHADOW" in ledgers_to_mark:
                             last_f1_mark_at = et
@@ -1204,6 +1239,7 @@ def main() -> int:
                             et,
                             allow_new_entries=allow_new,
                             now_fn=lambda: datetime.now(ET),
+                            archive_tap=research_tap,
                         )
                         print(json.dumps(scan_out, ensure_ascii=False), flush=True)
                         if args.discord and scan_out.get("shadow_events"):
@@ -1223,6 +1259,10 @@ def main() -> int:
                         print(json.dumps({"discord": "FAILED", "channel": "report", "reason": str(exc)}),
                               file=sys.stderr)
             finally:
+                if research_tap is not None:
+                    research_tap.close()
+                if research_arch is not None:
+                    research_arch.close()
                 book.close()
         except (NightwatchError, DataUnavailable, FlowBookError) as exc:
             print(json.dumps({"status": "STARTUP_FAILURE", "reason": str(exc)}), file=sys.stderr)

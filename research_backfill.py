@@ -1969,12 +1969,239 @@ def execute_spx_pass2_entry_screen(
     }
 
 
+def execute_flow_history_backfill(
+    client: NightwatchClient | Any,
+    archive: ra.ResearchArchive,
+    checkpoints: BackfillCheckpointStore,
+    flow_store: FlowVersionStore,
+    *,
+    start_date: str = "2026-10-02",
+    end_date: str = "2026-12-11",
+    execute: bool = False,
+    policy: BudgetPolicy = BudgetPolicy(),
+    retry_paused_permission: bool = False,
+    min_premium_usd: float = 200_000.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Execute serial Flow historical backfill (`in_flight=1`) with versioned `research_only_no_early_entry=True` ingestion (R1-02)."""
+    if not execute:
+        raise BackfillExecutionDisabledError("execute_flow_history_backfill requires execute=True")
+
+    trading_days = _trading_days_between(start_date, end_date)
+    runner = BackfillRunner(
+        client,
+        archive,
+        checkpoints,
+        policy=policy,
+        sleep_fn=sleep_fn,
+    )
+    disc_before = runner.preflight_discover(execute=True, required_commands=("flow.flow_trades",))
+    quota_before = int(disc_before["data"]["quota"]["monthly_remaining"])
+
+    day_results: list[dict[str, Any]] = []
+    halted_status: str | None = None
+    had_partial = False
+    skipped_before_earliest = 0
+    flow_written = 0
+
+    for d in trading_days:
+        ds = d.isoformat()
+        earliest = runner.earliest_date_by_dataset.get("flow_trades_history")
+        if earliest and ds < earliest:
+            skipped_before_earliest += 1
+            day_results.append({"session_date_et": ds, "status": "SKIPPED_BEFORE_EARLIEST_DATE", "earliest_date": earliest})
+            continue
+
+        def _make_flow_record(row: dict[str, Any], _page_idx: int, day_str: str = ds) -> dict[str, Any]:
+            nonlocal flow_written
+            agg_id = str(row.get("aggregate_id") or row.get("id") or row.get("trade_id") or ra._content_hash(row)[:16])
+            sym = str(row.get("contract_symbol") or row.get("symbol") or "UNKNOWN").strip().upper()
+            prem = float(row.get("premium_usd") or row.get("notional_usd") or 0.0)
+            occ_iso = str(row.get("occurred_at_utc") or row.get("executed_at") or row.get("timestamp") or f"{day_str}T14:30:00+00:00")
+            vis_iso = str(row.get("poll_visible_at_utc") or row.get("visible_at") or occ_iso)
+            obs_iso = str(row.get("threshold_crossed_at_utc") or row.get("observed_at_utc") or vis_iso)
+            ver_res = flow_store.ingest_aggregate(
+                aggregate_id=agg_id,
+                session_date_et=day_str,
+                contract_symbol=sym,
+                premium_usd=prem,
+                occurred_at_utc=occ_iso,
+                observed_at_utc=obs_iso,
+                poll_visible_at_utc=vis_iso,
+                payload=row,
+                source_kind="BACKFILL_AGGREGATE",
+                threshold_usd=min_premium_usd,
+                research_only_no_early_entry=True,
+            )
+            if ver_res.get("action") == "WRITTEN":
+                flow_written += 1
+            return {
+                "record_key": f"flow_trades_history:{day_str}:{agg_id}",
+                "dataset": "flow_trades_history",
+                "session_date_et": day_str,
+                "ticker": sym,
+                "event_at_utc": occ_iso,
+                "payload": row,
+                "metadata": {"source": "backfill.flow_trades", "research_only_no_early_entry": True},
+            }
+
+        res = runner.run_paginated_task(
+            execute=True,
+            task_key=f"flow_trades:{ds}",
+            bucket="FLOW",
+            dataset="flow_trades_history",
+            session_date_et=ds,
+            ticker="FLOW",
+            fetch_page=lambda cur, day_str=ds: client.flow_trades(
+                {"date": day_str, "limit": 25, **({"cursor": cur} if cur else {})}
+            ),
+            estimated_units_per_page=1,
+            make_record=_make_flow_record,
+            pilot=False,
+            max_pages=200,
+            required_command="flow.flow_trades",
+            retry_paused_permission=retry_paused_permission,
+        )
+        day_results.append(res)
+        if res["status"] == "SKIPPED_404":
+            had_partial = True
+        elif res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
+            halted_status = res["status"]
+            break
+
+    disc_after = runner.preflight_discover(execute=True)
+    quota_after = int(disc_after["data"]["quota"]["monthly_remaining"])
+    return {
+        "action": "execute_flow_history_backfill",
+        "status": halted_status or ("PARTIAL" if had_partial else "COMPLETED"),
+        "start_date": start_date,
+        "end_date": end_date,
+        "serial_in_flight": 1,
+        "skipped_before_earliest_count": skipped_before_earliest,
+        "earliest_date_discovered": runner.earliest_date_by_dataset.get("flow_trades_history"),
+        "flow_versions_written": flow_written,
+        "quota_before_discover": quota_before,
+        "quota_after_discover": quota_after,
+        "actual_units_spent_discover": max(0, quota_before - quota_after),
+        "flow_spent_total_ledger": checkpoints.spent_by_bucket().get("FLOW", 0),
+        "day_results": day_results,
+    }
+
+
+def simulate_peripheral_tiered_sampling(
+    records_or_archive: ra.ResearchArchive | Sequence[dict[str, Any]],
+    *,
+    midday_interval_min: int = 10,
+    tickers: Sequence[str] | None = None,
+    open_position_tickers: Sequence[str] = (),
+    midday_start_hm: tuple[int, int] = (11, 30),
+    midday_end_hm: tuple[int, int] = (14, 0),
+) -> dict[str, Any]:
+    """Offline Junkman #3 simulation: evaluate 10m/15m midday sampling ONLY on peripheral watchlist tickers (SPX & open positions excluded)."""
+    if midday_interval_min not in (10, 15):
+        raise ValueError("midday_interval_min must be 10 or 15")
+
+    excluded_core = {"SPX", *{str(t or "").strip().upper() for t in open_position_tickers if str(t or "").strip()}}
+    if isinstance(records_or_archive, ra.ResearchArchive):
+        raw_records = list(records_or_archive.read_latest_records(dataset="gex_heatmap_5m"))
+    else:
+        raw_records = list(records_or_archive)
+
+    want_tickers = {str(t).strip().upper() for t in tickers if str(t).strip()} if tickers is not None else None
+    skipped_core_records = 0
+    peripheral_rows: list[dict[str, Any]] = []
+    start_m = midday_start_hm[0] * 60 + midday_start_hm[1]
+    end_m = midday_end_hm[0] * 60 + midday_end_hm[1]
+
+    for rec in raw_records:
+        p = rec.get("payload") if isinstance(rec.get("payload"), dict) else rec
+        data = p.get("data", p) if isinstance(p, dict) else {}
+        if not isinstance(data, dict):
+            continue
+        tk = str(data.get("ticker") or rec.get("ticker") or "").strip().upper()
+        if not tk:
+            continue
+        if tk in excluded_core:
+            skipped_core_records += 1
+            continue
+        if want_tickers is not None and tk not in want_tickers:
+            continue
+        ev_raw = rec.get("event_at_utc") or data.get("generated_at") or data.get("minute_at")
+        dt = ra._parse_iso_dt(ev_raw)
+        if dt is None:
+            continue
+        et = dt.astimezone(ET)
+        hm_min = et.hour * 60 + et.minute
+        in_midday = start_m <= hm_min < end_m
+        kept = (not in_midday) or (((hm_min - start_m) % midday_interval_min) == 0)
+        cells = data.get("cells") or []
+        max_abs_gex = max((abs(float(c.get("net_dealer_gex_usd") or 0.0)) for c in cells if isinstance(c, dict)), default=0.0)
+        has_signal = bool(rec.get("signal_candidate") or data.get("signal_candidate") or max_abs_gex >= 1_000_000.0)
+        peripheral_rows.append(
+            {
+                "ticker": tk,
+                "bucket_key": et.strftime("%Y-%m-%dT%H:%M"),
+                "session_date_et": et.date().isoformat(),
+                "in_midday": in_midday,
+                "kept": kept,
+                "max_abs_gex": max_abs_gex,
+                "has_signal": has_signal,
+            }
+        )
+
+    baseline_calls = len(peripheral_rows)
+    tiered_calls = sum(1 for r in peripheral_rows if r["kept"])
+    calls_saved = baseline_calls - tiered_calls
+    missed_midday_buckets = sum(1 for r in peripheral_rows if not r["kept"])
+    missed_signal_candidates = sum(1 for r in peripheral_rows if (not r["kept"]) and r["has_signal"])
+
+    # Compare per-bucket top-1 ticker rank under baseline vs forward-filled tiered state
+    by_bucket: dict[str, dict[str, dict[str, Any]]] = {}
+    for r in peripheral_rows:
+        by_bucket.setdefault(r["bucket_key"], {})[r["ticker"]] = r
+    last_tiered: dict[str, dict[str, Any]] = {}
+    rank_changes = 0
+    for bkey in sorted(by_bucket):
+        cur_map = by_bucket[bkey]
+        for tk, r in cur_map.items():
+            if r["kept"]:
+                last_tiered[tk] = r
+        base_top = max(cur_map.values(), key=lambda x: x["max_abs_gex"])["ticker"]
+        tier_pool = [last_tiered[tk] for tk in cur_map if tk in last_tiered]
+        if tier_pool:
+            tier_top = max(tier_pool, key=lambda x: x["max_abs_gex"])["ticker"]
+            if tier_top != base_top:
+                rank_changes += 1
+
+    # History repair of skipped 5m buckets costs 10 units per <=24 buckets per ticker-day
+    est_repair_pages = math.ceil(missed_midday_buckets / 24) if missed_midday_buckets > 0 else 0
+    est_repair_cost = est_repair_pages * 10
+    return {
+        "action": "simulate_peripheral_tiered_sampling",
+        "midday_interval_min": midday_interval_min,
+        "excluded_core_tickers": sorted(excluded_core),
+        "skipped_core_records": skipped_core_records,
+        "baseline_calls": baseline_calls,
+        "tiered_calls": tiered_calls,
+        "calls_saved": calls_saved,
+        "savings_pct": round(100.0 * calls_saved / baseline_calls, 2) if baseline_calls > 0 else 0.0,
+        "missed_midday_buckets": missed_midday_buckets,
+        "missed_signal_candidates": missed_signal_candidates,
+        "rank_changes": rank_changes,
+        "estimated_history_backfill_repair_units": est_repair_cost,
+        "backfill_break_even_note": (
+            "If skipped 5m buckets must later be repaired via heatmap_history (10 units/page), repair cost may offset or exceed live snapshot savings."
+        ),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline historical backfill planner & quota runner (Phase B)")
     parser.add_argument("--dry-run", action="store_true", help="Run zero-network quota & coverage estimation")
     parser.add_argument("--execute", action="store_true", help="Allow networked backfill execution (requires confirmation)")
     parser.add_argument("--execute-spx-pass1", action="store_true", help="Run Plan 1 SPX Pass-1 window download (requires --execute)")
     parser.add_argument("--execute-spx-entry-screen", action="store_true", help="Fetch PIT entry quotes for Pass-1 candidates (requires --execute)")
+    parser.add_argument("--execute-flow-history", action="store_true", help="Run serial Flow history backfill into FlowVersionStore (requires --execute)")
     parser.add_argument("--candidates-json", default=None, help="Path to Pass-1 summary JSON containing `candidates`")
     parser.add_argument("--start", default="2026-08-31", help="Start trading date YYYY-MM-DD")
     parser.add_argument("--end", default="2026-12-11", help="End trading date YYYY-MM-DD")
@@ -1986,14 +2213,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retry-paused-permission", action="store_true", help="Retry pages previously paused on HTTP 403 permission error")
     args = parser.parse_args(argv)
 
-    if (args.execute_spx_pass1 or args.execute_spx_entry_screen) and not args.execute:
-        parser.error("--execute-spx-pass1 / --execute-spx-entry-screen require explicit --execute")
+    if (args.execute_spx_pass1 or args.execute_spx_entry_screen or args.execute_flow_history) and not args.execute:
+        parser.error("--execute-spx-pass1 / --execute-spx-entry-screen / --execute-flow-history require explicit --execute")
 
     if args.execute and not args.dry_run:
-        client = NightwatchClient(max_in_flight=5)
+        in_flight_limit = 1 if args.execute_flow_history else 5
+        client = NightwatchClient(max_in_flight=in_flight_limit)
         arch = ra.ResearchArchive(Path(args.root_dir) / ra.DEFAULT_RESEARCH_DIR)
         cp = BackfillCheckpointStore(Path(args.root_dir) / DEFAULT_BACKFILL_DB)
         try:
+            if args.execute_flow_history:
+                fvs = FlowVersionStore(Path(args.root_dir) / DEFAULT_FLOW_VERSION_DB)
+                try:
+                    summary = execute_flow_history_backfill(
+                        client,
+                        arch,
+                        cp,
+                        fvs,
+                        start_date=args.start,
+                        end_date=args.end,
+                        execute=True,
+                        retry_paused_permission=bool(args.retry_paused_permission),
+                    )
+                finally:
+                    fvs.close()
+                if args.report_json:
+                    p_json = Path(args.report_json)
+                    p_json.parent.mkdir(parents=True, exist_ok=True)
+                    p_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                compact = {k: v for k, v in summary.items() if k != "day_results"}
+                compact["day_results_count"] = len(summary["day_results"])
+                print(json.dumps(compact, ensure_ascii=False, indent=2))
+                return 0
             if args.execute_spx_entry_screen:
                 if not args.candidates_json:
                     parser.error("--execute-spx-entry-screen requires --candidates-json")
