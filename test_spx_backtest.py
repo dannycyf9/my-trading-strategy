@@ -29,6 +29,7 @@ def _make_snapshot(
             "session_date_et": bucket_et.date().isoformat(),
             "spot_usd": spot,
             "generated_at": bucket_et.astimezone(UTC).isoformat(),
+            "expirations": [exp],
             "cells": cells,
         }
     }
@@ -430,6 +431,260 @@ class SpxBacktestTests(unittest.TestCase):
             self.assertEqual(ev["passed_entry_candidates"], 1)
             self.assertEqual(ev["unique_passed_days_count"], 1)
             self.assertEqual(ev["avg_net_credit_points"], 1.5)
+
+    def test_r0_01_2026_10_01_missing_buckets_detected_and_gap_task_created(self) -> None:
+        import research_archive as ra
+        import research_backfill as rb
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "research"
+            arch = ra.ResearchArchive(rdir)
+            try:
+                # Populate 2026-10-01 starting at 10:00 ET (14:00Z..16:55Z) -> missing [09:30, 10:00)
+                base_et = datetime(2026, 10, 1, 9, 30, tzinfo=ET)
+                items = []
+                for i in range(6, 42):
+                    b_et = base_et + timedelta(minutes=5 * i)
+                    items.append(
+                        {
+                            "record_key": f"hm:1001:{b_et.isoformat()}",
+                            "dataset": "spx_heatmap_5m_history",
+                            "session_date_et": "2026-10-01",
+                            "ticker": "SPX",
+                            "event_at_utc": b_et.astimezone(UTC).isoformat(),
+                            "payload": {
+                                "minute_at": b_et.astimezone(UTC).isoformat(),
+                                "expiration": "2026-10-01",
+                                "spot_usd": 7400.0,
+                                "cells": [{"strike_usd": 7400.0, "net_dealer_gex_usd": 500_000.0}],
+                            },
+                        }
+                    )
+                for m in range(210):
+                    t_et = base_et + timedelta(minutes=m)
+                    items.append(
+                        {
+                            "record_key": f"b:1001:{t_et.isoformat()}",
+                            "dataset": "spx_bars_1m_history",
+                            "session_date_et": "2026-10-01",
+                            "ticker": "SPX",
+                            "event_at_utc": t_et.astimezone(UTC).isoformat(),
+                            "payload": {
+                                "bar_at": t_et.astimezone(UTC).isoformat(),
+                                "open_usd": 7400.0,
+                                "high_usd": 7401.0,
+                                "low_usd": 7399.0,
+                                "close_usd": 7400.5,
+                            },
+                        }
+                    )
+                arch.append_records(items)
+            finally:
+                arch.close()
+
+            rep = sb.run_pass1_from_research_archive(rdir, start_date="2026-10-01", end_date="2026-10-01")
+            d1001 = rep["days"]["2026-10-01"]
+            self.assertEqual(d1001["status"], "PARTIAL_OR_GAP")
+            self.assertEqual(d1001["missing_buckets_count"], 6)
+            self.assertEqual(d1001["abnormal_waiting_count"], 6)
+            self.assertEqual(rep["complete_days"], 0)
+
+            gaps = rb.plan_gap_repair_tasks(rep)
+            self.assertEqual(len(gaps), 1)
+            self.assertEqual(gaps[0]["task_key"], "spx_hm_5m_gap:2026-10-01:0930_1000")
+            self.assertEqual(gaps[0]["missing_buckets_count"], 6)
+
+    def test_r0_02_bar_close_causality_and_missing_spot_still_executes_time_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "r002.sqlite3"
+            book = ShadowBook(db_path)
+            t_open = datetime(2026, 12, 4, 10, 50, tzinfo=ET)
+            q_open = {
+                "root": "SPXW",
+                "right": "C",
+                "short_strike": 7335.0,
+                "long_strike": 7340.0,
+                "short_bid": 11.00,
+                "short_ask": 11.20,
+                "long_bid": 9.20,
+                "long_ask": 9.40,
+                "quoted_at": t_open.astimezone(UTC).isoformat(),
+                "short_quoted_at": t_open.astimezone(UTC).isoformat(),
+                "long_quoted_at": t_open.astimezone(UTC).isoformat(),
+            }
+            book.open_from_candidate(
+                {
+                    "bucket_at": datetime(2026, 12, 4, 10, 45, tzinfo=ET).astimezone(UTC).isoformat(),
+                    "status": "RESEARCH_CANDIDATE",
+                    "new_observation": True,
+                    "side": "CALL_CREDIT",
+                    "spot_usd": 7325.0,
+                    "structures": ["CALL_RESISTANCE"],
+                    "invalidation_spot": 7340.0,
+                    "quote": q_open,
+                },
+                t_open,
+            )
+            book.close()
+
+            # Bar at 12:55 has close >= 7340 -> must NOT be visible at 12:55, only 12:56;
+            # NO spot bar at 13:00 ET, only valid option quote -> force close STILL runs!
+            qs = sb.OfflineQuoteStore()
+            t_1255 = datetime(2026, 12, 4, 12, 55, tzinfo=ET)
+            t_1256 = datetime(2026, 12, 4, 12, 56, tzinfo=ET)
+            t_1300 = datetime(2026, 12, 4, 13, 0, tzinfo=ET)
+            s_sym = "SPXW261204C07335000"
+            l_sym = "SPXW261204C07340000"
+            for mt in (t_1255, t_1256):
+                qs.add_quote(contract_symbol=s_sym, quoted_at=mt, bid_usd=10.8, ask_usd=11.0)
+                qs.add_quote(contract_symbol=l_sym, quoted_at=mt, bid_usd=9.3, ask_usd=9.5)
+            # Valid quote at 13:00 ET close
+            qs.add_quote(contract_symbol=s_sym, quoted_at=t_1300, bid_usd=2.0, ask_usd=2.2)
+            qs.add_quote(contract_symbol=l_sym, quoted_at=t_1300, bid_usd=1.0, ask_usd=1.1)
+
+            spot_bars = [
+                {"bar_at": t_1255.astimezone(UTC).isoformat(), "close_usd": 7342.0},
+            ]
+            p2 = sb.run_spx_pass2_replay(
+                pass1={"session_date_et": "2026-12-04", "bars_source_mode": "AGGREGATED_1M_STRICT", "signals": []},
+                quote_store=qs,
+                spot_ticks_1m=spot_bars,
+                isolated_book_path=db_path,
+                root_dir=Path(td),
+            )
+            # Verify 12:55 mark did NOT see bar_at=12:55 close=7342 (saw None), 12:56 saw 7342, 13:00 closed TIME_EXIT_13_ET even with missing spot!
+            mark_1255 = [d for d in p2["decisions"] if d["type"] == "MARK" and d["at"] == t_1255.astimezone(UTC).isoformat()][0]
+            mark_1256 = [d for d in p2["decisions"] if d["type"] == "MARK" and d["at"] == t_1256.astimezone(UTC).isoformat()][0]
+            mark_1300 = [d for d in p2["decisions"] if d["type"] == "MARK" and d["at"] == t_1300.astimezone(UTC).isoformat()][0]
+            self.assertIsNone(mark_1255["spot_usd"])
+            self.assertEqual(mark_1256["spot_usd"], 7342.0)
+            self.assertIsNone(mark_1300["spot_usd"])
+            self.assertEqual(mark_1300["status"], "SHADOW_CLOSE")
+            self.assertEqual(mark_1300["reason"], "TIME_EXIT_13_ET")
+            self.assertEqual(p2["summary"]["exit_buckets"]["TIME_FORCE_CLOSE"], 1)
+
+    def test_r0_03_r0_04_r0_05_and_r2_03_adversarial_counterexamples(self) -> None:
+        # R0-03: 15:50:01=1/1 followed by 15:50:04=0/0 -> query at 15:50:05 must NOT fallback to 1/1
+        qs = sb.OfflineQuoteStore()
+        sym = "SPXW261204C07335000"
+        qs.add_quote(contract_symbol=sym, quoted_at="2026-12-04T15:50:01Z", bid_usd=1.0, ask_usd=1.0)
+        qs.add_quote(contract_symbol=sym, quoted_at="2026-12-04T15:50:04Z", bid_usd=0.0, ask_usd=0.0)
+        res = qs.lookup([sym], datetime(2026, 12, 4, 15, 50, 5, tzinfo=UTC), session_date_et="2026-12-04")
+        self.assertEqual(res["data"]["quotes"], [])
+
+        # R0-04: reject missing quoted_at (as_of only), OCC mismatch, requested_at mismatch, and per-leg future leak
+        self.assertIsNone(
+            sb.parse_contract_at_time_quote(
+                {"data": {"contract_symbol": sym, "as_of": "2026-12-04T15:50:32.902Z", "bid_usd": 11.0, "ask_usd": 11.1}}
+            )
+        )
+        self.assertIsNone(
+            sb.parse_contract_at_time_quote(
+                {"data": {"contract_symbol": "WRONG", "quoted_at": "2026-12-04T15:50:32.902Z", "bid_usd": 11.0, "ask_usd": 11.1}},
+                expected_symbol=sym,
+            )
+        )
+        self.assertIsNone(
+            sb.parse_contract_at_time_quote(
+                {
+                    "data": {
+                        "contract_symbol": sym,
+                        "requested_at": "2026-12-04T15:50:32.000Z",
+                        "quoted_at": "2026-12-04T15:50:32.000Z",
+                        "bid_usd": 11.0,
+                        "ask_usd": 11.1,
+                    }
+                },
+                expected_symbol=sym,
+                expected_requested_at="2026-12-04T15:50:32.902Z",
+            )
+        )
+
+        # R0-04 per-leg future masking inside run_spx_pass2_replay
+        with tempfile.TemporaryDirectory() as td:
+            snaps, bars_1m, marks_1m, _, _, _ = _build_call_candidate_session("2026-12-04", n_snaps=16)
+            p1 = sb.run_spx_pass1_signals(session_date_et="2026-12-04", snapshots=snaps, bars_1m=bars_1m)
+            cand0 = [s for s in p1["signals"] if s["status"] == "CANDIDATE_NEEDS_QUOTE"][0]
+            dec_t = datetime.fromisoformat(cand0["decision_now_utc"])
+
+            qs2 = sb.OfflineQuoteStore()
+            # Short leg valid at dec_t; long leg valid only via clock skew +4s (should fail independent <= +2s rule!)
+            qs2.add_quote(contract_symbol=cand0["short_symbol"], quoted_at=dec_t, bid_usd=3.0, ask_usd=3.1)
+            qs2.add_quote(
+                contract_symbol=cand0["long_symbol"],
+                quoted_at=dec_t + timedelta(seconds=4),
+                received_at_utc=dec_t,
+                bid_usd=1.3,
+                ask_usd=1.4,
+            )
+            p2 = sb.run_spx_pass2_replay(
+                pass1={"session_date_et": "2026-12-04", "bars_source_mode": "AGGREGATED_1M_STRICT", "signals": [cand0]},
+                quote_store=qs2,
+                spot_ticks_1m=marks_1m,
+                isolated_book_path=Path(td) / "mask.sqlite3",
+                root_dir=Path(td),
+            )
+            self.assertEqual(p2["summary"]["closed_count"], 0)
+            self.assertEqual(p2["summary"]["open_count"], 0)
+
+            # R2-03: run_spx_backtest preserves existing files & isolates by run_id
+            bt_base = Path(td) / "bt.sqlite3"
+            r_run = sb.run_spx_backtest(
+                sessions={"2026-12-04": {"snapshots": snaps[:6], "bars_1m": bars_1m[:30], "quote_store": qs2, "spot_ticks_1m": []}},
+                isolated_book_path=bt_base,
+                root_dir=Path(td),
+                run_id="fixed_id",
+            )
+            self.assertIn("delay_0s", r_run["by_delay"])
+            with self.assertRaises(sb.BacktestSafetyError):
+                sb.run_spx_backtest(
+                    sessions={"2026-12-04": {"snapshots": snaps[:6], "bars_1m": bars_1m[:30], "quote_store": qs2, "spot_ticks_1m": []}},
+                    isolated_book_path=bt_base,
+                    root_dir=Path(td),
+                    run_id="fixed_id",
+                )
+
+            # R1-05: day 2 empty summary does NOT inherit day 1 closed trade
+            book_two = ShadowBook(Path(td) / "two_days.sqlite3")
+            book_two.db.execute(
+                """
+                INSERT INTO positions (
+                    id, session_date_et, status, side, short_symbol, long_symbol,
+                    short_strike, long_strike, credit_points, width_points, invalidation_spot,
+                    opened_at, open_quote_at, closed_at, close_reason, realized_pnl_usd, fees_usd
+                ) VALUES (
+                    'd1-1', '2026-12-03', 'CLOSED', 'CALL_CREDIT', 'S', 'L',
+                    7340, 7345, 1.5, 5.0, 7345.0,
+                    '2026-12-03T15:00:00+00:00', '2026-12-03T15:00:00+00:00',
+                    '2026-12-03T18:00:00+00:00', 'TIME_EXIT_EARLY_CLOSE_ET', 50.0, 4.0
+                )
+                """
+            )
+            book_two.db.commit()
+            s_d1 = sb.summarize_isolated_book(book_two, session_date_et="2026-12-03")
+            s_d2 = sb.summarize_isolated_book(book_two, session_date_et="2026-12-04")
+            book_two.close()
+            self.assertEqual(s_d1["closed_count"], 1)
+            self.assertEqual(s_d1["exit_buckets"]["TIME_FORCE_CLOSE"], 1)
+            self.assertEqual(s_d2["closed_count"], 0)
+            self.assertEqual(s_d2["realized_pnl_usd"], 0.0)
+
+        # R0-05: outer envelope received_at_utc propagated into visibility check
+        env = {
+            "received_at_utc": "2026-12-04T14:35:07+00:00",
+            "metadata": {"received_at_known": True},
+            "payload": {
+                "data": {
+                    "ticker": "SPX",
+                    "session_date_et": "2026-12-04",
+                    "generated_at": "2026-12-04T14:30:00+00:00",
+                    "spot_usd": 7400.0,
+                }
+            },
+        }
+        unwrapped = sb._unwrap_archived_snapshot(env)
+        _, _, vis = sb.snapshot_visible_at(unwrapped)
+        self.assertEqual(vis, datetime(2026, 12, 4, 14, 35, 7, tzinfo=UTC))
 
 
 if __name__ == "__main__":

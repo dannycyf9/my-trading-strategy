@@ -28,6 +28,7 @@ import sqlite3
 from statistics import median
 import time as wall_time
 from typing import Any
+import uuid
 from zoneinfo import ZoneInfo
 
 from local_paper import ShadowBook, ShadowError
@@ -192,10 +193,22 @@ def snapshot_visible_at(snapshot_payload: dict[str, Any]) -> tuple[str, datetime
         raise BacktestSafetyError("snapshot lacks generated_at/bucket_at")
     bucket_start_utc = _to_utc(str(raw_bucket))
     bucket_complete_utc = bucket_start_utc + timedelta(minutes=5)
+    arch_meta = snapshot_payload.get("_archive_metadata") if isinstance(snapshot_payload.get("_archive_metadata"), dict) else {}
+    recv_known = arch_meta.get("received_at_known", True)
     raw_recv = snapshot_payload.get("received_at_utc") or data.get("received_at_utc")
-    recv_utc = _to_utc(str(raw_recv)) if raw_recv else bucket_complete_utc
+    recv_utc = _to_utc(str(raw_recv)) if (raw_recv and recv_known) else bucket_complete_utc
     visible_utc = max(bucket_complete_utc, recv_utc)
     return bucket_start_utc.isoformat(), bucket_start_utc, visible_utc
+
+
+def _unwrap_archived_snapshot(env: dict[str, Any]) -> dict[str, Any]:
+    """Attach outer archive envelope latency metadata cleanly without mutating stored payload."""
+    payload = dict(env.get("payload") or {})
+    meta = dict(env.get("metadata") or {})
+    payload["_archive_metadata"] = meta
+    if env.get("received_at_utc") and meta.get("received_at_known", True):
+        payload["received_at_utc"] = env["received_at_utc"]
+    return payload
 
 
 @dataclass
@@ -247,35 +260,36 @@ class OfflineQuoteStore:
         out_quotes: list[dict[str, Any]] = []
         for sym in symbols:
             rows = self.quotes_by_symbol.get(sym.upper(), [])
-            best: dict[str, Any] | None = None
-            for row in rows:
-                if row["is_post_close_continuation"]:
-                    continue
-                q_dt = row["_quoted_dt"]
-                r_dt = row["_received_dt"]
-                if q_dt > as_of_utc or r_dt > as_of_utc:
-                    continue
-                if q_dt.astimezone(ET).date().isoformat() != sd:
-                    continue
-                if (as_of_utc - q_dt).total_seconds() > max_age_seconds:
-                    continue
-                bid = row["bid_usd"]
-                ask = row["ask_usd"]
-                if bid is None or ask is None or bid < 0 or ask < 0 or bid > ask:
-                    continue
-                if bid == 0.0 and ask == 0.0:
-                    # Reject degenerate all-zero quote rows
-                    continue
-                best = row
-            if best is not None:
-                out_quotes.append(
-                    {
-                        "contract_symbol": best["contract_symbol"],
-                        "quoted_at": best["quoted_at"],
-                        "bid_usd": best["bid_usd"],
-                        "ask_usd": best["ask_usd"],
-                    }
-                )
+            visible_rows = [
+                row
+                for row in rows
+                if not row["is_post_close_continuation"]
+                and row["_quoted_dt"] <= as_of_utc
+                and row["_received_dt"] <= as_of_utc
+                and row["_quoted_dt"].astimezone(ET).date().isoformat() == sd
+            ]
+            if not visible_rows:
+                continue
+            # R0-03: pick latest visible state FIRST; never fall back to an older quote if latest is bad/stale/zero
+            latest = visible_rows[-1]
+            if (as_of_utc - latest["_quoted_dt"]).total_seconds() > max_age_seconds:
+                continue
+            bid = latest["bid_usd"]
+            ask = latest["ask_usd"]
+            if bid is None or ask is None:
+                continue
+            if not (math.isfinite(bid) and math.isfinite(ask)) or bid < 0 or ask < 0 or bid > ask:
+                continue
+            if bid == 0.0 and ask == 0.0:
+                continue
+            out_quotes.append(
+                {
+                    "contract_symbol": latest["contract_symbol"],
+                    "quoted_at": latest["quoted_at"],
+                    "bid_usd": bid,
+                    "ask_usd": ask,
+                }
+            )
         return {"data": {"quotes": out_quotes}}
 
 
@@ -566,60 +580,129 @@ def run_spx_pass2_replay(
     clock = ReplayClock(datetime.fromisoformat(f"{session}T09:30:00-05:00").astimezone(UTC))
     client = ReplayQuoteClient(quote_store, clock, session_date_et=session)
 
-    # Sort causal spot marks chronologically
-    marks: list[tuple[datetime, float]] = []
+    # R0-02: Distinguish raw spot ticks (`at`) vs 1m bar close (`bar_at` visible at `bar_at + 1m`).
+    spot_obs: list[tuple[datetime, datetime, float]] = []
     for item in spot_ticks_1m:
-        t_raw = item.get("at") or item.get("bar_at") or item.get("end_at")
-        p_raw = item.get("spot_usd") if item.get("spot_usd") is not None else item.get("close")
-        if t_raw is None or p_raw is None:
+        if item.get("bar_at") is not None:
+            p_raw = item.get("close") if item.get("close") is not None else item.get("close_usd")
+            if p_raw is None:
+                continue
+            vis_t = _to_utc(str(item["bar_at"])) + timedelta(minutes=1)
+            spot_at_t = vis_t
+        elif item.get("end_at") is not None:
+            p_raw = item.get("close") if item.get("close") is not None else item.get("close_usd")
+            if p_raw is None:
+                p_raw = item.get("spot_usd")
+            if p_raw is None:
+                continue
+            vis_t = _to_utc(str(item["end_at"]))
+            spot_at_t = vis_t
+        else:
+            t_raw = item.get("at")
+            p_raw = item.get("spot_usd")
+            if t_raw is None or p_raw is None:
+                continue
+            vis_t = _to_utc(str(t_raw))
+            spot_at_t = vis_t
+        if vis_t.astimezone(ET).date().isoformat() != session:
             continue
-        t_utc = _to_utc(str(t_raw))
-        if t_utc.astimezone(ET).date().isoformat() != session:
-            continue
-        marks.append((t_utc, float(p_raw)))
-    marks.sort(key=lambda pair: pair[0])
+        spot_obs.append((vis_t, spot_at_t, float(p_raw)))
+    spot_obs.sort(key=lambda pair: pair[0])
 
     flat_utc = _session_flat_cutoff_utc(session)
-    # Build merged chronological event timeline: candidate signals & 1m marks
-    cand_signals = [s for s in pass1["signals"] if s["status"] == "CANDIDATE_NEEDS_QUOTE"]
+    d_sess = date.fromisoformat(session)
+    timer_start_utc = datetime.combine(d_sess, dtime(9, 31), tzinfo=ET).astimezone(UTC)
+
+    # Independent 1m strategy timer from 09:31 ET through flat_by ET (regular 13:00 / half-day early close)
     events: list[tuple[datetime, int, str, Any]] = []
+    cur_t = timer_start_utc
+    while cur_t <= flat_utc:
+        events.append((cur_t, 0, "MARK", None))
+        cur_t += timedelta(minutes=1)
+
+    cand_signals = [s for s in pass1["signals"] if s["status"] == "CANDIDATE_NEEDS_QUOTE"]
     for sig in cand_signals:
-        ev_t = _to_utc(sig["visible_at_utc"]) + timedelta(seconds=max(0, int(delay_seconds)))
+        dec_raw = sig.get("decision_now_utc") or sig["visible_at_utc"]
+        ev_t = _to_utc(str(dec_raw)) + timedelta(seconds=max(0, int(delay_seconds)))
         events.append((ev_t, 1, "SIGNAL", sig))
-    for mark_t, mark_spot in marks:
-        if mark_t <= flat_utc:
-            events.append((mark_t, 0, "MARK", mark_spot))
     events.sort(key=lambda e: (e[0], e[1]))
 
     decisions: list[dict[str, Any]] = []
     incremental_quote_plan: list[dict[str, Any]] = []
+    missing_spot_minutes: list[str] = []
     unresolved_open: list[dict[str, Any]] = []
     mtm_equity_points: list[dict[str, Any]] = []
+    spot_idx = 0
+    latest_spot: tuple[datetime, float] | None = None
 
     for ev_t, _, kind, payload in events:
         clock.now = ev_t
         clock.mono += 1.0
         ev_et = ev_t.astimezone(ET)
 
+        while spot_idx < len(spot_obs) and spot_obs[spot_idx][0] <= ev_t:
+            _, s_at, s_val = spot_obs[spot_idx]
+            latest_spot = (s_at, s_val)
+            spot_idx += 1
+
         if kind == "MARK":
-            spot = float(payload)
+            spot_val: float | None = None
+            spot_ts: datetime | None = None
+            if latest_spot is not None and (ev_t - latest_spot[0]) <= timedelta(seconds=90):
+                spot_ts, spot_val = latest_spot
             if _open_shadow_count(book) > 0:
-                res = book.evaluate_open(client, spot, ev_et, spot_at=ev_t, now_fn=lambda: ev_et, mono_fn=clock.mono_sec)
-                decisions.append({"at": ev_t.isoformat(), "type": "MARK", **res})
-                if res.get("status") == "SHADOW_CLOSED":
-                    pass
-                elif ev_t >= flat_utc:
-                    open_pos = _latest_open_position(book)
-                    unresolved_open.append(
-                        {
-                            "status": "UNRESOLVED_OPEN_POSITION",
-                            "urgent_review": True,
-                            "simulation_id": open_pos["id"] if open_pos else None,
-                            "reason": res.get("reason") or "MISSING_FORCE_CLOSE_QUOTE",
-                            "at": ev_t.isoformat(),
-                        }
+                if spot_val is None:
+                    missing_spot_minutes.append(ev_t.isoformat())
+                try:
+                    res = book.evaluate_open(
+                        client,
+                        spot_val,
+                        ev_et,
+                        spot_at=spot_ts,
+                        now_fn=lambda: ev_et,
+                        retry_delay_sec=0.0,
+                        sleep_fn=lambda _: None,
+                        mono_fn=clock.mono_sec,
                     )
-            mtm_equity_points.append({"at": ev_t.isoformat(), "spot_usd": spot})
+                    decisions.append({"at": ev_t.isoformat(), "type": "MARK", "spot_usd": spot_val, **res})
+                    if res.get("status") != "SHADOW_CLOSED" and ev_t >= flat_utc:
+                        open_pos = _latest_open_position(book)
+                        unresolved_open.append(
+                            {
+                                "status": "UNRESOLVED_OPEN_POSITION",
+                                "urgent_review": True,
+                                "simulation_id": open_pos["id"] if open_pos else None,
+                                "reason": res.get("reason") or "MISSING_FORCE_CLOSE_QUOTE",
+                                "at": ev_t.isoformat(),
+                            }
+                        )
+                except ShadowError as exc:
+                    open_pos = _latest_open_position(book)
+                    decisions.append(
+                        {"at": ev_t.isoformat(), "type": "MARK_ERROR", "spot_usd": spot_val, "reason": str(exc)}
+                    )
+                    if open_pos is not None:
+                        incremental_quote_plan.append(
+                            {
+                                "bucket_at": open_pos["id"],
+                                "at_utc": ev_t.isoformat(),
+                                "short_symbol": open_pos["short_symbol"],
+                                "long_symbol": open_pos["long_symbol"],
+                                "reason": f"EXIT_QUOTE_UNAVAILABLE:{str(exc)}",
+                            }
+                        )
+                    if ev_t >= flat_utc and open_pos is not None:
+                        unresolved_open.append(
+                            {
+                                "status": "UNRESOLVED_OPEN_POSITION",
+                                "urgent_review": True,
+                                "simulation_id": open_pos["id"],
+                                "reason": str(exc),
+                                "at": ev_t.isoformat(),
+                            }
+                        )
+            if spot_val is not None:
+                mtm_equity_points.append({"at": ev_t.isoformat(), "spot_usd": spot_val})
             continue
 
         # SIGNAL event
@@ -640,14 +723,23 @@ def run_spx_pass2_replay(
         q_map = {q["contract_symbol"]: q for q in q_list}
         sq = q_map.get(sig["short_symbol"])
         lq = q_map.get(sig["long_symbol"])
-        if sq is None or lq is None or float(sq["bid_usd"]) <= 0 or float(lq["ask_usd"]) <= 0:
+        sq_dt = _to_utc(sq["quoted_at"]) if sq is not None else None
+        lq_dt = _to_utc(lq["quoted_at"]) if lq is not None else None
+        # R0-04: validate EACH leg independently inside [ev_t - 15s, ev_t + 2s] BEFORE min()
+        leg_time_ok = (
+            sq_dt is not None
+            and lq_dt is not None
+            and (ev_t - timedelta(seconds=15) <= sq_dt <= ev_t + timedelta(seconds=2))
+            and (ev_t - timedelta(seconds=15) <= lq_dt <= ev_t + timedelta(seconds=2))
+        )
+        if not leg_time_ok or sq is None or lq is None or float(sq["bid_usd"]) <= 0 or float(lq["ask_usd"]) <= 0:
             incremental_quote_plan.append(
                 {
                     "bucket_at": sig["bucket_at"],
                     "at_utc": ev_t.isoformat(),
                     "short_symbol": sig["short_symbol"],
                     "long_symbol": sig["long_symbol"],
-                    "reason": "MISSING_OR_ZERO_ENTRY_QUOTE",
+                    "reason": "MISSING_OR_ZERO_ENTRY_QUOTE" if (sq is None or lq is None) else "LEG_QUOTE_STALE_OR_FUTURE",
                 }
             )
             decisions.append(
@@ -655,12 +747,13 @@ def run_spx_pass2_replay(
                     "at": ev_t.isoformat(),
                     "type": "SIGNAL_REJECTED_QUOTE",
                     "bucket_at": sig["bucket_at"],
-                    "reason": "MISSING_OR_ZERO_ENTRY_QUOTE",
+                    "reason": "MISSING_OR_ZERO_ENTRY_QUOTE" if (sq is None or lq is None) else "LEG_QUOTE_STALE_OR_FUTURE",
                 }
             )
             continue
 
-        quoted_at = min(_to_utc(sq["quoted_at"]), _to_utc(lq["quoted_at"])).isoformat()
+        assert sq_dt is not None and lq_dt is not None
+        quoted_at = min(sq_dt, lq_dt).isoformat()
         right = "P" if sig["chosen_side"] == "PUT_CREDIT" else "C"
         quote_dict = {
             "root": "SPXW",
@@ -741,7 +834,12 @@ def run_spx_pass2_replay(
             }
         )
 
-    summary = summarize_isolated_book(book, unresolved_open=unresolved_open, evidence_tier=evidence_tier)
+    summary = summarize_isolated_book(
+        book,
+        session_date_et=session,
+        unresolved_open=unresolved_open,
+        evidence_tier=evidence_tier,
+    )
     book.close()
     return {
         "session_date_et": session,
@@ -751,6 +849,7 @@ def run_spx_pass2_replay(
         "bars_source_mode": pass1["bars_source_mode"],
         "quote_calls_count": len(client.calls),
         "incremental_quote_plan": incremental_quote_plan,
+        "missing_spot_minutes": missing_spot_minutes,
         "unresolved_open_positions": unresolved_open,
         "decisions": decisions,
         "summary": summary,
@@ -759,15 +858,15 @@ def run_spx_pass2_replay(
 
 def _classify_exit_bucket(reason: str | None) -> str:
     r = str(reason or "").upper()
-    if "TIME_FORCE_CLOSE" in r or "FORCE_CLOSE" in r:
+    if r.startswith("TIME_EXIT_") or "TIME_FORCE_CLOSE" in r or "FORCE_CLOSE" in r:
         return "TIME_FORCE_CLOSE"
     if "SPOT_INVALIDATION" in r:
         return "SPOT_INVALIDATION"
-    if "LOSS_LIMIT" in r or "STOP" in r:
+    if "LOSS_LIMIT" in r or "STOP_LOSS" in r or "MAX_LOSS" in r:
         return "LOSS_LIMIT"
     if "TRAILING" in r or "RATCHET" in r:
         return "TRAILING_STOP"
-    if "TP" in r or "TARGET" in r or "PROFIT" in r:
+    if "TAKE_PROFIT" in r or "TP" in r or "TARGET" in r or "PROFIT_LOCK" in r:
         return "TP_TARGET"
     return "OTHER_CLOSED"
 
@@ -775,14 +874,27 @@ def _classify_exit_bucket(reason: str | None) -> str:
 def summarize_isolated_book(
     book: ShadowBook,
     *,
+    session_date_et: str | None = None,
     unresolved_open: list[dict[str, Any]] | None = None,
     evidence_tier: str = "B_PIT_RECONSTRUCTED",
 ) -> dict[str, Any]:
-    """Produce reconciled mutually-exclusive exit statistics for a single evidence tier."""
-    closed_rows = book.db.execute(
-        "SELECT * FROM positions WHERE status = 'CLOSED' ORDER BY closed_at ASC, id ASC"
-    ).fetchall()
-    open_rows = book.db.execute("SELECT * FROM positions WHERE status = 'OPEN' ORDER BY opened_at ASC, id ASC").fetchall()
+    """Produce reconciled mutually-exclusive exit statistics scoped to session or full book."""
+    if session_date_et is not None:
+        closed_rows = book.db.execute(
+            "SELECT * FROM positions WHERE status = 'CLOSED' AND session_date_et = ? ORDER BY closed_at ASC, id ASC",
+            (session_date_et,),
+        ).fetchall()
+        open_rows = book.db.execute(
+            "SELECT * FROM positions WHERE status = 'OPEN' AND session_date_et = ? ORDER BY opened_at ASC, id ASC",
+            (session_date_et,),
+        ).fetchall()
+    else:
+        closed_rows = book.db.execute(
+            "SELECT * FROM positions WHERE status = 'CLOSED' ORDER BY closed_at ASC, id ASC"
+        ).fetchall()
+        open_rows = book.db.execute(
+            "SELECT * FROM positions WHERE status = 'OPEN' ORDER BY opened_at ASC, id ASC"
+        ).fetchall()
 
     exit_buckets = {
         "TP_TARGET": 0,
@@ -857,16 +969,20 @@ def run_spx_backtest(
     delay_seconds_list: tuple[int, ...] = (0,),
     root_dir: Path | str = Path("."),
     evidence_tier: str = "B_PIT_RECONSTRUCTED",
+    run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run offline two-pass replay across multiple sessions separated by delay/tier."""
+    """Run offline two-pass replay inside an isolated `run_id` directory without overwriting existing DBs."""
     validate_isolated_book_path(isolated_book_path, root_dir=root_dir)
     base_path = Path(isolated_book_path)
+    rid = run_id or f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    run_dir = base_path.parent / f"{base_path.stem}_run_{rid}"
+    run_dir.mkdir(parents=True, exist_ok=True)
     by_delay: dict[str, Any] = {}
     for delay in delay_seconds_list:
-        delay_db = base_path.with_name(f"{base_path.stem}_d{delay}{base_path.suffix}")
+        delay_db = run_dir / f"{base_path.stem}_d{delay}{base_path.suffix}"
         validate_isolated_book_path(delay_db, root_dir=root_dir)
         if delay_db.exists():
-            delay_db.unlink()
+            raise BacktestSafetyError(f"Refusing to overwrite existing backtest DB: {delay_db}")
 
         session_results: dict[str, Any] = {}
         for sd in sorted(sessions):
@@ -1107,13 +1223,35 @@ def normalize_history_heatmap_item(item: dict[str, Any], session_date_et: str) -
     }
 
 
+def _expected_spx_window_buckets(session_date_et: str) -> list[str]:
+    """Return expected 5m Heatmap bucket start UTC ISO timestamps `[09:30, flat_by)` per trading calendar."""
+    d = date.fromisoformat(session_date_et)
+    if not mcal.is_nyse_trading_day(d):
+        return []
+    fh, fm = mcal.spx_vertical_flat_by_hm(d)
+    start_et = datetime.combine(d, dtime(9, 30), tzinfo=ET)
+    flat_et = datetime.combine(d, dtime(fh, fm), tzinfo=ET)
+    buckets: list[str] = []
+    cur = start_et
+    while cur < flat_et:
+        buckets.append(cur.astimezone(UTC).isoformat())
+        cur += timedelta(minutes=5)
+    return buckets
+
+
+def _format_et_time_param(dt_et: datetime) -> str:
+    if dt_et.microsecond:
+        return f"{dt_et:%H:%M:%S}.{dt_et.microsecond // 1000:03d}"
+    return dt_et.strftime("%H:%M:%S")
+
+
 def run_pass1_from_research_archive(
     research_dir: Path | str = Path("state/research"),
     *,
     start_date: str = "2026-08-31",
     end_date: str = "2026-12-11",
 ) -> dict[str, Any]:
-    """Run offline Pass-1 causal signal evaluation across all days in `state/research/`."""
+    """Run offline Pass-1 causal signal evaluation with calendar set-diff integrity checks."""
     import research_archive as ra
 
     start_d = date.fromisoformat(start_date)
@@ -1140,34 +1278,67 @@ def run_pass1_from_research_archive(
         backfilled_candidates = 0
 
         for ds in trading_days:
+            expected_buckets = _expected_spx_window_buckets(ds)
+            expected_set = set(expected_buckets)
+
             local_snaps_env = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
             hist_snaps_env = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
             bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
+            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
             bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
 
             source_origin = "LOCAL_9D_CACHE" if local_snaps_env else "BACKFILL_HISTORY"
+            snapshots: list[dict[str, Any]] = []
+            skipped_null_spot = 0
             if local_snaps_env:
-                snapshots = [env["payload"] for env in local_snaps_env]
-                skipped_null_spot = 0
+                snapshots = [_unwrap_archived_snapshot(env) for env in local_snaps_env]
             else:
-                snapshots = []
-                skipped_null_spot = 0
                 for env in hist_snaps_env:
                     norm = normalize_history_heatmap_item(env["payload"], ds)
                     if norm is None:
                         skipped_null_spot += 1
                     else:
+                        meta = dict(env.get("metadata") or {})
+                        meta.setdefault("received_at_known", False)
+                        norm["_archive_metadata"] = meta
                         snapshots.append(norm)
 
             bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
-            bars_5m = [env["payload"] for env in bars_5m_env] if (bars_1m is None and bars_5m_env) else None
+            if bars_1m is None and bars_5m_live_env:
+                bars_5m = [env["payload"] for env in bars_5m_live_env]
+            elif bars_1m is None and bars_5m_env:
+                bars_5m = [env["payload"] for env in bars_5m_env]
+            else:
+                bars_5m = None
+
+            # R0-01: calendar expected bucket set diff, duplicate & misaligned audit
+            observed_list: list[str] = []
+            duplicate_buckets: list[str] = []
+            misaligned_buckets: list[str] = []
+            seen_obs: set[str] = set()
+            for snap in snapshots:
+                b_iso, b_start, _ = snapshot_visible_at(snap)
+                b_et = b_start.astimezone(ET)
+                if b_et.minute % 5 != 0 or b_et.second != 0:
+                    misaligned_buckets.append(b_iso)
+                if b_iso in seen_obs:
+                    duplicate_buckets.append(b_iso)
+                seen_obs.add(b_iso)
+                observed_list.append(b_iso)
+            missing_buckets = sorted(expected_set - seen_obs)
 
             if not snapshots or (bars_1m is None and bars_5m is None):
                 gap_or_missing_days.append(ds)
                 days_out[ds] = {
                     "status": "MISSING_DATA",
                     "source_origin": source_origin,
+                    "expected_snapshots": len(expected_buckets),
                     "snapshots": len(snapshots),
+                    "missing_buckets_count": len(missing_buckets),
+                    "missing_buckets": missing_buckets,
+                    "skipped_null_spot_snapshots": skipped_null_spot,
+                    "duplicate_buckets_count": len(duplicate_buckets),
+                    "misaligned_buckets_count": len(misaligned_buckets),
                     "bars_1m_count": len(bars_1m or []),
                     "bars_5m_cache_count": len(bars_5m or []),
                     "candidates_count": 0,
@@ -1185,6 +1356,11 @@ def run_pass1_from_research_archive(
             unavail = [s for s in p1["signals"] if s["status"] == "DATA_UNAVAILABLE"]
             no_trade = [s for s in p1["signals"] if s["status"] == "NO_TRADE"]
             waiting = [s for s in p1["signals"] if s["status"] == "WAITING"]
+            abnormal_waiting = [
+                s["bucket_at"]
+                for s in waiting
+                if _to_utc(str(s["bucket_at"])).astimezone(ET).time() >= dtime(10, 0)
+            ]
 
             d_put = sum(1 for c in cands if c.get("chosen_side") == "PUT_CREDIT")
             d_call = sum(1 for c in cands if c.get("chosen_side") == "CALL_CREDIT")
@@ -1195,7 +1371,15 @@ def run_pass1_from_research_archive(
             else:
                 backfilled_candidates += len(cands)
 
-            if unavail or len(snapshots) < 36:
+            has_integrity_gap = bool(
+                missing_buckets
+                or duplicate_buckets
+                or misaligned_buckets
+                or skipped_null_spot > 0
+                or unavail
+                or abnormal_waiting
+            )
+            if has_integrity_gap:
                 gap_or_missing_days.append(ds)
                 day_status = "PARTIAL_OR_GAP"
             else:
@@ -1225,8 +1409,15 @@ def run_pass1_from_research_archive(
                 "status": day_status,
                 "source_origin": source_origin,
                 "bars_source_mode": p1["bars_source_mode"],
+                "expected_snapshots": len(expected_buckets),
                 "snapshots": len(snapshots),
+                "missing_buckets_count": len(missing_buckets),
+                "missing_buckets": missing_buckets,
+                "duplicate_buckets_count": len(duplicate_buckets),
+                "misaligned_buckets_count": len(misaligned_buckets),
                 "skipped_null_spot_snapshots": skipped_null_spot,
+                "abnormal_waiting_count": len(abnormal_waiting),
+                "abnormal_waiting_buckets": abnormal_waiting,
                 "bars_1m_count": len(bars_1m or []),
                 "bars_5m_cache_count": len(bars_5m or []),
                 "signals_total": len(p1["signals"]),
@@ -1276,15 +1467,29 @@ def run_pass1_from_research_archive(
         arch.close()
 
 
-def parse_contract_at_time_quote(payload: dict[str, Any]) -> dict[str, Any] | None:
-    """Parse `/v1/options/contract-at-time/{contract}` response and reject zero/invalid quotes."""
+def parse_contract_at_time_quote(
+    payload: dict[str, Any],
+    *,
+    expected_symbol: str | None = None,
+    expected_requested_at: str | None = None,
+) -> dict[str, Any] | None:
+    """Parse `/v1/options/contract-at-time/{contract}` response with strict OCC, requested_at & quoted_at checks."""
     if not isinstance(payload, dict):
         return None
     data = payload.get("data", payload)
     if not isinstance(data, dict):
         return None
     sym = str(data.get("contract_symbol") or data.get("symbol") or "").strip().upper()
-    raw_qt = data.get("quoted_at") or data.get("as_of")
+    if expected_symbol is not None and sym != expected_symbol.strip().upper():
+        return None
+    # R0-04: require explicit quoted_at; never substitute `as_of` for missing quote time
+    raw_qt = data.get("quoted_at")
+    if expected_requested_at is not None and data.get("requested_at"):
+        try:
+            if _to_utc(str(data["requested_at"])) != _to_utc(expected_requested_at):
+                return None
+        except (InvalidData, TypeError, ValueError):
+            return None
     bid_raw = data.get("bid_usd")
     ask_raw = data.get("ask_usd")
     if not sym or not raw_qt or bid_raw is None or ask_raw is None:
@@ -1304,6 +1509,7 @@ def parse_contract_at_time_quote(payload: dict[str, Any]) -> dict[str, Any] | No
     return {
         "contract_symbol": sym,
         "quoted_at": q_dt.isoformat(),
+        "requested_at": data.get("requested_at"),
         "bid_usd": bid,
         "ask_usd": ask,
         "traded_at": data.get("traded_at"),
@@ -1322,10 +1528,10 @@ def evaluate_pass2_entry_screen(
     candidates = list(p1_doc.get("candidates") or [])
     arch = ra.ResearchArchive(research_dir)
     try:
-        # Index archived PIT quotes by record_key -> parsed quote
-        pit_by_key: dict[str, dict[str, Any] | None] = {}
+        # Store raw envelopes keyed by record_key so expected OCC & requested_at are verified per candidate
+        raw_pit_by_key: dict[str, dict[str, Any]] = {}
         for env in arch.read_latest_records(dataset="spx_option_pit_quote"):
-            pit_by_key[str(env["record_key"])] = parse_contract_at_time_quote(env["payload"])
+            raw_pit_by_key[str(env["record_key"])] = env["payload"]
 
         # Reconstruct Pass-1 base_payload per (session_date_et, bucket_at)
         cand_by_day: dict[str, list[dict[str, Any]]] = {}
@@ -1337,19 +1543,26 @@ def evaluate_pass2_entry_screen(
             local_snaps = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
             hist_snaps = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
             bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
+            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
             bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
-            snaps = (
-                [env["payload"] for env in local_snaps]
-                if local_snaps
-                else [
-                    norm
-                    for env in hist_snaps
-                    for norm in (normalize_history_heatmap_item(env["payload"], ds),)
-                    if norm is not None
-                ]
-            )
+            if local_snaps:
+                snaps = [_unwrap_archived_snapshot(env) for env in local_snaps]
+            else:
+                snaps = []
+                for env in hist_snaps:
+                    norm = normalize_history_heatmap_item(env["payload"], ds)
+                    if norm is not None:
+                        meta = dict(env.get("metadata") or {})
+                        meta.setdefault("received_at_known", False)
+                        norm["_archive_metadata"] = meta
+                        snaps.append(norm)
             bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
-            bars_5m = [env["payload"] for env in bars_5m_env] if (bars_1m is None and bars_5m_env) else None
+            if bars_1m is None and bars_5m_live_env:
+                bars_5m = [env["payload"] for env in bars_5m_live_env]
+            elif bars_1m is None and bars_5m_env:
+                bars_5m = [env["payload"] for env in bars_5m_env]
+            else:
+                bars_5m = None
             p1_day = run_spx_pass1_signals(
                 session_date_et=ds,
                 snapshots=snaps,
@@ -1372,22 +1585,36 @@ def evaluate_pass2_entry_screen(
             b_iso = str(cand["bucket_at"])
             dec_utc = _to_utc(str(cand["decision_now_utc"]))
             dec_et = dec_utc.astimezone(ET)
-            time_et = dec_et.strftime("%H:%M:%S")
+            time_et = _format_et_time_param(dec_et)
             s_sym = str(cand["short_symbol"]).upper()
             l_sym = str(cand["long_symbol"]).upper()
             s_key = f"spx_pit_entry:{ds}:{time_et}:{s_sym}"
             l_key = f"spx_pit_entry:{ds}:{time_et}:{l_sym}"
 
-            sq = pit_by_key.get(s_key)
-            lq = pit_by_key.get(l_key)
+            raw_sq = raw_pit_by_key.get(s_key)
+            raw_lq = raw_pit_by_key.get(l_key)
+            sq = parse_contract_at_time_quote(raw_sq, expected_symbol=s_sym, expected_requested_at=dec_utc.isoformat()) if raw_sq else None
+            lq = parse_contract_at_time_quote(raw_lq, expected_symbol=l_sym, expected_requested_at=dec_utc.isoformat()) if raw_lq else None
             if sq is None or lq is None:
-                reason = "MISSING_OR_ZERO_LEG_QUOTE"
+                reason = "MISSING_ZERO_OR_MISMATCHED_LEG_QUOTE"
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                evaluated.append({**cand, "passed": False, "reject_reason": reason})
+                continue
+
+            # R0-04: validate EACH leg independently inside [dec_utc - 15s, dec_utc + 2s] BEFORE min()
+            sq_dt = _to_utc(sq["quoted_at"])
+            lq_dt = _to_utc(lq["quoted_at"])
+            if not (
+                (dec_utc - timedelta(seconds=15) <= sq_dt <= dec_utc + timedelta(seconds=2))
+                and (dec_utc - timedelta(seconds=15) <= lq_dt <= dec_utc + timedelta(seconds=2))
+            ):
+                reason = "LEG_QUOTE_STALE_OR_FUTURE"
                 reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
                 evaluated.append({**cand, "passed": False, "reject_reason": reason})
                 continue
 
             quotes_both_legs += 1
-            quoted_at = min(_to_utc(sq["quoted_at"]), _to_utc(lq["quoted_at"])).isoformat()
+            quoted_at = min(sq_dt, lq_dt).isoformat()
             right = "P" if cand["chosen_side"] == "PUT_CREDIT" else "C"
             q_dict = {
                 "root": "SPXW",
@@ -1407,6 +1634,16 @@ def evaluate_pass2_entry_screen(
                 reason = "MISSING_BASE_PAYLOAD"
                 reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
                 evaluated.append({**cand, "passed": False, "reject_reason": reason})
+                continue
+
+            # R0-04: cross-check recomputed strikes against input manifest
+            if (
+                str(sig_full.get("short_symbol")).upper() != s_sym
+                or str(sig_full.get("long_symbol")).upper() != l_sym
+            ):
+                reason = "STRIKE_MISMATCH_WITH_PASS1"
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                evaluated.append({**cand, "passed": False, "reject_reason": reason, "quote": q_dict})
                 continue
 
             eval_payload = {

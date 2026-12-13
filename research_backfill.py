@@ -969,6 +969,8 @@ class FlowVersionStore:
             raise BackfillError("Flow version requires valid occurred_at, observed_at, and poll_visible_at timestamps")
         if vis_dt < occ_dt:
             raise BackfillError("poll_visible_at_utc cannot precede occurred_at_utc")
+        if source_kind in ("LIVE_POLL", "WS") and vis_dt < obs_dt:
+            raise BackfillError("poll_visible_at_utc cannot precede observed_at_utc for live poll/WS")
 
         is_research_only = (
             bool(research_only_no_early_entry)
@@ -1062,19 +1064,30 @@ class FlowVersionStore:
         as_of_utc: str | datetime,
         min_premium_usd: float = 200_000.0,
         session_date_et: str | None = None,
+        include_research_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return latest aggregate versions causally visible at `as_of_utc`."""
+        """Return latest aggregate versions causally visible at `as_of_utc` (filter AFTER latest version)."""
         as_of_dt = ra._parse_iso_dt(as_of_utc.isoformat() if isinstance(as_of_utc, datetime) else as_of_utc)
         if as_of_dt is None:
             raise BackfillError("as_of_utc must be valid timestamp")
         as_of_iso = as_of_dt.isoformat()
 
-        clauses = ["poll_visible_at_utc <= ?", "threshold_crossed_at_utc IS NOT NULL", "threshold_crossed_at_utc <= ?", "premium_usd >= ?"]
-        params: list[Any] = [as_of_iso, as_of_iso, float(min_premium_usd)]
+        vis_clauses = ["poll_visible_at_utc <= ?"]
+        vis_params: list[Any] = [as_of_iso]
         if session_date_et is not None:
-            clauses.append("session_date_et = ?")
-            params.append(session_date_et)
-        where_sql = " AND ".join(clauses)
+            vis_clauses.append("session_date_et = ?")
+            vis_params.append(session_date_et)
+        vis_where_sql = " AND ".join(vis_clauses)
+
+        outer_clauses = [
+            "v.threshold_crossed_at_utc IS NOT NULL",
+            "v.threshold_crossed_at_utc <= ?",
+            "v.premium_usd >= ?",
+        ]
+        outer_params: list[Any] = [as_of_iso, float(min_premium_usd)]
+        if not include_research_only:
+            outer_clauses.append("v.research_only_no_early_entry = 0")
+        outer_where_sql = " AND ".join(outer_clauses)
 
         with self._lock:
             rows = self.conn.execute(
@@ -1084,12 +1097,13 @@ class FlowVersionStore:
                   JOIN (
                       SELECT aggregate_id, MAX(version) AS max_ver
                         FROM flow_aggregate_versions
-                       WHERE {where_sql}
+                       WHERE {vis_where_sql}
                        GROUP BY aggregate_id
                   ) m ON m.aggregate_id = v.aggregate_id AND m.max_ver = v.version
+                 WHERE {outer_where_sql}
                  ORDER BY v.poll_visible_at_utc ASC, v.aggregate_id ASC
                 """,
-                params,
+                [*vis_params, *outer_params],
             ).fetchall()
         return [
             {
@@ -1099,6 +1113,53 @@ class FlowVersionStore:
             }
             for r in rows
         ]
+
+
+def _format_et_time_param(dt_et: datetime) -> str:
+    if dt_et.microsecond:
+        return f"{dt_et:%H:%M:%S}.{dt_et.microsecond // 1000:03d}"
+    return dt_et.strftime("%H:%M:%S")
+
+
+def plan_gap_repair_tasks(integrity_report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build independent gap-only repair tasks so old full-day checkpoints never mask missing buckets."""
+    tasks: list[dict[str, Any]] = []
+    days_map = integrity_report.get("days") or {}
+    for ds in sorted(days_map):
+        info = days_map[ds]
+        missing = sorted(str(x) for x in (info.get("missing_buckets") or []))
+        if not missing:
+            continue
+        # Group contiguous 5m missing buckets into minimal [from, to) ranges
+        runs: list[list[datetime]] = []
+        for b_iso in missing:
+            dt = ra._parse_iso_dt(b_iso)
+            if dt is None:
+                continue
+            if not runs or (dt - runs[-1][-1]) != timedelta(minutes=5):
+                runs.append([dt])
+            else:
+                runs[-1].append(dt)
+        for run in runs:
+            start_utc = run[0]
+            end_excl_utc = run[-1] + timedelta(minutes=5)
+            start_et = start_utc.astimezone(ET)
+            end_et = end_excl_utc.astimezone(ET)
+            pages = math.ceil(len(run) / 24)
+            tasks.append(
+                {
+                    "task_key": f"spx_hm_5m_gap:{ds}:{start_et.strftime('%H%M')}_{end_et.strftime('%H%M')}",
+                    "dataset": "spx_heatmap_5m_history",
+                    "session_date_et": ds,
+                    "from_et": start_et.isoformat(),
+                    "to_et": end_et.isoformat(),
+                    "missing_buckets_count": len(run),
+                    "missing_buckets": [dt.isoformat() for dt in run],
+                    "estimated_pages": pages,
+                    "estimated_units": pages * 10,
+                }
+            )
+    return tasks
 
 
 def execute_spx_pass1_window(
@@ -1301,7 +1362,8 @@ def execute_spx_pass2_entry_screen(
             continue
         dec_et = dec_utc.astimezone(ET)
         ds = str(cand.get("session_date_et") or dec_et.date().isoformat())
-        time_et = dec_et.strftime("%H:%M:%S")
+        time_et = _format_et_time_param(dec_et)
+        req_at_iso = dec_utc.isoformat()
         for leg_role, sym_key in (("short", "short_symbol"), ("long", "long_symbol")):
             sym = str(cand.get(sym_key) or "").strip().upper()
             if not sym:
@@ -1317,7 +1379,7 @@ def execute_spx_pass2_entry_screen(
                     "time_et": time_et,
                     "symbol": sym,
                     "leg_role": leg_role,
-                    "decision_now_utc": dec_utc.isoformat(),
+                    "decision_now_utc": req_at_iso,
                     "bucket_at": str(cand.get("bucket_at") or ""),
                     "chosen_side": str(cand.get("chosen_side") or ""),
                 }

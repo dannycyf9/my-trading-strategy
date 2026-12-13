@@ -594,6 +594,77 @@ class ResearchBackfillTests(unittest.TestCase):
                 cp.close()
                 arch.close()
 
+    def test_r0_06_flow_revision_below_threshold_never_resurrects_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fvs = rb.FlowVersionStore(Path(td) / "flow_ver.sqlite3")
+            try:
+                t1001 = "2026-12-04T15:01:00+00:00"
+                t1004 = "2026-12-04T15:04:00+00:00"
+                t1005 = "2026-12-04T15:05:00+00:00"
+                t1006 = "2026-12-04T15:06:00+00:00"
+
+                # v1 crosses threshold at 10:04 ($230k)
+                fvs.ingest_aggregate(
+                    aggregate_id="agg-rev",
+                    session_date_et="2026-12-04",
+                    contract_symbol="NVDA261211C00200000",
+                    premium_usd=230_000.0,
+                    occurred_at_utc=t1001,
+                    observed_at_utc=t1004,
+                    poll_visible_at_utc=t1004,
+                    payload={"premium_usd": 230_000.0},
+                    source_kind="LIVE_POLL",
+                )
+                self.assertEqual(len(fvs.visible_signals_at(as_of_utc=t1005)), 1)
+
+                # v2 revised down to $120k (below $200k threshold) at 10:06
+                fvs.ingest_aggregate(
+                    aggregate_id="agg-rev",
+                    session_date_et="2026-12-04",
+                    contract_symbol="NVDA261211C00200000",
+                    premium_usd=120_000.0,
+                    occurred_at_utc=t1001,
+                    observed_at_utc=t1006,
+                    poll_visible_at_utc=t1006,
+                    payload={"premium_usd": 120_000.0},
+                    source_kind="LIVE_POLL",
+                )
+                # At 10:06, querying must see v2 ($120k < $200k) and NEVER resurrect v1!
+                self.assertEqual(fvs.visible_signals_at(as_of_utc=t1006), [])
+                # Earlier causal query at 10:05 still sees v1
+                self.assertEqual(len(fvs.visible_signals_at(as_of_utc=t1005)), 1)
+
+                # Live poll cannot have poll_visible_at < observed_at
+                with self.assertRaises(rb.BackfillError):
+                    fvs.ingest_aggregate(
+                        aggregate_id="agg-bad-time",
+                        session_date_et="2026-12-04",
+                        contract_symbol="NVDA261211C00200000",
+                        premium_usd=250_000.0,
+                        occurred_at_utc=t1001,
+                        observed_at_utc=t1006,
+                        poll_visible_at_utc=t1005,
+                        payload={"premium_usd": 250_000.0},
+                        source_kind="LIVE_POLL",
+                    )
+
+                # Backfill research_only excluded by default, visible only when include_research_only=True
+                fvs.ingest_aggregate(
+                    aggregate_id="agg-bf",
+                    session_date_et="2026-12-04",
+                    contract_symbol="QQQ261211C00600000",
+                    premium_usd=350_000.0,
+                    occurred_at_utc=t1001,
+                    observed_at_utc=t1006,
+                    poll_visible_at_utc=t1004,
+                    payload={"premium_usd": 350_000.0},
+                    source_kind="BACKFILL_AGGREGATE",
+                )
+                self.assertEqual(fvs.visible_signals_at(as_of_utc=t1006), [])
+                self.assertEqual(len(fvs.visible_signals_at(as_of_utc=t1006, include_research_only=True)), 1)
+            finally:
+                fvs.close()
+
 
 if __name__ == "__main__":
     unittest.main()

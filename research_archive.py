@@ -1148,6 +1148,11 @@ def import_local_state_to_archive(
                         continue
                     bucket_dt = _parse_iso_dt(row["bucket_at"])
                     bucket_iso = bucket_dt.isoformat() if bucket_dt else str(row["bucket_at"])
+                    nominal_recv = (
+                        (bucket_dt + timedelta(minutes=5)).isoformat()
+                        if bucket_dt is not None
+                        else bucket_iso
+                    )
                     payload = json.loads(row["payload"])
                     records_batch.append(
                         {
@@ -1156,9 +1161,13 @@ def import_local_state_to_archive(
                             "session_date_et": sd,
                             "ticker": "SPX",
                             "event_at_utc": bucket_iso,
-                            "received_at_utc": bucket_iso,
+                            "received_at_utc": nominal_recv,
                             "payload": payload,
-                            "metadata": {"source": "market_monitor.snapshots"},
+                            "metadata": {
+                                "source": "market_monitor.snapshots",
+                                "received_at_known": False,
+                                "evidence_tier_hint": "C_LEGACY_UNKNOWN_LATENCY",
+                            },
                         }
                     )
 
