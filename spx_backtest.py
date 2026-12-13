@@ -1098,6 +1098,7 @@ def normalize_history_heatmap_item(item: dict[str, Any], session_date_et: str) -
             "session_date_et": session_date_et,
             "generated_at": str(minute_at),
             "spot_usd": spot,
+            "expirations": [exp],
             "cells": cells_out,
         }
     }

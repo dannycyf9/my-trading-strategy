@@ -376,6 +376,7 @@ class SpxBacktestTests(unittest.TestCase):
             self.assertEqual(rep["trading_days_total"], 1)
             self.assertEqual(rep["days"]["2026-12-04"]["bars_source_mode"], "AGGREGATED_1M_STRICT")
             self.assertEqual(rep["days"]["2026-12-04"]["snapshots"], 16)
+            self.assertGreater(rep["candidates_summary"]["total_candidates"], 0)
 
 
 if __name__ == "__main__":
