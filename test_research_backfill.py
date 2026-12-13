@@ -506,6 +506,94 @@ class ResearchBackfillTests(unittest.TestCase):
                 cp.close()
                 arch.close()
 
+    def test_execute_spx_pass2_entry_screen_dedup_404_skip_and_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            arch = ra.ResearchArchive(ws / "state/research")
+            cp = rb.BackfillCheckpointStore(ws / "state/research/backfill_state.sqlite3")
+            try:
+                calls: list[str] = []
+
+                def fake_opener(req, timeout=15):
+                    url = req.full_url
+                    calls.append(url)
+                    if url.endswith("/v1/discover"):
+                        return _FakeHTTPResponse({"data": {"available": True, "quota": {"monthly_remaining": 68_194}}})
+                    if "SPXW261204C07335000" in url:
+                        return _FakeHTTPResponse(
+                            {
+                                "data": {
+                                    "contract_symbol": "SPXW261204C07335000",
+                                    "quoted_at": "2026-12-04T15:50:00Z",
+                                    "bid_usd": 11.0,
+                                    "ask_usd": 11.1,
+                                }
+                            }
+                        )
+                    if "SPXW261204C07340000" in url:
+                        return _FakeHTTPResponse(
+                            {
+                                "data": {
+                                    "contract_symbol": "SPXW261204C07340000",
+                                    "quoted_at": "2026-12-04T15:50:00Z",
+                                    "bid_usd": 9.3,
+                                    "ask_usd": 9.4,
+                                }
+                            }
+                        )
+                    raise _http_err(404, {"error": {"code": "NOT_FOUND", "message": "No quote"}})
+
+                cli = nightwatch_client.NightwatchClient(
+                    key="k",
+                    opener=fake_opener,
+                    min_interval_seconds=0.0,
+                    max_in_flight=5,
+                    sleep_fn=lambda _: None,
+                )
+                cands = [
+                    {
+                        "session_date_et": "2026-12-04",
+                        "bucket_at": "2026-12-04T15:45:00+00:00",
+                        "decision_now_utc": "2026-12-04T15:50:00+00:00",
+                        "chosen_side": "CALL_CREDIT",
+                        "short_symbol": "SPXW261204C07335000",
+                        "long_symbol": "SPXW261204C07340000",
+                    },
+                    {
+                        "session_date_et": "2026-12-03",
+                        "bucket_at": "2026-12-03T16:00:00+00:00",
+                        "decision_now_utc": "2026-12-03T16:05:00+00:00",
+                        "chosen_side": "PUT_CREDIT",
+                        "short_symbol": "SPXW261203P07380000",
+                        "long_symbol": "SPXW261203P07375000",
+                    },
+                ]
+                res = rb.execute_spx_pass2_entry_screen(
+                    cli,
+                    arch,
+                    cp,
+                    cands,
+                    execute=True,
+                )
+                self.assertEqual(res["status"], "COMPLETED")
+                self.assertEqual(res["fetched_ok"], 2)
+                self.assertEqual(res["skipped_404_or_403"], 2)
+
+                # Re-running reuses all 4 checkpoints with 0 option quote calls
+                calls.clear()
+                res2 = rb.execute_spx_pass2_entry_screen(
+                    cli,
+                    arch,
+                    cp,
+                    cands,
+                    execute=True,
+                )
+                self.assertEqual(res2["reused_from_checkpoint"], 4)
+                self.assertEqual(res2["fetched_ok"], 0)
+            finally:
+                cp.close()
+                arch.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1266,11 +1266,216 @@ def execute_spx_pass1_window(
     }
 
 
+def execute_spx_pass2_entry_screen(
+    client: NightwatchClient | Any,
+    archive: ra.ResearchArchive,
+    checkpoints: BackfillCheckpointStore,
+    candidates: list[dict[str, Any]],
+    *,
+    execute: bool = False,
+    pilot: bool = True,
+    policy: BudgetPolicy = BudgetPolicy(),
+    reconcile_every_calls: int = 50,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Fetch exact PIT entry quotes (`option_contract_at_time`) for Pass-1 candidate slots."""
+    if not execute:
+        raise BackfillExecutionDisabledError("execute_spx_pass2_entry_screen requires execute=True")
+
+    runner = BackfillRunner(
+        client,
+        archive,
+        checkpoints,
+        policy=policy,
+        sleep_fn=sleep_fn,
+    )
+    disc_before = runner.preflight_discover(execute=True)
+    quota_before = int(disc_before["data"]["quota"]["monthly_remaining"])
+
+    # Deduplicate (session_date_et, time_et, contract_symbol) queries while preserving candidate context
+    unique_queries: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for cand in candidates:
+        dec_utc = ra._parse_iso_dt(cand.get("decision_now_utc"))
+        if dec_utc is None:
+            continue
+        dec_et = dec_utc.astimezone(ET)
+        ds = str(cand.get("session_date_et") or dec_et.date().isoformat())
+        time_et = dec_et.strftime("%H:%M:%S")
+        for leg_role, sym_key in (("short", "short_symbol"), ("long", "long_symbol")):
+            sym = str(cand.get(sym_key) or "").strip().upper()
+            if not sym:
+                continue
+            task_key = f"spx_pit_entry:{ds}:{time_et}:{sym}"
+            if task_key in seen_keys:
+                continue
+            seen_keys.add(task_key)
+            unique_queries.append(
+                {
+                    "task_key": task_key,
+                    "session_date_et": ds,
+                    "time_et": time_et,
+                    "symbol": sym,
+                    "leg_role": leg_role,
+                    "decision_now_utc": dec_utc.isoformat(),
+                    "bucket_at": str(cand.get("bucket_at") or ""),
+                    "chosen_side": str(cand.get("chosen_side") or ""),
+                }
+            )
+
+    reused_count = 0
+    fetched_ok = 0
+    skipped_404 = 0
+    written_records = 0
+    halted_status: str | None = None
+    reconcile_points: list[dict[str, Any]] = []
+
+    for q in unique_queries:
+        tkey = q["task_key"]
+        done = checkpoints.get_page(tkey, 0)
+        if done is not None and done["status"] in ("COMPLETED", "SKIPPED_404", "SKIPPED_403"):
+            reused_count += 1
+            if done["status"] == "SKIPPED_404":
+                skipped_404 += 1
+            continue
+
+        spent = checkpoints.spent_by_bucket()
+        avail = effective_budget("SPX", runner.discovered_monthly_remaining, spent, policy=policy, pilot=pilot)
+        if avail < 1:
+            checkpoints.upsert_page(
+                task_key=tkey,
+                page_index=0,
+                bucket="SPX",
+                status="BLOCKED_BUDGET",
+                estimated_units=1,
+                error_code="BUDGET_CAP",
+                error_message=f"effective_budget={avail} < 1",
+            )
+            halted_status = "PAUSED_BUDGET"
+            break
+
+        try:
+            payload = client.option_contract_at_time(
+                q["symbol"],
+                {"date": q["session_date_et"], "time": q["time_et"]},
+            )
+        except NightwatchError as exc:
+            st = getattr(exc, "status_code", None)
+            code = getattr(exc, "error_code", "")
+            if st == 429 and code == "QUOTA_EXHAUSTED":
+                checkpoints.upsert_page(
+                    task_key=tkey,
+                    page_index=0,
+                    bucket="SPX",
+                    status="STOPPED_QUOTA_EXHAUSTED",
+                    error_code="QUOTA_EXHAUSTED",
+                    error_message=str(exc),
+                )
+                halted_status = "STOPPED_QUOTA_EXHAUSTED"
+                break
+            if st in (429, 503):
+                checkpoints.upsert_page(
+                    task_key=tkey,
+                    page_index=0,
+                    bucket="SPX",
+                    status=f"ERROR_{st}",
+                    error_code=code or str(st),
+                    error_message=str(exc),
+                )
+                halted_status = f"PAUSED_HTTP_{st}"
+                break
+            if st in (403, 404):
+                skipped_404 += 1
+                checkpoints.record_quota_spend(
+                    bucket="SPX",
+                    task_key=tkey,
+                    reserved_units=0,
+                    monthly_remaining_after=runner.discovered_monthly_remaining,
+                    notes=f"status={st}",
+                )
+                checkpoints.upsert_page(
+                    task_key=tkey,
+                    page_index=0,
+                    bucket="SPX",
+                    status=f"SKIPPED_{st}",
+                    error_code=code or f"HTTP_{st}",
+                    error_message=str(exc),
+                )
+                continue
+            raise
+
+        res = archive.append_record(
+            {
+                "record_key": tkey,
+                "dataset": "spx_option_pit_quote",
+                "session_date_et": q["session_date_et"],
+                "ticker": q["symbol"],
+                "event_at_utc": q["decision_now_utc"],
+                "payload": payload,
+                "metadata": {
+                    "source": "backfill.option_contract_at_time",
+                    "date": q["session_date_et"],
+                    "time_et": q["time_et"],
+                    "bucket_at": q["bucket_at"],
+                    "chosen_side": q["chosen_side"],
+                    "leg_role": q["leg_role"],
+                },
+            }
+        )
+        written_records += res["written_initial"] + res["written_revision"]
+        fetched_ok += 1
+        runner.discovered_monthly_remaining = max(0, int(runner.discovered_monthly_remaining) - 1)
+        checkpoints.record_quota_spend(
+            bucket="SPX",
+            task_key=tkey,
+            reserved_units=1,
+            monthly_remaining_after=runner.discovered_monthly_remaining,
+            notes=f"{q['symbol']} {q['time_et']}",
+        )
+        checkpoints.upsert_page(
+            task_key=tkey,
+            page_index=0,
+            bucket="SPX",
+            status="COMPLETED",
+            estimated_units=1,
+            rows_count=1,
+        )
+
+        if reconcile_every_calls > 0 and fetched_ok % reconcile_every_calls == 0:
+            disc_mid = runner.preflight_discover(execute=True)
+            reconcile_points.append(
+                {
+                    "after_fetched_calls": fetched_ok,
+                    "monthly_remaining": int(disc_mid["data"]["quota"]["monthly_remaining"]),
+                }
+            )
+
+    disc_after = runner.preflight_discover(execute=True)
+    quota_after = int(disc_after["data"]["quota"]["monthly_remaining"])
+    return {
+        "action": "execute_spx_pass2_entry_screen",
+        "status": halted_status or "COMPLETED",
+        "candidates_input_count": len(candidates),
+        "unique_leg_queries_count": len(unique_queries),
+        "reused_from_checkpoint": reused_count,
+        "fetched_ok": fetched_ok,
+        "skipped_404_or_403": skipped_404,
+        "written_records": written_records,
+        "quota_before_discover": quota_before,
+        "quota_after_discover": quota_after,
+        "actual_units_spent_discover": max(0, quota_before - quota_after),
+        "spx_spent_total_ledger": checkpoints.spent_by_bucket().get("SPX", 0),
+        "reconcile_points": reconcile_points,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline historical backfill planner & quota runner (Phase B)")
     parser.add_argument("--dry-run", action="store_true", help="Run zero-network quota & coverage estimation")
     parser.add_argument("--execute", action="store_true", help="Allow networked backfill execution (requires confirmation)")
     parser.add_argument("--execute-spx-pass1", action="store_true", help="Run Plan 1 SPX Pass-1 window download (requires --execute)")
+    parser.add_argument("--execute-spx-entry-screen", action="store_true", help="Fetch PIT entry quotes for Pass-1 candidates (requires --execute)")
+    parser.add_argument("--candidates-json", default=None, help="Path to Pass-1 summary JSON containing `candidates`")
     parser.add_argument("--start", default="2026-08-31", help="Start trading date YYYY-MM-DD")
     parser.add_argument("--end", default="2026-12-11", help="End trading date YYYY-MM-DD")
     parser.add_argument("--monthly-remaining", type=int, default=70_180, help="Monthly remaining quota estimate for dry-run")
@@ -1280,14 +1485,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--full-spx", action="store_true", help="Use full SPX 12,000 cap instead of 3,000 pilot cap")
     args = parser.parse_args(argv)
 
-    if args.execute_spx_pass1 and not args.execute:
-        parser.error("--execute-spx-pass1 requires explicit --execute")
+    if (args.execute_spx_pass1 or args.execute_spx_entry_screen) and not args.execute:
+        parser.error("--execute-spx-pass1 / --execute-spx-entry-screen require explicit --execute")
 
     if args.execute and not args.dry_run:
         client = NightwatchClient(max_in_flight=5)
         arch = ra.ResearchArchive(Path(args.root_dir) / ra.DEFAULT_RESEARCH_DIR)
         cp = BackfillCheckpointStore(Path(args.root_dir) / DEFAULT_BACKFILL_DB)
         try:
+            if args.execute_spx_entry_screen:
+                if not args.candidates_json:
+                    parser.error("--execute-spx-entry-screen requires --candidates-json")
+                cands_doc = json.loads(Path(args.candidates_json).read_text(encoding="utf-8"))
+                cands_list = cands_doc.get("candidates") if isinstance(cands_doc, dict) else cands_doc
+                summary = execute_spx_pass2_entry_screen(
+                    client,
+                    arch,
+                    cp,
+                    list(cands_list or []),
+                    execute=True,
+                    pilot=not args.full_spx,
+                )
+                if args.report_json:
+                    p_json = Path(args.report_json)
+                    p_json.parent.mkdir(parents=True, exist_ok=True)
+                    p_json.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+                return 0
             if args.execute_spx_pass1:
                 summary = execute_spx_pass1_window(
                     client,

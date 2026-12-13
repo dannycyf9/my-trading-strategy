@@ -235,6 +235,12 @@ python3 research_backfill.py --execute --execute-spx-pass1 --start 2026-08-31 --
   --report-json state/research/spx_pass1_backfill_run_2026-12-12.json
 python3 spx_backtest.py --pass1-archive --start 2026-08-31 --end 2026-12-11 \
   --report-json state/research/spx_pass1_73d_summary_2026-12-12.json
+python3 research_backfill.py --execute --execute-spx-entry-screen \
+  --candidates-json state/research/spx_pass1_73d_summary_2026-12-12.json \
+  --report-json state/research/spx_entry_screen_run_2026-12-12.json
+python3 spx_backtest.py --screen-entries \
+  --pass1-json state/research/spx_pass1_73d_summary_2026-12-12.json \
+  --report-json state/research/spx_entry_screen_eval_2026-12-12.json
 
 # 5) 运行全量回归测试（含 Phase A/B/C 单元测试）
 /opt/homebrew/opt/python@3.14/bin/python3.14 -B -m unittest discover -v

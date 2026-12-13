@@ -661,7 +661,10 @@ def run_spx_pass2_replay(
             continue
 
         quoted_at = min(_to_utc(sq["quoted_at"]), _to_utc(lq["quoted_at"])).isoformat()
+        right = "P" if sig["chosen_side"] == "PUT_CREDIT" else "C"
         quote_dict = {
+            "root": "SPXW",
+            "right": right,
             "short_strike": sig["short_strike"],
             "long_strike": sig["long_strike"],
             "short_bid": float(sq["bid_usd"]),
@@ -1273,6 +1276,218 @@ def run_pass1_from_research_archive(
         arch.close()
 
 
+def parse_contract_at_time_quote(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Parse `/v1/options/contract-at-time/{contract}` response and reject zero/invalid quotes."""
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data", payload)
+    if not isinstance(data, dict):
+        return None
+    sym = str(data.get("contract_symbol") or data.get("symbol") or "").strip().upper()
+    raw_qt = data.get("quoted_at") or data.get("as_of")
+    bid_raw = data.get("bid_usd")
+    ask_raw = data.get("ask_usd")
+    if not sym or not raw_qt or bid_raw is None or ask_raw is None:
+        return None
+    if isinstance(bid_raw, bool) or isinstance(ask_raw, bool):
+        return None
+    try:
+        q_dt = _to_utc(str(raw_qt))
+        bid = float(bid_raw)
+        ask = float(ask_raw)
+    except (InvalidData, TypeError, ValueError):
+        return None
+    if not math.isfinite(bid) or not math.isfinite(ask) or bid < 0 or ask < 0 or bid > ask:
+        return None
+    if bid == 0.0 and ask == 0.0:
+        return None
+    return {
+        "contract_symbol": sym,
+        "quoted_at": q_dt.isoformat(),
+        "bid_usd": bid,
+        "ask_usd": ask,
+        "traded_at": data.get("traded_at"),
+        "last_usd": data.get("last_usd"),
+    }
+
+
+def evaluate_pass2_entry_screen(
+    research_dir: Path | str = Path("state/research"),
+    pass1_json_path: Path | str = Path("state/research/spx_pass1_73d_summary_2026-12-12.json"),
+) -> dict[str, Any]:
+    """Evaluate all Pass-1 candidate slots against archived PIT entry quotes."""
+    import research_archive as ra
+
+    p1_doc = json.loads(Path(pass1_json_path).read_text(encoding="utf-8"))
+    candidates = list(p1_doc.get("candidates") or [])
+    arch = ra.ResearchArchive(research_dir)
+    try:
+        # Index archived PIT quotes by record_key -> parsed quote
+        pit_by_key: dict[str, dict[str, Any] | None] = {}
+        for env in arch.read_latest_records(dataset="spx_option_pit_quote"):
+            pit_by_key[str(env["record_key"])] = parse_contract_at_time_quote(env["payload"])
+
+        # Reconstruct Pass-1 base_payload per (session_date_et, bucket_at)
+        cand_by_day: dict[str, list[dict[str, Any]]] = {}
+        for c in candidates:
+            cand_by_day.setdefault(str(c["session_date_et"]), []).append(c)
+
+        base_by_bucket: dict[tuple[str, str], dict[str, Any]] = {}
+        for ds in sorted(cand_by_day):
+            local_snaps = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
+            hist_snaps = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
+            bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
+            bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
+            snaps = (
+                [env["payload"] for env in local_snaps]
+                if local_snaps
+                else [
+                    norm
+                    for env in hist_snaps
+                    for norm in (normalize_history_heatmap_item(env["payload"], ds),)
+                    if norm is not None
+                ]
+            )
+            bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
+            bars_5m = [env["payload"] for env in bars_5m_env] if (bars_1m is None and bars_5m_env) else None
+            p1_day = run_spx_pass1_signals(
+                session_date_et=ds,
+                snapshots=snaps,
+                bars_1m=bars_1m,
+                bars_5m_cache=bars_5m,
+            )
+            for sig in p1_day["signals"]:
+                if sig["status"] == "CANDIDATE_NEEDS_QUOTE":
+                    base_by_bucket[(ds, str(sig["bucket_at"]))] = sig
+
+        evaluated: list[dict[str, Any]] = []
+        passed_list: list[dict[str, Any]] = []
+        reject_reasons: dict[str, int] = {}
+        quotes_both_legs = 0
+        passed_put = 0
+        passed_call = 0
+
+        for cand in candidates:
+            ds = str(cand["session_date_et"])
+            b_iso = str(cand["bucket_at"])
+            dec_utc = _to_utc(str(cand["decision_now_utc"]))
+            dec_et = dec_utc.astimezone(ET)
+            time_et = dec_et.strftime("%H:%M:%S")
+            s_sym = str(cand["short_symbol"]).upper()
+            l_sym = str(cand["long_symbol"]).upper()
+            s_key = f"spx_pit_entry:{ds}:{time_et}:{s_sym}"
+            l_key = f"spx_pit_entry:{ds}:{time_et}:{l_sym}"
+
+            sq = pit_by_key.get(s_key)
+            lq = pit_by_key.get(l_key)
+            if sq is None or lq is None:
+                reason = "MISSING_OR_ZERO_LEG_QUOTE"
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                evaluated.append({**cand, "passed": False, "reject_reason": reason})
+                continue
+
+            quotes_both_legs += 1
+            quoted_at = min(_to_utc(sq["quoted_at"]), _to_utc(lq["quoted_at"])).isoformat()
+            right = "P" if cand["chosen_side"] == "PUT_CREDIT" else "C"
+            q_dict = {
+                "root": "SPXW",
+                "right": right,
+                "short_strike": float(cand["short_strike"]),
+                "long_strike": float(cand["long_strike"]),
+                "short_bid": float(sq["bid_usd"]),
+                "short_ask": float(sq["ask_usd"]),
+                "long_bid": float(lq["bid_usd"]),
+                "long_ask": float(lq["ask_usd"]),
+                "quoted_at": quoted_at,
+                "short_quoted_at": sq["quoted_at"],
+                "long_quoted_at": lq["quoted_at"],
+            }
+            sig_full = base_by_bucket.get((ds, b_iso))
+            if sig_full is None:
+                reason = "MISSING_BASE_PAYLOAD"
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                evaluated.append({**cand, "passed": False, "reject_reason": reason})
+                continue
+
+            eval_payload = {
+                **sig_full["base_payload"],
+                "side": cand["chosen_side"],
+                "day_pnl_usd": 0.0,
+                "quote": q_dict,
+            }
+            try:
+                verdict = evaluate(eval_payload, dec_et)
+            except InvalidData as exc:
+                reason = str(exc)
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                evaluated.append({**cand, "passed": False, "reject_reason": reason, "quote": q_dict})
+                continue
+
+            if verdict.status not in ("CANDIDATE_PUT_CREDIT", "CANDIDATE_CALL_CREDIT"):
+                reason = ", ".join(verdict.reasons) or verdict.status
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                evaluated.append({**cand, "passed": False, "reject_reason": reason, "quote": q_dict})
+                continue
+
+            width = abs(float(cand["short_strike"]) - float(cand["long_strike"]))
+            econ = compute_vertical_economics(float(sq["bid_usd"]), float(lq["ask_usd"]), width)
+            if econ["stressed_max_loss_usd"] > 500.0:
+                reason = "STRESSED_MAX_LOSS_GT_500"
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+                evaluated.append({**cand, "passed": False, "reject_reason": reason, "quote": q_dict, "economics": econ})
+                continue
+
+            if cand["chosen_side"] == "PUT_CREDIT":
+                passed_put += 1
+            else:
+                passed_call += 1
+            rec = {
+                **cand,
+                "passed": True,
+                "verdict_status": verdict.status,
+                "quote": q_dict,
+                "economics": econ,
+            }
+            evaluated.append(rec)
+            passed_list.append(rec)
+
+        unique_passed_days = sorted({r["session_date_et"] for r in passed_list})
+        avg_net_credit = (
+            round(sum(r["economics"]["net_credit"] for r in passed_list) / len(passed_list), 4)
+            if passed_list
+            else 0.0
+        )
+        avg_stressed_loss = (
+            round(sum(r["economics"]["stressed_max_loss_usd"] for r in passed_list) / len(passed_list), 2)
+            if passed_list
+            else 0.0
+        )
+        return {
+            "version_tag": VERSION_TAG_CURRENT,
+            "total_pass1_candidates": len(candidates),
+            "quotes_available_both_legs": quotes_both_legs,
+            "passed_entry_candidates": len(passed_list),
+            "passed_put_credit": passed_put,
+            "passed_call_credit": passed_call,
+            "unique_passed_days_count": len(unique_passed_days),
+            "unique_passed_days": unique_passed_days,
+            "avg_net_credit_points": avg_net_credit,
+            "avg_stressed_max_loss_usd": avg_stressed_loss,
+            "rejection_reasons_breakdown": dict(sorted(reject_reasons.items(), key=lambda kv: -kv[1])),
+            "pass2_exit_tracking_cost_estimate": {
+                "formula": "2 * m units per opened trade (1m dual-leg PIT marks)",
+                "one_trade_per_passed_day_m20": 40 * len(unique_passed_days),
+                "one_trade_per_passed_day_m60": 120 * len(unique_passed_days),
+                "all_passed_slots_m20": 40 * len(passed_list),
+                "all_passed_slots_m60": 120 * len(passed_list),
+            },
+            "passed_candidates": passed_list,
+            "evaluated": evaluated,
+        }
+    finally:
+        arch.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline SPX Causal Two-Pass Backtest CLI (Phase C)")
     parser.add_argument("--root-dir", default=".", help="Workspace root directory")
@@ -1282,6 +1497,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", default="2026-12-11", help="End trading date YYYY-MM-DD")
     parser.add_argument("--pass1-local-9d", action="store_true", help="Run Pass 1 signal check against read-only local observations")
     parser.add_argument("--pass1-archive", action="store_true", help="Run offline Pass 1 signals across archived days in state/research")
+    parser.add_argument("--screen-entries", action="store_true", help="Evaluate archived Pass-1 candidates against PIT entry quotes")
+    parser.add_argument("--pass1-json", default="state/research/spx_pass1_73d_summary_2026-12-12.json", help="Pass-1 summary JSON path")
     parser.add_argument("--report-json", default=None, help="Optional JSON report path")
     args = parser.parse_args(argv)
 
@@ -1302,8 +1519,23 @@ def main(argv: list[str] | None = None) -> int:
         compact = {k: v for k, v in report.items() if k not in ("days", "candidates")}
         print(json.dumps(compact, ensure_ascii=False, indent=2))
         return 0
+    if args.screen_entries:
+        r_dir = Path(args.research_dir)
+        if not r_dir.is_absolute():
+            r_dir = Path(args.root_dir) / r_dir
+        p1_path = Path(args.pass1_json)
+        if not p1_path.is_absolute():
+            p1_path = Path(args.root_dir) / p1_path
+        report = evaluate_pass2_entry_screen(r_dir, p1_path)
+        if args.report_json:
+            p_out = Path(args.report_json)
+            p_out.parent.mkdir(parents=True, exist_ok=True)
+            p_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        compact = {k: v for k, v in report.items() if k not in ("passed_candidates", "evaluated")}
+        print(json.dumps(compact, ensure_ascii=False, indent=2))
+        return 0
 
-    parser.error("Specify --pass1-local-9d or --pass1-archive")
+    parser.error("Specify --pass1-local-9d, --pass1-archive, or --screen-entries")
     return 1
 
 

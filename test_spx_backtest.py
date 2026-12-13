@@ -378,6 +378,59 @@ class SpxBacktestTests(unittest.TestCase):
             self.assertEqual(rep["days"]["2026-12-04"]["snapshots"], 16)
             self.assertGreater(rep["candidates_summary"]["total_candidates"], 0)
 
+            # Attach PIT entry quotes matching first candidate and verify evaluate_pass2_entry_screen passes
+            p1_json = Path(td) / "p1.json"
+            import json as _json
+
+            p1_json.write_text(_json.dumps(rep), encoding="utf-8")
+            cand0 = rep["candidates"][0]
+            dec_et = datetime.fromisoformat(cand0["decision_now_utc"]).astimezone(ET)
+            time_et = dec_et.strftime("%H:%M:%S")
+            arch2 = ra.ResearchArchive(rdir)
+            try:
+                arch2.append_records(
+                    [
+                        {
+                            "record_key": f"spx_pit_entry:2026-12-04:{time_et}:{cand0['short_symbol']}",
+                            "dataset": "spx_option_pit_quote",
+                            "session_date_et": "2026-12-04",
+                            "ticker": cand0["short_symbol"],
+                            "event_at_utc": cand0["decision_now_utc"],
+                            "payload": {
+                                "data": {
+                                    "contract_symbol": cand0["short_symbol"],
+                                    "quoted_at": cand0["decision_now_utc"],
+                                    "bid_usd": 3.0,
+                                    "ask_usd": 3.1,
+                                }
+                            },
+                        },
+                        {
+                            "record_key": f"spx_pit_entry:2026-12-04:{time_et}:{cand0['long_symbol']}",
+                            "dataset": "spx_option_pit_quote",
+                            "session_date_et": "2026-12-04",
+                            "ticker": cand0["long_symbol"],
+                            "event_at_utc": cand0["decision_now_utc"],
+                            "payload": {
+                                "data": {
+                                    "contract_symbol": cand0["long_symbol"],
+                                    "quoted_at": cand0["decision_now_utc"],
+                                    "bid_usd": 1.3,
+                                    "ask_usd": 1.4,
+                                }
+                            },
+                        },
+                    ]
+                )
+            finally:
+                arch2.close()
+
+            ev = sb.evaluate_pass2_entry_screen(rdir, p1_json)
+            self.assertEqual(ev["quotes_available_both_legs"], 1)
+            self.assertEqual(ev["passed_entry_candidates"], 1)
+            self.assertEqual(ev["unique_passed_days_count"], 1)
+            self.assertEqual(ev["avg_net_credit_points"], 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()
