@@ -5,8 +5,9 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -168,9 +169,20 @@ class RateLimitCoordinator:
 
 
 class NightwatchError(RuntimeError):
-    def __init__(self, message: str, *, retry_after_seconds: float | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: float | None = None,
+        status_code: int | None = None,
+        error_code: str = "",
+        earliest_date: str | None = None,
+    ):
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
+        self.error_code = error_code
+        self.earliest_date = earliest_date
 
 
 class NightwatchClient:
@@ -182,6 +194,7 @@ class NightwatchClient:
         min_interval_seconds: float = 1.2,
         coordinator: RateLimitCoordinator | None = None,
         rate_limit_path: Path | str | None = None,
+        max_in_flight: int | None = None,
         time_fn=time.time,
         sleep_fn=time.sleep,
     ):
@@ -200,6 +213,11 @@ class NightwatchClient:
         self._sleep = sleep_fn
         self._last_request = 0.0
         self.monthly_remaining = None
+        self._in_flight_sem = (
+            threading.BoundedSemaphore(max(1, int(max_in_flight)))
+            if max_in_flight is not None
+            else None
+        )
         if coordinator is not None:
             self._coordinator: RateLimitCoordinator | None = coordinator
         elif rate_limit_path is not None:
@@ -247,39 +265,55 @@ class NightwatchClient:
                           headers={"Authorization": "Bearer " + self._key,
                                    "Accept": "application/json"})
             try:
-                with self._opener(req, timeout=req_timeout) as response:
-                    body = json.load(response)
-                    if deadline_ts is not None and float(self._time()) > float(deadline_ts):
-                        raise NightwatchError("Nightwatch response exceeded deadline")
-                    if getattr(response, "status", 200) == 202:
-                        if attempt + 1 < max_attempts:
-                            wait = max(1.0, min(30.0, float(body.get("_meta", {}).get("retry_after_seconds", 5))))
-                            if deadline_ts is not None and (float(self._time()) + wait) >= float(deadline_ts):
-                                raise NightwatchError("Nightwatch 202 retry would exceed deadline")
-                            self._sleep(wait)
-                            continue
-                        raise NightwatchError("Nightwatch data still materializing")
-                    remaining = response.headers.get("X-Quota-Remaining")
-                    if remaining is not None:
-                        self.monthly_remaining = int(remaining)
-                    if path == "/v1/discover":
-                        self.monthly_remaining = body.get("data", {}).get("quota", {}).get("monthly_remaining")
-                    return body
+                sem_ctx = self._in_flight_sem if self._in_flight_sem is not None else nullcontext()
+                with sem_ctx:
+                    with self._opener(req, timeout=req_timeout) as response:
+                        body = json.load(response)
+                        if deadline_ts is not None and float(self._time()) > float(deadline_ts):
+                            raise NightwatchError("Nightwatch response exceeded deadline")
+                        if getattr(response, "status", 200) == 202:
+                            if attempt + 1 < max_attempts:
+                                wait = max(1.0, min(30.0, float(body.get("_meta", {}).get("retry_after_seconds", 5))))
+                                if deadline_ts is not None and (float(self._time()) + wait) >= float(deadline_ts):
+                                    raise NightwatchError(
+                                        "Nightwatch 202 retry would exceed deadline",
+                                        retry_after_seconds=wait,
+                                        status_code=202,
+                                        error_code="PROCESSING",
+                                    )
+                                self._sleep(wait)
+                                continue
+                            raise NightwatchError(
+                                "Nightwatch data still materializing",
+                                status_code=202,
+                                error_code="PROCESSING",
+                            )
+                        remaining = response.headers.get("X-Quota-Remaining")
+                        if remaining is not None:
+                            self.monthly_remaining = int(remaining)
+                        if path == "/v1/discover":
+                            self.monthly_remaining = body.get("data", {}).get("quota", {}).get("monthly_remaining")
+                        return body
             except HTTPError as exc:
                 try:
                     body = None
                     if exc.code == 503:
                         wait = 5.0
+                        code503 = ""
                         try:
                             body = json.load(exc)
-                            raw_wait = body.get("error", {}).get("retry_after_seconds", 5)
+                            err503 = body.get("error", {}) if isinstance(body, dict) else {}
+                            raw_wait = err503.get("retry_after_seconds", 5) if isinstance(err503, dict) else 5
                             wait = float(raw_wait)
+                            code503 = str(err503.get("code", "")).strip() if isinstance(err503, dict) else ""
                         except (ValueError, TypeError, AttributeError):
                             wait = 5.0
                         if wait > 60.0:
                             raise NightwatchError(
                                 f"Nightwatch read model unavailable (retry_after={int(wait)}s)",
                                 retry_after_seconds=wait,
+                                status_code=503,
+                                error_code=code503 or "SERVICE_UNAVAILABLE",
                             ) from None
                         if attempt + 1 < max_attempts:
                             sleep_sec = max(1.0, min(30.0, wait))
@@ -287,12 +321,16 @@ class NightwatchClient:
                                 raise NightwatchError(
                                     "Nightwatch 503 retry would exceed deadline",
                                     retry_after_seconds=wait,
+                                    status_code=503,
+                                    error_code=code503 or "SERVICE_UNAVAILABLE",
                                 ) from None
                             self._sleep(sleep_sec)
                             continue
                         raise NightwatchError(
                             "Nightwatch read model unavailable",
                             retry_after_seconds=wait,
+                            status_code=503,
+                            error_code=code503 or "SERVICE_UNAVAILABLE",
                         ) from None
                     if exc.code == 429:
                         try:
@@ -301,7 +339,11 @@ class NightwatchClient:
                         except (ValueError, AttributeError):
                             exhausted = False
                         if exhausted:
-                            raise NightwatchError("monthly quota exhausted") from None
+                            raise NightwatchError(
+                                "monthly quota exhausted",
+                                status_code=429,
+                                error_code="QUOTA_EXHAUSTED",
+                            ) from None
                         wait = parse_retry_after_seconds(
                             exc.headers.get("Retry-After") if exc.headers else None,
                             now_ts=float(self._time()),
@@ -312,18 +354,24 @@ class NightwatchClient:
                             raise NightwatchError(
                                 f"Nightwatch rate limited (retry_after={int(round(wait))}s)",
                                 retry_after_seconds=wait,
+                                status_code=429,
+                                error_code="RATE_LIMITED",
                             ) from None
                         if attempt + 1 < max_attempts:
                             if deadline_ts is not None and (float(self._time()) + wait) >= float(deadline_ts):
                                 raise NightwatchError(
                                     f"Nightwatch rate limited (retry_after={int(round(wait))}s)",
                                     retry_after_seconds=wait,
+                                    status_code=429,
+                                    error_code="RATE_LIMITED",
                                 ) from None
                             self._sleep(wait)
                             continue
                         raise NightwatchError(
                             f"Nightwatch rate limited (retry_after={int(round(wait))}s)",
                             retry_after_seconds=wait,
+                            status_code=429,
+                            error_code="RATE_LIMITED",
                         ) from None
                     if body is None and exc.code not in (503, 429):
                         try:
@@ -333,11 +381,25 @@ class NightwatchClient:
                     err = body.get("error") if isinstance(body, dict) else None
                     code = str(err.get("code", "")).strip() if isinstance(err, dict) else ""
                     msg = str(err.get("message", "")).strip()[:120] if isinstance(err, dict) else ""
+                    earliest = None
+                    if isinstance(err, dict) and err.get("earliest_date"):
+                        earliest = str(err["earliest_date"]).strip()
+                    elif isinstance(body, dict) and body.get("earliest_date"):
+                        earliest = str(body["earliest_date"]).strip()
+                    elif msg:
+                        m_dt = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", msg)
+                        if m_dt:
+                            earliest = m_dt.group(1)
                     if code or msg:
                         detail = f" ({code})" if code else ""
                         suffix = f": {msg}" if msg else ""
-                        raise NightwatchError(f"Nightwatch HTTP {exc.code}{detail}{suffix}") from None
-                    raise NightwatchError(f"Nightwatch HTTP {exc.code}") from None
+                        raise NightwatchError(
+                            f"Nightwatch HTTP {exc.code}{detail}{suffix}",
+                            status_code=exc.code,
+                            error_code=code,
+                            earliest_date=earliest,
+                        ) from None
+                    raise NightwatchError(f"Nightwatch HTTP {exc.code}", status_code=exc.code) from None
                 finally:
                     exc.close()
             except (URLError, TimeoutError):
@@ -512,3 +574,46 @@ class NightwatchClient:
             if not 1 <= limit <= 25:
                 raise ValueError("flow_trades limit must be 1..25")
         return self.get("/v1/flow/trades" + self._query_suffix(clean))
+
+    @staticmethod
+    def _validate_contract(contract: str) -> str:
+        clean = str(contract or "").strip()
+        if not clean or not re.fullmatch(r"[A-Za-z0-9_.\-:]{4,40}", clean):
+            raise ValueError("contract must be valid OSI/symbol identifier")
+        return clean
+
+    def heatmap_history(self, ticker: str, params: dict | None = None) -> dict:
+        ticker = self._validate_ticker(ticker)
+        return self.get(f"/v1/derived/heatmap/{quote(ticker)}/history{self._query_suffix(params)}")
+
+    def heatmap_history_1m(self, ticker: str, params: dict | None = None) -> dict:
+        ticker = self._validate_ticker(ticker)
+        return self.get(f"/v1/derived/heatmap/{quote(ticker)}/history-1m{self._query_suffix(params)}")
+
+    def dealer_gex_history(self, ticker: str, params: dict | None = None) -> dict:
+        ticker = self._validate_ticker(ticker)
+        return self.get(f"/v1/derived/dealer-gex/{quote(ticker)}/history{self._query_suffix(params)}")
+
+    def dealer_gex_history_1m(self, ticker: str, params: dict | None = None) -> dict:
+        ticker = self._validate_ticker(ticker)
+        return self.get(f"/v1/derived/dealer-gex/{quote(ticker)}/history-1m{self._query_suffix(params)}")
+
+    def option_contracts_on_date(self, ticker: str, params: dict | None = None) -> dict:
+        ticker = self._validate_ticker(ticker)
+        return self.get(f"/v1/options/contracts-on-date/{quote(ticker)}{self._query_suffix(params)}")
+
+    def option_contract_at_time(self, contract: str, params: dict | None = None) -> dict:
+        contract = self._validate_contract(contract)
+        return self.get(f"/v1/options/contract-at-time/{quote(contract)}{self._query_suffix(params)}")
+
+    def option_contract_quote_history(self, contract: str, params: dict | None = None) -> dict:
+        contract = self._validate_contract(contract)
+        return self.get(f"/v1/options/contract-quote-history/{quote(contract)}{self._query_suffix(params)}")
+
+    def option_chain_history(self, ticker: str, params: dict | None = None) -> dict:
+        ticker = self._validate_ticker(ticker)
+        return self.get(f"/v1/options/chain-history/{quote(ticker)}{self._query_suffix(params)}")
+
+    def option_chain_greeks_history(self, ticker: str, params: dict | None = None) -> dict:
+        ticker = self._validate_ticker(ticker)
+        return self.get(f"/v1/options/chain-greeks-history/{quote(ticker)}{self._query_suffix(params)}")
