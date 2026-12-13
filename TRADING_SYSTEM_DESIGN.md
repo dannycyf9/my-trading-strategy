@@ -186,3 +186,11 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 2. **切勿按固定名额在 `09:35 ET` 无节流秒光日内预算**：开盘 5 分钟隔夜积压噪音会把 Flow 全天 5 个名额全部浪费在低质量合约上。
 3. **切勿把单边 Put-Ask 放量或纯 Put Wall 触及直接当开仓信号**：必须交叉验证 `-GEX` / `VWAP` / 正向意图流 `intent_imbal`。
 4. **切勿全量轮询历史 REST 接口充当盘中更新**：所有盘中高频更新优先复用 0 配额 WebSocket，REST 仅用于启动一次性回补与断流兜底。
+
+### 2026-12-12 · Phase A/B/C 离线研究归档、配额预算门控与 SPX 两遍因果回测底座
+- **背景与冻结声明**：依据 `review/gemini-backtest-implementation-2026-12-12.md` 与 `review/nightwatch-api-check-2026-12-12.md` 实施离线研究底座。本轮**严守现有策略 Alpha 参数、四本独立影子账本（SPX/GEX/Pulse 各 `$5,000`、Flow MAIN `$7,500`）、单组一手与 `-$250` 日亏锁、脱敏 RSI 分享站与密码门完全冻结不变**，且未执行任何历史批量联网下载。
+- **已落地变更**：
+  1. **Phase A（Commit `3b10911` — `research_archive.py` & `test_research_archive.py`）**：建立 `state/research/` 分区压缩 JSONL + SQLite `index.sqlite3` 元数据仓库；实现 `.tmp` + `fsync` + `os.replace` 原子写与 `recover_orphans()` 恢复、内容哈希幂等去重与 `REVISION` 版本追加、非阻塞有界队列 `AsyncArchiveTap` 并按 `archive_tap=None` 可选旁路接入 `market_monitor.run_once` / `gex_buyer_monitor.run_scan_cycle` / `flow_monitor.run_flow_scan_cycle` / `spx_pulse_desk.PulseDeskService`；完成严格 `?mode=ro` 本地 9 日盘点与幂等导入，显式标出 `BARS_5M_NON_INVERTIBLE_TO_1M` 与 `PENDING_5_TRADING_DAYS_FORWARD_CHECK`。
+  2. **Phase B（Commit `c09820d` — `nightwatch_client.py`, `research_backfill.py` & `test_research_backfill.py`）**：结构化扩展 `NightwatchError`（`status_code`/`error_code`/`earliest_date`）与历史 REST 接口封装及 `max_in_flight` 并发约束；实现零联网 `--dry-run` 回补预算与配额测算（给出 `1,984` / `2,551` / `4,351` SPX Pass-1 互斥方案、Pass-2 `2*(1+m)` 时点报价矩阵、Flow 串行上限 `5,000` 与禁用全矩阵 `history-1m`）；实现 `--execute` 硬门槛、`discover()` 预检/定期核账与断点续传状态机，以及记录 `first_seen_at_utc` / `threshold_crossed_at_utc` / `poll_visible_at_utc` 与 `research_only_no_early_entry` 的版本化 `FlowVersionStore`。
+  3. **Phase C（`spx_backtest.py` & `test_spx_backtest.py`）**：落地显式禁用全部在线/影子账本路径的 SPX 两遍离线因果回放（Pass-1 非报价选腿 + Pass-2 `OfflineQuoteStore`/`ReplayQuoteClient` 独立盯市与退出）；强制校验全链完整度（识别 `quotes_truncated=False` 下的残链）、`max(bucket_at+5m, received_at_utc)` 可见性、`-30m` 精准对齐、15s 报价鲜度/零价/收盘后拒收与重复戳不加倍现货失效计数；分 A/B/C 证据层级统计、保留 `UNRESOLVED_OPEN_POSITION` 紧急复核并标记 `CURRENT_VERSION_RECOMPUTE`，完成本地 9 日只读 `observations` 的 Pass-1 一致性对照验证。
+- **待审批动作（GATE）**：已导出离线 Dry-Run 额度预估报告 `state/research/dry_run_quota_plan_2026-12-12.md/.json`，需等待用户明确批准后方可执行任何 `--execute` 历史数据下载。

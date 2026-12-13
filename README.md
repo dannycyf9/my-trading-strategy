@@ -209,6 +209,31 @@ python3 local_paper.py --summary
 python3 local_paper.py --summary --session 2026-11-11
 ```
 
+## 离线研究归档、额度预估与 SPX 因果回放（Phase A–C）
+
+在不改动任何现有策略 Alpha 参数、四本独立影子账本、风控上限、脱敏分享站及自动调度路径的前提下，新增以下零副作用离线研究模块：
+
+- `research_archive.py` + `test_research_archive.py`（Phase A）：将实时原始行情与决策经非阻塞有界队列（`AsyncArchiveTap`，队列满或磁盘异常不阻塞持仓监控）写入被 Git 忽略的 `state/research/shards/` 分区压缩 JSONL 与 `state/research/index.sqlite3` 索引；支持 `.tmp` 孤立分片恢复（`--recover`）、内容哈希幂等去重与 `REVISION` 版本追加，以及对本地既有 SQLite 的只读（`?mode=ro`）9 日盘点与导入（`--inventory` / `--import-local`）。
+- `research_backfill.py` + `test_research_backfill.py`（Phase B）：扩展 `nightwatch_client.py` 历史端点与结构化错误边界（`202`/`429`/`503`/`403`/`404` `earliest_date`、最高 5 并发 / Flow 严格串行），提供默认零网络调用的 `--dry-run` 额度测算报告，并通过 `--execute` 硬门槛与独立配额预算上限（SPX `12,000` 含试点 `3,000`、Flow `5,000`、Pulse `10,000`、GEX `5,000`、总研究上限 `32,000`、在线预留 `25,000`、应急储备 `13,180`，禁用全矩阵 `history-1m`）与 `FlowVersionStore` 因果可见时间控制（`poll_visible_at_utc`）。
+- `spx_backtest.py` + `test_spx_backtest.py`（Phase C）：离线两遍式（Pass 1 信号与选腿需求 → Pass 2 精确时点报价 + 1 分钟独立盯市回放）SPX 0DTE 信用价差因果回测引擎，复用 `market_monitor.py`、`spx_vertical.py`、`spread_exit.py` 与隔离的 `ShadowBook`（显式拒绝写入任何实盘或在线影子账本），分离 A/B/C 证据层级并校验全链截断与 `-30m` / `received_at_utc` 因果门禁。
+
+```bash
+# 1) 只读盘点本地 9 日状态与缺口（不改写源库、0 API 消耗）
+python3 research_archive.py --inventory --dates 2026-12-01,2026-12-04,2026-12-09
+python3 research_archive.py --inventory
+
+# 2) 生成零联网 Dry-Run 历史回补额度预估报告
+python3 research_backfill.py --dry-run --start 2026-08-31 --end 2026-12-11 --monthly-remaining 70180 \
+  --report-md state/research/dry_run_quota_plan_2026-12-12.md \
+  --report-json state/research/dry_run_quota_plan_2026-12-12.json
+
+# 3) 对本地只读 9 日库运行 Pass-1 信号复算与一致性比对
+python3 spx_backtest.py --pass1-local-9d
+
+# 4) 运行全量回归测试（含 Phase A/B/C 单元测试）
+/opt/homebrew/opt/python@3.14/bin/python3.14 -B -m unittest discover -v
+```
+
 ## 实盘启动门槛
 
 1. 在实际运行器验收 SPX 0DTE Heatmap 的有效到期、时间戳与 SPX 5 分钟 K 线数据源。
