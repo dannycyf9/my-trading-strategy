@@ -231,14 +231,13 @@ def classify_loss_reflection(engine: str, trade: dict[str, Any]) -> tuple[str, s
                         "UNVERIFIED",
                         f"待核实：缺少完整信用/平仓借方记录，无法判定是否穿仓滑移（{reason}，净亏 ${pnl:.2f}）",
                     )
-                if thresh is not None:
-                    expected_debit = thresh + 0.10
-                    thresh_desc = f"真实阈值 {thresh:.2f} +0.10滑点={expected_debit:.2f}"
-                elif "LOSS_LIMIT_125_PER_CONTRACT" in reason:
-                    expected_debit = ent + 1.25
-                    thresh_desc = f"固定损失上限信用 {ent:.2f}+1.25={expected_debit:.2f}"
+                if "LOSS_LIMIT_125_PER_CONTRACT" in reason:
+                    # Executable-debit threshold (already includes slippage; do NOT add another +0.10)
+                    base_thresh = thresh if thresh is not None else (ent + 1.25)
+                    expected_debit = base_thresh
+                    thresh_desc = f"固定损失上限信用阈值 {base_thresh:.2f}（含滑点）"
                 else:
-                    clean_thresh = min(ent * 2.0, ent + 1.25)
+                    clean_thresh = thresh if thresh is not None else min(ent * 2.0, ent + 1.25)
                     expected_debit = clean_thresh + 0.10
                     thresh_desc = f"clean-mid 阈值 {clean_thresh:.2f} +0.10滑点={expected_debit:.2f}"
                 excess = debit - expected_debit

@@ -35,6 +35,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
     "spx_vertical": {
         "db_path": "state/shadow_book.sqlite3",
         "capital_usd": 5000.0,
+        "id_col": "id",
         "pnl_col": "realized_pnl_usd",
         "fee_expr": "COALESCE(fees_usd, 0.0)",
         "where": "status = 'CLOSED'",
@@ -43,6 +44,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
     "gex_buyer": {
         "db_path": "state/gex_buyer_book.sqlite3",
         "capital_usd": 5000.0,
+        "id_col": "id",
         "pnl_col": "realized_pnl_usd",
         "fee_expr": "COALESCE(fees_usd, 0.0)",
         "where": "status = 'CLOSED'",
@@ -51,6 +53,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
     "flow": {
         "db_path": "state/flow_book.sqlite3",
         "capital_usd": 7500.0,
+        "id_col": "position_id",
         "pnl_col": "net_pnl_usd",
         "fee_expr": "COALESCE(entry_fee_usd, 0.0) + COALESCE(exit_fee_usd, 0.0)",
         "where": "status = 'CLOSED' AND ledger = 'MAIN'",
@@ -59,6 +62,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
     "pulse_t3": {
         "db_path": "state/pulse_t3_book.sqlite3",
         "capital_usd": 5000.0,
+        "id_col": "id",
         "pnl_col": "realized_pnl_usd",
         "fee_expr": "COALESCE(fees_usd, 0.0)",
         "where": "status = 'CLOSED'",
@@ -153,8 +157,9 @@ def load_ledger_trades(
             qty_expr = "1"
         if ledger_name in ("flow", "pulse_t3") and "quantity" not in cols:
             qty_expr = "1"
+        id_col = spec["id_col"] if spec["id_col"] in cols else "rowid"
         query = (
-            f"SELECT session_date_et, closed_at, {spec['pnl_col']} AS pnl_usd, "
+            f"SELECT {id_col} AS pk_id, session_date_et, closed_at, {spec['pnl_col']} AS pnl_usd, "
             f"{spec['fee_expr']} AS fees_usd, {qty_expr} AS qty "
             f"FROM positions WHERE {spec['where']} "
             f"ORDER BY closed_at ASC"
@@ -169,7 +174,10 @@ def load_ledger_trades(
             closed_et = closed_dt.astimezone(ET)
             if cutoff_et is not None and closed_et >= cutoff_et:
                 continue
+            pk_val = str(r["pk_id"])
             out.append({
+                "ledger": ledger_name,
+                "trade_id": f"{ledger_name}:{pk_val}",
                 "session_date_et": str(r["session_date_et"]),
                 "closed_at": closed_et.isoformat(),
                 "closed_date_et": closed_et.date().isoformat(),
@@ -408,7 +416,7 @@ def evaluate_walkforward_folds(
     selection_rationale: str | None = None,
 ) -> dict[str, Any]:
     """Validate genuine train->test walk-forward OOS folds with causal dates, frozen version, and trade costs."""
-    def _fail(reason: str, summaries: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _fail(reason: str, summaries: list[dict[str, Any]] | None = None, *, diagnostic_only: bool = False) -> dict[str, Any]:
         return {
             "mode": "TRUE_WALKFORWARD_OOS",
             "n_folds": len(folds) if isinstance(folds, list) else 0,
@@ -417,6 +425,7 @@ def evaluate_walkforward_folds(
             "positive_fold_ratio": 0.0,
             "pooled_oos": None,
             "passed": False,
+            "diagnostic_only": diagnostic_only,
             "error": reason,
             "folds": summaries or [],
         }
@@ -432,7 +441,8 @@ def evaluate_walkforward_folds(
     seen_trade_ids: set[str] = set()
     pooled_trades: list[dict[str, Any]] = []
     cohort_versions: set[str] = set()
-    cohort_params_ids: list[str] = []
+    params_by_id: dict[str, str] = {}
+    cohort_param_configs: set[tuple[str, str]] = set()
     cohort_rationales: list[str] = []
     top_rationale = str(selection_rationale or "").strip()
 
@@ -456,11 +466,17 @@ def evaluate_walkforward_folds(
         params_id = str(fold.get("params_id") or "").strip()
         sel_params = fold.get("selected_params")
         fold_rationale = str(fold.get("selection_rationale") or top_rationale).strip()
-        has_params = bool(params_id) or (isinstance(sel_params, dict) and len(sel_params) > 0)
-        if not strat_ver or not has_params:
+        has_sel_params = isinstance(sel_params, dict) and len(sel_params) > 0
+        if not strat_ver or (not params_id and not has_sel_params):
             return _fail(f"fold_{idx + 1}_missing_strategy_version_or_params_id", fold_summaries)
+        canon_params = json.dumps(sel_params, sort_keys=True, ensure_ascii=False) if has_sel_params else ""
+        if params_id and has_sel_params:
+            prev_canon = params_by_id.get(params_id)
+            if prev_canon is not None and prev_canon != canon_params:
+                return _fail("conflicting_selected_params_for_params_id", fold_summaries)
+            params_by_id[params_id] = canon_params
         cohort_versions.add(strat_ver)
-        cohort_params_ids.append(params_id or json.dumps(sel_params, sort_keys=True, ensure_ascii=False))
+        cohort_param_configs.add((params_id or "custom", canon_params))
         cohort_rationales.append(fold_rationale)
 
         t_trades = fold.get("test_trades")
@@ -472,34 +488,32 @@ def evaluate_walkforward_folds(
         for t in t_trades:
             if not isinstance(t, dict):
                 return _fail(f"fold_{idx + 1}_invalid_trade_record", fold_summaries)
-            tid_raw = t.get("id") or t.get("trade_id")
-            if tid_raw is not None:
-                tid = str(tid_raw).strip()
-                if tid in seen_trade_ids:
-                    return _fail(f"fold_{idx + 1}_duplicate_trade_id", fold_summaries)
-                if tid:
-                    seen_trade_ids.add(tid)
+            tid_raw = t.get("trade_id") if t.get("trade_id") is not None else t.get("id")
+            if tid_raw is None or isinstance(tid_raw, bool) or not str(tid_raw).strip():
+                return _fail(f"fold_{idx + 1}_missing_trade_id", fold_summaries, diagnostic_only=True)
+            tid = str(tid_raw).strip()
+            ledger_pfx = str(t.get("ledger") or "").strip()
+            norm_tid = f"{ledger_pfx}:{tid}" if (ledger_pfx and ":" not in tid) else tid
+            if norm_tid in seen_trade_ids:
+                return _fail(f"fold_{idx + 1}_duplicate_trade_id", fold_summaries)
+            seen_trade_ids.add(norm_tid)
 
             closed_at_raw = t.get("closed_at")
             closed_date_raw = t.get("closed_date_et")
             open_date = _parse_iso_date(t.get("session_date_et"))
-            realized_d: date | None = None
-            if closed_at_raw is not None and str(closed_at_raw).strip():
-                try:
-                    c_et = parse_ts_tz_strict(closed_at_raw).astimezone(ET)
-                except ValueError:
-                    return _fail(f"fold_{idx + 1}_invalid_closed_at", fold_summaries)
-                realized_d = c_et.date()
-                if closed_date_raw is not None and str(closed_date_raw).strip():
-                    cd_explicit = _parse_iso_date(closed_date_raw)
-                    if cd_explicit is None or cd_explicit != realized_d:
-                        return _fail(f"fold_{idx + 1}_closed_date_et_mismatch", fold_summaries)
-            elif closed_date_raw is not None and str(closed_date_raw).strip():
-                realized_d = _parse_iso_date(closed_date_raw)
-            else:
-                realized_d = open_date
+            if closed_at_raw is None or not str(closed_at_raw).strip():
+                return _fail(f"fold_{idx + 1}_missing_closed_at", fold_summaries, diagnostic_only=True)
+            try:
+                c_et = parse_ts_tz_strict(closed_at_raw).astimezone(ET)
+            except ValueError:
+                return _fail(f"fold_{idx + 1}_invalid_closed_at", fold_summaries)
+            realized_d = c_et.date()
+            if closed_date_raw is not None and str(closed_date_raw).strip():
+                cd_explicit = _parse_iso_date(closed_date_raw)
+                if cd_explicit is None or cd_explicit != realized_d:
+                    return _fail(f"fold_{idx + 1}_closed_date_et_mismatch", fold_summaries)
 
-            if realized_d is None or not (te_s <= realized_d <= te_e):
+            if not (te_s <= realized_d <= te_e):
                 return _fail(f"fold_{idx + 1}_trade_outside_test_window", fold_summaries)
             if open_date is not None and realized_d < open_date:
                 return _fail(f"fold_{idx + 1}_trade_closed_before_open", fold_summaries)
@@ -562,7 +576,7 @@ def evaluate_walkforward_folds(
 
     if len(cohort_versions) > 1:
         return _fail("mixed_strategy_version_in_cohort", fold_summaries)
-    if len(set(cohort_params_ids)) > 1 and not all(cohort_rationales):
+    if len(cohort_param_configs) > 1 and not all(cohort_rationales):
         return _fail("mixed_params_id_without_selection_rationale", fold_summaries)
 
     pooled_tail = trade_tail_and_cost_metrics(
@@ -721,7 +735,7 @@ def evaluate_promotion_gate(
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"
     elif gates["G6_TRUE_OOS_EVIDENCE"]:
         verdict = "PROMOTE_READY"
-    elif oos_eval is None or oos_eval.get("mode") == "UNVERIFIED_SUMMARY":
+    elif oos_eval is None or oos_eval.get("mode") == "UNVERIFIED_SUMMARY" or oos_eval.get("diagnostic_only"):
         verdict = "DIAGNOSTIC_ONLY_NO_OOS_PROOF"
     else:
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"

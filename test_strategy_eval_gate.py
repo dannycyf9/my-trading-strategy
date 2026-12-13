@@ -54,7 +54,14 @@ class StrategyEvalGateTests(unittest.TestCase):
 
     def test_cpcv_cvar_and_promotion_verdicts(self) -> None:
         good_trades = [
-            {"session_date_et": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}", "pnl_usd": 75.0 if i % 4 != 0 else -35.0, "fees_usd": 4.0, "quantity": 1}
+            {
+                "id": f"good-{i}",
+                "session_date_et": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}",
+                "closed_at": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}T12:00:00-05:00",
+                "pnl_usd": 75.0 if i % 4 != 0 else -35.0,
+                "fees_usd": 4.0,
+                "quantity": 1,
+            }
             for i in range(60)
         ]
         res_diag = evaluate_promotion_gate("spx_vertical", good_trades, capital_usd=5000.0, n_trials=4, min_days=60)
@@ -174,7 +181,7 @@ class StrategyEvalGateTests(unittest.TestCase):
                     "INSERT INTO positions VALUES (?, ?, 'CLOSED', ?, ?, ?, 4.0)",
                     (f"t-{i}", d_str, opened_at, closed_at, pnl),
                 )
-                trades.append({"session_date_et": d_str, "closed_at": closed_at, "pnl_usd": pnl, "fees_usd": 4.0, "quantity": 1})
+                trades.append({"id": f"t-{i}", "session_date_et": d_str, "closed_at": closed_at, "pnl_usd": pnl, "fees_usd": 4.0, "quantity": 1})
             conn.commit()
             conn.close()
 
@@ -407,6 +414,132 @@ class StrategyEvalGateTests(unittest.TestCase):
         wf_ok = evaluate_walkforward_folds(mixed_params_with_rat, capital_usd=5000.0)
         self.assertTrue(wf_ok["passed"])
         self.assertEqual(wf_ok["pooled_oos"]["total_net_pnl_usd"], 525.0)
+
+    def test_u1_01_and_u1_02_trade_id_dedup_mandatory_closed_at_and_param_conflict(self) -> None:
+        # 1. Verify load_ledger_trades emits ledger and trade_id for both id and position_id ledgers
+        with tempfile.TemporaryDirectory() as tmp:
+            spx_db = Path(tmp) / "shadow.sqlite3"
+            sconn = sqlite3.connect(spx_db)
+            sconn.execute(
+                "CREATE TABLE positions (id TEXT PRIMARY KEY, session_date_et TEXT, status TEXT, opened_at TEXT, closed_at TEXT, realized_pnl_usd REAL, fees_usd REAL)"
+            )
+            sconn.execute(
+                "INSERT INTO positions VALUES ('spx-001', '2026-12-04', 'CLOSED', '2026-12-04T10:00:00-05:00', '2026-12-04T11:00:00-05:00', 80.0, 4.0)"
+            )
+            sconn.commit()
+            sconn.close()
+            spx_rows = load_ledger_trades("spx_vertical", spx_db)
+            self.assertEqual(len(spx_rows), 1)
+            self.assertEqual(spx_rows[0]["ledger"], "spx_vertical")
+            self.assertEqual(spx_rows[0]["trade_id"], "spx_vertical:spx-001")
+
+            flow_db = Path(tmp) / "flow.sqlite3"
+            fconn = sqlite3.connect(flow_db)
+            fconn.execute(
+                "CREATE TABLE positions (position_id TEXT PRIMARY KEY, ledger TEXT, session_date_et TEXT, status TEXT, closed_at TEXT, net_pnl_usd REAL, entry_fee_usd REAL, exit_fee_usd REAL, qty INTEGER)"
+            )
+            fconn.execute(
+                "INSERT INTO positions VALUES ('flw-77', 'MAIN', '2026-12-04', 'CLOSED', '2026-12-04T14:00:00-05:00', 120.0, 0.65, 0.65, 2)"
+            )
+            fconn.commit()
+            fconn.close()
+            flow_rows = load_ledger_trades("flow", flow_db)
+            self.assertEqual(len(flow_rows), 1)
+            self.assertEqual(flow_rows[0]["ledger"], "flow")
+            self.assertEqual(flow_rows[0]["trade_id"], "flow:flw-77")
+
+        # Helper to build 60 valid curve trades + 3 disjoint passing OOS folds
+        base_trades = [
+            {
+                "id": f"b-{i}",
+                "session_date_et": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}",
+                "closed_at": f"2026-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}T12:00:00-05:00",
+                "pnl_usd": 80.0 if i % 4 != 0 else -30.0,
+                "fees_usd": 4.0,
+                "quantity": 1,
+            }
+            for i in range(60)
+        ]
+
+        def _make_fold(idx: int, sl: list[dict], **extra) -> dict:
+            d0 = date.fromisoformat(sl[0]["session_date_et"])
+            out = {
+                "fold": idx + 1,
+                "train_start_date": (d0 - timedelta(days=30)).isoformat(),
+                "train_end_date": (d0 - timedelta(days=1)).isoformat(),
+                "test_start_date": sl[0]["session_date_et"],
+                "test_end_date": sl[-1]["session_date_et"],
+                "strategy_version": "spx_v2.3",
+                "params_id": "frozen_default",
+                "selected_params": {"k": 10},
+                "test_trades": [dict(t) for t in sl],
+            }
+            out.update(extra)
+            return out
+
+        valid_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        ok_res = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=valid_folds)
+        self.assertEqual(ok_res["verdict"], "PROMOTE_READY")
+
+        # 2. U1-01: Missing trade_id/id -> diagnostic_only=True -> DIAGNOSTIC_ONLY_NO_OOS_PROOF
+        no_id_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        del no_id_folds[1]["test_trades"][0]["id"]
+        no_id_oos = evaluate_walkforward_folds(no_id_folds, capital_usd=5000.0)
+        self.assertFalse(no_id_oos["passed"])
+        self.assertEqual(no_id_oos["error"], "fold_2_missing_trade_id")
+        self.assertTrue(no_id_oos["diagnostic_only"])
+        no_id_gate = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=no_id_folds)
+        self.assertEqual(no_id_gate["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+
+        # U1-01b: Integer id=0 must NOT be treated as missing, while bool id must be rejected
+        zero_id_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        zero_id_folds[0]["test_trades"][0]["id"] = 0
+        self.assertTrue(evaluate_walkforward_folds(zero_id_folds, capital_usd=5000.0)["passed"])
+        bool_id_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        bool_id_folds[0]["test_trades"][0]["id"] = False
+        self.assertEqual(evaluate_walkforward_folds(bool_id_folds, capital_usd=5000.0)["error"], "fold_1_missing_trade_id")
+
+        # 3. U1-01: Duplicate trade_id within a fold or across folds -> REJECT_OVERFIT_OR_NEGATIVE
+        dup_within = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        dup_within[0]["test_trades"][1]["id"] = dup_within[0]["test_trades"][0]["id"]
+        dup_within_gate = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=dup_within)
+        self.assertEqual(dup_within_gate["true_oos"]["error"], "fold_1_duplicate_trade_id")
+        self.assertEqual(dup_within_gate["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+
+        dup_across = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        dup_across[2]["test_trades"][0]["id"] = dup_across[0]["test_trades"][0]["id"]
+        dup_across_gate = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=dup_across)
+        self.assertEqual(dup_across_gate["true_oos"]["error"], "fold_3_duplicate_trade_id")
+        self.assertEqual(dup_across_gate["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
+
+        # Multiple distinct trades realized on the same date with unique IDs still pass
+        same_day_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        same_day_folds[0]["test_trades"][1]["session_date_et"] = same_day_folds[0]["test_trades"][0]["session_date_et"]
+        same_day_folds[0]["test_trades"][1]["closed_at"] = same_day_folds[0]["test_trades"][0]["session_date_et"] + "T14:00:00-05:00"
+        same_day_res = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=same_day_folds)
+        self.assertEqual(same_day_res["verdict"], "PROMOTE_READY")
+
+        # 4. U1-02: Missing closed_at -> DIAGNOSTIC_ONLY_NO_OOS_PROOF (must NOT fall back to session_date_et/closed_date_et)
+        no_closed_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
+        del no_closed_folds[0]["test_trades"][0]["closed_at"]
+        no_closed_folds[0]["test_trades"][0]["closed_date_et"] = no_closed_folds[0]["test_trades"][0]["session_date_et"]
+        no_closed_oos = evaluate_walkforward_folds(no_closed_folds, capital_usd=5000.0)
+        self.assertFalse(no_closed_oos["passed"])
+        self.assertEqual(no_closed_oos["error"], "fold_1_missing_closed_at")
+        self.assertTrue(no_closed_oos["diagnostic_only"])
+        no_closed_gate = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=no_closed_folds)
+        self.assertEqual(no_closed_gate["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+
+        # 5. U1-02: Same params_id across folds with conflicting selected_params -> REJECT_OVERFIT_OR_NEGATIVE
+        conflict_folds = [
+            _make_fold(idx, base_trades[idx * 20:(idx + 1) * 20], selected_params={"k": (idx + 1) * 10})
+            for idx in range(3)
+        ]
+        conflict_oos = evaluate_walkforward_folds(conflict_folds, capital_usd=5000.0)
+        self.assertFalse(conflict_oos["passed"])
+        self.assertEqual(conflict_oos["error"], "conflicting_selected_params_for_params_id")
+        conflict_gate = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=conflict_folds)
+        self.assertEqual(conflict_gate["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
 
 
 if __name__ == "__main__":

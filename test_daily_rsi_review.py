@@ -409,6 +409,36 @@ class DailyRsiReviewTests(unittest.TestCase):
             m_missing = next(m for m in matches if m["kp_id"] == "kp_no_ts")
             self.assertEqual(m_missing["timing_relation"], "UNKNOWN_TIME")
 
+    def test_u1_04_spx_loss_limit_125_parity_with_and_without_diagnostics(self):
+        # LOSS_LIMIT_125_PER_CONTRACT threshold is already executable-debit (+1.25 above entry_price);
+        # classification must NOT add a phantom +0.10 when exit_diagnostics is absent or present.
+        base = {
+            "close_reason": "LOSS_LIMIT_125_PER_CONTRACT",
+            "entry_price": 0.60,
+            "pnl_usd": -165.0,
+        }
+        slip_with_diag = drr.classify_loss_reflection(
+            "spx_vertical",
+            {**base, "exit_price": 2.25, "exit_diagnostics": {"loss_threshold": 1.85}},
+        )
+        slip_no_diag = drr.classify_loss_reflection(
+            "spx_vertical",
+            {**base, "exit_price": 2.25},
+        )
+        self.assertEqual(slip_with_diag[0], "EXECUTION_SLIPPAGE")
+        self.assertEqual(slip_no_diag[0], "EXECUTION_SLIPPAGE")
+
+        dir_with_diag = drr.classify_loss_reflection(
+            "spx_vertical",
+            {**base, "exit_price": 2.19, "pnl_usd": -159.0, "exit_diagnostics": {"loss_threshold": 1.85}},
+        )
+        dir_no_diag = drr.classify_loss_reflection(
+            "spx_vertical",
+            {**base, "exit_price": 2.19, "pnl_usd": -159.0},
+        )
+        self.assertEqual(dir_with_diag[0], "DIRECTION_WRONG")
+        self.assertEqual(dir_no_diag[0], "DIRECTION_WRONG")
+
 
 if __name__ == "__main__":
     unittest.main()

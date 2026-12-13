@@ -159,6 +159,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
   2. **分享站零泄漏、资产原子发布与版本去重（T0-05..T0-06, T2-01, T2-03）**：`junkman_distiller.py` 与 `junkman_web.py` 共享按真实图片魔数头与根路径约束的 `resolve_safe_image_path`；`export_static_site` 切换干净临时目录原子替换并清除失效资源；`_scrub_share_rsi_text` 全面抹除正负货币、`USD/美元`、权益/胜率指标；`deploy_to_cloudflare_pages` 核对 `functions/_middleware.js` 与完整模板一致后才允许发布；`merge_rsi_proposals` 通过规范化正文指纹复用已存在修订（剥离 `[事前/事后]` 注释，消除重复 `-2/-3` 分叉）。
   3. **真实 OOS 聚合检验与归因严谨化（T1-01..T1-02, T1-05..T1-06）**：`strategy_eval_gate.py` 强制全折互不重叠测试区间、实际 `closed_at` 落于测试窗内、统一版本/参数及 `selection_rationale` 溯源，并校验去重聚合 OOS 净期望与压力滑点后期望均严格 `> 0`（阻断辛普森悖论）；`daily_rsi_review.py` 准确分离 `LOSS_LIMIT_125_PER_CONTRACT` 与 clean-mid 止损容差，将 `UNVERIFIED` 样本从 `loss_buckets` 剥离单列统计，并按单条引文完整 ET 时间戳与 `resolve_safe_image_path` 严格区分盘前/盘后/同分未知及真实图片证据。
 
+### 2026-12-12 · 四轮复审 12 项高危边界加固与统计完整性收敛（`review-2026-12-12-155044-3b31c9c.md`）
+- **背景与复盘结论**：四轮独立对抗复审重点检查导出目录破坏性覆盖、前置 `USD`/中文后缀金额漏脱敏、盘前/乱序期权报价仍触发盯盘退出、GEX 半仓分批退出丢弃时间戳、重复报价吞掉现货更新与 HOLD ROI 错用峰值价，以及样本外门禁 `trade_id`/`closed_at`/`selected_params` 和 `LOSS_LIMIT_125` 归因一致性。在**保持全部策略 Alpha 参数与四本独立账本架构完全冻结不变**的前提下，分三批闭环修复全部 12 项（`U0-01..05`、`U1-01..06`、`U2-01`）。
+- **已落地变更**：
+  1. **Batch A（Commit `e48245a` — 蒸馏、导出与图文归因，`U0-01..02, U1-05..06`）**：`junkman_distiller.py` 为分享导出目录强制绑定 `.junkman_share_export.json` 标记与破坏性路径白名单校验并在回滚失败时保留旧备份；`_scrub_share_rsi_text` 同时擦除前置（`USD 812.25`/`US$`）与中文后缀（`美元`/`美金`/`USD`）盈亏金额；`_normalize_rsi_fp_text` 保留正负号、比较符与单位防正负相反阈值错并；`normalize_distilled_record` 与 `daily_rsi_review.py` 完整保存引文级 `timestamp`/`et_hhmm`/`local_images`，对缺时间戳引文严格判为 `UNKNOWN_TIME` 而不借用同条早期引文时间。
+  2. **Batch B（Commit `2db21a1` — 实时盯盘时序解耦与截止预算，`U0-03..05, U1-03, U2-01`）**：`local_paper.py` 在退出评估前强制要求两腿期权均推进且不早于开仓，乱序/重复期权拦截一切期权侧追踪武装与退出同时允许独立新鲜 `spot` 推进 `spot_breach_hits`（EOD/确认失效返回 `SHADOW_URGENT_REVIEW`）；`nightwatch_client.py` + `local_paper.py` + `market_monitor.py` 在 HTTP `json.load` 后与 SQLite `BEGIN IMMEDIATE` 写入前二次复核 `deadline_ts`；`gex_buyer_paper.py` 与 `pulse_t3_paper.py` 持久化 `last_mark_option_price`，`SCALE_OUT_50` 事务落盘全部盯市确认计数与引号/现货时间戳，并在重复期权报价触发 HOLD 时用 `last_mark_option_price` 而非 `peak_option_price` 计算 `roi_pct`、同时照常推进独立现货确认与复核。
+  3. **Batch C（指标审计与归因一致性，`U1-01..02, U1-04` + 文档）**：`strategy_eval_gate.py` 从账本主键导出唯一 `ledger:trade_id` 并拦截跨折/折内重复、强制校验每笔 OOS 交易具备 `trade_id` 与严格时区化 `closed_at`（缺失仅降级 `DIAGNOSTIC_ONLY_NO_OOS_PROOF`）、并验证同一 `params_id` 下规范化 `selected_params` 完全一致且拒绝任意漂移；`daily_rsi_review.py` 统一无论是否附带 `exit_diagnostics` 均按可执行借方阈值精确校验 `LOSS_LIMIT_125_PER_CONTRACT`（不叠加幽灵 `+0.10`）。
+
 ### 已知不可再犯的反例护栏（Anti-Patterns）
 1. **切勿在高频价格触发后叠加长周期多帧确认用于移动止盈**：60s 轮询 + 2-tick 确认等于强迫盈利单倒亏。
 2. **切勿按固定名额在 `09:35 ET` 无节流秒光日内预算**：开盘 5 分钟隔夜积压噪音会把 Flow 全天 5 个名额全部浪费在低质量合约上。
