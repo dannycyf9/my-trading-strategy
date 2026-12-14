@@ -28,10 +28,14 @@ from zoneinfo import ZoneInfo
 
 import research_archive as ra
 from discord_notifier import DeliveryError, deliver
+from flow_ict import (MINUTE, PAGE_LIMIT, SIGNAL_TTL, TruncatedWindow,
+                      apply_exhaustion, bucket_end, stock_window)
+from research_backfill import BackfillRunner
 from flow_revisions import aggregate_key, revision_rank, scan_candidates
 from flow_paper import (
     DEFAULT_DECISION_LOG,
     F1_CAPACITY_REASONS,
+    DAILY_LOSS_LIMIT_USD, ICT_DAILY_UNITS, ICT_REQUEST_UNITS, MAX_DAILY_MAIN,
     FlowBook,
     FlowBookError,
     OPTION_FEE_PER_CONTRACT_SIDE,
@@ -62,6 +66,117 @@ LOCK_PATH = Path("state/flow_engine.lock")
 SHARED_HEATMAP_DB = Path("state/gex_buyer_snapshots.sqlite3")
 QUOTA_WARN_THRESHOLD = 15000
 QUOTA_PAUSE_ENTRIES_THRESHOLD = 3000
+
+
+class FlowStockFeed:
+    """Opt-in single date-page sampling. Never fetch on the quote/exit path."""
+
+    def __init__(self, discover: dict, book: FlowBook):
+        permissions, _ = BackfillRunner._parse_capabilities(discover["data"])
+        self.enabled = permissions.get("stocks.stocks_bars", False)
+        self.book = book
+        self.end = None
+        self.windows = {}
+        self.status = {}
+        self.unsupported_tickers = set()
+
+    def observation(self, row, now):
+        end = bucket_end(now)
+        tk = row["ticker"]
+        if not self.enabled:
+            return "NO_PERMISSION", None
+        if (parse_ts_tz(row["opened_at"]) or now) > end - 10 * MINUTE or (end.hour, end.minute) < (9, 55):
+            return "NOT_ELIGIBLE", None
+        if now - end > SIGNAL_TTL:
+            return "EXPIRED", None
+        if self.end != end:
+            return "PENDING", None
+        status = self.status.get(tk, "UNAVAILABLE")
+        return status, (self.windows.get(tk) if status == "READY" else None)
+
+    def refresh(self, client, rows, flat_cutoff, *, urgent_ids=(), clock=lambda: datetime.now(ET)):
+        now = clock().astimezone(ET)
+        end = bucket_end(now)
+        if self.end is None or end.date() != self.end.date():
+            self.unsupported_tickers.clear()
+        if end != self.end:
+            self.end, self.windows, self.status = end, {}, {}
+        # The next mark, not the current one, can use this response.
+        next_mark = _next_tick(now, interval_minutes=1)
+        if (not self.enabled or not is_nyse_trading_day(now.date())
+                or (now.hour, now.minute) < (9, 55) or next_mark > end + SIGNAL_TTL
+                or next_mark.time() >= flat_cutoff):
+            return
+        day = end.date().isoformat()
+        eligible = [r for r in rows if r["ledger"] == "MAIN"
+                    and (parse_ts_tz(r["opened_at"]) or now) <= end - 10 * MINUTE]
+        healthy = list(dict.fromkeys(r["ticker"] for r in eligible if r["position_id"] not in urgent_ids))
+        for row in eligible:
+            if row["ticker"] not in healthy:
+                self.status[row["ticker"]] = "URGENT_BLOCKED"
+                self.windows.pop(row["ticker"], None)
+        pause_key = "ict_pause:" + day
+        paused = self.book.get_meta(pause_key)
+        pending = []
+        for tk in healthy:
+            if tk in self.status:
+                continue
+            if paused:
+                self.status[tk] = paused
+            elif tk in self.unsupported_tickers or self.book.get_meta(f"ict_404:{day}:{tk}"):
+                self.status[tk] = "UNSUPPORTED"
+            elif self.book.sampled_ict(day, tk):
+                self.status[tk] = "ALREADY_SAMPLED"
+            else:
+                pending.append(tk)
+        if not pending:
+            return
+        # NVDA rejected ISO timestamps. Never poll date pages repeatedly.
+        deadline = min(now.timestamp() + 8, next_mark.timestamp() - 10)
+        for ticker in pending:
+            self.status[ticker] = "SCHEDULE_BLOCKED"
+        for ticker in pending[:2]:
+            if clock().timestamp() >= deadline:
+                break
+            if (not client.monthly_remaining
+                    or client.monthly_remaining - ICT_REQUEST_UNITS < QUOTA_WARN_THRESHOLD):
+                self.status[ticker] = "QUOTA_GUARD"
+                continue
+            try:
+                if not self.book.reserve_ict(end, ticker):
+                    self.status[ticker] = "QUOTA_GUARD"
+                    continue
+                self.status[ticker] = "UNAVAILABLE"
+                body = client.stock_bars(
+                    ticker, {"interval": "1m", "from": day, "to": day, "limit": PAGE_LIMIT},
+                    max_attempts=1, deadline_ts=deadline)
+                self.windows[ticker] = stock_window(body, ticker, now, clock())
+                self.status[ticker] = "READY"
+            except TruncatedWindow:
+                self.status[ticker] = "TRUNCATED"
+                self.book.set_meta(pause_key, "TRUNCATED")
+                break
+            except NightwatchError as exc:
+                if exc.status_code == 404:
+                    self.status[ticker] = "UNSUPPORTED"
+                    self.unsupported_tickers.add(ticker)
+                    self.book.set_meta(f"ict_404:{day}:{ticker}", "1")
+                    continue
+                if exc.status_code in (400, 422):
+                    self.status[ticker] = "WINDOW_REJECTED"
+                    self.book.set_meta(pause_key, "WINDOW_REJECTED")
+                elif exc.status_code in (401, 403):
+                    self.enabled = False
+                    self.status[ticker] = "NO_PERMISSION"
+                elif exc.error_code == "QUOTA_EXHAUSTED":
+                    self.status[ticker] = "QUOTA_GUARD"
+                    self.book.set_meta(pause_key, "QUOTA_GUARD")
+                break
+            except (OSError, sqlite3.Error):
+                self.status[ticker] = "UNAVAILABLE"
+                break
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                continue
 
 
 def read_shared_heatmap_snapshot(
@@ -399,7 +514,7 @@ def run_flow_scan_cycle(
             continue
 
         pre_cap_why = book.check_main_capacity(
-            session, alert.ticker, alert.right, alert.contract_symbol
+            session, alert.ticker, alert.right, alert.contract_symbol, now_et=received
         )
         if pre_cap_why is not None:
             if pre_cap_why not in F1_CAPACITY_REASONS:
@@ -529,7 +644,7 @@ def run_flow_scan_cycle(
 
         proposed_cost = round(float(gate.fill_ask_usd) * 100.0 * qty + qty * OPTION_FEE_PER_CONTRACT_SIDE, 2)
         cap_why = book.check_main_capacity(
-            session, alert.ticker, alert.right, alert.contract_symbol, proposed_cost_usd=proposed_cost
+            session, alert.ticker, alert.right, alert.contract_symbol, proposed_cost_usd=proposed_cost, now_et=quote_now
         )
         if cap_why is None:
             try:
@@ -629,8 +744,10 @@ def _extract_fresh_bid(
     if q_et.date() != now_ref.date():
         return None, None, f"closing quote not from current session ({q_et.date().isoformat()})"
     age = (now_ref - q_et).total_seconds()
-    if age > max_age_sec or age < -5.0:
+    if age > max_age_sec or age < 0:
         return None, None, f"closing quote stale ({age:.0f}s)"
+    if isinstance(quote.get("bid_usd"), bool):
+        return None, None, "invalid closing bid_usd"
     try:
         bid = float(quote["bid_usd"])
     except (KeyError, TypeError, ValueError):
@@ -641,7 +758,7 @@ def _extract_fresh_bid(
 
 
 def _extract_optional_ask(quote: dict[str, Any] | None) -> float | None:
-    if not isinstance(quote, dict) or quote.get("ask_usd") is None:
+    if not isinstance(quote, dict) or quote.get("ask_usd") is None or isinstance(quote["ask_usd"], bool):
         return None
     try:
         ask = float(quote["ask_usd"])
@@ -657,6 +774,7 @@ def run_flow_mark_cycle(
     now_et: datetime,
     *,
     ledgers: tuple[str, ...] | None = None,
+    stock_feed: FlowStockFeed | None = None,
     now_fn: Callable[[], datetime] | None = None,
     archive_tap: Any | None = None,
 ) -> dict[str, Any]:
@@ -701,6 +819,7 @@ def run_flow_mark_cycle(
 
     quote_now = now_fn().astimezone(ET) if now_fn is not None else et
     shadow_events: list[dict[str, Any]] = []
+    ict_statuses, ict_signals = {}, {}
     for row in open_rows:
         sym = str(row["contract_symbol"])
         quote_obj = quotes.get(sym)
@@ -761,6 +880,16 @@ def run_flow_mark_cycle(
                 })
             continue
 
+        window, signal, window_status = None, None, "DISABLED"
+        if row["ledger"] == "MAIN" and stock_feed is not None:
+            window_status, window = stock_feed.observation(row, quote_now)
+            candidate = apply_exhaustion(decision, row, window, quote_now, q_et, bid, ask, cfg)
+            if candidate.should_exit and not decision.should_exit:
+                signal = candidate.reason
+                ict_signals[row["position_id"]] = signal
+        if row["ledger"] == "MAIN":
+            ict_statuses[row["ticker"]] = window_status
+
         book.update_mark(
             row["position_id"],
             peak_bid_usd=decision.next_peak_bid_usd,
@@ -788,8 +917,10 @@ def run_flow_mark_cycle(
                 payload={"position_id": row["position_id"], "contract_symbol": sym,
                          "previous_quote_at": row.get("last_mark_quote_at"),
                          "bid": bid, "ask": ask, "baseline_reason": decision.reason,
-                         "config": asdict(cfg), "strategy": STRATEGY_VERSION},
-                metadata={"source": "flow_monitor.run_flow_mark_cycle", "schema": 1},
+                         "ict_enabled": stock_feed is not None, "ict_window_status": window_status,
+                         "ict_shadow_signal": signal, "session_entry_seq": row["session_entry_seq"],
+                         "stock_window": window, "config": asdict(cfg), "strategy": STRATEGY_VERSION},
+                metadata={"source": "flow_monitor.run_flow_mark_cycle", "schema": 2},
             )
 
     result_payload = {
@@ -797,6 +928,8 @@ def run_flow_mark_cycle(
         "checked_at": quote_now.isoformat(),
         "open_count": len(book.open_positions()),
         "marked_count": len(open_rows),
+        "ict_windows": ict_statuses,
+        "ict_shadow_signals": ict_signals,
         "shadow_events": shadow_events,
     }
     if archive_tap is not None:
@@ -872,6 +1005,10 @@ def filter_flow_mark_discord_events(
 
 def _flow_exit_reason_cn(reason: str | None) -> str:
     mapping = {
+        "ICT_BULL_EXHAUSTION_SWEEP": "正股扫高回落，跌破扫高 K 低点，退出 Call",
+        "ICT_BEAR_EXHAUSTION_SWEEP": "正股扫低回升，突破扫低 K 高点，退出 Put",
+        "ICT_BULL_EXHAUSTION_STRUCTURE": "正股多头衰竭，连续收阴跌破支撑，退出 Call",
+        "ICT_BEAR_EXHAUSTION_STRUCTURE": "正股空头衰竭，连续收阳突破阻力，退出 Put",
         "HARD_STOP_20PCT": "双 Tick 触及 -20% 硬止损",
         "TRAILING_STOP_20PP": "回吐 20pp 移动止盈（保底 +30%）",
         "EOD_FLATTEN": "尾盘统一清仓",
@@ -1033,8 +1170,8 @@ def publish_daily_report(
         "strategy_version": STRATEGY_VERSION,
         "signal_id": "flow-daily-close",
         "session_date_et": session_date,
-        "session_summary": _format_flow_summary(book.summary(session_date_et=session_date)),
-        "cumulative_summary": _format_flow_summary(book.summary()),
+        "session_summary": _format_flow_summary(book.summary(session_date_et=session_date, version=STRATEGY_VERSION)),
+        "cumulative_summary": _format_flow_summary(book.summary(version=STRATEGY_VERSION)),
         "quota_remaining": quota_remaining,
         "reason": "Flow 异常大单 × GEX 三维归因收盘自动汇总（含 F1 容量拒单影子对照）",
     }
@@ -1051,6 +1188,18 @@ def _next_tick(now_et: datetime, *, interval_minutes: int) -> datetime:
     return start + timedelta(seconds=step * (math.floor(elapsed / step) + 1))
 
 
+def flow_startup_status(book, feed, now, remaining):
+    permitted = bool(feed and feed.enabled)
+    realized = book.daily_realized_pnl(now.astimezone(ET).date().isoformat())
+    blocked = realized is None or realized <= DAILY_LOSS_LIMIT_USD
+    mode = "SHADOW_ONLY" if feed else "DISABLED"
+    return {"ict_mode": mode, "ict_permitted": permitted, "daily_loss_blocked": blocked,
+            "reason": (f"Flow 已启动，ICT {mode}，ict_permitted={permitted}，只打标不提前平仓。"
+                       f"股票 REST 日预留上限 {ICT_DAILY_UNITS if feed else 0} units，月余量 {remaining}。"
+                       f"每日最多 {MAX_DAILY_MAIN} 笔，日损门禁 ${DAILY_LOSS_LIMIT_USD:g} "
+                       f"{'已阻断' if blocked else '未触发'}。保留双确认止损、移动止盈及强平。")}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Flow x GEX Attribution Paper Monitor")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -1058,10 +1207,17 @@ def main() -> int:
     group.add_argument("--watch", action="store_true", help="watch RTH and flatten before EOD")
     group.add_argument("--summary", action="store_true", help="print FlowBook JSON summary")
     parser.add_argument("--shadow", action="store_true", help="use durable local shadow ledger")
+    ict_mode = parser.add_mutually_exclusive_group()
+    ict_mode.add_argument("--ict-shadow-rest", action="store_true",
+                          help="opt in to one stock page per ticker (max two pages/day), labels only (watch)")
+    ict_mode.add_argument("--no-ict-exit", action="store_true", help="disable ICT sampling (default)")
     parser.add_argument("--discord", action="store_true", help="send notifications to Discord")
     parser.add_argument("--no-research-archive", action="store_true", help="disable automatic passive research archive tap")
     parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="research archive root directory")
     args = parser.parse_args()
+
+    if args.ict_shadow_rest and (not args.watch or args.no_research_archive):
+        parser.error("--ict-shadow-rest requires --watch and the research archive")
 
     if args.summary:
         book = FlowBook()
@@ -1093,12 +1249,20 @@ def main() -> int:
             return 0
 
         cfg = FlowConfig()
+        book = None
+        research_arch = None
+        research_tap = None
         try:
             client = NightwatchClient(min_interval_seconds=1.5)
-            remaining = assert_discover(client.discover())
+            discover = client.discover()
+            remaining = assert_discover(discover)
+            book = FlowBook(ict_enabled=args.ict_shadow_rest)
+            stock_feed = FlowStockFeed(discover, book) if args.ict_shadow_rest else None
+            startup = flow_startup_status(book, stock_feed, now_et, remaining)
             print(json.dumps({
                 "status": "READY_FLOW_ENGINE",
                 "version": STRATEGY_VERSION,
+                **startup,
                 "quota_monthly_remaining": remaining,
             }), flush=True)
             if args.watch and args.discord:
@@ -1109,10 +1273,9 @@ def main() -> int:
                     "signal_id": "flow-monitor-start",
                     "session_date_et": now_et.date().isoformat(),
                     "quota_remaining": remaining,
-                    "reason": "Flow 大单×GEX 三维归因已就绪（>=20万 Ask买单｜-20%双tick/+50%回吐20pp｜含F1影子账本）",
+                    "reason": startup["reason"],
                 }, channel="ops")
 
-            book = FlowBook()
             hm_cache = HeatmapCache()
             research_arch, research_tap = ra.create_engine_archive_tap(
                 "flow_monitor",
@@ -1173,6 +1336,7 @@ def main() -> int:
                                     cfg,
                                     et,
                                     ledgers=None,
+                                    stock_feed=stock_feed,
                                     now_fn=lambda: datetime.now(ET),
                                     archive_tap=research_tap,
                                 )
@@ -1219,6 +1383,7 @@ def main() -> int:
                     if mark_f1_now:
                         ledgers_to_mark.append("F1_SHADOW")
 
+                    urgent_ids = set()
                     if ledgers_to_mark:
                         mark_out = run_flow_mark_cycle(
                             client,
@@ -1226,11 +1391,14 @@ def main() -> int:
                             cfg,
                             et,
                             ledgers=tuple(ledgers_to_mark),
+                            stock_feed=stock_feed,
                             now_fn=lambda: datetime.now(ET),
                             archive_tap=research_tap,
                         )
                         if "F1_SHADOW" in ledgers_to_mark:
                             last_f1_mark_at = et
+                        urgent_ids = {ev["position_id"] for ev in mark_out["shadow_events"]
+                                      if ev["status"] == "SHADOW_URGENT_REVIEW"}
                         print(json.dumps(mark_out, ensure_ascii=False), flush=True)
                         marked_main_ids = (
                             {str(r["position_id"]) for r in open_all if r["ledger"] == "MAIN"}
@@ -1269,6 +1437,13 @@ def main() -> int:
                         if args.discord and scan_out.get("shadow_events"):
                             publish_shadow_events(scan_out["shadow_events"], et)
 
+                    if stock_feed and main_open and research_tap is not None:
+                        try:
+                            stock_feed.refresh(client, book.open_positions("MAIN"), flat_cutoff,
+                                               urgent_ids=urgent_ids)
+                        except sqlite3.Error:
+                            # Budget storage is mandatory for polling, never for checking existing exits.
+                            print('{"status":"ICT_BUDGET_STORE_UNAVAILABLE"}', flush=True)
                     _check_quota(client.monthly_remaining)
                     if args.once:
                         return 0
@@ -1285,9 +1460,13 @@ def main() -> int:
             finally:
                 if research_tap is not None:
                     research_tap.close()
+                    research_tap = None
                 if research_arch is not None:
                     research_arch.close()
-                book.close()
+                    research_arch = None
+                if book is not None:
+                    book.close()
+                    book = None
         except (NightwatchError, DataUnavailable, FlowBookError) as exc:
             print(json.dumps({"status": "STARTUP_FAILURE", "reason": str(exc)}), file=sys.stderr)
             if args.discord:
@@ -1299,6 +1478,16 @@ def main() -> int:
                     "reason": str(exc),
                 }, channel="ops")
             return 2
+        finally:
+            if research_tap is not None:
+                research_tap.close()
+                research_tap = None
+            if research_arch is not None:
+                research_arch.close()
+                research_arch = None
+            if book is not None:
+                book.close()
+                book = None
     return 0
 
 

@@ -11,34 +11,48 @@ import argparse
 import json
 import sqlite3
 import statistics
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from flow_strategy import ExecutionGateResult, FlowAlert, Gex3DResult, classify_flow_conviction
+from flow_strategy import (ExecutionGateResult, FlowAlert, Gex3DResult, LEGACY_STRATEGY_VERSION,
+                           STRATEGY_VERSION, classify_flow_conviction, parse_ts_tz)
 
 ET = ZoneInfo("America/New_York")
 DEFAULT_DB = Path("state/flow_book.sqlite3")
 DEFAULT_DECISION_LOG = Path("logs/flow_decisions.jsonl")
 OPTION_FEE_PER_CONTRACT_SIDE = 0.65
 MAX_OPEN_MAIN = 5
-MAX_NEW_PER_DAY_MAIN = 5
+MAX_DAILY_MAIN = 10
+ICT_COOLDOWN = timedelta(minutes=20)
+ICT_DAILY_UNITS = 50
+ICT_REQUEST_UNITS = 25  # 500 records at the local estimate of 20 per unit
 MAX_OPEN_F1_SHADOW = 15
 MAX_DEPLOYED_CAPITAL_MAIN_USD = 7500.0
 DAILY_LOSS_LIMIT_USD = -500.0
-F1_CAPACITY_REASONS = ("持仓已满", "今日开仓数已满", "同标的同方向已有仓")
+F1_CAPACITY_REASONS = ("持仓已满", "同标的同方向已有仓")
 
 
 class FlowBookError(ValueError):
     pass
 
 
+def _closed_day(raw: str) -> str | None:
+    stamp = parse_ts_tz(raw)
+    try:
+        return stamp.astimezone(ET).date().isoformat() if stamp else None
+    except OverflowError:
+        return None
+
+
 class FlowBook:
-    def __init__(self, path: Path = DEFAULT_DB):
+    def __init__(self, path: Path = DEFAULT_DB, *, ict_enabled: bool = False):
+        self.ict_enabled = ict_enabled
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("closed_day_et", 1, _closed_day, deterministic=True)
         self.db.execute("PRAGMA busy_timeout = 5000")
         self.db.execute("""CREATE TABLE IF NOT EXISTS positions (
             position_id TEXT PRIMARY KEY,
@@ -95,9 +109,15 @@ class FlowBook:
             ("vol_oi_ratio", "REAL"),
             ("close_quote_at", "TEXT"),
             ("last_mark_quote_at", "TEXT"),
+            ("strategy_version", "TEXT"),
+            ("session_entry_seq", "INTEGER"),
+            ("ict_enabled", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col_def[0] not in cols:
                 self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS ict_reservations (
+            day TEXT NOT NULL, window_end TEXT NOT NULL, ticker TEXT NOT NULL, units INTEGER NOT NULL,
+            PRIMARY KEY(day, ticker))""")
         self.db.execute("""CREATE TABLE IF NOT EXISTS seen_aggregates (
             aggregate_id TEXT PRIMARY KEY,
             session_date_et TEXT NOT NULL,
@@ -111,6 +131,36 @@ class FlowBook:
 
     def close(self) -> None:
         self.db.close()
+
+    def sampled_ict(self, day: str, ticker: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM ict_reservations WHERE day=? AND ticker=?", (day, ticker)
+        ).fetchone() is not None
+
+    def reserve_ict(self, end: datetime, ticker: str) -> bool:
+        """Debit before I/O, including timeouts and crashes. One atomic SQLite statement."""
+        end = end.astimezone(ET)
+        day = end.date().isoformat()
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            cur = self.db.execute(
+                """INSERT OR IGNORE INTO ict_reservations(day, window_end, ticker, units)
+                   SELECT ?, ?, ?, ? WHERE
+                   (SELECT COALESCE(SUM(units), 0) FROM ict_reservations WHERE day=?) + ? <= ?
+                   AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?)
+                   AND NOT EXISTS (SELECT 1 FROM ict_reservations WHERE day=? AND ticker=?)""",
+                (day, end.isoformat(), ticker, ICT_REQUEST_UNITS, day, ICT_REQUEST_UNITS,
+                 ICT_DAILY_UNITS, "ict_pause:" + day, day, ticker))
+            self.db.commit()
+            return cur.rowcount == 1
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def main_entries(self, day: str) -> int:
+        return self.db.execute(
+            "SELECT COUNT(*) FROM positions WHERE ledger='MAIN' AND session_date_et=?", (day,)
+        ).fetchone()[0]
 
     def is_seen(self, aggregate_id: str) -> bool:
         row = self.db.execute(
@@ -148,13 +198,16 @@ class FlowBook:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def daily_realized_pnl(self, session_date_et: str, ledger: str = "MAIN") -> float:
+    def daily_realized_pnl(self, session_date_et: str, ledger: str = "MAIN") -> float | None:
+        # A delayed exit consumes the closing session's budget. An undated loss
+        # cannot safely be assigned to any session, so pause entries only.
         row = self.db.execute(
-            "SELECT COALESCE(SUM(net_pnl_usd), 0.0) FROM positions "
-            "WHERE session_date_et = ? AND ledger = ? AND status = 'CLOSED'",
+            """SELECT SUM(CASE WHEN closed_day_et(closed_at) = ? THEN net_pnl_usd ELSE 0 END),
+                      COUNT(*) - COUNT(closed_day_et(closed_at))
+                 FROM positions WHERE ledger = ? AND status = 'CLOSED'""",
             (session_date_et, ledger),
         ).fetchone()
-        return round(float(row[0]), 2)
+        return None if row[1] else round(float(row[0] or 0), 2)
 
     def deployed_capital_main(self) -> float:
         row = self.db.execute(
@@ -171,9 +224,22 @@ class FlowBook:
         contract_symbol: str,
         *,
         proposed_cost_usd: float = 0.0,
+        now_et: datetime | None = None,
     ) -> str | None:
-        if self.daily_realized_pnl(session_date_et, "MAIN") <= DAILY_LOSS_LIMIT_USD:
+        realized = self.daily_realized_pnl(session_date_et)
+        if realized is None:
+            return "平仓时间异常，暂停开仓"
+        if realized <= DAILY_LOSS_LIMIT_USD:
             return "日内亏损达限"
+        if self.main_entries(session_date_et) >= MAX_DAILY_MAIN:
+            return "实验日开仓达限"
+        exits = self.db.execute(
+            """SELECT closed_at FROM positions WHERE ledger='MAIN' AND status='CLOSED'
+               AND ticker=? AND right=? AND substr(exit_reason,1,4)='ICT_' AND closed_day_et(closed_at)=?""",
+            (ticker, right, session_date_et))
+        for exit_row in exits:
+            if now_et is None or now_et < parse_ts_tz(exit_row[0]) + ICT_COOLDOWN:
+                return "ICT 同向冷却"
         dup = self.db.execute(
             "SELECT 1 FROM positions WHERE session_date_et = ? AND ledger = 'MAIN' AND contract_symbol = ?",
             (session_date_et, contract_symbol),
@@ -183,15 +249,10 @@ class FlowBook:
         open_main = self.open_positions("MAIN")
         if len(open_main) >= MAX_OPEN_MAIN:
             return "持仓已满"
-        opened_today = self.db.execute(
-            "SELECT COUNT(*) FROM positions WHERE session_date_et = ? AND ledger = 'MAIN'",
-            (session_date_et,),
-        ).fetchone()[0]
-        if int(opened_today) >= MAX_NEW_PER_DAY_MAIN:
-            return "今日开仓数已满"
         if any(r["ticker"] == ticker and r["right"] == right for r in open_main):
             return "同标的同方向已有仓"
-        if round(self.deployed_capital_main() + float(proposed_cost_usd or 0.0), 2) > MAX_DEPLOYED_CAPITAL_MAIN_USD:
+        capital_limit = max(0.0, round(MAX_DEPLOYED_CAPITAL_MAIN_USD + min(0.0, realized), 2))
+        if round(self.deployed_capital_main() + float(proposed_cost_usd or 0.0), 2) > capital_limit:
             return "总资金占用达限"
         return None
 
@@ -211,14 +272,10 @@ class FlowBook:
         return None
 
     def can_accept_any_new_position(self, session_date_et: str) -> bool:
-        if self.daily_realized_pnl(session_date_et, "MAIN") <= DAILY_LOSS_LIMIT_USD:
+        realized = self.daily_realized_pnl(session_date_et)
+        if realized is None or realized <= DAILY_LOSS_LIMIT_USD or self.main_entries(session_date_et) >= MAX_DAILY_MAIN:
             return False
-        open_main = self.open_positions("MAIN")
-        opened_today = self.db.execute(
-            "SELECT COUNT(*) FROM positions WHERE session_date_et = ? AND ledger = 'MAIN'",
-            (session_date_et,),
-        ).fetchone()[0]
-        if len(open_main) < MAX_OPEN_MAIN and int(opened_today) < MAX_NEW_PER_DAY_MAIN:
+        if len(self.open_positions("MAIN")) < MAX_OPEN_MAIN:
             return True
         open_f1 = self.db.execute(
             "SELECT COUNT(*) FROM positions WHERE status = 'OPEN' AND ledger = 'F1_SHADOW'"
@@ -261,6 +318,7 @@ class FlowBook:
                     alert.right,
                     alert.contract_symbol,
                     proposed_cost_usd=proposed_cost,
+                    now_et=et,
                 )
                 if main_why is not None:
                     raise FlowBookError(main_why)
@@ -301,8 +359,8 @@ class FlowBook:
                     gex_ok, gex_structure, gex_dom_sign, gex_dom_side, gex_path_density,
                     gex_score, gex_label, anchor_permission, anchor_room_pct,
                     f1_below_avg, f1_gap_pct, reject_reason, opened_at, open_quote_at, entry_fee_usd,
-                    has_sweep, conviction_tier, vol_oi_ratio
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    has_sweep, conviction_tier, vol_oi_ratio, strategy_version, session_entry_seq, ict_enabled
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     pos_id, ledger, "OPEN", session, alert.aggregate_id,
                     alert.ticker, alert.contract_symbol, alert.expiration, alert.right,
@@ -315,6 +373,7 @@ class FlowBook:
                     None if gate.f1_below_avg is None else int(gate.f1_below_avg),
                     gate.f1_gap_pct, reject_reason, et.isoformat(), gate.quoted_at, entry_fee,
                     int(alert.has_sweep), conv["conviction_tier"], conv["vol_oi_ratio"],
+                    STRATEGY_VERSION, seq, int(ledger == "MAIN" and self.ict_enabled),
                 ),
             )
             self.db.commit()
@@ -417,22 +476,28 @@ class FlowBook:
             )
         return int(cur.rowcount)
 
-    def _ledger_summary(self, ledger: str, session_date_et: str | None) -> dict[str, Any]:
+    def _ledger_summary(self, ledger: str, session_date_et: str | None, version: str | None) -> dict[str, Any]:
         params: list[Any] = [ledger]
+        where_version = ""
+        if version:
+            where_version = " AND COALESCE(strategy_version, ?) = ?"
+            params.extend((LEGACY_STRATEGY_VERSION, version))
         where_session = ""
         if session_date_et:
-            where_session = " AND session_date_et = ?"
+            where_session = " AND session_date_et <= ?"
             params.append(session_date_et)
 
         open_count = int(
             self.db.execute(
-                f"SELECT COUNT(*) FROM positions WHERE ledger = ? AND status = 'OPEN'{where_session}",
+                f"SELECT COUNT(*) FROM positions WHERE ledger = ? AND status = 'OPEN'{where_version}{where_session}",
                 params,
             ).fetchone()[0]
         )
         closed_rows = self.db.execute(
             f"SELECT net_pnl_usd, roi_pct, entry_fee_usd, exit_fee_usd, f1_below_avg, conviction_tier "
-            f"FROM positions WHERE ledger = ? AND status = 'CLOSED'{where_session} ORDER BY closed_at ASC",
+            f"FROM positions WHERE ledger = ? AND status = 'CLOSED'{where_version}"
+            + (" AND closed_day_et(closed_at) = ?" if session_date_et else "")
+            + " ORDER BY julianday(closed_at), position_id",
             params,
         ).fetchall()
 
@@ -484,11 +549,12 @@ class FlowBook:
             "by_conviction_tier": by_conviction,
         }
 
-    def summary(self, session_date_et: str | None = None) -> dict[str, Any]:
+    def summary(self, session_date_et: str | None = None, *, version: str | None = None) -> dict[str, Any]:
         return {
             "session_date_et": session_date_et,
-            "main": self._ledger_summary("MAIN", session_date_et),
-            "f1_shadow": self._ledger_summary("F1_SHADOW", session_date_et),
+            "strategy_version": version or "ALL",
+            "main": self._ledger_summary("MAIN", session_date_et, version),
+            "f1_shadow": self._ledger_summary("F1_SHADOW", session_date_et, version),
         }
 
 

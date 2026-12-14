@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import discord_notifier
 import flow_monitor
-from flow_paper import FlowBook, FlowBookError, MAX_NEW_PER_DAY_MAIN, MAX_OPEN_F1_SHADOW
+from flow_paper import FlowBook, FlowBookError, MAX_OPEN_MAIN, MAX_OPEN_F1_SHADOW
 from flow_strategy import (
     FlowAlert,
     FlowConfig,
@@ -671,8 +671,8 @@ class FlowEngineTests(unittest.TestCase):
                 last_log = json.loads(decision_log.read_text(encoding="utf-8").splitlines()[-1])
                 self.assertEqual(last_log["stage"], "sizing")
 
-                # 2) Fill MAIN daily limit (5) across distinct tickers and F1_SHADOW open cap (15)
-                for idx, m_tk in enumerate(("AAPL", "AMD", "GOOGL", "META", "NFLX")[:MAX_NEW_PER_DAY_MAIN]):
+                # 2) Fill MAIN concurrent limit (5) across distinct tickers and F1_SHADOW open cap (15)
+                for idx, m_tk in enumerate(("AAPL", "AMD", "GOOGL", "META", "NFLX")[:MAX_OPEN_MAIN]):
                     sym = f"{m_tk}261218C{(200 + idx * 5) * 1000:08d}"
                     a = FlowAlert(**{**base_alert.__dict__, "ticker": m_tk, "aggregate_id": f"m-{idx}", "contract_symbol": sym})
                     book.open_position(ledger="MAIN", alert=a, gate=gate, gex=gex, quantity=1, now_et=self.now_et)
@@ -683,7 +683,7 @@ class FlowEngineTests(unittest.TestCase):
                     a = FlowAlert(**{**base_alert.__dict__, "ticker": "MSFT", "aggregate_id": f"f-{idx}", "contract_symbol": sym})
                     pos = book.open_position(
                         ledger="F1_SHADOW", alert=a, gate=gate, gex=gex,
-                        quantity=1, now_et=self.now_et, reject_reason="今日开仓数已满",
+                        quantity=1, now_et=self.now_et, reject_reason="持仓已满",
                     )
                     last_f1_id = pos["position_id"]
 

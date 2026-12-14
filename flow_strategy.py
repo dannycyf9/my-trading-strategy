@@ -10,6 +10,7 @@ Layers:
   4. Position sizing ($1,500 target budget, $2,000 max single-contract cost).
   5. Exit evaluation (EOD / early-close flatten, DTE <= 1, max hold 14d,
      2-tick confirmed -20% hard stop, +50% armed / 20pp trailing / +30% floor).
+     Flow MAIN separately labels hypothetical exhaustion exits, preserving its baseline.
 
 Research & local shadow simulation only; never submits broker orders.
 """
@@ -27,7 +28,8 @@ from flow_revisions import aggregate_key, revision_rank
 from market_calendar import nyse_close_hm, nyse_flat_by_hm
 
 ET = ZoneInfo("America/New_York")
-STRATEGY_VERSION = "flow-gex-1.0"
+LEGACY_STRATEGY_VERSION = "flow-gex-1.0"
+STRATEGY_VERSION = "flow-gex-ict-1.2"
 OCC_RE = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})\Z")
 ASK_SIDES = {"A", "AA", "AT_ASK", "ABOVE_ASK", "ASK"}
 EXCLUDED_OPRA_CONDITIONS = frozenset({

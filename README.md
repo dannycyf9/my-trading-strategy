@@ -43,6 +43,9 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
 3. **引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — `09:24 ET`（`06:24 AM PT`）启动
    - 每 2 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–45 DTE、告警年龄 ≤ 5 分钟），**前置过滤 OPRA 绑股多腿/对倒条件码**（`k/n-s/c/d/h/P/QCC`）并划分 **`ISO_OPENING / SWEEP / LOB_OPENING / AUCTION_SMALL / STANDARD`** 确信度层级；**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签、ANCHOR 空间余量、**非对称大紫规则**（区分下方紫→黄吸铁 `+2`、上方破位大紫 `ABOVE_BROKEN_PW` 禁追 Call 扣分与 `ABOVE_SQUEEZE_TRAP` 逼空警示）与执行价差/追高门禁（Ask 入场）。
    - 同时维护 `MAIN`（**事务级 `$7,500` 资金占用上限 + 严格 Heatmap 完整性 / `ABOVE_BROKEN_PW` / ANCHOR 空间门禁**）与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模；盯市与可执行退出报价鲜度分离（安静持仓 `<= 1800s`、退出强平 `<= 120s` 且按行情时间戳去重防重复计入止损确认），按实时 Bid 执行 `-20%` 双确认硬止损（宽点差 >15% 触发 `Stops-on-Hold` 暂停止损）、`+50%` 回吐 `20pp`（底线 `+30%`）优先于未武装硬止损触发移动止盈（百分比严格 `round(..., 4)`）及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），缺失合约报价自动退避 `1.0s` 重试一次且连续 2 分钟缺失再推送 Discord 故障告警，推送至 `#flow异常大单归因`。
+   - **Flow MAIN 实验版 `flow-gex-ict-1.2`** 每个美东交易日可开 10 笔，同时最多 5 仓。同日同合约不重开，同标的同方向不叠仓。$7,500 总占用上限扣除当日已实现净亏损，盈利不扩容，含入场手续费。按实际平仓 ET 日期统计，净损益 ≤ −$500 或平仓时间损坏时停开新仓。已有仓位仍可能继续亏损。实际 `ICT_` 平仓后同标的同方向冷却 20 分钟。常规日 14:30 ET、半日市 11:30 ET 截止。F1 仍最多 15 仓。
+   - **ICT 仅作影子对照**。默认 `--watch`、`--once` 及兼容选项 `--no-ict-exit` 均不拉取新增正股 K 线。只有显式添加 `--ict-shadow-rest` 且使用 `--watch` 并保留研究归档时才尝试采样。现有定时任务未启用，成功取数的计费权重仍待核验。以连续 25 根完整正股分钟线检查扫高失败或两根反向收盘破位，Put 镜像。窗口结束后只在 120 秒内观察收到数据后的新鲜双边报价，价差 ≤ 15%。触发时记录假设退出 Bid，MAIN 继续盯市至原规则退出，不释放资金或启动冷却。
+   - **采样预算**。NVDA 的分钟 ISO 查询返回 HTTP 400，要求 `from` 为 `YYYY-MM-DD`。显式启用时仅作一次性抽样。每个标的每日最多请求一页当日数据，最多 500 根，全天所有持仓合计最多 2 次。若发现分页或截断即暂停当天该项采样，不追页。按本地每 20 根 1 unit 估算，每次原子预扣 25，独立日预算上限 50（失败不退、重启不重置）。仅在 discover 授权且预留后月余量仍至少 15,000 时请求。成功请求权重、盘前覆盖尚未核实。启动看 `ict_mode`、`ict_permitted`、`daily_loss_blocked`，盯市看 `ict_windows` 和 `ict_shadow_signals`。极少量观察有选择偏差，不能当作连续覆盖。详见 ADR-017。
 4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
    - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。
    - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离、开盘池双扫顺势 (`DUAL_SWEEP_CONT`) / 单扫反转 (`SINGLE_SWEEP_REVERSAL`) 与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt` / `compute_dual_index_opening_sweep`，单指陷阱或逆双扫触发升档限制 ≤ T2）、**Daye QT 季度序列 (`3-6-9` / `T90mO`) 与每小时 Q4 末端衰竭防追锁 (`q4_climax_locked`)** 与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`**、**25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**、**`Liq` 双边撤单红牌 `liq_bilateral_withdrawal_shock`**、**Ep.4 五步回踩门铃状态机 `ep4_pullback_ready_bull/bear`** 与 1m `skew_history` N 日基线持久化），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
@@ -317,20 +320,21 @@ python3 research_backfill.py --execute --execute-flow-history --start 2026-10-02
 
 ## Junkman V4 研究与组合报价校验
 
-新版监控进程沿用现有行情订阅和归档配置。SPX、Flow 的报价与修订校验随进程生效。以下研究命令均离线运行，O2 与环境标签只向标准输出写 JSON。每日复盘会写入指定目录。
+默认沿用现有订阅与归档配置。SPX、Flow 的报价与修订校验随进程生效。以下研究命令均离线运行，O2 与环境标签只向标准输出写 JSON。每日复盘会写入指定目录。
 
 ```bash
-python3 flow_o2_review.py --state-dir state --as-of 2026-12-11T16:15:00-05:00
+python3 flow_o2_review.py --state-dir state --as-of 2026-12-11T16:15:00-05:00 --legacy
+python3 flow_o2_review.py --state-dir state --as-of 2026-12-14T16:15:00-05:00
 python3 flow_context.py --root-dir state/research --ticker NVDA --as-of 2026-12-11T14:00:00-05:00
 python3 daily_rsi_review.py --date 2026-12-11 --hub-dir state/research/health_preview --no-merge
-python3 -B -m unittest test_local_paper test_flow_research test_research_replay_safety
+python3 -B -m unittest test_local_paper test_flow_engine test_flow_ict test_flow_research test_research_replay_safety
 ```
 
 **SPX 报价。** 开仓两腿时间差最多 2 秒，平仓最多 5 秒。平仓先检查短腿 Ask 减长腿 Bid，再计滑点。负值或高于宽度超过 0.05 点时重取一次，仍无法核实则保留敞口并要求紧急复核。长腿零 Bid 保留短腿成本。回放中两腿都在但组合异常时无可自动补采的缺腿。
 
 **Flow 数据。** REST 轮询保留已返回页面中的旧时间修订，原过滤条件和分页上限不变。Pulse 在同一订阅会话内修正已识别的 WS 贡献，已输出的历史决策不改写。离线按接收时间、事件时间及可选的 `available_at` 判断可见性，同一聚合按上游 `revision_seq` 取有效版本。无序号撤销保守停用该 ID。源端过滤掉的撤销无法推断。
 
-**O2 对照。** `flow_o2_review.py` 读取 Flow MAIN 日内已平记录和 `state/research` 中逐次 `flow_exit_observation`。沿用默认归档即可积累，关闭归档或未重启旧进程时不会产生新记录。A 重演当前退出，B 仅在有效 Bid 峰值达到 +15% 后增加 +4% 保护，按实际观察到的 Bid 计算。两组都扣往返费，压力情景每张另扣 10 美元。两组固定同一批入场，不模拟早退释放资金后的再入场。漏帧、间隔超过 90 秒、单边或倒挂报价、参数不符、A 无法复现原平仓等均排除并报告 `PARTIAL`。无配对时差额为 `null`。旧账本峰值不足以还原路径。
+**O2 对照。** `flow_o2_review.py` 读取 Flow MAIN 日内已平记录和 `state/research` 中逐次 `flow_exit_observation`。沿用默认归档即可积累，关闭归档或未重启旧进程时不会产生新记录。默认 v2 按持仓创建版本筛选，旧版 v1（含未迁移账本）用 `--legacy`。其他版本仅计 `other_version_skipped`，目标版本损坏的平仓时间计 `INVALID_CLOSED_AT`。日报只汇总当前版本，`--summary` 显示全部版本，风控始终跨版本。每笔输出开仓序号、前五笔或新增笔数分组、窗口状态计数。若有衰竭信号，独立重算首次假设退出及其相对原基线的 `ict_delta_usd`，无信号时为空。A 重演对应版本的退出，B 仅在有效 Bid 峰值达到 +15% 后增加 +4% 保护，按实际观察到的 Bid 计算。两组都扣往返费，压力情景每张另扣 10 美元。两组固定同一批入场，不模拟早退释放资金后的再入场。漏帧、间隔超过 90 秒、单边或倒挂报价、参数不符、A 无法复现原平仓等均排除并报告 `PARTIAL`。无配对时差额为 `null`。旧账本峰值不足以还原路径。
 
 **市场环境。** `flow_context.py` 读取当日 `flow_trades_poll` 和 `flow_ws_revision`。按 OCC 汇总可见 Ask 子集，至少 3 笔、350 张并维持 5 秒才标为 `OBSERVED_5S`。该标签只反映已收记录，无法验证两次轮询之间的变化。未检查完整 M3 资格。现有源不能证明双边覆盖，默认 NADP 为 `UNKNOWN`。
 

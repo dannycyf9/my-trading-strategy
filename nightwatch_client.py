@@ -544,9 +544,11 @@ class NightwatchClient:
             ) or pdata.get("next_cursor")
         return ticks
 
-    def stock_bars(self, ticker: str, params: dict | None = None) -> dict:
+    def stock_bars(self, ticker: str, params: dict | None = None, *,
+                   max_attempts: int = 4, deadline_ts: float | None = None) -> dict:
         self._validate_ticker(ticker)
-        return self.get("/v1/stocks/bars/" + quote(ticker) + self._query_suffix(params))
+        return self.get("/v1/stocks/bars/" + quote(ticker) + self._query_suffix(params),
+                        max_attempts=max_attempts, deadline_ts=deadline_ts)
 
     def option_quotes(self, contracts: list[str], *, max_attempts: int = 4, deadline_ts: float | None = None) -> dict:
         if not contracts or len(contracts) > 50:
