@@ -979,31 +979,47 @@ class FlowEngineTests(unittest.TestCase):
             decision_log = tmp_dir / "flow_decisions.jsonl"
             sym = "NVDA261218C00105000"
 
-            # R0-01: Missing bucket_at (only generated_at), future generated_at (+30s), or generated_at < bucket+5m all rejected
+            # R0-01: Missing both bucket_at and generated_at, incomplete generated_at-only bucket,
+            # future generated_at (+30s), or generated_at < bucket+5m all rejected
             t_1034 = datetime(2026, 12, 1, 10, 34, 59, tzinfo=ET)
             t_1030 = datetime(2026, 12, 1, 10, 30, 0, tzinfo=ET)
-            hm_no_bucket = _sample_heatmap(t_1030, ticker="NVDA", spot=100.0)
-            hm_no_bucket["data"].pop("bucket_at", None)
+            hm_no_ts = _sample_heatmap(t_1030, ticker="NVDA", spot=100.0)
+            hm_no_ts["data"].pop("bucket_at", None)
+            hm_no_ts["data"].pop("generated_at", None)
+            hm_incomplete_gen = _sample_heatmap(t_1030, ticker="NVDA", spot=100.0, bucket_at=t_1030)
+            hm_incomplete_gen["data"].pop("bucket_at", None)
+            hm_incomplete_gen["data"]["generated_at"] = t_1030.isoformat()
             hm_future_gen = _sample_heatmap(t_1034, ticker="NVDA", spot=100.0, bucket_at=t_1030)
             hm_future_gen["data"]["generated_at"] = (t_1034 + timedelta(seconds=30)).isoformat()
             hm_early_gen = _sample_heatmap(t_1030, ticker="NVDA", spot=100.0, bucket_at=t_1030)
             hm_early_gen["data"]["generated_at"] = (t_1030 + timedelta(minutes=2)).isoformat()
-            for hm_bad, now_ref in ((hm_no_bucket, t_1034), (hm_future_gen, t_1034), (hm_early_gen, datetime(2026, 12, 1, 10, 35, 0, tzinfo=ET))):
+            for hm_bad, now_ref in (
+                (hm_no_ts, t_1034),
+                (hm_incomplete_gen, t_1034),
+                (hm_future_gen, t_1034),
+                (hm_early_gen, datetime(2026, 12, 1, 10, 35, 0, tzinfo=ET)),
+            ):
                 ok_h, _, _ = validate_completed_heatmap_payload(
                     hm_bad, expected_ticker="NVDA", session_date_et="2026-12-01", now_et=now_ref, max_lag_min=13.0
                 )
                 self.assertFalse(ok_h)
 
-            # End-to-end R0-01 missing bucket_at cannot open MAIN at 10:34:59
+            # End-to-end R0-01 missing/incomplete heatmap timestamps cannot open MAIN at 10:34:59
             book1 = FlowBook(tmp_dir / "fb_r01.sqlite3")
             try:
                 row_1034 = _sample_flow_row(t_1034, aggregate_id="agg-nobucket", avg_price_usd=5.00)
                 q_1034 = {sym: {"contract_symbol": sym, "bid_usd": 4.85, "ask_usd": 5.00, "quoted_at": t_1034.isoformat()}}
                 s1 = flow_monitor.run_flow_scan_cycle(
-                    FakeFlowClient([{"data": [row_1034]}], q_1034, heatmaps={"NVDA": hm_no_bucket}),
+                    FakeFlowClient([{"data": [row_1034]}], q_1034, heatmaps={"NVDA": hm_no_ts}),
                     book1, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_1034, decision_log_path=decision_log,
                 )
                 self.assertEqual(s1["opened_main"], 0)
+                row_1034_b = _sample_flow_row(t_1034, aggregate_id="agg-incomplete-gen", avg_price_usd=5.00)
+                s2 = flow_monitor.run_flow_scan_cycle(
+                    FakeFlowClient([{"data": [row_1034_b]}], q_1034, heatmaps={"NVDA": hm_incomplete_gen}),
+                    book1, flow_monitor.HeatmapCache(shared_db=shared_db), self.cfg, t_1034, decision_log_path=decision_log,
+                )
+                self.assertEqual(s2["opened_main"], 0)
             finally:
                 book1.close()
 
@@ -1073,6 +1089,70 @@ class FlowEngineTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "heatmap_session_mismatch:2026-11-30")
+
+    def test_real_nightwatch_generated_at_only_heatmap_causal_and_shared_cache(self):
+        from flow_strategy import validate_completed_heatmap_payload
+
+        # Real Nightwatch Heatmap payloads label the 5m bucket start in data['generated_at'] without data['bucket_at'].
+        payload = {
+            "data": {
+                "ticker": "SPY",
+                "generated_at": "2026-12-14T16:20:00.000Z",  # 11:20:00 ET
+                "session_date_et": "2026-12-14",
+                "spot_usd": 600.0,
+                "expirations": ["2026-12-18"],
+                "cells": [
+                    {"strike_usd": 595.0, "expiration": "2026-12-18", "net_dealer_gex_usd": 800_000.0},
+                    {"strike_usd": 605.0, "expiration": "2026-12-18", "net_dealer_gex_usd": 900_000.0},
+                ],
+            },
+            "_meta": {"stale": False},
+        }
+        t_incomplete = datetime(2026, 12, 14, 11, 24, 59, tzinfo=ET)
+        t_exact = datetime(2026, 12, 14, 11, 25, 0, tzinfo=ET)
+        t_live = datetime(2026, 12, 14, 11, 25, 25, tzinfo=ET)
+        t_stale = datetime(2026, 12, 14, 11, 34, 0, tzinfo=ET)
+
+        ok, reason, _ = validate_completed_heatmap_payload(
+            payload, expected_ticker="SPY", session_date_et="2026-12-14", now_et=t_incomplete
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "heatmap_incomplete_bucket")
+
+        for now_ref in (t_exact, t_live):
+            ok_ok, reason_ok, stamp = validate_completed_heatmap_payload(
+                payload, expected_ticker="SPY", session_date_et="2026-12-14", now_et=now_ref
+            )
+            self.assertTrue(ok_ok, reason_ok)
+            self.assertEqual(stamp, "2026-12-14T16:20:00.000Z")
+
+        ok_stale, reason_stale, _ = validate_completed_heatmap_payload(
+            payload, expected_ticker="SPY", session_date_et="2026-12-14", now_et=t_stale
+        )
+        self.assertFalse(ok_stale)
+        self.assertTrue(str(reason_stale).startswith("heatmap_stale_"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shared_db = Path(tmp) / "gex_buyer_snapshots.sqlite3"
+            conn = sqlite3.connect(shared_db)
+            try:
+                conn.execute(
+                    "CREATE TABLE snapshots (ticker TEXT, bucket_at TEXT, session_date_et TEXT, payload TEXT)"
+                )
+                conn.execute(
+                    "INSERT INTO snapshots (ticker, bucket_at, session_date_et, payload) VALUES (?, ?, ?, ?)",
+                    ("SPY", "2026-12-14T16:20:00+00:00", "2026-12-14", json.dumps(payload)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            client = FakeFlowClient([], {})
+            cache = flow_monitor.HeatmapCache(shared_db=shared_db)
+            got = cache.get(client, "SPY", "2026-12-14", t_live)
+            self.assertIsNotNone(got)
+            self.assertEqual(got["data"]["spot_usd"], 600.0)
+            self.assertEqual(client.calls, [])
 
 
 if __name__ == "__main__":

@@ -431,8 +431,10 @@ def validate_completed_heatmap_payload(
             return False, f"heatmap_ticker_mismatch:{raw_tk}", None
 
     now_ref = now_et.astimezone(ET)
-    bucket_raw = data.get("bucket_at")
+    explicit_bucket_raw = data.get("bucket_at")
     gen_raw = data.get("generated_at")
+    has_explicit_bucket = explicit_bucket_raw is not None
+    bucket_raw = explicit_bucket_raw if has_explicit_bucket else gen_raw
     if bucket_raw is None:
         return False, "heatmap_missing_bucket_at", None
     b_dt = parse_ts_tz(bucket_raw)
@@ -455,7 +457,7 @@ def validate_completed_heatmap_payload(
     if lag_min > max_lag_min:
         return False, f"heatmap_stale_{lag_min:.0f}m", str(bucket_raw)
 
-    if gen_raw is not None:
+    if has_explicit_bucket and gen_raw is not None:
         g_dt2 = parse_ts_tz(gen_raw)
         if g_dt2 is None:
             return False, "heatmap_invalid_generated_at", str(bucket_raw)
