@@ -689,7 +689,7 @@ class ResearchArchiveTests(unittest.TestCase):
                 self.assertEqual(fresh["decision_slots_total"], 2)
                 self.assertEqual(fresh["dual_leg_fresh_slots"], 1)
                 self.assertEqual(fresh["snapshot_degraded_slots"], 1)
-                self.assertEqual(fresh["estimated_rest_units_saved"], 2)
+                self.assertEqual(fresh["estimated_rest_units_saved"], 0)
 
                 # Verify volatility_bundle hits causal low-freq cache without fetching iv-rank
                 lfc.put_entry(

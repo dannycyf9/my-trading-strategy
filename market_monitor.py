@@ -651,6 +651,8 @@ def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
     if set(symbols) != set(quotes) or data.get("unavailable"):
         raise DataUnavailable("required SPXW leg quote unavailable")
     qshort, qlong = quotes[symbols[0]], quotes[symbols[1]]
+    if abs(ts(qshort["quoted_at"]) - ts(qlong["quoted_at"])) > timedelta(seconds=2):
+        raise DataUnavailable("SPXW opening leg timestamp skew exceeds 2 seconds")
     for q in (qshort, qlong):
         stamp = ts(q["quoted_at"])
         if not now - timedelta(seconds=15) <= stamp <= now + timedelta(seconds=2):
@@ -840,6 +842,7 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
                            "short_bid": q["short_bid"], "short_ask": q["short_ask"],
                            "long_bid": q["long_bid"], "long_ask": q["long_ask"],
                            "quoted_at": q["quoted_at"],
+                           **{k: q[k] for k in ("short_quoted_at", "long_quoted_at") if k in q},
                            "indicative_credit_usd": q["indicative_credit_usd"],
                            "indicative_max_loss_usd": q["indicative_max_loss_usd"]}
         if q.get("defense_wall") is not None:
@@ -952,6 +955,8 @@ def filter_shadow_discord_event(
         return None
     st = shadow_result.get("status")
     if st == "SHADOW_URGENT_REVIEW":
+        if "URGENT_MANUAL_REVIEW_BAD_QUOTE" in str(shadow_result.get("reason")):
+            return shadow_result  # Both attempts have already failed the pair check.
         key = str(shadow_result.get("simulation_id") or "spx-open-position")
         miss_streaks[key] = miss_streaks.get(key, 0) + 1
         return shadow_result if miss_streaks[key] >= max(1, min_fault_streak) else None
@@ -1179,8 +1184,8 @@ def mark_open_position_1m(
     if archive_tap is not None:
         session = now.astimezone(ET).date().isoformat()
         recv_iso = eval_now.astimezone(timezone.utc).isoformat()
-        if spot is not None:
-            spot_ev_iso = (spot_ts or eval_now).astimezone(timezone.utc).isoformat()
+        if spot is not None and spot_ts is not None:
+            spot_ev_iso = spot_ts.astimezone(timezone.utc).isoformat()
             archive_tap.tap_record(
                 record_key=f"spx_spot_1m_live:SPX:{spot_ev_iso}",
                 dataset="spx_spot_1m_live",
@@ -1257,6 +1262,7 @@ def main() -> int:
                 root_dir=args.research_archive_dir,
                 enabled=not args.no_research_archive,
             )
+            client.archive_tap = research_tap
             quota_warned = False
             quota_paused = False
 

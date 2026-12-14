@@ -44,6 +44,7 @@ from desk_overlays import (
 )
 from discord_notifier import deliver as deliver_event
 import research_archive as ra
+from flow_revisions import aggregate_key, revision_rank
 from flow_strategy import parse_occ_symbol
 from market_calendar import is_nyse_trading_day, nyse_close_hm, nyse_session_boundaries
 from nightwatch_client import NightwatchClient, NightwatchError
@@ -436,6 +437,25 @@ class DeskStore:
             self.conn.close()
 
 
+def open_strategy_contracts(state_dir: Path = Path("state")) -> set[str]:
+    """Read only the open positions of the four independent local books."""
+    contracts = set()
+    for name, columns in (("shadow_book", "short_symbol,long_symbol"), ("flow_book", "contract_symbol"),
+                          ("gex_buyer_book", "contract_symbol,parity_symbol"), ("pulse_t3_book", "contract_symbol")):
+        db = state_dir / f"{name}.sqlite3"
+        if not db.is_file():
+            continue
+        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)
+        try:
+            for row in conn.execute(f"SELECT {columns} FROM positions WHERE status='OPEN'"):
+                for symbol in row:
+                    if symbol:
+                        contracts.add(symbol.strip().upper())
+        finally:
+            conn.close()
+    return contracts
+
+
 class PulseDeskService:
     """Core orchestrator holding market state, engines, SSE subscribers, & demo replay."""
 
@@ -460,6 +480,7 @@ class PulseDeskService:
         self.client: NightwatchClient | None = None
         self.now_fn = now_fn
         self.archive_tap = archive_tap
+        self.low_freq_cache = None
         self._lock = threading.RLock()
         self._t3_mark_lock = threading.Lock()
         self._sse_clients: list[queue.Queue[str]] = []
@@ -495,6 +516,7 @@ class PulseDeskService:
         self.gex_etag: str | None = None
 
         self.quotes_by_symbol: dict[str, dict[str, Any]] = {}
+        self._flow_heads: dict[str, tuple] = {}
         self.pending_trades: list[dict[str, Any]] = []
         self.recent_tape: deque[dict[str, Any]] = deque(maxlen=80)
         self.generations: deque[dict[str, Any]] = deque(maxlen=420)  # ~35m of 5s frames
@@ -585,6 +607,8 @@ class PulseDeskService:
         info: dict[str, Any] = {"ticker": tk, "session_date_et": sess, "bars_loaded": 0, "bars_1d_loaded": 0, "flow_bars_loaded": 0, "gex_loaded": False}
 
         with self._lock:
+            if self.session_date_et != sess or self.ticker != tk:
+                self._flow_heads.clear()
             self.ticker = tk
             self.session_date_et = sess
             self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
@@ -796,6 +820,7 @@ class PulseDeskService:
             self.gex_etag = None
             self.quotes_by_symbol.clear()
             self.pending_trades.clear()
+            self._flow_heads.clear()
             self.recent_tape.clear()
             self.generations.clear()
             self.cached_flow_orders = []
@@ -854,10 +879,35 @@ class PulseDeskService:
     ) -> dict[str, Any]:
         tk = str(ticker or self.ticker or "SPX").strip().upper()
         sess = session_date_et or self.session_date_et or _latest_trading_date_et()
+        now = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        local_now = now.astimezone(ET)
+        post = (local_now.hour, local_now.minute) >= nyse_close_hm(local_now.date())
         cached = self.store.load_vol_cache(tk, sess)
         if cached is not None:
-            return cached
-        bundle = volatility_bundle(client, tk)
+            stamp = _parse_ts(cached.get("received_at_utc"))
+            if (stamp and stamp <= now and stamp.astimezone(ET).date() == local_now.date()
+                    and bool(cached.get("postmarket")) == post):
+                return cached
+        bundle = volatility_bundle(client, tk, low_freq_cache=self.low_freq_cache,
+                                   as_of_utc=now, session_date_et=sess)
+        received = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        local = received.astimezone(ET)
+        bundle["received_at_utc"] = received.astimezone(timezone.utc).isoformat()
+        bundle["postmarket"] = (local.hour, local.minute) >= nyse_close_hm(local.date())
+        if (self.low_freq_cache and local.date().isoformat() == sess and bundle.get("iv_rank") is not None
+                and "iv_rank" not in bundle["low_freq_cache_hits"]):
+            phase = None
+            if (local.hour, local.minute) < (9, 30):
+                phase = "PREMARKET"
+            elif (local.hour, local.minute) >= nyse_close_hm(local.date()):
+                phase = "POSTMARKET"
+            if phase:
+                try:
+                    self.low_freq_cache.put_entry(ticker=tk, field_group="iv_rank", effective_date_et=sess,
+                                                  release_phase=phase, first_visible_at_utc=received,
+                                                  payload=bundle["iv_rank"])
+                except (sqlite3.Error, OSError):
+                    bundle["notices"].append("IV rank cache write unavailable")
         bundle["safety"] = SAFETY_TEXT
         bundle["safety_code"] = OBSERVATION_SAFETY
         self.store.save_vol_cache(tk, sess, bundle)
@@ -1465,6 +1515,29 @@ class PulseDeskService:
                     metadata={"source": "spx_pulse_desk.ingest_option_quote"},
                 )
 
+    def _replace_flow_head(self, key, rank, trade=None):
+        """Under _lock, reverse only contributions made by this WS session."""
+        prior = self._flow_heads.get(key)
+        if prior:
+            old_rank, old, bar = prior
+            if rank < old_rank or (rank == old_rank and (rank[1] >= 0 or rank[2])):
+                return False
+            if old:
+                if trade and all(old[k] == trade[k] for k in ("ts_utc", "contract_symbol", "side",
+                                                               "premium_usd", "contracts", "has_sweep")):
+                    self._flow_heads[key] = (rank, old, bar)
+                    return False
+                for collection in (self.pending_trades, self.cached_flow_orders, self.recent_tape):
+                    for i, item in enumerate(collection):
+                        if item is old:
+                            del collection[i]
+                            break
+                if bar is not None:
+                    field = "call_premium_usd" if old["right"] == "C" else "put_premium_usd"
+                    bar[field] = max(0.0, bar[field] - old["premium_usd"])
+        self._flow_heads[key] = (rank, trade, None)
+        return True
+
     def ingest_flow_trade(
         self,
         row: dict[str, Any],
@@ -1472,6 +1545,28 @@ class PulseDeskService:
         now_utc: datetime | None = None,
     ) -> None:
         if not isinstance(row, dict):
+            return
+        ref_now = now_utc or datetime.now(timezone.utc)
+        key = aggregate_key(row)
+        rank = revision_rank(row)
+        available = _parse_ts(row.get("available_at")) if "available_at" in row else ref_now
+        if available is None or available > ref_now:
+            return
+        stamp = _parse_ts(row.get("occurred_at") or row.get("occurredAt") or row.get("timestamp"))
+        if stamp and (stamp > ref_now or stamp.astimezone(ET).date().isoformat() != self.session_date_et):
+            return
+        if key and self.archive_tap is not None:
+            self.archive_tap.tap_record(
+                record_key=f"flow_ws_revision:{self.session_date_et}:{key}",
+                dataset="flow_ws_revision", session_date_et=self.session_date_et,
+                ticker=self.ticker, event_at_utc=(stamp or ref_now).isoformat(),
+                received_at_utc=ref_now.isoformat(), payload=dict(row),
+                metadata={"source": "spx_pulse_desk", "event_is_receipt": stamp is None},
+            )
+        if rank[2]:
+            if key:
+                with self._lock:
+                    self._replace_flow_head(key, rank)
             return
         if row.get("kind") not in (None, "order"):
             return
@@ -1485,15 +1580,15 @@ class PulseDeskService:
         want_tks = ("SPX", "SPXW") if self.ticker == "SPX" else (self.ticker,)
         if occ_tk not in want_tks:
             return
-        ts_dt = _parse_ts(row.get("occurred_at") or row.get("timestamp"))
+        ts_dt = stamp
         if ts_dt is None:
             return
-        ref_now = now_utc or datetime.now(timezone.utc)
-        if ts_dt > ref_now + timedelta(seconds=5) or ts_dt.astimezone(ET).date().isoformat() != self.session_date_et:
+        try:
+            prem = float(row.get("premium_usd") or 0.0)
+            cts = float(row.get("contracts") or row.get("size") or 0.0)
+        except (ValueError, TypeError, OverflowError):
             return
-        prem = float(row.get("premium_usd") or 0.0)
-        cts = float(row.get("contracts") or row.get("size") or 0.0)
-        if prem <= 0 or cts <= 0:
+        if not math.isfinite(prem) or not math.isfinite(cts) or prem <= 0 or cts <= 0:
             return
         side = str(row.get("side") or "").strip().upper()
         has_sweep = bool(row.get("has_sweep"))
@@ -1528,6 +1623,8 @@ class PulseDeskService:
                 "near_wall": near_wall,
                 "is_0dte": exp == want_exp,
             }
+            if key and not self._replace_flow_head(key, rank, trade):
+                return
             if trade["is_0dte"]:
                 self.pending_trades.append(trade)
             self.cached_flow_orders.append(trade)
@@ -1543,7 +1640,9 @@ class PulseDeskService:
             elif self.flow_bars_1m[-1]["time"] == t1m:
                 fb = self.flow_bars_1m[-1]
             else:
-                fb = None
+                fb = next((b for b in reversed(self.flow_bars_1m) if b["time"] == t1m), None) if key else None
+            if key:
+                self._flow_heads[key] = (rank, trade, fb)
             if fb is not None:
                 if right == "C":
                     fb["call_premium_usd"] += prem
@@ -2662,6 +2761,11 @@ def main() -> int:
         now_fn=lambda: datetime.now(timezone.utc),
         archive_tap=research_tap,
     )
+    if research_arch is not None:
+        try:
+            service.low_freq_cache = ra.LowFreqMetadataCache(research_arch.root_dir / "low_freq_cache.sqlite3")
+        except (sqlite3.Error, OSError):
+            print("IV rank cache unavailable", file=sys.stderr)
     ws_manager: NightwatchStreamManager | None = None
     client: NightwatchClient | None = None
     stop_ev = threading.Event()
@@ -2696,6 +2800,7 @@ def main() -> int:
                     on_status=service.update_ws_status,
                     coordinator=getattr(client, "_coordinator", None),
                     archive_tap=research_tap,
+                    position_contracts=open_strategy_contracts,
                 )
                 service.ws_manager = ws_manager
                 ws_manager.start()
@@ -2796,6 +2901,8 @@ def main() -> int:
         if service.t3_book is not None:
             service.t3_book.close()
         service.store.close()
+        if service.low_freq_cache is not None:
+            service.low_freq_cache.close()
         if research_tap is not None:
             research_tap.close()
         if research_arch is not None:

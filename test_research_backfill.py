@@ -187,7 +187,7 @@ class ResearchBackfillTests(unittest.TestCase):
                         nonlocal discover_calls
                         if req.full_url.endswith("/v1/discover"):
                             discover_calls += 1
-                            return _FakeHTTPResponse({"data": {"available": True, "quota": {"monthly_remaining": 70_180}}})
+                            return _FakeHTTPResponse({"data": {"available": True, "capabilities": ["stocks.bars", "derived.dealer_heatmap_history"], "quota": {"monthly_remaining": 70_180}}})
                         resp = responses[idx["n"]]
                         idx["n"] += 1
                         if isinstance(resp, Exception):
@@ -435,7 +435,7 @@ class ResearchBackfillTests(unittest.TestCase):
                     url = req.full_url
                     api_calls.append(url)
                     if url.endswith("/v1/discover"):
-                        return _FakeHTTPResponse({"data": {"available": True, "quota": {"monthly_remaining": 70_180}}})
+                        return _FakeHTTPResponse({"data": {"available": True, "capabilities": ["stocks.bars", "derived.dealer_heatmap_history"], "quota": {"monthly_remaining": 70_180}}})
                     if "/v1/derived/heatmap/SPX/history" in url:
                         return _FakeHTTPResponse(
                             {
@@ -520,12 +520,13 @@ class ResearchBackfillTests(unittest.TestCase):
                     url = req.full_url
                     calls.append(url)
                     if url.endswith("/v1/discover"):
-                        return _FakeHTTPResponse({"data": {"available": True, "quota": {"monthly_remaining": 68_194}}})
+                        return _FakeHTTPResponse({"data": {"available": True, "capabilities": ["options.contract_at_time"], "quota": {"monthly_remaining": 68_194}}})
                     if "SPXW261204C07335000" in url:
                         return _FakeHTTPResponse(
                             {
                                 "data": {
                                     "contract_symbol": "SPXW261204C07335000",
+                                    "requested_at": "2026-12-04T15:50:00Z",
                                     "quoted_at": "2026-12-04T15:50:00Z",
                                     "bid_usd": 11.0,
                                     "ask_usd": 11.1,
@@ -537,6 +538,7 @@ class ResearchBackfillTests(unittest.TestCase):
                             {
                                 "data": {
                                     "contract_symbol": "SPXW261204C07340000",
+                                    "requested_at": "2026-12-04T15:50:00Z",
                                     "quoted_at": "2026-12-04T15:50:00Z",
                                     "bid_usd": 9.3,
                                     "ask_usd": 9.4,
@@ -754,7 +756,8 @@ class ResearchBackfillTests(unittest.TestCase):
                     return _FakeHTTPResponse(
                         {
                             "data": {
-                                "contract_symbol": "SPXW261204C07335000",
+                                "contract_symbol": "SPXW261204C07335000" if "C07335000" in url else "SPXW261204C07340000",
+                                "requested_at": "2026-12-04T15:50:00Z",
                                 "quoted_at": "2026-12-04T15:50:00Z",
                                 "bid_usd": 11.0,
                                 "ask_usd": 11.1,

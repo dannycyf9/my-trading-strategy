@@ -29,6 +29,8 @@ import uuid
 from zoneinfo import ZoneInfo
 
 import market_calendar as mcal
+from flow_revisions import revision_rank
+from flow_strategy import parse_ts_tz
 from nightwatch_client import NightwatchClient, NightwatchError
 import research_archive as ra
 
@@ -264,39 +266,47 @@ def plan_backfill(
     # R2-01: inspect research archive + backfill checkpoints strictly read-only if present
     research_index_path = Path(local_root) / "state/research/index.sqlite3"
     research_cp_path = Path(local_root) / "state/research/backfill_state.sqlite3"
-    arch_hm_counts: dict[str, int] = {}
-    arch_1m_counts: dict[str, int] = {}
-    arch_pit_count = 0
-    missing_shard_files = 0
+    from gex_buyer_strategy import DEFAULT_WATCHLIST
+    from spx_backtest import _expected_spx_window_buckets
+
+    coverage: dict[tuple[str, str, str], set[datetime]] = {}
+    pit_keys: set[str] = set()
+    bad_shards: set[str] = set()
     if research_index_path.is_file():
         with ra._open_sqlite_ro(research_index_path) as iconn:
-            if iconn is not None:
-                itbls = ra._safe_table_names(iconn)
-                if "shards" in itbls:
-                    for srow in iconn.execute(
-                        "SELECT rel_path FROM shards WHERE state IN ('COMPLETE', 'RECOVERED_COMPLETE')"
-                    ):
-                        if not (Path(local_root) / "state/research" / str(srow["rel_path"])).is_file():
-                            missing_shard_files += 1
-                if "records" in itbls:
-                    for row in iconn.execute(
-                        """
-                        SELECT r.dataset, r.session_date_et, COUNT(DISTINCT r.record_key) AS cnt
-                          FROM records r
-                          JOIN shards s ON s.shard_id = r.shard_id
-                         WHERE s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')
-                         GROUP BY r.dataset, r.session_date_et
-                        """
-                    ):
-                        ds_name = str(row["dataset"])
-                        sd_key = str(row["session_date_et"])
-                        cnt = int(row["cnt"])
-                        if ds_name in ("spx_heatmap_5m_history", "spx_heatmap_5m"):
-                            arch_hm_counts[sd_key] = max(arch_hm_counts.get(sd_key, 0), cnt)
-                        elif ds_name == "spx_bars_1m_history":
-                            arch_1m_counts[sd_key] = cnt
-                        elif ds_name == "spx_option_pit_quote":
-                            arch_pit_count += cnt
+            if iconn is not None and {"records", "shards"} <= set(ra._safe_table_names(iconn)):
+                for shard in iconn.execute(
+                    "SELECT rel_path, sha256 FROM shards WHERE state IN ('COMPLETE','RECOVERED_COMPLETE')"
+                ):
+                    rel = shard["rel_path"]
+                    try:
+                        if ra._file_sha256(research_index_path.parent / rel) != shard["sha256"]:
+                            bad_shards.add(rel)
+                    except OSError:
+                        bad_shards.add(rel)
+                for row in iconn.execute("""
+                    SELECT r.dataset,r.ticker,r.session_date_et,r.event_at_utc,r.metadata_json,r.record_key,s.rel_path
+                    FROM records r JOIN shards s ON s.shard_id=r.shard_id
+                    WHERE s.state IN ('COMPLETE','RECOVERED_COMPLETE') AND r.session_date_et BETWEEN ? AND ?
+                    AND r.version=(SELECT MAX(v.version) FROM records v WHERE v.record_key=r.record_key)
+                """, (start_date, end_date)):
+                    if row["rel_path"] in bad_shards:
+                        continue
+                    dataset, ticker, sd = row["dataset"], row["ticker"], row["session_date_et"]
+                    if dataset == "spx_option_pit_quote":
+                        pit_keys.add(row["record_key"])
+                        continue
+                    stamp = ra._parse_iso_dt(row["event_at_utc"])
+                    if stamp is None:
+                        continue
+                    expiry = json.loads(row["metadata_json"]).get("expiration")
+                    if expiry and expiry != sd:
+                        continue
+                    if dataset == "gex_heatmap_5m" and not expiry:
+                        continue
+                    coverage.setdefault((dataset, sd, ticker), set()).add(stamp)
+    missing_shard_files = len(bad_shards)
+    arch_pit_count = len(pit_keys)
 
     cp_spent_by_bucket: dict[str, int] = {}
     cp_pending_reconcile: list[dict[str, Any]] = []
@@ -335,24 +345,27 @@ def plan_backfill(
     # Incremental remaining cost calculation against archive & expected bucket sets
     inc_hm_units = 0
     inc_1m_units = 0
+    replay_only_1m = []
     gap_days_list: list[dict[str, Any]] = []
     for d in trading_days:
         ds = d.isoformat()
-        fh, fm = mcal.spx_vertical_flat_by_hm(d)
-        exp_hm_cnt = int(((fh * 60 + fm) - (9 * 60 + 30)) // 5)
-        got_hm = arch_hm_counts.get(ds, 0)
-        got_1m = arch_1m_counts.get(ds, 0)
-        is_local_cached = ds in cached_full_spx
-        need_hm_missing = max(0, exp_hm_cnt - got_hm)
-        if not is_local_cached and need_hm_missing > 0:
-            pages_hm = math.ceil(need_hm_missing / 24)
-            inc_hm_units += pages_hm * 10
-            gap_days_list.append({"session_date_et": ds, "dataset": "spx_heatmap_5m_history", "missing_buckets": need_hm_missing, "estimated_units": pages_hm * 10})
-        if not is_local_cached and got_1m < _spx_strategy_minutes(d):
-            need_1m = _spx_strategy_minutes(d) - got_1m
-            pages_1m = math.ceil(need_1m / 20)
-            inc_1m_units += pages_1m
-            gap_days_list.append({"session_date_et": ds, "dataset": "spx_bars_1m_history", "missing_bars": need_1m, "estimated_units": pages_1m})
+        got_hm = coverage.get(("spx_heatmap_5m_history", ds, "SPX"), set()) | coverage.get(("spx_heatmap_5m", ds, "SPX"), set())
+        got_1m = coverage.get(("spx_bars_1m_history", ds, "SPX"), set())
+        start = datetime.combine(d, dtime(9, 30), tzinfo=ET)
+        missing = [t for t in _expected_spx_window_buckets(ds) if datetime.fromisoformat(t) not in got_hm]
+        if ds not in cached_full_spx:
+            for task in plan_gap_repair_tasks({"days": {ds: {"missing_buckets": missing}}}):
+                inc_hm_units += task["estimated_units"]
+                gap_days_list.append(task)
+        need_1m = sum(start + timedelta(minutes=i) not in got_1m for i in range(_spx_strategy_minutes(d)))
+        if need_1m and (ds in cached_full_spx or coverage.get(("spx_bars_5m_local_cache", ds, "SPX"))):
+            replay_only_1m.append(ds)
+        elif need_1m:
+            # The bars API starts at the session date, even for an isolated hole.
+            units = math.ceil(_spx_strategy_minutes(d) / 20)
+            inc_1m_units += units
+            gap_days_list.append({"session_date_et": ds, "dataset": "spx_bars_1m_history",
+                                   "missing_bars": need_1m, "estimated_units": units})
 
     spx_eff = effective_budget("SPX", monthly_remaining, cp_spent_by_bucket, policy=policy, pilot=spx_pilot)
     flow_eff = effective_budget("FLOW", monthly_remaining, cp_spent_by_bucket, policy=policy)
@@ -364,15 +377,20 @@ def plan_backfill(
         else None
     )
 
-    pulse_bars_est = len(trading_days) * 3 * 20 - 27  # ~4,353 matching spec (accounting for cached/half-day)
-    pulse_gex_est = 5_080
+    pulse_bars_est = sum(3 * math.ceil(_rth_minutes(d) / 20) for d in trading_days)
+    pulse_gex_est = sum(10 * math.ceil(_rth_minutes(d) / 60) for d in trading_days)
     pulse_total_est = pulse_bars_est + pulse_gex_est
-
-    gex_15_single_exp_est = sum(
-        15 * (42 if mcal.is_nyse_early_close(d) else 65) // 24 * 10 + 15 * 10
-        for d in trading_days
-        if d.isoformat() not in cached_full_spx
-    )
+    gex_15_single_exp_est = 0
+    for d in trading_days:
+        ds = d.isoformat()
+        start = datetime.combine(d, dtime(9, 30), tzinfo=ET)
+        buckets = 42 if mcal.is_nyse_early_close(d) else 65
+        for tk in DEFAULT_WATCHLIST:
+            seen = coverage.get(("gex_heatmap_5m", ds, tk), set())
+            missing = [(start + timedelta(minutes=5*i)).isoformat() for i in range(buckets)
+                       if start + timedelta(minutes=5*i) not in seen]
+            gex_15_single_exp_est += sum(t["estimated_units"] for t in
+                                       plan_gap_repair_tasks({"days": {ds: {"missing_buckets": missing}}}))
 
     blockers: list[str] = []
     unknown_items: list[str] = []
@@ -412,6 +430,9 @@ def plan_backfill(
             "spx_pass1_heatmap_gap_units": inc_hm_units,
             "spx_pass1_bars_1m_gap_units": inc_1m_units,
             "spx_pass1_total_gap_units": inc_hm_units + inc_1m_units,
+            "replay_only_missing_1m_dates": replay_only_1m,
+            "replay_only_1m_units": sum(math.ceil(_spx_strategy_minutes(date.fromisoformat(ds))/20)
+                                        for ds in replay_only_1m),
             "archived_pit_quotes_count": arch_pit_count,
             "completed_pages_count": cp_completed_pages,
             "paused_permission_pages": cp_paused_permission_pages,
@@ -442,12 +463,12 @@ def plan_backfill(
                 "executable": pulse_total_est <= pulse_eff,
             },
             "GEX": {
-                "scope": "Phase-2 small-sample only; 15-ticker full single/dual-exp (~28,650 / ~57,300) exceeds cap",
+                "scope": "15 tickers, one same-day expiration, 65 buckets per regular day or 42 per half-day",
                 "cap": policy.gex_cap,
-                "estimated_full_single_exp_approx": 28_650,
-                "estimated_full_dual_exp_approx": 57_300,
+                "estimated_full_single_exp_approx": gex_15_single_exp_est,
+                "estimated_full_dual_exp_approx": gex_15_single_exp_est + sum(len(DEFAULT_WATCHLIST) * (20 if mcal.is_nyse_early_close(d) else 30) for d in trading_days),
                 "estimated_sample_15_calc": gex_15_single_exp_est,
-                "executable": gex_eff > 0,
+                "executable": gex_eff >= gex_15_single_exp_est,
             },
             "FULL_MATRIX_1M": {
                 "allowed": policy.allow_full_matrix_1m,
@@ -472,11 +493,13 @@ def render_plan_markdown(plan: dict[str, Any]) -> str:
         "",
         f"- 生成时间 (UTC): `{plan['generated_at_utc']}`",
         f"- 模式: `{plan['execution_mode']}` (网络请求次数: `{plan['network_calls_made']}`)",
-        f"- 交易日总数: **{dr['trading_days_count']}** 天 (本地完整 9 日已缓存可直接复用)",
+        f"- 交易日总数: **{dr['trading_days_count']}** 天，含 {alts['reuse_9d_window']['cached_days_reused']} 天本地缓存",
         f"- 输入月余配额 (`--monthly-remaining`): `{plan['monthly_remaining_input']}` units",
         f"- 在线预留: `{pol['online_reserve']}` · 应急储备: `{pol['emergency_reserve']}` · 可用于研究净空间: **{plan['available_research_headroom']}** units",
         f"- 当前分项可执行上限: SPX `{eff['SPX']}` (`{eff['spx_mode']}`), Flow `{eff['FLOW']}`, Pulse `{eff['PULSE']}`, GEX `{eff['GEX']}`",
         f"- 首次全量 SPX Pass-1 成本: `{plan.get('first_time_full_cost')}` units · **当前归档后剩余增量补洞成本**: `{plan.get('incremental_remaining_cost', {}).get('spx_pass1_total_gap_units', 0)}` units · 已归档 PIT 报价数: `{plan.get('incremental_remaining_cost', {}).get('archived_pit_quotes_count', 0)}`",
+        "",
+        f"- 有 5m 缓存但分钟线不完整的日期共 {len(plan['incremental_remaining_cost']['replay_only_missing_1m_dates'])} 天，补齐分钟线另估 {plan['incremental_remaining_cost']['replay_only_1m_units']} units。",
         "",
         "## 1. SPX Pass-1 三种互斥替代方案 (不可累加)",
         "",
@@ -528,7 +551,7 @@ def render_plan_markdown(plan: dict[str, Any]) -> str:
             "## 4. 二期引擎与禁用项",
             "",
             f"- **Pulse (Phase 2)**: 估算 ~{p2['PULSE']['estimated_units']:,} units (上限 `{p2['PULSE']['cap']:,}`)。",
-            f"- **GEX (Phase 2 小样本)**: 上限 `{p2['GEX']['cap']:,}` units (全量 15 标的单到期约 28,650 / 双到期约 57,300，暂不启动全量)。",
+            f"- **GEX (Phase 2 小样本)**: 上限 `{p2['GEX']['cap']:,}` units (15 标的单到期约 {p2['GEX']['estimated_full_single_exp_approx']:,} / 双到期约 {p2['GEX']['estimated_full_dual_exp_approx']:,})。",
             f"- **全矩阵 1m Heatmap (`history-1m`)**: `{p2['FULL_MATRIX_1M']['status']}` (单标的约 282,900 / 15 标的约 424 万 units)。",
             "",
             "## 5. 执行前提与暂停保护",
@@ -592,6 +615,7 @@ class BackfillCheckpointStore:
                 self.conn.execute("ALTER TABLE quota_ledger ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
             if "status" not in qcols:
                 self.conn.execute("ALTER TABLE quota_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'CONFIRMED'")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_quota_task ON quota_ledger(task_key,status)")
 
     def close(self) -> None:
         with self._lock:
@@ -643,6 +667,19 @@ class BackfillCheckpointStore:
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
+                base, sep, idx = task_key.rpartition(":p")
+                page_key = (base, int(idx)) if sep and idx.isdigit() else (task_key, 0)
+                claim = self.conn.execute(
+                    "SELECT status FROM quota_ledger WHERE task_key=? AND status IN ('RESERVED','PENDING_RECONCILE','CONFIRMED')",
+                    (task_key,),
+                ).fetchone()
+                completed = self.conn.execute(
+                    "SELECT 1 FROM backfill_pages WHERE task_key=? AND page_index=? AND status IN ('COMPLETED','SKIPPED_404')",
+                    page_key,
+                ).fetchone()
+                if claim or completed:
+                    self.conn.rollback()
+                    return {"reserved": False, "reason": "TASK_ALREADY_CLAIMED", "available": 0}
                 rows = self.conn.execute(
                     """
                     SELECT bucket, COALESCE(SUM(reserved_units), 0) AS total
@@ -653,7 +690,7 @@ class BackfillCheckpointStore:
                 ).fetchall()
                 spent = {str(r["bucket"]): int(r["total"]) for r in rows}
                 open_res_row = self.conn.execute(
-                    "SELECT COALESCE(SUM(reserved_units), 0) AS open_res FROM quota_ledger WHERE status = 'RESERVED'"
+                    "SELECT COALESCE(SUM(reserved_units), 0) AS open_res FROM quota_ledger WHERE status IN ('RESERVED','PENDING_RECONCILE')"
                 ).fetchone()
                 open_res = int(open_res_row["open_res"]) if open_res_row is not None else 0
                 eff_monthly = max(0, int(monthly_remaining_snapshot) - open_res)
@@ -684,6 +721,7 @@ class BackfillCheckpointStore:
         actual_units_discover: int | None = None,
         monthly_remaining_after: int | None = None,
         notes: str = "",
+        page: dict[str, Any] | None = None,
     ) -> None:
         with self._lock, self.conn:
             if actual_units is not None:
@@ -711,6 +749,19 @@ class BackfillCheckpointStore:
                     """,
                     (actual_units_discover, monthly_remaining_after, notes[:300], notes[:300], int(entry_id)),
                 )
+
+            if page is not None:
+                self._write_page(**page)
+
+    def reconcile_archived_pit(self, key: str) -> None:
+        """Only a validated, exact archived response can close an interrupted PIT claim."""
+        with self._lock, self.conn:
+            updated = self.conn.execute(
+                "UPDATE quota_ledger SET status='CONFIRMED', notes='recovered archived PIT' "
+                "WHERE task_key=? AND status IN ('RESERVED','PENDING_RECONCILE')", (key,))
+            if updated.rowcount:
+                self._write_page(task_key=key, page_index=0, bucket="SPX", status="COMPLETED",
+                                 estimated_units=1, rows_count=1)
 
     def release_reservation(self, entry_id: int, *, notes: str = "") -> None:
         with self._lock, self.conn:
@@ -750,7 +801,11 @@ class BackfillCheckpointStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def upsert_page(
+    def upsert_page(self, **page: Any) -> None:
+        with self._lock, self.conn:
+            self._write_page(**page)
+
+    def _write_page(
         self,
         *,
         task_key: str,
@@ -765,29 +820,27 @@ class BackfillCheckpointStore:
         error_message: str = "",
         now: datetime | None = None,
     ) -> None:
-        with self._lock, self.conn:
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO backfill_pages (
-                    task_key, page_index, bucket, status, cursor_in, cursor_out,
-                    estimated_units, rows_count, error_code, error_message, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task_key,
-                    int(page_index),
-                    bucket.upper(),
-                    status,
-                    cursor_in,
-                    cursor_out,
-                    int(estimated_units),
-                    int(rows_count),
-                    error_code,
-                    error_message[:300],
-                    ra._iso_utc(now),
-                ),
-            )
-
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO backfill_pages (
+                task_key, page_index, bucket, status, cursor_in, cursor_out,
+                estimated_units, rows_count, error_code, error_message, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task_key,
+                int(page_index),
+                bucket.upper(),
+                status,
+                cursor_in,
+                cursor_out,
+                int(estimated_units),
+                int(rows_count),
+                error_code,
+                error_message[:300],
+                ra._iso_utc(now),
+            ),
+        )
     def record_quota_spend(
         self,
         *,
@@ -849,55 +902,36 @@ class BackfillRunner:
         self.paused_datasets: set[str] = set()
 
     @staticmethod
+    def _command_key(cmd: str) -> str:
+        aliases = {"stocks.bars": "stocks.stocks_bars", "flow.trades": "flow.flow_trades",
+                   "options.contract_at_time": "options.options_contract_at_time"}
+        return aliases.get(cmd, cmd)
+
+    @staticmethod
     def _parse_capabilities(data: dict[str, Any]) -> tuple[dict[str, bool], bool]:
         """Extract command-level availability from capabilities_detail / capabilities."""
         caps_avail: dict[str, bool] = {}
-        has_explicit = False
-        raw_detail = data.get("capabilities_detail")
-        if isinstance(raw_detail, dict):
-            has_explicit = True
-            for cmd, info in raw_detail.items():
-                key = str(cmd).strip()
+        for source in ("capabilities_detail", "capabilities"):
+            raw = data.get(source)
+            if isinstance(raw, dict):
+                pairs = raw.items()
+            elif isinstance(raw, list):
+                pairs = [(item.get("command") or item.get("name"), item)
+                         if isinstance(item, dict) else (item, True) for item in raw]
+            else:
+                continue
+            for cmd, info in pairs:
+                name = str(cmd or "").strip()
+                key = BackfillRunner._command_key(name)
+                if not key:
+                    continue
                 if isinstance(info, dict):
-                    val = info.get("available", info.get("enabled", info.get("allowed", info.get("status"))))
-                    if isinstance(val, str):
-                        caps_avail[key] = val.strip().upper() in ("OK", "AVAILABLE", "ENABLED", "ALLOWED", "TRUE")
-                    elif val is not None:
-                        caps_avail[key] = bool(val)
-                    else:
-                        caps_avail[key] = True
-                else:
-                    caps_avail[key] = bool(info)
-        elif isinstance(raw_detail, list):
-            has_explicit = True
-            for item in raw_detail:
-                if not isinstance(item, dict):
-                    continue
-                cmd = str(item.get("command") or item.get("name") or "").strip()
-                if not cmd:
-                    continue
-                val = item.get("available", item.get("enabled", item.get("allowed", item.get("status"))))
-                if isinstance(val, str):
-                    caps_avail[cmd] = val.strip().upper() in ("OK", "AVAILABLE", "ENABLED", "ALLOWED", "TRUE")
-                elif val is not None:
-                    caps_avail[cmd] = bool(val)
-                else:
-                    caps_avail[cmd] = True
-
-        raw_caps = data.get("capabilities")
-        if isinstance(raw_caps, dict):
-            has_explicit = True
-            for cmd, val in raw_caps.items():
-                key = str(cmd).strip()
-                if key not in caps_avail:
-                    caps_avail[key] = bool(val.get("available", True)) if isinstance(val, dict) else bool(val)
-        elif isinstance(raw_caps, list):
-            has_explicit = True
-            for cmd in raw_caps:
-                key = str(cmd).strip()
-                if key and key not in caps_avail:
-                    caps_avail[key] = True
-        return caps_avail, has_explicit
+                    info = info.get("available", info.get("enabled", info.get("allowed", info.get("status"))))
+                    if info is None:
+                        continue
+                allowed = str(info).strip().upper() in ("OK", "AVAILABLE", "ENABLED", "ALLOWED", "TRUE", "1")
+                caps_avail[key] = caps_avail.get(key, True) and allowed
+        return caps_avail, bool(caps_avail)
 
     def preflight_discover(
         self,
@@ -913,11 +947,11 @@ class BackfillRunner:
         rem = quota.get("monthly_remaining") if isinstance(quota, dict) else None
         if rem is None or not bool(data.get("available", True)):
             raise BackfillError("Nightwatch /v1/discover unavailable or missing monthly_remaining")
-        caps_avail, has_explicit = self._parse_capabilities(data if isinstance(data, dict) else {})
+        caps_avail, _ = self._parse_capabilities(data if isinstance(data, dict) else {})
         self.capabilities_detail = dict(caps_avail)
-        if required_commands and has_explicit:
+        if required_commands:
             for cmd in required_commands:
-                if not caps_avail.get(cmd, False):
+                if not caps_avail.get(self._command_key(cmd), False):
                     raise BackfillPermissionError(f"Nightwatch /v1/discover command unavailable or denied: {cmd}")
         self.discovered_monthly_remaining = int(rem)
         return disc
@@ -969,10 +1003,12 @@ class BackfillRunner:
         if dataset == "spx_heatmap_1m" and not self.policy.allow_full_matrix_1m:
             raise BackfillError("full_matrix_1m dataset is blocked by BudgetPolicy")
 
+        if required_command:
+            required_command = self._command_key(required_command)
         if self.discovered_monthly_remaining is None:
             req_cmds = (required_command,) if required_command else ()
             self.preflight_discover(execute=True, required_commands=req_cmds)
-        elif required_command and self.capabilities_detail and not self.capabilities_detail.get(required_command, False):
+        elif required_command and not self.capabilities_detail.get(required_command, False):
             raise BackfillPermissionError(f"Nightwatch /v1/discover command unavailable or denied: {required_command}")
 
         # R1-04: Do not silently treat previous 403 permission failures as completed
@@ -1019,7 +1055,9 @@ class BackfillRunner:
             page_index = int(paused_perm["page_index"])
             cursor = str(paused_perm["cursor_in"]) or cursor
 
-        while page_index < max_pages:
+        while fetched_pages < max_pages:
+            if required_command and not self.capabilities_detail.get(required_command, False):
+                raise BackfillPermissionError(f"Command no longer permitted: {required_command}")
             # R1-03: Atomically reserve budget inside SQLite BEGIN IMMEDIATE before issuing HTTP request
             resv = self.checkpoints.reserve_units_atomic(
                 run_id=self.run_id,
@@ -1031,6 +1069,10 @@ class BackfillRunner:
                 pilot=pilot,
             )
             if not resv["reserved"]:
+                if resv["reason"] == "TASK_ALREADY_CLAIMED":
+                    return {"task_key": task_key, "status": "PAUSED_TASK_CLAIMED", "reused_pages": reused_pages,
+                            "fetched_pages": fetched_pages, "written_records": written_records,
+                            "monthly_remaining": self.discovered_monthly_remaining}
                 self.checkpoints.upsert_page(
                     task_key=task_key,
                     page_index=page_index,
@@ -1187,11 +1229,10 @@ class BackfillRunner:
                                 "written_records": written_records,
                                 "monthly_remaining": self.discovered_monthly_remaining,
                             }
-                        self.checkpoints.release_reservation(entry_id, notes=f"HTTP_{status}")
                         raise
             except Exception as pre_exc:
                 if payload is None:
-                    self.checkpoints.release_reservation(entry_id, notes=f"PRE_RESP_{type(pre_exc).__name__}")
+                    self.checkpoints.mark_pending_reconcile(entry_id, notes=f"PRE_RESP_{type(pre_exc).__name__}")
                 raise
 
             assert payload is not None
@@ -1229,24 +1270,24 @@ class BackfillRunner:
                     self.preflight_discover(execute=True)
                     actual_disc = max(0, prev_rem - int(self.discovered_monthly_remaining) + actual_est)
 
+                stop_early = bool(should_stop_after_page and should_stop_after_page(rows, written_records))
+                stored_cursor_out = "" if stop_early else next_cursor
                 self.checkpoints.confirm_reservation(
                     entry_id,
                     actual_units=actual_est,
                     actual_units_discover=actual_disc,
                     monthly_remaining_after=self.discovered_monthly_remaining,
                     notes=f"page={page_index} rows={len(rows)}",
-                )
-                stop_early = bool(should_stop_after_page and should_stop_after_page(rows, written_records))
-                stored_cursor_out = "" if stop_early else next_cursor
-                self.checkpoints.upsert_page(
-                    task_key=task_key,
-                    page_index=page_index,
-                    bucket=bucket,
-                    status="COMPLETED",
-                    cursor_in=cursor or "",
-                    cursor_out=stored_cursor_out,
-                    estimated_units=actual_est,
-                    rows_count=len(rows),
+                    page=dict(
+                        task_key=task_key,
+                        page_index=page_index,
+                        bucket=bucket,
+                        status="COMPLETED",
+                        cursor_in=cursor or "",
+                        cursor_out=stored_cursor_out,
+                        estimated_units=actual_est,
+                        rows_count=len(rows),
+                    ),
                 )
             except BackfillCursorLoopError:
                 raise
@@ -1274,6 +1315,11 @@ class BackfillRunner:
             "written_records": written_records,
             "monthly_remaining": self.discovered_monthly_remaining,
         }
+
+
+def _flow_utc(raw):
+    stamp = parse_ts_tz(raw)
+    return stamp.astimezone(UTC) if stamp else None
 
 
 class FlowVersionStore:
@@ -1334,6 +1380,14 @@ class FlowVersionStore:
         with self._lock:
             self.conn.close()
 
+    def known_occurrence(self, aggregate_id, session_date_et):
+        with self._lock:
+            return self.conn.execute(
+                "SELECT occurred_at_utc, contract_symbol FROM flow_aggregate_versions "
+                "WHERE aggregate_id=? AND session_date_et=? ORDER BY version LIMIT 1",
+                (aggregate_id, session_date_et),
+            ).fetchone()
+
     def ingest_aggregate(
         self,
         *,
@@ -1351,23 +1405,39 @@ class FlowVersionStore:
     ) -> dict[str, Any]:
         """Append immutable version when content changes; update current view."""
         c_hash = ra._content_hash(payload)
-        obs_dt = ra._parse_iso_dt(observed_at_utc)
-        vis_dt = ra._parse_iso_dt(poll_visible_at_utc)
-        occ_dt = ra._parse_iso_dt(occurred_at_utc)
+        obs_dt = _flow_utc(observed_at_utc)
+        vis_dt = _flow_utc(poll_visible_at_utc)
+        occ_dt = _flow_utc(occurred_at_utc)
         if obs_dt is None or vis_dt is None or occ_dt is None:
             raise BackfillError("Flow version requires valid occurred_at, observed_at, and poll_visible_at timestamps")
+        if occ_dt.astimezone(ET).date().isoformat() != session_date_et:
+            raise BackfillError("Flow occurrence outside session")
+        if "available_at" in payload:
+            available = _flow_utc(payload["available_at"])
+            if not available:
+                raise BackfillError("Flow available_at needs a timezone")
+            vis_dt = max(vis_dt, available)
         if vis_dt < occ_dt:
             raise BackfillError("poll_visible_at_utc cannot precede occurred_at_utc")
         if source_kind in ("LIVE_POLL", "WS") and vis_dt < obs_dt:
             raise BackfillError("poll_visible_at_utc cannot precede observed_at_utc for live poll/WS")
 
-        is_research_only = (
-            bool(research_only_no_early_entry)
-            if research_only_no_early_entry is not None
-            else (source_kind == "BACKFILL_AGGREGATE")
-        )
+        is_research_only = source_kind == "BACKFILL_AGGREGATE" or bool(research_only_no_early_entry)
+        rank = revision_rank(payload)
+        if rank[2]:
+            premium_usd = 0.0
 
         with self._lock, self.conn:
+            if rank[1] >= 0:
+                duplicate = self.conn.execute(
+                    """SELECT version FROM flow_aggregate_versions
+                       WHERE aggregate_id=? AND session_date_et=? AND content_hash=? AND source_kind=?
+                         AND research_only_no_early_entry=? AND poll_visible_at_utc<=? LIMIT 1""",
+                    (aggregate_id, session_date_et, c_hash, source_kind, int(is_research_only), vis_dt.isoformat()),
+                ).fetchone()
+                if duplicate:
+                    return {"action": "DUPLICATE_SKIPPED", "aggregate_id": aggregate_id,
+                            "version": int(duplicate["version"])}
             prior = self.conn.execute(
                 """
                 SELECT * FROM flow_aggregate_versions
@@ -1377,15 +1447,22 @@ class FlowVersionStore:
                 """,
                 (aggregate_id,),
             ).fetchone()
-            if prior is not None and str(prior["content_hash"]) == c_hash:
+            if (prior is not None and str(prior["content_hash"]) == c_hash
+                    and prior["session_date_et"] == session_date_et
+                    and prior["source_kind"] == source_kind
+                    and prior["research_only_no_early_entry"] == int(is_research_only)
+                    and prior["poll_visible_at_utc"] <= vis_dt.isoformat()):
                 return {"action": "DUPLICATE_SKIPPED", "aggregate_id": aggregate_id, "version": int(prior["version"])}
 
             next_ver = 1 if prior is None else int(prior["version"]) + 1
-            first_seen_iso = obs_dt.isoformat() if prior is None else str(prior["first_seen_at_utc"])
-            prior_crossed = str(prior["threshold_crossed_at_utc"]) if (prior is not None and prior["threshold_crossed_at_utc"]) else None
-            crossed_iso = prior_crossed
-            if crossed_iso is None and float(premium_usd) >= float(threshold_usd):
-                crossed_iso = obs_dt.isoformat()
+            current = self.conn.execute(
+                "SELECT * FROM flow_current_view WHERE aggregate_id = ?", (aggregate_id,)
+            ).fetchone()
+            active = current if current and current["session_date_et"] == session_date_et else None
+            first_seen_iso = min(obs_dt.isoformat(), active["first_seen_at_utc"]) if active else obs_dt.isoformat()
+            crossed_iso = active["threshold_crossed_at_utc"] if active else None
+            if not rank[2] and float(premium_usd) >= float(threshold_usd):
+                crossed_iso = min(crossed_iso or obs_dt.isoformat(), obs_dt.isoformat())
 
             payload_json = ra._canonical_json(payload)
             self.conn.execute(
@@ -1414,6 +1491,13 @@ class FlowVersionStore:
                     payload_json,
                 ),
             )
+            # Keep out-of-order history for earlier as-of queries without regressing the head.
+            if current and (session_date_et, rank, vis_dt.isoformat()) < (
+                current["session_date_et"], revision_rank(json.loads(current["payload_json"])),
+                current["poll_visible_at_utc"]
+            ):
+                return {"action": "WRITTEN", "aggregate_id": aggregate_id,
+                        "version": next_ver, "superseded": True}
             self.conn.execute(
                 """
                 INSERT OR REPLACE INTO flow_current_view (
@@ -1456,7 +1540,7 @@ class FlowVersionStore:
         include_research_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return latest aggregate versions causally visible at `as_of_utc` (filter AFTER latest version)."""
-        as_of_dt = ra._parse_iso_dt(as_of_utc.isoformat() if isinstance(as_of_utc, datetime) else as_of_utc)
+        as_of_dt = _flow_utc(as_of_utc.isoformat() if isinstance(as_of_utc, datetime) else as_of_utc)
         if as_of_dt is None:
             raise BackfillError("as_of_utc must be valid timestamp")
         as_of_iso = as_of_dt.isoformat()
@@ -1468,40 +1552,26 @@ class FlowVersionStore:
             vis_params.append(session_date_et)
         vis_where_sql = " AND ".join(vis_clauses)
 
-        outer_clauses = [
-            "v.threshold_crossed_at_utc IS NOT NULL",
-            "v.threshold_crossed_at_utc <= ?",
-            "v.premium_usd >= ?",
-        ]
-        outer_params: list[Any] = [as_of_iso, float(min_premium_usd)]
-        if not include_research_only:
-            outer_clauses.append("v.research_only_no_early_entry = 0")
-        outer_where_sql = " AND ".join(outer_clauses)
-
+        latest = {}
         with self._lock:
-            rows = self.conn.execute(
-                f"""
-                SELECT v.*
-                  FROM flow_aggregate_versions v
-                  JOIN (
-                      SELECT aggregate_id, MAX(version) AS max_ver
-                        FROM flow_aggregate_versions
-                       WHERE {vis_where_sql}
-                       GROUP BY aggregate_id
-                  ) m ON m.aggregate_id = v.aggregate_id AND m.max_ver = v.version
-                 WHERE {outer_where_sql}
-                 ORDER BY v.poll_visible_at_utc ASC, v.aggregate_id ASC
-                """,
-                [*vis_params, *outer_params],
-            ).fetchall()
-        return [
-            {
-                **dict(r),
-                "research_only_no_early_entry": bool(r["research_only_no_early_entry"]),
-                "payload": json.loads(r["payload_json"]),
-            }
-            for r in rows
-        ]
+            for row in self.conn.execute(
+                f"SELECT * FROM flow_aggregate_versions WHERE {vis_where_sql}", vis_params
+            ):
+                key = row["session_date_et"], row["aggregate_id"]
+                payload = json.loads(row["payload_json"])
+                rank = revision_rank(payload), row["poll_visible_at_utc"], row["version"]
+                if key not in latest or rank > latest[key][0]:
+                    latest[key] = rank, row, payload
+        out = []
+        for rank, row, payload in latest.values():
+            if (rank[0][2] or not row["threshold_crossed_at_utc"]
+                    or row["threshold_crossed_at_utc"] > as_of_iso
+                    or row["premium_usd"] < min_premium_usd
+                    or (row["research_only_no_early_entry"] and not include_research_only)):
+                continue
+            out.append({**dict(row), "payload": payload,
+                        "research_only_no_early_entry": bool(row["research_only_no_early_entry"])})
+        return sorted(out, key=lambda r: (r["poll_visible_at_utc"], r["aggregate_id"]))
 
 
 def _format_et_time_param(dt_et: datetime) -> str:
@@ -1549,6 +1619,72 @@ def plan_gap_repair_tasks(integrity_report: dict[str, Any]) -> list[dict[str, An
                 }
             )
     return tasks
+
+
+def execute_spx_gap_repair(client, archive, checkpoints, *, start_date: str, end_date: str,
+                           execute: bool = False, pilot: bool = True, retry_paused_permission: bool = False):
+    """Recompute holes locally. A completed whole-day checkpoint is not a repair checkpoint."""
+    from spx_backtest import run_pass1_from_research_archive
+
+    if not execute:
+        raise BackfillExecutionDisabledError("Gap repair requires --execute")
+
+    def remaining():
+        report = run_pass1_from_research_archive(archive.root_dir, start_date=start_date, end_date=end_date)
+        return plan_gap_repair_tasks(report)
+
+    tasks = remaining()
+    results = []
+    runner = BackfillRunner(client, archive, checkpoints)
+    for task in tasks:
+        ds = task["session_date_et"]
+        params = {"expiration": ds, "from": task["from_et"], "to": task["to_et"], "limit": 24}
+        def record(row, _page):
+            stamp = ra._parse_iso_dt(row.get("minute_at"))
+            if (not stamp or stamp.isoformat() not in task["missing_buckets"]
+                    or row.get("expiration", ds) != ds or row.get("ticker", "SPX") != "SPX"):
+                raise BackfillError("Heatmap response outside repair scope")
+            return {"record_key": f"spx_heatmap_5m_history:{ds}:{row['minute_at']}",
+                    "dataset": task["dataset"], "session_date_et": ds, "ticker": "SPX",
+                    "event_at_utc": stamp.isoformat(), "payload": row,
+                    "metadata": {"source": "backfill.heatmap_history", "expiration": ds,
+                                 "received_at_known": False}}
+        result = runner.run_paginated_task(
+            execute=True, task_key=task["task_key"] + ":" + ra._content_hash(params)[:12],
+            bucket="SPX", dataset=task["dataset"], session_date_et=ds, ticker="SPX",
+            fetch_page=lambda cur: client.heatmap_history("SPX", {**params, **({"cursor": cur} if cur else {})}),
+            estimated_units_per_page=10, make_record=record, pilot=pilot, max_pages=task["estimated_pages"],
+            required_command="derived.dealer_heatmap_history", retry_paused_permission=retry_paused_permission)
+        results.append(result)
+        if result["status"] not in ("COMPLETED", "COMPLETED_FROM_CHECKPOINT"):
+            break
+    left = remaining() if tasks else []
+    ok = not left and all(r["status"] in ("COMPLETED", "COMPLETED_FROM_CHECKPOINT") for r in results)
+    return {"action": "execute_spx_gap_repair", "status": "COMPLETED" if ok else "PARTIAL",
+            "tasks": results, "remaining": left}
+
+
+def execute_spx_exit_step(client, archive, checkpoints, *, start_date: str, end_date: str,
+                          root_dir: Path, execute: bool = False, pilot: bool = True,
+                          retry_paused_permission: bool = False):
+    """Rebuild the path locally and buy only missing legs of the first blocked exit timer."""
+    from spx_backtest import run_replay_backtest_from_archive
+    if not execute:
+        raise BackfillExecutionDisabledError("Exit step requires --execute")
+    replay = run_replay_backtest_from_archive(archive.root_dir, start_date=start_date, end_date=end_date,
+                                              root_dir=root_dir, out_dir="state/research/exit_steps")
+    gap = next(iter(replay["incremental_quote_plan"]), None)
+    if not gap or not gap.get("simulation_id") or not gap.get("missing_symbols"):
+        return {"action": "execute_spx_exit_step", "status": "NO_ACTIONABLE_EXIT",
+                "replay_status": replay["status"], "first_gap": gap, "network_calls_made": 0}
+    request = {"session_date_et": gap["session_date_et"], "decision_now_utc": gap["at_utc"],
+               "bucket_at": gap["simulation_id"]}
+    for key in ("short_symbol", "long_symbol"):
+        if gap[key] in gap["missing_symbols"]:
+            request[key] = gap[key]
+    result = execute_spx_pass2_entry_screen(client, archive, checkpoints, [request], purpose="exit",
+                                           execute=True, pilot=pilot, retry_paused_permission=retry_paused_permission)
+    return {**result, "first_gap": gap, "replay_requires_rerun": True}
 
 
 def execute_spx_pass1_window(
@@ -1649,7 +1785,7 @@ def execute_spx_pass1_window(
             retry_paused_permission=retry_paused_permission,
         )
 
-        if hm_res["status"] == "SKIPPED_404":
+        if hm_res["status"] not in ("COMPLETED", "COMPLETED_FROM_CHECKPOINT"):
             had_partial = True
         if hm_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
             halted_status = hm_res["status"]
@@ -1690,7 +1826,7 @@ def execute_spx_pass1_window(
             retry_paused_permission=retry_paused_permission,
         )
 
-        if bar_res["status"] == "SKIPPED_404":
+        if bar_res["status"] not in ("COMPLETED", "COMPLETED_FROM_CHECKPOINT"):
             had_partial = True
         day_results.append({"session_date_et": ds, "heatmap": hm_res, "bars_1m": bar_res})
         if bar_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
@@ -1741,6 +1877,7 @@ def execute_spx_pass2_entry_screen(
     reconcile_every_calls: int = 50,
     retry_paused_permission: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
+    purpose: str = "entry",
 ) -> dict[str, Any]:
     """Fetch exact PIT entry quotes (`option_contract_at_time`) for Pass-1 candidate slots."""
     if not execute:
@@ -1759,13 +1896,22 @@ def execute_spx_pass2_entry_screen(
     )
     quota_before = int(disc_before["data"]["quota"]["monthly_remaining"])
 
+    from spx_backtest import parse_contract_at_time_quote
+    if purpose not in ("entry", "exit"):
+        raise BackfillError("Invalid PIT purpose")
+    archived = {}
+    for env in archive.read_latest_records(dataset="spx_option_pit_quote"):
+        valid = parse_contract_at_time_quote(env["payload"], expected_symbol=env["ticker"],
+                                             expected_requested_at=env["event_at_utc"])
+        if valid:
+            archived[(env["ticker"], ra._parse_iso_dt(env["event_at_utc"]))] = env["record_key"]
     # Deduplicate (session_date_et, time_et, contract_symbol) queries while preserving candidate context
     unique_queries: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     for cand in candidates:
         dec_utc = ra._parse_iso_dt(cand.get("decision_now_utc"))
-        if dec_utc is None:
-            continue
+        if dec_utc is None or datetime.fromisoformat(str(cand["decision_now_utc"]).replace("Z", "+00:00")).tzinfo is None:
+            raise BackfillError("Timezone-aware PIT decision required")
         dec_et = dec_utc.astimezone(ET)
         ds = str(cand.get("session_date_et") or dec_et.date().isoformat())
         time_et = _format_et_time_param(dec_et)
@@ -1774,6 +1920,9 @@ def execute_spx_pass2_entry_screen(
             sym = str(cand.get(sym_key) or "").strip().upper()
             if not sym:
                 continue
+            if ds != dec_et.date().isoformat() or dec_utc.microsecond % 1000:
+                raise BackfillError("Invalid PIT date or sub-millisecond decision time")
+            # One HTTP identity for both purposes. Preserve existing entry record keys.
             task_key = f"spx_pit_entry:{ds}:{time_et}:{sym}"
             if task_key in seen_keys:
                 continue
@@ -1802,10 +1951,19 @@ def execute_spx_pass2_entry_screen(
     for q in unique_queries:
         tkey = q["task_key"]
         done = checkpoints.get_page(tkey, 0)
+        cached = archived.get((q["symbol"], ra._parse_iso_dt(q["decision_now_utc"])))
+        if cached:
+            if not done and cached == tkey:
+                checkpoints.reconcile_archived_pit(tkey)
+            reused_count += 1
+            continue
+        if not runner.capabilities_detail.get("options.options_contract_at_time", False):
+            halted_status = "PAUSED_PERMISSION"
+            break
         if done is not None:
-            if done["status"] == "COMPLETED":
-                reused_count += 1
-                continue
+            if done["status"] in ("COMPLETED", "INVALID_PIT_RESPONSE"):
+                halted_status = "PAUSED_MISSING_OR_INVALID_ARCHIVE"
+                break
             if done["status"] == "SKIPPED_404":
                 reused_count += 1
                 skipped_404 += 1
@@ -1825,6 +1983,9 @@ def execute_spx_pass2_entry_screen(
             pilot=pilot,
         )
         if not resv["reserved"]:
+            if resv["reason"] == "TASK_ALREADY_CLAIMED":
+                halted_status = "PAUSED_TASK_CLAIMED"
+                break
             checkpoints.upsert_page(
                 task_key=tkey,
                 page_index=0,
@@ -1847,7 +2008,16 @@ def execute_spx_pass2_entry_screen(
         except NightwatchError as exc:
             st = getattr(exc, "status_code", None)
             code = getattr(exc, "error_code", "")
-            checkpoints.release_reservation(entry_id, notes=f"HTTP_{st or 'ERR'}")
+            if st not in (403, 404, 429, 202, 503):
+                checkpoints.mark_pending_reconcile(entry_id, notes=f"HTTP_{st}")
+                raise
+            if st == 404:
+                skipped_404 += 1
+                checkpoints.confirm_reservation(entry_id, actual_units=0, notes="HTTP_404",
+                    page=dict(task_key=tkey, page_index=0, bucket="SPX", status="SKIPPED_404",
+                              error_code=code or "HTTP_404", error_message=str(exc)))
+                continue
+            checkpoints.release_reservation(entry_id, notes=f"HTTP_{st}")
             if st == 429 and code == "QUOTA_EXHAUSTED":
                 checkpoints.upsert_page(
                     task_key=tkey,
@@ -1859,7 +2029,7 @@ def execute_spx_pass2_entry_screen(
                 )
                 halted_status = "STOPPED_QUOTA_EXHAUSTED"
                 break
-            if st in (429, 503):
+            if st in (202, 429, 503):
                 checkpoints.upsert_page(
                     task_key=tkey,
                     page_index=0,
@@ -1882,20 +2052,9 @@ def execute_spx_pass2_entry_screen(
                 )
                 halted_status = "PAUSED_PERMISSION_403"
                 break
-            if st == 404:
-                skipped_404 += 1
-                checkpoints.upsert_page(
-                    task_key=tkey,
-                    page_index=0,
-                    bucket="SPX",
-                    status="SKIPPED_404",
-                    error_code=code or "HTTP_404",
-                    error_message=str(exc),
-                )
-                continue
             raise
         except Exception as pre_exc:
-            checkpoints.release_reservation(entry_id, notes=f"PRE_RESP_{type(pre_exc).__name__}")
+            checkpoints.mark_pending_reconcile(entry_id, notes=f"PRE_RESP_{type(pre_exc).__name__}")
             raise
 
         try:
@@ -1909,6 +2068,7 @@ def execute_spx_pass2_entry_screen(
                     "payload": payload,
                     "metadata": {
                         "source": "backfill.option_contract_at_time",
+                        "purpose": purpose, "received_at_known": False,
                         "date": q["session_date_et"],
                         "time_et": q["time_et"],
                         "bucket_at": q["bucket_at"],
@@ -1918,26 +2078,33 @@ def execute_spx_pass2_entry_screen(
                 }
             )
             written_records += res["written_initial"] + res["written_revision"]
-            fetched_ok += 1
+            valid = parse_contract_at_time_quote(payload, expected_symbol=q["symbol"],
+                                                 expected_requested_at=q["decision_now_utc"])
+            if valid:
+                fetched_ok += 1
+            else:
+                halted_status = "PAUSED_INVALID_PIT_RESPONSE"
             runner.discovered_monthly_remaining = max(0, int(runner.discovered_monthly_remaining) - 1)
             checkpoints.confirm_reservation(
                 entry_id,
                 actual_units=1,
                 monthly_remaining_after=runner.discovered_monthly_remaining,
                 notes=f"{q['symbol']} {q['time_et']}",
-            )
-            checkpoints.upsert_page(
-                task_key=tkey,
-                page_index=0,
-                bucket="SPX",
-                status="COMPLETED",
-                estimated_units=1,
-                rows_count=1,
+                page=dict(
+                    task_key=tkey,
+                    page_index=0,
+                    bucket="SPX",
+                    status="COMPLETED" if valid else "INVALID_PIT_RESPONSE",
+                    estimated_units=1,
+                    rows_count=1,
+                ),
             )
         except Exception as post_exc:
             checkpoints.mark_pending_reconcile(entry_id, notes=f"POST_RESP_{type(post_exc).__name__}")
             raise
 
+        if halted_status:
+            break
         if reconcile_every_calls > 0 and fetched_ok % reconcile_every_calls == 0:
             disc_mid = runner.preflight_discover(execute=True)
             reconcile_points.append(
@@ -1951,7 +2118,7 @@ def execute_spx_pass2_entry_screen(
     quota_after = int(disc_after["data"]["quota"]["monthly_remaining"])
     final_status = halted_status or ("PARTIAL" if skipped_404 > 0 else "COMPLETED")
     return {
-        "action": "execute_spx_pass2_entry_screen",
+        "action": "execute_spx_pass2_entry_screen" if purpose == "entry" else "execute_spx_exit_step",
         "status": final_status,
         "candidates_input_count": len(candidates),
         "unique_leg_queries_count": len(unique_queries),
@@ -2008,18 +2175,44 @@ def execute_flow_history_backfill(
         ds = d.isoformat()
         earliest = runner.earliest_date_by_dataset.get("flow_trades_history")
         if earliest and ds < earliest:
+            had_partial = True
             skipped_before_earliest += 1
             day_results.append({"session_date_et": ds, "status": "SKIPPED_BEFORE_EARLIEST_DATE", "earliest_date": earliest})
             continue
 
         def _make_flow_record(row: dict[str, Any], _page_idx: int, day_str: str = ds) -> dict[str, Any]:
-            nonlocal flow_written
+            nonlocal flow_written, had_partial
             agg_id = str(row.get("aggregate_id") or row.get("id") or row.get("trade_id") or ra._content_hash(row)[:16])
             sym = str(row.get("contract_symbol") or row.get("symbol") or "UNKNOWN").strip().upper()
             prem = float(row.get("premium_usd") or row.get("notional_usd") or 0.0)
-            occ_iso = str(row.get("occurred_at_utc") or row.get("executed_at") or row.get("timestamp") or f"{day_str}T14:30:00+00:00")
-            vis_iso = str(row.get("poll_visible_at_utc") or row.get("visible_at") or occ_iso)
-            obs_iso = str(row.get("threshold_crossed_at_utc") or row.get("observed_at_utc") or vis_iso)
+            stamp = next((row[k] for k in ("occurred_at", "occurredAt", "occurred_at_utc", "executed_at", "timestamp")
+                          if row.get(k)), None)
+            try:
+                occurred = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            except ValueError:
+                occurred = None
+            received = ra._iso_utc()
+            # A sparse cancellation can only inherit an already documented occurrence.
+            if stamp is None and revision_rank(row)[2]:
+                prior = flow_store.known_occurrence(agg_id, day_str)
+                if prior:
+                    occurred = _flow_utc(prior["occurred_at_utc"])
+                    sym = prior["contract_symbol"]
+            if (not occurred or not occurred.tzinfo or occurred.astimezone(ET).date().isoformat() != day_str
+                    or ("available_at" in row and not _flow_utc(row["available_at"]))):
+                had_partial = True
+                return {"record_key": f"flow_quarantine:{day_str}:{ra._content_hash(row)}",
+                        "dataset": "flow_quarantine", "session_date_et": day_str, "ticker": sym,
+                        "event_at_utc": received, "payload": row,
+                        "metadata": {"reason": "INVALID_OCCURRENCE_OR_SESSION", "event_is_ingestion": True}}
+            occ_iso = occurred.astimezone(UTC).isoformat()
+            visible = row.get("poll_visible_at_utc") or row.get("visible_at") or row.get("available_at")
+            observed = row.get("threshold_crossed_at_utc") or row.get("observed_at_utc")
+            vis_dt = _flow_utc(visible)
+            obs_dt = _flow_utc(observed)
+            known = bool(vis_dt and vis_dt >= occurred)
+            vis_iso = vis_dt.isoformat() if known else received
+            obs_iso = obs_dt.isoformat() if obs_dt and obs_dt >= occurred else vis_iso
             ver_res = flow_store.ingest_aggregate(
                 aggregate_id=agg_id,
                 session_date_et=day_str,
@@ -2042,18 +2235,20 @@ def execute_flow_history_backfill(
                 "ticker": sym,
                 "event_at_utc": occ_iso,
                 "payload": row,
-                "metadata": {"source": "backfill.flow_trades", "research_only_no_early_entry": True},
+                "metadata": {"source": "backfill.flow_trades", "research_only_no_early_entry": True, "visibility_known": known},
             }
 
         res = runner.run_paginated_task(
             execute=True,
-            task_key=f"flow_trades:{ds}",
+            task_key=f"flow_trades:v2:{ds}:{int(min_premium_usd)}:A,AA",
             bucket="FLOW",
             dataset="flow_trades_history",
             session_date_et=ds,
             ticker="FLOW",
             fetch_page=lambda cur, day_str=ds: client.flow_trades(
-                {"date": day_str, "limit": 25, **({"cursor": cur} if cur else {})}
+                {"session_date": day_str, "kind": "order", "min_premium_usd": int(min_premium_usd),
+                 "sides": "A,AA", "sort_by": "occurredAt", "direction": "desc",
+                 "limit": 25, **({"cursor": cur} if cur else {})}
             ),
             estimated_units_per_page=1,
             make_record=_make_flow_record,
@@ -2062,10 +2257,13 @@ def execute_flow_history_backfill(
             required_command="flow.flow_trades",
             retry_paused_permission=retry_paused_permission,
         )
-        day_results.append(res)
-        if res["status"] == "SKIPPED_404":
+        if archive.read_latest_records(dataset="flow_quarantine", session_date_et=ds):
             had_partial = True
-        elif res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
+            res["quarantined"] = True
+        day_results.append(res)
+        if res["status"] not in ("COMPLETED", "COMPLETED_FROM_CHECKPOINT"):
+            had_partial = True
+        if res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
             halted_status = res["status"]
             break
 
@@ -2199,6 +2397,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline historical backfill planner & quota runner (Phase B)")
     parser.add_argument("--dry-run", action="store_true", help="Run zero-network quota & coverage estimation")
     parser.add_argument("--execute", action="store_true", help="Allow networked backfill execution (requires confirmation)")
+    parser.add_argument("--execute-spx-gap-repair", action="store_true", help="Recompute and repair only missing SPX Heatmap intervals")
+    parser.add_argument("--execute-spx-exit-step", action="store_true", help="Fetch at most one confirmed exit timer (1-2 legs)")
     parser.add_argument("--execute-spx-pass1", action="store_true", help="Run Plan 1 SPX Pass-1 window download (requires --execute)")
     parser.add_argument("--execute-spx-entry-screen", action="store_true", help="Fetch PIT entry quotes for Pass-1 candidates (requires --execute)")
     parser.add_argument("--execute-flow-history", action="store_true", help="Run serial Flow history backfill into FlowVersionStore (requires --execute)")
@@ -2213,8 +2413,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retry-paused-permission", action="store_true", help="Retry pages previously paused on HTTP 403 permission error")
     args = parser.parse_args(argv)
 
-    if (args.execute_spx_pass1 or args.execute_spx_entry_screen or args.execute_flow_history) and not args.execute:
-        parser.error("--execute-spx-pass1 / --execute-spx-entry-screen / --execute-flow-history require explicit --execute")
+    modes = [args.execute_spx_pass1, args.execute_spx_entry_screen, args.execute_flow_history,
+             args.execute_spx_gap_repair, args.execute_spx_exit_step]
+    if sum(modes) > 1 or (any(modes) and (not args.execute or args.dry_run)):
+        parser.error("Choose one networked task with --execute and without --dry-run")
 
     if args.execute and not args.dry_run:
         in_flight_limit = 1 if args.execute_flow_history else 5
@@ -2222,6 +2424,17 @@ def main(argv: list[str] | None = None) -> int:
         arch = ra.ResearchArchive(Path(args.root_dir) / ra.DEFAULT_RESEARCH_DIR)
         cp = BackfillCheckpointStore(Path(args.root_dir) / DEFAULT_BACKFILL_DB)
         try:
+            if args.execute_spx_gap_repair or args.execute_spx_exit_step:
+                action = execute_spx_gap_repair if args.execute_spx_gap_repair else execute_spx_exit_step
+                extra = {"root_dir": Path(args.root_dir)} if args.execute_spx_exit_step else {}
+                summary = action(client, arch, cp, start_date=args.start, end_date=args.end, execute=True,
+                                 pilot=not args.full_spx, retry_paused_permission=args.retry_paused_permission, **extra)
+                output = json.dumps(summary, ensure_ascii=False, indent=2)
+                if args.report_json:
+                    Path(args.report_json).parent.mkdir(parents=True, exist_ok=True)
+                    Path(args.report_json).write_text(output + "\n", encoding="utf-8")
+                print(output)
+                return 0
             if args.execute_flow_history:
                 fvs = FlowVersionStore(Path(args.root_dir) / DEFAULT_FLOW_VERSION_DB)
                 try:

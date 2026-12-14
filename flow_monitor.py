@@ -12,6 +12,7 @@ Never submits broker orders.
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 from collections.abc import Callable
 import contextlib
 import fcntl
@@ -27,6 +28,7 @@ from zoneinfo import ZoneInfo
 
 import research_archive as ra
 from discord_notifier import DeliveryError, deliver
+from flow_revisions import aggregate_key, revision_rank, scan_candidates
 from flow_paper import (
     DEFAULT_DECISION_LOG,
     F1_CAPACITY_REASONS,
@@ -47,6 +49,7 @@ from flow_strategy import (
     extract_flow_rows,
     hard_filter,
     normalize_flow_trade,
+    visible_flow_row,
     parse_ts_tz,
     validate_completed_heatmap_payload,
 )
@@ -251,7 +254,9 @@ def poll_flow_trades(
                     top_seen_iso = str(occ_raw)
                 if newest_dt is not None and occ_dt < newest_dt:
                     reached_prior = True
-                    break
+                    # Corrections may retain the original occurrence time.
+                    if revision_rank(row) == (0, -1, 0):
+                        continue
             rows_out.append(row)
 
         meta = payload.get("_meta") if isinstance(payload, dict) else None
@@ -288,23 +293,22 @@ def run_flow_scan_cycle(
     newest_key = f"flow_newest:{session}"
     prior_newest = book.get_meta(newest_key)
 
-    raw_rows, updated_newest = poll_flow_trades(
+    raw_rows, _ = poll_flow_trades(
         client,
         session,
         prior_newest,
         min_premium_usd=int(cfg.min_premium_usd),
     )
-    if updated_newest and updated_newest != prior_newest:
-        book.set_meta(newest_key, updated_newest)
-
+    received = now_fn().astimezone(ET) if now_fn is not None else et
     if archive_tap is not None and raw_rows:
-        poll_vis_utc = (now_fn() if now_fn is not None else et).astimezone(timezone.utc).isoformat()
+        poll_vis_utc = received.astimezone(timezone.utc).isoformat()
         for row in raw_rows:
             sym = str(row.get("contract_symbol") or row.get("option_symbol") or row.get("ticker") or "UNKNOWN")
             occ = str(row.get("occurred_at") or row.get("occurredAt") or row.get("executed_at") or poll_vis_utc)
-            tid = str(row.get("id") or row.get("trade_id") or row.get("aggregate_id") or "")
+            tid = aggregate_key(row)
+            identity = tid or f"{sym}:{occ}"
             archive_tap.tap_record(
-                record_key=f"flow_trades_poll:{session}:{tid or sym}:{occ}",
+                record_key=f"flow_trades_poll:{session}:{identity}",
                 dataset="flow_trades_poll",
                 session_date_et=session,
                 ticker=sym,
@@ -324,9 +328,16 @@ def run_flow_scan_cycle(
         "rejected": 0,
     }
 
-    for raw in raw_rows:
-        alert = normalize_flow_trade(raw, et)
-        if alert is None:
+    visible = [r for r in raw_rows if received.date() == et.date() and visible_flow_row(r, received)]
+    candidates = list(scan_candidates(visible, book, session))
+    cursor_at = parse_ts_tz(prior_newest)
+    stamps = (parse_ts_tz(r.get("occurred_at") or r.get("occurredAt") or r.get("executed_at")) for r in visible)
+    newest = max((t for t in stamps if t), default=None)
+    if newest and (not cursor_at or newest > cursor_at):
+        book.set_meta(newest_key, newest.isoformat())
+    for raw in candidates:
+        alert = normalize_flow_trade(raw, received)
+        if alert is None or (cursor_at and alert.occurred_at_et < cursor_at):
             continue
         if book.is_seen(alert.aggregate_id):
             continue
@@ -350,7 +361,7 @@ def run_flow_scan_cycle(
             "conviction": conv,
         }
 
-        hard_why = hard_filter(alert, cfg, et)
+        hard_why = hard_filter(alert, cfg, received)
         if hard_why is not None:
             counts["rejected"] += 1
             append_decision_log(
@@ -767,6 +778,19 @@ def run_flow_mark_cycle(
             )
             if row["ledger"] == "MAIN":
                 shadow_events.append({**closed, "status": "SHADOW_CLOSE"})
+        if archive_tap is not None and row["ledger"] == "MAIN":
+            # Link only marks the book actually consumed. A missing link invalidates a pair.
+            archive_tap.tap_record(
+                record_key=f"flow_exit_observation:{row['position_id']}:{next_q_iso}",
+                dataset="flow_exit_observation", session_date_et=quote_now.date().isoformat(),
+                ticker=sym, event_at_utc=q_et.astimezone(timezone.utc).isoformat(),
+                received_at_utc=quote_now.astimezone(timezone.utc).isoformat(),
+                payload={"position_id": row["position_id"], "contract_symbol": sym,
+                         "previous_quote_at": row.get("last_mark_quote_at"),
+                         "bid": bid, "ask": ask, "baseline_reason": decision.reason,
+                         "config": asdict(cfg), "strategy": STRATEGY_VERSION},
+                metadata={"source": "flow_monitor.run_flow_mark_cycle", "schema": 1},
+            )
 
     result_payload = {
         "status": "FLOW_MARK",

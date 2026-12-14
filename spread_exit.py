@@ -1,5 +1,6 @@
 """Pure exit decision for one SPXW credit spread, using executable net debit."""
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
@@ -47,6 +48,23 @@ def is_spot_invalidated(side: str, spot: float, invalidation_spot: float) -> boo
     raise ValueError("invalid position")
 
 
+def checked_close_debit(width, short_ask, long_bid, short_bid=None, long_ask=None, slippage=0.0):
+    """Validate the raw executable credit-spread close before applying friction."""
+    prices = (width, short_ask, long_bid, slippage) + tuple(
+        x for x in (short_bid, long_ask) if x is not None
+    )
+    if any(isinstance(x, bool) or not isinstance(x, (int, float)) or
+           not math.isfinite(x) or x < 0 for x in prices) or width <= 0 or short_ask <= 0:
+        raise ValueError("invalid closing price")
+    if ((short_bid is not None and short_bid > short_ask) or
+            (long_ask is not None and long_bid > long_ask)):
+        raise ValueError("inverted closing leg quote")
+    raw = short_ask - long_bid
+    if raw < 0 or raw > width + 0.05 + 1e-9:
+        raise ValueError(f"unverified closing debit {raw:.6f} (ask={short_ask}, bid={long_bid}, width={width})")
+    return round(raw + slippage, 4)
+
+
 def evaluate_exit(pos: SpreadPosition, *, short_ask: float | None,
                   long_bid: float | None, spot: float | None, quote_age_seconds: float,
                   now: datetime, data_healthy: bool = True,
@@ -74,7 +92,8 @@ def evaluate_exit(pos: SpreadPosition, *, short_ask: float | None,
             next_breach_hits = (pos.spot_breach_hits + 1) if crossed else 0
         else:
             next_breach_hits = pos.spot_breach_hits
-    if not data_healthy or quote_age_seconds > 15 or short_ask is None or long_bid is None:
+    if (not data_healthy or not math.isfinite(quote_age_seconds)
+            or not 0 <= quote_age_seconds <= 15 or short_ask is None or long_bid is None):
         # A broker order is never inferred from stale data; operator must resolve a live position.
         return ExitDecision(
             True,
@@ -83,32 +102,14 @@ def evaluate_exit(pos: SpreadPosition, *, short_ask: float | None,
             spot_breach_hits=pos.spot_breach_hits,
             loss_breach_hits=pos.loss_breach_hits,
         )
-    if short_ask < 0 or long_bid < 0:
+    try:
+        debit = checked_close_debit(pos.width_points, short_ask, long_bid, short_bid, long_ask, slippage_points)
+    except ValueError:
         return ExitDecision(
-            True,
-            "URGENT_MANUAL_REVIEW_BAD_QUOTE",
-            None,
-            spot_breach_hits=pos.spot_breach_hits,
-            loss_breach_hits=pos.loss_breach_hits,
-        )
-    if short_bid is not None and (short_bid < 0 or short_bid > short_ask):
-        return ExitDecision(
-            True,
-            "URGENT_MANUAL_REVIEW_BAD_QUOTE",
-            None,
-            spot_breach_hits=pos.spot_breach_hits,
-            loss_breach_hits=pos.loss_breach_hits,
-        )
-    if long_ask is not None and (long_ask < 0 or long_bid > long_ask):
-        return ExitDecision(
-            True,
-            "URGENT_MANUAL_REVIEW_BAD_QUOTE",
-            None,
-            spot_breach_hits=pos.spot_breach_hits,
-            loss_breach_hits=pos.loss_breach_hits,
+            True, "URGENT_MANUAL_REVIEW_BAD_QUOTE", None,
+            spot_breach_hits=pos.spot_breach_hits, loss_breach_hits=pos.loss_breach_hits,
         )
 
-    debit = max(0.0, short_ask - long_bid) + max(0.0, float(slippage_points))
     pnl = round((pos.credit_usd - debit) * 100 * pos.quantity - round_trip_fee_usd * pos.quantity, 2)
     close_short_only = long_bid == 0.0 and short_ask > 0.0
 

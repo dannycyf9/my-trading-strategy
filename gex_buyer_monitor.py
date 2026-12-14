@@ -215,6 +215,7 @@ def run_scan_cycle(
     for tk in tickers:
         try:
             raw = client.heatmap_snapshot_for(tk)
+            received_utc = datetime.now(timezone.utc).isoformat()
             frame = store.save(tk, raw, now)
             if archive_tap is not None:
                 bucket_iso = frame.bucket_at.astimezone(timezone.utc).isoformat()
@@ -224,9 +225,9 @@ def run_scan_cycle(
                     session_date_et=session,
                     ticker=tk,
                     event_at_utc=bucket_iso,
-                    received_at_utc=now.astimezone(timezone.utc).isoformat(),
+                    received_at_utc=received_utc,
                     payload=raw,
-                    metadata={"source": "gex_buyer_monitor.run_scan_cycle"},
+                    metadata={"source": "gex_buyer_monitor.run_scan_cycle", "expiration": frame.exp},
                 )
             bucket_end = completed_bucket_end(frame.bucket_at)
             now_utc = now.astimezone(timezone.utc)

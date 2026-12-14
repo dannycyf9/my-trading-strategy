@@ -605,7 +605,8 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(mark(4, 4, 0, True)["status"], "SHADOW_HOLD")
         self.assertFalse(self.book.open_position()["trailing_armed"])
         self.assertEqual(mark(5, 5, 5)["status"], "SHADOW_HOLD")
-        self.assertEqual(mark(12, 12, 4)["status"], "SHADOW_HOLD")
+        with self.assertRaisesRegex(ShadowError, "timestamp skew"):
+            mark(12, 12, 4)
         self.book.close()
         self.book = ShadowBook(Path(self.temp.name) / "shadow.sqlite3")
         self.assertEqual(mark(13, 10, 13, True)["status"], "SHADOW_HOLD")
@@ -614,6 +615,51 @@ class ShadowTests(unittest.TestCase):
             mark(21, 21, 4)
         self.assertEqual(mark(22, 20, 22, True)["status"], "SHADOW_HOLD")
         self.assertEqual(mark(23, 21, 23, True)["reason"], "TAKE_PROFIT_75_PERCENT_CREDIT")
+
+    def test_bad_pair_retry_unresolved_then_clean_time_exit(self):
+        self.book.open_from_candidate(self.obs, self.now)
+        tm = self.now.replace(hour=13)
+        calls = []
+
+        class QuotesSequence:
+            def option_quotes(self, symbols):
+                calls.append(1)
+                return Quotes(tm, 1, 1.30 if len(calls) < 4 else 0).option_quotes(symbols)
+
+        with self.assertRaisesRegex(ShadowError, "unverified closing debit -0.300000"):
+            self.book.evaluate_open(QuotesSequence(), None, tm, retry_delay_sec=0)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(self.book.open_position()["trailing_armed"])
+        self.assertEqual(self.book.day_pnl(tm.date().isoformat()), 0)
+        result = self.book.evaluate_open(QuotesSequence(), None, tm, retry_delay_sec=0)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(result["reason"], "TIME_EXIT_13_ET")
+        self.assertEqual(result["realized_pnl_usd"], -24)
+        self.assertIsNone(self.book.open_position())
+
+    def test_opening_timestamp_skew_limit(self):
+        self.obs["quote"].update(short_quoted_at=self.now.isoformat())
+        with self.assertRaisesRegex(ShadowError, "incomplete opening leg"):
+            self.book.open_from_candidate(self.obs, self.now)
+        self.obs["quote"]["long_quoted_at"] = (self.now + timedelta(seconds=2.001)).isoformat()
+        with self.assertRaisesRegex(ShadowError, "skew"):
+            self.book.open_from_candidate(self.obs, self.now + timedelta(seconds=3))
+        self.obs["quote"]["long_quoted_at"] = (self.now + timedelta(seconds=2)).isoformat()
+        self.book.open_from_candidate(self.obs, self.now + timedelta(seconds=3))
+
+    def test_pure_rejects_negative_and_overwidth_before_cost(self):
+        from spread_exit import SpreadPosition, evaluate_exit
+        pos = SpreadPosition(1.5, 5, 1, "CALL_CREDIT", 7400)
+        for ask, bid in [(1, 1.30), (1, 1.01), (6, .2), (float("nan"), 0), (0, 0)]:
+            res = evaluate_exit(pos, short_ask=ask, long_bid=bid, spot=7350,
+                                quote_age_seconds=1, now=self.now, slippage_points=.1)
+            self.assertEqual(res.reason, "URGENT_MANUAL_REVIEW_BAD_QUOTE")
+            self.assertIsNone(res.estimated_pnl_usd)
+        res = evaluate_exit(pos, short_ask=5.05, long_bid=0, short_bid=2, long_ask=.1,
+                            spot=7350, quote_age_seconds=1, now=datetime(2026, 11, 27, 12, 40, tzinfo=ET),
+                            slippage_points=.1, round_trip_fee_usd=4)
+        self.assertEqual(res.reason, "TIME_EXIT_EARLY_CLOSE_ET")
+        self.assertEqual(res.estimated_pnl_usd, -369)
 
     def test_independent_spot_recovery_on_unavailable_options(self):
         from nightwatch_client import NightwatchError

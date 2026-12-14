@@ -16,6 +16,7 @@ from math import isfinite
 from zoneinfo import ZoneInfo
 
 from market_calendar import spx_vertical_entry_cutoff_hm
+from spread_exit import checked_close_debit
 
 ET = ZoneInfo("America/New_York")
 OPEN_SLIPPAGE_POINTS = 0.10
@@ -189,7 +190,19 @@ def validate_vertical_open_quote(
     if friction > max(0.60, 0.50 * credit):
         raise InvalidData("spread bid-ask friction too wide")
 
+    try:
+        checked_close_debit(width, short_ask, long_bid, short_bid, long_ask)
+    except ValueError as exc:
+        raise InvalidData(str(exc)) from exc
     q_at = ts(str(q["quoted_at"]))
+    if "short_quoted_at" in q or "long_quoted_at" in q:
+        if not all(q.get(k) for k in ("short_quoted_at", "long_quoted_at")):
+            raise InvalidData("incomplete opening leg timestamps")
+        legs = [ts(str(q[k])) for k in ("short_quoted_at", "long_quoted_at")]
+        if min(legs) != q_at or max(legs) - min(legs) > timedelta(seconds=2):
+            raise InvalidData("opening leg timestamps inconsistent or skew exceeds 2 seconds")
+        if max(legs) > now + timedelta(seconds=2):
+            raise InvalidData("opening leg timestamp is in the future")
     if q_at < now - timedelta(seconds=15):
         raise InvalidData("spread quote older than 15 seconds")
     if q_at > now + timedelta(seconds=2):

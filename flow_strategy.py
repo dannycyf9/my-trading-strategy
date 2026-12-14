@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from flow_revisions import aggregate_key, revision_rank
 from market_calendar import nyse_close_hm, nyse_flat_by_hm
 
 ET = ZoneInfo("America/New_York")
@@ -209,18 +210,37 @@ def parse_occ_symbol(symbol: str) -> tuple[str, str, str, float]:
     return ticker, expiry, right, strike
 
 
+def visible_flow_row(row, now_et):
+    """A cancellation can lack an occurrence time, but cannot arrive from the future."""
+    if not isinstance(row, dict):
+        return False
+    stamp = row.get("occurred_at") or row.get("occurredAt") or row.get("executed_at") or row.get("timestamp")
+    if stamp is not None:
+        occurred = parse_ts_tz(stamp)
+        if (not occurred or occurred > now_et
+                or occurred.astimezone(ET).date() != now_et.astimezone(ET).date()):
+            return False
+    elif not revision_rank(row)[2]:
+        return False
+    if "available_at" in row:
+        available = parse_ts_tz(row["available_at"])
+        if not available or available > now_et:
+            return False
+    return True
+
+
 def normalize_flow_trade(row: dict[str, Any], now_et: datetime) -> FlowAlert | None:
     """Normalize a single Nightwatch `/v1/flow/trades` row.
 
     Rejects multi-leg packages, non-Ask/AA prints, malformed OCC symbols,
-    missing timezone timestamps, or future timestamps (> 5s clock skew).
+    naive or future timestamps, and withdrawn revisions.
     """
-    if not isinstance(row, dict):
+    if not visible_flow_row(row, now_et) or revision_rank(row)[2]:
         return None
     kind = row.get("kind")
     if kind is not None and str(kind).strip().lower() != "order":
         return None
-    if row.get("is_package") is True:
+    if row.get("is_package") or row.get("is_multileg") or row.get("contains_stock_leg"):
         return None
     raw_cond = row.get("trade_condition") or row.get("condition_code") or row.get("opra_condition")
     condition_code = str(raw_cond).strip() if raw_cond is not None and str(raw_cond).strip() else None
@@ -246,7 +266,7 @@ def normalize_flow_trade(row: dict[str, Any], now_et: datetime) -> FlowAlert | N
         return None
     now_ref = now_et.astimezone(ET)
     occ_et = occ_ts.astimezone(ET)
-    if (occ_et - now_ref).total_seconds() > 5.0:
+    if occ_et > now_ref:
         return None
 
     premium = _num(row.get("premium_usd") or row.get("total_premium_usd") or row.get("notional_usd"))
@@ -266,7 +286,7 @@ def normalize_flow_trade(row: dict[str, Any], now_et: datetime) -> FlowAlert | N
         return None
 
     dte = (date.fromisoformat(expiration) - now_ref.date()).days
-    agg_raw = row.get("aggregate_id")
+    agg_raw = aggregate_key(row)
     agg_id = str(agg_raw).strip() if agg_raw else f"{occ_ts.isoformat()}|{clean_symbol}|{round(premium)}"
 
     vol = _num(row.get("session_volume") or row.get("day_volume") or row.get("volume"))

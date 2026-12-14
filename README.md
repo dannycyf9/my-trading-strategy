@@ -224,7 +224,7 @@ python3 research_archive.py --inventory --dates 2026-12-01,2026-12-04,2026-12-09
 python3 research_archive.py --inventory
 
 # 2) 生成零联网 Dry-Run 历史回补与增量补洞预估报告（未传 --monthly-remaining 输出 UNKNOWN_REQUIRES_DISCOVER）
-python3 research_backfill.py --dry-run --start 2026-08-31 --end 2026-12-11 --monthly-remaining 67732 \
+python3 research_backfill.py --dry-run --start 2026-08-31 --end 2026-12-11 \
   --report-md state/research/next_stage_quota_plan_2026-12-13.md \
   --report-json state/research/next_stage_quota_plan_2026-12-13.json
 
@@ -240,19 +240,59 @@ python3 spx_backtest.py --screen-entries \
 python3 spx_backtest.py --plan-exit-quotes \
   --entry-eval-json state/research/spx_entry_screen_eval_2026-12-13.json \
   --report-json state/research/spx_exit_quote_plan_2026-12-13.json
-python3 spx_backtest.py --replay-backtest --start 2026-12-04 --end 2026-12-04 \
+python3 spx_backtest.py --replay-backtest --start 2026-08-31 --end 2026-08-31 \
   --out-dir state/backtest_runs --latency-profile 0,3 \
   --report-json state/research/spx_replay_sample.json
 
-# 5) 联网历史回补（需人工确认并显式 --execute；含 --execute-spx-pass1 / --execute-spx-entry-screen / --execute-flow-history）
+# 5) 以下命令会联网并可能扣额。按需单独运行，每次只选一种任务
+# 只查给定区间内缺失的 Heatmap 桶，完成后再次检查覆盖
+python3 research_backfill.py --execute --execute-spx-gap-repair --start 2026-10-01 --end 2026-10-01
+# 重建 0 秒路径，只补第一处已开仓的退出缺价，最多两腿
+python3 research_backfill.py --execute --execute-spx-exit-step --start 2026-08-31 --end 2026-08-31
+# 下列是较大范围的初次下载示例
 python3 research_backfill.py --execute --execute-spx-pass1 --start 2026-08-31 --end 2026-12-11 \
   --report-json state/research/spx_pass1_backfill_run_2026-12-12.json
 python3 research_backfill.py --execute --execute-flow-history --start 2026-10-02 --end 2026-12-11 \
   --report-json state/research/flow_backfill_run.json
 
-# 6) 运行全量回归测试（含 250 项单元测试与反例验证）
+# 6) 运行全量回归测试，包含 test_research_replay_safety.py
 /opt/homebrew/opt/python@3.14/bin/python3.14 -B -m unittest discover -v
 ```
+
+### 如何读回放与补采结果
+
+- 历史时点报价只对同一 OCC 和精确的 `requested_at` 有效。两腿各自的报价年龄须在 0 到 15 秒之间。下载时间保留供核账。实时 REST 和 WS 还要求已经收到数据，WS 只有明确的 `live` 报价可抵扣。延迟在决策时只加一次。
+- `--plan-exit-quotes` 的 `exit_queries` 是每天首个过筛候选按假设持有时长生成的预算明细。实际补价由 `--execute-spx-exit-step` 在本地重算首个阻塞点。每次执行后重新回放，提前平仓后不会继续为原持仓取价。没有可补退出时返回 `NO_ACTIONABLE_EXIT`，请结合 `first_gap` 和 `replay_status` 判断是否缺入场数据。
+- 结果为 `PARTIAL` 时，查看 `incremental_quote_plan`、`blocked_dates`、`incomplete_days` 和 `refused_5m_to_1m_split_days`。未决持仓会冻结该延迟路径。只有 5m 的日期可进行信号研究，不能拆成 1m 盯市。预览将这部分分钟线成本单列为 `replay_only_1m_units`。入场筛选数与部分回放均不能用于策略晋级。
+- 每个付费任务先验证 `/v1/discover` 权限与余额。任务已被领取会暂停，超时或落盘失败的预留保留待核账。重启时可根据归档中的精确 PIT 响应恢复检查点。无法确认的请求须先核对服务端用量和分片，避免手动删除检查点重跑。分页达到本轮上限可从游标续跑。Flow 按 ET 交易日查询，异常时间原文进入 `flow_quarantine`，历史结果只用于研究。
+- Pulse 已有的行情连接每约 5 秒只读检查四本本地持仓，优先保留持仓合约。已发送订阅与已确认订阅分开计数。IV Rank 只复用当日当前阶段已可见的数据。SPX REST 在取价处逐腿归档。归档初始化失败会告警并停用旁路，写入失败的时间窗在进程存活且存储恢复后写入 `archive_gaps`。
+
+## Junkman V4 研究与组合报价校验
+
+新版监控进程沿用现有行情订阅和归档配置。SPX、Flow 的报价与修订校验随进程生效。以下研究命令均离线运行，O2 与环境标签只向标准输出写 JSON。每日复盘会写入指定目录。
+
+```bash
+python3 flow_o2_review.py --state-dir state --as-of 2026-12-11T16:15:00-05:00
+python3 flow_context.py --root-dir state/research --ticker NVDA --as-of 2026-12-11T14:00:00-05:00
+python3 daily_rsi_review.py --date 2026-12-11 --hub-dir state/research/health_preview --no-merge
+python3 -B -m unittest test_local_paper test_flow_research test_research_replay_safety
+```
+
+**SPX 报价。** 开仓两腿时间差最多 2 秒，平仓最多 5 秒。平仓先检查短腿 Ask 减长腿 Bid，再计滑点。负值或高于宽度超过 0.05 点时重取一次，仍无法核实则保留敞口并要求紧急复核。长腿零 Bid 保留短腿成本。回放中两腿都在但组合异常时无可自动补采的缺腿。
+
+**Flow 数据。** REST 轮询保留已返回页面中的旧时间修订，原过滤条件和分页上限不变。Pulse 在同一订阅会话内修正已识别的 WS 贡献，已输出的历史决策不改写。离线按接收时间、事件时间及可选的 `available_at` 判断可见性，同一聚合按上游 `revision_seq` 取有效版本。无序号撤销保守停用该 ID。源端过滤掉的撤销无法推断。
+
+**O2 对照。** `flow_o2_review.py` 读取 Flow MAIN 日内已平记录和 `state/research` 中逐次 `flow_exit_observation`。沿用默认归档即可积累，关闭归档或未重启旧进程时不会产生新记录。A 重演当前退出，B 仅在有效 Bid 峰值达到 +15% 后增加 +4% 保护，按实际观察到的 Bid 计算。两组都扣往返费，压力情景每张另扣 10 美元。两组固定同一批入场，不模拟早退释放资金后的再入场。漏帧、间隔超过 90 秒、单边或倒挂报价、参数不符、A 无法复现原平仓等均排除并报告 `PARTIAL`。无配对时差额为 `null`。旧账本峰值不足以还原路径。
+
+**市场环境。** `flow_context.py` 读取当日 `flow_trades_poll` 和 `flow_ws_revision`。按 OCC 汇总可见 Ask 子集，至少 3 笔、350 张并维持 5 秒才标为 `OBSERVED_5S`。该标签只反映已收记录，无法验证两次轮询之间的变化。未检查完整 M3 资格。现有源不能证明双边覆盖，默认 NADP 为 `UNKNOWN`。
+
+可选 `--snapshot 文件.json` 提供外部同一时点的观察值。必填 `ticker`、带时区的 `as_of` 和 `received_at`，可见且不超过 5 分钟才使用。各项可独立缺省。
+
+- `stocks` 按代码映射到 `chg_pct`、`vwap_dev_pct`（均为百分点）、`money_flow_ratio` 与 `dollar_vol`。要求目标所属的 `flow_context.SECTORS` 全部成分齐全。
+- `ict` 接受 `BULL / BEAR / NEUTRAL`，`macro` 接受 `RISK_ON_TREND / RISK_OFF_SELL / MACRO_DIVERGENCE_CAUTION / INDEX_PIN_STOCK_ROTATION`。两项沿用外部判断。
+- 只有外部数据确证 15 分钟双边完整并声明 `two_sided_complete_15m=true` 时才传入 `flow` 数组。元素含 `received_at_utc` 及 `payload`，后者包含聚合 ID、发生时刻、OCC、成交方向、张数、美元权利金及可用的修订字段。按 Call 主买减主卖，再减 Put 主买减主卖，计算 NADP。不要为筛选后的大单流声明全量覆盖。
+
+**健康观察。** 每日复盘新增 `engines.<引擎>.shadow_health`，按独立账本及结构、方向分组。Markdown 分列显示近期窗口与持续告警。Flow 排除 F1。观察项不控制交易、不合并为调参提案。具体门槛见 [ADR-015](TRADING_SYSTEM_DESIGN.md)。
 
 ## 实盘启动门槛
 

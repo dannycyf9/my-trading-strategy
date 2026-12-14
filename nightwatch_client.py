@@ -553,11 +553,34 @@ class NightwatchClient:
             raise ValueError("request 1-50 option contracts")
         if any(not c.startswith("SPXW") or not c.isalnum() for c in contracts):
             raise ValueError("only SPXW option contracts are accepted")
-        return self.get(
+        response = self.get(
             "/v1/options/quotes?" + urlencode({"contracts": ",".join(contracts)}),
             max_attempts=max_attempts,
             deadline_ts=deadline_ts,
         )
+
+        tap = getattr(self, "archive_tap", None)
+        if tap is not None:
+            received = datetime.now(timezone.utc)
+            try:
+                data = response.get("data") or {}
+                if not data.get("unavailable") and not (response.get("_meta") or {}).get("stale"):
+                    for row in data.get("quotes") or []:
+                        symbol = row.get("contract_symbol")
+                        if symbol not in contracts or not row.get("quoted_at"):
+                            continue
+                        tap.tap_record(
+                            record_key=f"spx_rest_quote:{symbol}:{received.isoformat()}",
+                            dataset="spx_rest_quote", ticker=symbol,
+                            session_date_et=received.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+                            event_at_utc=row["quoted_at"], received_at_utc=received.isoformat(),
+                            payload={k: row.get(k) for k in ("contract_symbol", "quoted_at", "bid_usd",
+                                                            "ask_usd", "bid_size", "ask_size")})
+            except Exception:
+                # A diagnostic sink must never prevent access to a risk-monitoring quote.
+                import logging
+                logging.getLogger(__name__).warning("SPX quote archive unavailable")
+        return response
 
     def option_quotes_batch(self, contracts: list[str]) -> dict:
         if not contracts or len(contracts) > 50:

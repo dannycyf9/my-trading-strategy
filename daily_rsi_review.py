@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import sys
@@ -171,6 +172,8 @@ def load_detailed_closed_trades(
                 "roi_pct": round(roi, 2) if roi is not None else None,
                 "peak_roi_pct": round(peak_roi, 2) if peak_roi is not None else None,
                 "pnl_usd": round(pnl, 2),
+                "health_pnl_verified": d.get("net_pnl_usd" if engine == "flow" else "realized_pnl_usd")
+                                       is not None and math.isfinite(pnl),
                 "fees_usd": round(fees, 2),
                 "close_reason": reason,
                 "z_vwap": _safe_float(d.get("z_vwap")),
@@ -301,6 +304,78 @@ def classify_loss_reflection(engine: str, trade: dict[str, Any]) -> tuple[str, s
             )
 
     return "DIRECTION_WRONG", f"常规规则止损/失效（{reason or 'CLOSED'}），属信号方向判断偏差样本"
+
+
+def _health_window(pnls):
+    n = len(pnls)
+    gain = round(sum(x for x in pnls if x > 0), 2)
+    loss = round(-sum(x for x in pnls if x < 0), 2)
+    pf = gain / loss if loss else (math.inf if gain else None)
+    wr = sum(x > 0 for x in pnls) / n if n else 0
+    return pf, wr
+
+
+def _window_status(pnls, right_skew):
+    if len(pnls) < 5:
+        return "INSUFFICIENT"
+    pf, wr = _health_window(pnls)
+    if pf is not None and pf < .60:
+        return "RED"
+    if (pf is not None and pf < .85) or (not right_skew and wr < .35):
+        return "WATCH"
+    return "OBSERVE"
+
+
+def _health_alert(trades, *, right_skew=False):
+    """Chronological replay. A recovery needs new outcomes after the warning."""
+    history = []
+    alert = None
+    start = None
+    recovered = None
+    for trade in trades:
+        history.append(trade["pnl_usd"])
+        current = _window_status(history[-10:], right_skew)
+        if ((current == "RED" and alert != "RED")
+                or (current == "WATCH" and alert is None)):
+            alert = current
+            start = len(history)
+            recovered = None
+        elif alert and len(history) - start >= 8:
+            post_pf, post_wr = _health_window(history[max(start, len(history) - 10):])
+            if post_pf is not None and post_pf >= 1.30 and post_wr >= 0.52:
+                recovered = trade["closed_at"]
+                alert, start = None, None
+    pf, wr = _health_window(history[-10:])
+    return {"status": alert or ("INSUFFICIENT" if len(history) < 5 else
+                               "RECOVERY_OBSERVED" if recovered else "OBSERVE"),
+            "window_status": _window_status(history[-10:], right_skew),
+            "n": min(10, len(history)), "win_rate_pct": round(100 * wr, 2) if history else None,
+            "pf": round(pf, 4) if pf is not None and math.isfinite(pf) else None,
+            "no_losses_with_gains": pf == math.inf,
+            "alert_at": trades[start - 1]["closed_at"] if start else None,
+            "new_since_alert": len(history) - start if start else 0,
+            "recovered_at": recovered}
+
+
+def shadow_health(trades, decision_at):
+    if decision_at.tzinfo is None:
+        raise ValueError("health check requires a timezone")
+    cutoff = decision_at.astimezone(timezone.utc) - timedelta(minutes=5)
+    eligible = []
+    for t in trades:
+        at = seg.parse_ts_tz_strict(t["closed_at"]).astimezone(timezone.utc)
+        if (at <= cutoff and t.get("health_pnl_verified", True)
+                and t.get("ledger", "MAIN") == "MAIN" and math.isfinite(t["pnl_usd"])):
+            eligible.append((at, t))
+    groups = defaultdict(list)
+    groups["ALL"] = []
+    for _, trade in sorted(eligible, key=lambda pair: (pair[0], pair[1]["trade_id"])):
+        groups["ALL"].append(trade)
+        direction = trade.get("direction") or "UNKNOWN"
+        family = trade.get("structure_type") or trade["engine"]
+        groups[f"{family}/{direction}"].append(trade)
+    return {"advisory_only": True, "cutoff_utc": cutoff.isoformat(),
+            "groups": {name: _health_alert(items) for name, items in groups.items()}}
 
 
 def compute_engine_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
@@ -847,6 +922,20 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             f"${c['expectancy_usd']:+.2f} | {c['profit_factor']:.2f} | {c['distinct_days']}d | {gate_str} |"
         )
 
+    lines.extend(["", "### 影子账本近 10 笔健康观察", "",
+                  "扣费后统计，延迟 5 分钟。历史告警需至少 8 笔新样本、PF ≥ 1.30 且胜率 ≥ 52% 才解除。仅供复核。", "",
+                  "| 引擎及分组 | 近期 | 持续告警或恢复 | 笔数 | PF | 胜率 | 告警后新样本 |",
+                  "|---|---|---|---:|---:|---:|---:|"])
+    for er in report["engines"].values():
+        for group, h in er.get("shadow_health", {}).get("groups", {}).items():
+            if group != "ALL" and h["n"] < 5:
+                continue
+            pf = "∞" if h["no_losses_with_gains"] else (h["pf"] if h["pf"] is not None else "—")
+            wr = f"{h['win_rate_pct']}%" if h["n"] else "—"
+            alert = h["status"] if h["alert_at"] or h["recovered_at"] else "—"
+            lines.append(f"| {er['label']} / {group} | {h['window_status']} | {alert} | {h['n']} | "
+                         f"{pf} | {wr} | {h['new_since_alert']} |")
+
     lines.extend(["", "## 二、当日亏损 / 回吐 `loss_reflection` 根因拆解", ""])
     refs = report.get("daily_loss_reflections") or []
     if not refs:
@@ -905,6 +994,7 @@ def run_daily_rsi_review(
     engine_reports: dict[str, Any] = {}
     daily_reflections: list[dict[str, Any]] = []
     day_trades_total = 0
+    health_at = min(datetime.now(ET), datetime.fromisoformat(target_date).replace(tzinfo=ET) + timedelta(days=1))
 
     for eng, (db_name, label) in ENGINE_DB_FILES.items():
         db_path = st_dir / db_name
@@ -938,6 +1028,7 @@ def run_daily_rsi_review(
             "label": label,
             "daily": compute_engine_metrics(day_trades),
             "cumulative": compute_engine_metrics(all_trades),
+            "shadow_health": shadow_health(all_trades, health_at),
             "eval_gate": {
                 "status": verdict,
                 "promotion_ready": verdict == "PROMOTE_READY",

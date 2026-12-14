@@ -112,12 +112,17 @@ def _file_sha256(path: Path) -> str:
 class ResearchArchive:
     """Partitioned gzipped JSONL shard store backed by SQLite index."""
 
-    def __init__(self, root_dir: Path | str = DEFAULT_RESEARCH_DIR) -> None:
+    def __init__(self, root_dir: Path | str = DEFAULT_RESEARCH_DIR, *, read_only: bool = False) -> None:
         self.root_dir = Path(root_dir)
         self.shards_dir = self.root_dir / "shards"
         self.quarantine_dir = self.root_dir / "quarantine"
         self.locks_dir = self.root_dir / "locks"
         self.index_path = self.root_dir / "index.sqlite3"
+        if read_only:
+            self._lock = threading.RLock()
+            self.conn = sqlite3.connect(self.index_path.resolve().as_uri() + "?mode=ro", uri=True)
+            self.conn.row_factory = sqlite3.Row
+            return
         self.root_dir.mkdir(parents=True, exist_ok=True)
         self.shards_dir.mkdir(parents=True, exist_ok=True)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
@@ -776,7 +781,7 @@ class AsyncArchiveTap:
         self._idle_cond = threading.Condition()
         self._in_flight = 0
         self._drop_lock = threading.Lock()
-        self._drop_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._drop_agg: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self.dropped_full_count = 0
         self.error_count = 0
         self.last_error: str | None = None
@@ -788,29 +793,34 @@ class AsyncArchiveTap:
         if self._stop_event.is_set():
             return False
         try:
-            self._queue.put_nowait((kind, data))
+            with self._idle_cond:
+                self._queue.put_nowait((kind, data))
+                self._in_flight += 1
             return True
         except queue.Full:
             self.dropped_full_count += 1
-            ds = str(data.get("dataset") or kind or "unknown")
-            sd = str(data.get("session_date_et") or _utc_now().astimezone(ET).date().isoformat())
-            tk = str(data.get("ticker") or "UNKNOWN").upper()
-            ev_ts = str(data.get("event_at_utc") or data.get("decided_at_utc") or data.get("recorded_at_utc") or _iso_utc())
-            with self._drop_lock:
-                bucket = self._drop_agg.setdefault(
-                    (ds, sd, tk),
-                    {"count": 0, "start_utc": ev_ts, "end_utc": ev_ts},
-                )
-                bucket["count"] += 1
-                if ev_ts < bucket["start_utc"]:
-                    bucket["start_utc"] = ev_ts
-                if ev_ts > bucket["end_utc"]:
-                    bucket["end_utc"] = ev_ts
+            self._note_loss(kind, data, "QUEUE_DROP")
             return False
         except Exception as exc:
             self.error_count += 1
             self.last_error = str(exc)[:200]
             return False
+
+    def _note_loss(self, kind, data, reason, *, end=None, count=1):
+        key = (str(data.get("dataset") or kind), str(data.get("session_date_et") or "UNKNOWN"),
+               str(data.get("ticker") or "UNKNOWN").upper(), reason)
+        stamp = str(data.get("event_at_utc") or data.get("decided_at_utc") or data.get("recorded_at_utc") or _iso_utc())
+        with self._drop_lock:
+            bucket = self._drop_agg.setdefault(key, {"count": 0, "start_utc": stamp, "end_utc": stamp})
+            bucket["count"] += count
+            bucket["start_utc"] = min(stamp, bucket["start_utc"])
+            bucket["end_utc"] = max(end or stamp, bucket["end_utc"])
+
+    def _write_failure(self, exc):
+        self.error_count += 1
+        self.last_error = type(exc).__name__
+        if self.error_count == 1 or self.error_count % 100 == 0:
+            print(f"Research archive degraded ({self.last_error}), errors={self.error_count}", file=sys.stderr)
 
     def _drain_drop_gaps(self) -> None:
         with self._drop_lock:
@@ -818,22 +828,23 @@ class AsyncArchiveTap:
                 return
             items = list(self._drop_agg.items())
             self._drop_agg.clear()
-        for (ds, sd, tk), info in items:
+        for (ds, sd, tk, reason), info in items:
             try:
                 self.archive.record_gap(
-                    gap_id=f"queue_drop:{ds}:{sd}:{tk}:{info['start_utc']}",
+                    gap_id=f"{reason.lower()}:{ds}:{sd}:{tk}:{info['start_utc']}",
                     session_date_et=sd,
                     dataset=ds,
                     ticker=tk,
-                    gap_kind="QUEUE_DROP",
+                    gap_kind=reason,
                     window_start_utc=info["start_utc"],
                     window_end_utc=info["end_utc"],
                     status="OPEN",
-                    notes=f"dropped_full_count={info['count']}",
+                    notes=f"lost_count={info['count']}",
                 )
             except Exception as exc:
-                self.error_count += 1
-                self.last_error = str(exc)[:200]
+                self._write_failure(exc)
+                self._note_loss(ds, {"session_date_et": sd, "ticker": tk, "event_at_utc": info["start_utc"]},
+                                reason, end=info["end_utc"], count=info["count"])
 
     def tap_record(
         self,
@@ -914,7 +925,7 @@ class AsyncArchiveTap:
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._idle_cond:
-            while not self._queue.empty() or self._in_flight > 0:
+            while self._in_flight > 0:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     self._drain_drop_gaps()
@@ -949,8 +960,6 @@ class AsyncArchiveTap:
 
             batch_records: list[dict[str, Any]] = []
             other_events: list[tuple[str, dict[str, Any]]] = []
-            with self._idle_cond:
-                self._in_flight += 1
 
             def _collect(item: tuple[str, dict[str, Any]]) -> None:
                 kind, payload = item
@@ -973,20 +982,26 @@ class AsyncArchiveTap:
 
             try:
                 if batch_records:
-                    res = self.archive.append_records(batch_records)
-                    self.written_count += res["written_initial"] + res["written_revision"]
+                    try:
+                        res = self.archive.append_records(batch_records)
+                        self.written_count += res["written_initial"] + res["written_revision"]
+                    except Exception as exc:
+                        self._write_failure(exc)
+                        for data in batch_records:
+                            self._note_loss("record", data, "WRITE_FAILED")
                 for kind, data in other_events:
-                    if kind == "decision":
-                        self.archive.record_decision_audit(**data)
-                    elif kind == "stream_health":
-                        self.archive.record_stream_health(**data)
+                    try:
+                        if kind == "decision":
+                            self.archive.record_decision_audit(**data)
+                        elif kind == "stream_health":
+                            self.archive.record_stream_health(**data)
+                    except Exception as exc:
+                        self._write_failure(exc)
+                        self._note_loss(kind, data, "WRITE_FAILED")
                 self._drain_drop_gaps()
-            except Exception as exc:
-                self.error_count += 1
-                self.last_error = str(exc)[:200]
             finally:
                 with self._idle_cond:
-                    self._in_flight -= 1
+                    self._in_flight -= len(batch_records) + len(other_events)
                     self._idle_cond.notify_all()
 
             if stop_seen:
@@ -1113,8 +1128,8 @@ class LowFreqMetadataCache:
         tk = ticker.strip().upper()
         fg = field_group.strip().lower()
 
-        clauses = ["ticker = ?", "field_group = ?", "first_visible_at_utc <= ?"]
-        params: list[Any] = [tk, fg, as_of_dt.isoformat()]
+        clauses = ["ticker = ?", "field_group = ?", "first_visible_at_utc <= ?", "effective_date_et <= ?"]
+        params: list[Any] = [tk, fg, as_of_dt.isoformat(), cur_sd]
         if is_intraday:
             clauses.append("NOT (effective_date_et = ? AND release_phase = 'POSTMARKET')")
             params.append(cur_sd)
@@ -1152,13 +1167,19 @@ def create_engine_archive_tap(
     """Instantiate archive & non-blocking tap for live engines (`--no-research-archive` opts out)."""
     if not enabled:
         return None, None
-    arch = ResearchArchive(root_dir)
+    arch = None
     try:
+        arch = ResearchArchive(root_dir)
         arch.recover_orphans()
-    except Exception:
-        pass
-    tap = AsyncArchiveTap(arch, max_queue_size=max_queue_size)
-    return arch, tap
+        return arch, AsyncArchiveTap(arch, max_queue_size=max_queue_size)
+    except Exception as exc:
+        print(f"{engine_name} research archive disabled ({type(exc).__name__})", file=sys.stderr)
+        if arch is not None:
+            try:
+                arch.close()
+            except sqlite3.Error:
+                pass
+        return None, None
 
 
 @contextmanager

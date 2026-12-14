@@ -225,6 +225,7 @@ class OfflineQuoteStore:
         bid_usd: float | None,
         ask_usd: float | None,
         received_at_utc: str | datetime | None = None,
+        requested_at: datetime | None = None,
         is_post_close_continuation: bool = False,
     ) -> None:
         q_dt = _to_utc(quoted_at)
@@ -234,6 +235,7 @@ class OfflineQuoteStore:
             "contract_symbol": sym,
             "quoted_at": q_dt.isoformat(),
             "_quoted_dt": q_dt,
+            "_requested_dt": requested_at,
             "_received_dt": recv_dt,
             "bid_usd": None if bid_usd is None else float(bid_usd),
             "ask_usd": None if ask_usd is None else float(ask_usd),
@@ -266,6 +268,7 @@ class OfflineQuoteStore:
                 if not row["is_post_close_continuation"]
                 and row["_quoted_dt"] <= as_of_utc
                 and row["_received_dt"] <= as_of_utc
+                and row["_requested_dt"] in (None, as_of_utc)
                 and row["_quoted_dt"].astimezone(ET).date().isoformat() == sd
             ]
             if not visible_rows:
@@ -353,10 +356,12 @@ def build_causal_5m_bars(
             dict(b)
             for b in bars_5m_cache
             if _to_utc(str(b["end_at"])) <= as_of_utc
+            and (not b.get("received_at_utc") or _to_utc(b["received_at_utc"]) <= as_of_utc)
             and _to_utc(str(b["end_at"])).astimezone(ET).date().isoformat() == session_date_et
         ]
-        bars.sort(key=lambda b: _to_utc(str(b["end_at"])))
-        return bars, "LOCAL_5M_CACHE"
+        bars.sort(key=lambda b: _to_utc(b.get("received_at_utc") or b["end_at"]))
+        by_end = {_to_utc(b["end_at"]): b for b in bars}
+        return [by_end[t] for t in sorted(by_end)], "LOCAL_5M_CACHE"
 
     raise BacktestSafetyError("Neither bars_1m nor bars_5m_cache provided")
 
@@ -570,6 +575,7 @@ def run_spx_pass2_replay(
     spot_ticks_1m: list[dict[str, Any]],
     isolated_book_path: Path | str,
     delay_seconds: int = 0,
+    stop_on_gap: bool = False,
     root_dir: Path | str = Path("."),
     evidence_tier: str = "B_PIT_RECONSTRUCTED",
 ) -> dict[str, Any]:
@@ -604,7 +610,9 @@ def run_spx_pass2_replay(
                 continue
             vis_t = _to_utc(str(t_raw))
             spot_at_t = vis_t
-        if vis_t.astimezone(ET).date().isoformat() != session:
+        if item.get("received_at_utc"):
+            vis_t = max(vis_t, _to_utc(item["received_at_utc"]))
+        if spot_at_t.astimezone(ET).date().isoformat() != session:
             continue
         spot_obs.append((vis_t, spot_at_t, float(p_raw)))
     spot_obs.sort(key=lambda pair: pair[0])
@@ -623,7 +631,9 @@ def run_spx_pass2_replay(
     cand_signals = [s for s in pass1["signals"] if s["status"] == "CANDIDATE_NEEDS_QUOTE"]
     for sig in cand_signals:
         dec_raw = sig.get("decision_now_utc") or sig["visible_at_utc"]
-        ev_t = _to_utc(str(dec_raw)) + timedelta(seconds=max(0, int(delay_seconds)))
+        ev_t = _to_utc(str(dec_raw))
+        if not sig.get("decision_now_utc"):
+            ev_t += timedelta(seconds=max(0, int(delay_seconds)))
         events.append((ev_t, 1, "SIGNAL", sig))
     events.sort(key=lambda e: (e[0], e[1]))
 
@@ -642,7 +652,8 @@ def run_spx_pass2_replay(
 
         while spot_idx < len(spot_obs) and spot_obs[spot_idx][0] <= ev_t:
             _, s_at, s_val = spot_obs[spot_idx]
-            latest_spot = (s_at, s_val)
+            if latest_spot is None or latest_spot[0] <= s_at:
+                latest_spot = (s_at, s_val)
             spot_idx += 1
 
         if kind == "MARK":
@@ -650,7 +661,8 @@ def run_spx_pass2_replay(
             spot_ts: datetime | None = None
             if latest_spot is not None and (ev_t - latest_spot[0]) <= timedelta(seconds=90):
                 spot_ts, spot_val = latest_spot
-            if _open_shadow_count(book) > 0:
+            position = _latest_open_position(book)
+            if position is not None and _to_utc(position["opened_at"]) < ev_t:
                 if spot_val is None:
                     missing_spot_minutes.append(ev_t.isoformat())
                 try:
@@ -665,7 +677,7 @@ def run_spx_pass2_replay(
                         mono_fn=clock.mono_sec,
                     )
                     decisions.append({"at": ev_t.isoformat(), "type": "MARK", "spot_usd": spot_val, **res})
-                    if res.get("status") != "SHADOW_CLOSED" and ev_t >= flat_utc:
+                    if ev_t >= flat_utc and _open_shadow_count(book):
                         open_pos = _latest_open_position(book)
                         unresolved_open.append(
                             {
@@ -682,16 +694,19 @@ def run_spx_pass2_replay(
                         {"at": ev_t.isoformat(), "type": "MARK_ERROR", "spot_usd": spot_val, "reason": str(exc)}
                     )
                     if open_pos is not None:
+                        legs = [open_pos["short_symbol"], open_pos["long_symbol"]]
+                        found = {q["contract_symbol"] for q in quote_store.lookup(legs, ev_t)["data"]["quotes"]}
                         incremental_quote_plan.append(
                             {
-                                "bucket_at": open_pos["id"],
+                                "simulation_id": open_pos["id"],
+                                "missing_symbols": [sym for sym in legs if sym not in found],
                                 "at_utc": ev_t.isoformat(),
                                 "short_symbol": open_pos["short_symbol"],
                                 "long_symbol": open_pos["long_symbol"],
                                 "reason": f"EXIT_QUOTE_UNAVAILABLE:{str(exc)}",
                             }
                         )
-                    if ev_t >= flat_utc and open_pos is not None:
+                    if (ev_t >= flat_utc or stop_on_gap) and open_pos is not None:
                         unresolved_open.append(
                             {
                                 "status": "UNRESOLVED_OPEN_POSITION",
@@ -701,6 +716,8 @@ def run_spx_pass2_replay(
                                 "at": ev_t.isoformat(),
                             }
                         )
+                    if stop_on_gap:
+                        break
             if spot_val is not None:
                 mtm_equity_points.append({"at": ev_t.isoformat(), "spot_usd": spot_val})
             continue
@@ -725,12 +742,12 @@ def run_spx_pass2_replay(
         lq = q_map.get(sig["long_symbol"])
         sq_dt = _to_utc(sq["quoted_at"]) if sq is not None else None
         lq_dt = _to_utc(lq["quoted_at"]) if lq is not None else None
-        # R0-04: validate EACH leg independently inside [ev_t - 15s, ev_t + 2s] BEFORE min()
+        # R0-04: validate EACH leg independently inside [ev_t - 15s, ev_t] BEFORE min()
         leg_time_ok = (
             sq_dt is not None
             and lq_dt is not None
-            and (ev_t - timedelta(seconds=15) <= sq_dt <= ev_t + timedelta(seconds=2))
-            and (ev_t - timedelta(seconds=15) <= lq_dt <= ev_t + timedelta(seconds=2))
+            and (ev_t - timedelta(seconds=15) <= sq_dt <= ev_t)
+            and (ev_t - timedelta(seconds=15) <= lq_dt <= ev_t)
         )
         if not leg_time_ok or sq is None or lq is None or float(sq["bid_usd"]) <= 0 or float(lq["ask_usd"]) <= 0:
             incremental_quote_plan.append(
@@ -750,6 +767,8 @@ def run_spx_pass2_replay(
                     "reason": "MISSING_OR_ZERO_ENTRY_QUOTE" if (sq is None or lq is None) else "LEG_QUOTE_STALE_OR_FUTURE",
                 }
             )
+            if stop_on_gap:
+                break
             continue
 
         assert sq_dt is not None and lq_dt is not None
@@ -1001,10 +1020,13 @@ def run_spx_backtest(
                 spot_ticks_1m=spec.get("spot_ticks_1m", []),
                 isolated_book_path=delay_db,
                 delay_seconds=delay,
+                stop_on_gap=True,
                 root_dir=root_dir,
                 evidence_tier=evidence_tier,
             )
             session_results[sd] = {"pass1": p1, "pass2": p2}
+            if p2["unresolved_open_positions"] or p2["incremental_quote_plan"]:
+                break
 
         agg_book = ShadowBook(delay_db)
         try:
@@ -1020,6 +1042,7 @@ def run_spx_backtest(
             "evidence_tier": evidence_tier,
             "version_tag": VERSION_TAG_CURRENT,
             "sessions": session_results,
+            "blocked_dates": sorted(set(sessions) - set(session_results)),
             "aggregate_summary": agg_summary,
         }
 
@@ -1190,6 +1213,8 @@ def normalize_history_heatmap_item(item: dict[str, Any], session_date_et: str) -
     if not math.isfinite(spot) or spot <= 0:
         return None
     exp = str(item.get("expiration") or session_date_et)
+    if exp != session_date_et or str(item.get("ticker") or "SPX").upper() != "SPX":
+        return None
     cells_out: list[dict[str, Any]] = []
     for c in item.get("cells") or []:
         if not isinstance(c, dict):
@@ -1221,6 +1246,25 @@ def normalize_history_heatmap_item(item: dict[str, Any], session_date_et: str) -
             "cells": cells_out,
         }
     }
+
+
+def _session_snapshots(local, history, ds):
+    """Use the first observed live version per bucket. History only fills uncovered buckets."""
+    snapshots = {}
+    skipped = 0
+    # Prefer actual receipt over a nominal legacy import of the same live bucket.
+    for env in sorted(local, key=lambda r: (not (r.get("metadata") or {}).get("received_at_known", True),
+                                           _to_utc(r["received_at_utc"]))):
+        snap = _unwrap_archived_snapshot(env)
+        snapshots.setdefault(snapshot_visible_at(snap)[0], snap)
+    for env in history:
+        snap = normalize_history_heatmap_item(env["payload"], ds)
+        if snap is None:
+            skipped += 1
+            continue
+        snap["_archive_metadata"] = {**(env.get("metadata") or {}), "received_at_known": False}
+        snapshots.setdefault(snapshot_visible_at(snap)[0], snap)
+    return list(snapshots.values()), skipped
 
 
 def _expected_spx_window_buckets(session_date_et: str) -> list[str]:
@@ -1281,31 +1325,18 @@ def run_pass1_from_research_archive(
             expected_buckets = _expected_spx_window_buckets(ds)
             expected_set = set(expected_buckets)
 
-            local_snaps_env = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
+            local_snaps_env = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX", latest_only=False)
             hist_snaps_env = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
             bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
-            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
+            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX", latest_only=False)
             bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
 
             source_origin = "LOCAL_9D_CACHE" if local_snaps_env else "BACKFILL_HISTORY"
-            snapshots: list[dict[str, Any]] = []
-            skipped_null_spot = 0
-            if local_snaps_env:
-                snapshots = [_unwrap_archived_snapshot(env) for env in local_snaps_env]
-            else:
-                for env in hist_snaps_env:
-                    norm = normalize_history_heatmap_item(env["payload"], ds)
-                    if norm is None:
-                        skipped_null_spot += 1
-                    else:
-                        meta = dict(env.get("metadata") or {})
-                        meta.setdefault("received_at_known", False)
-                        norm["_archive_metadata"] = meta
-                        snapshots.append(norm)
+            snapshots, skipped_null_spot = _session_snapshots(local_snaps_env, hist_snaps_env, ds)
 
             bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
             if bars_1m is None and bars_5m_live_env:
-                bars_5m = [env["payload"] for env in bars_5m_live_env]
+                bars_5m = [dict(env["payload"], received_at_utc=env["received_at_utc"]) for env in bars_5m_live_env if env.get("received_at_utc")]
             elif bars_1m is None and bars_5m_env:
                 bars_5m = [env["payload"] for env in bars_5m_env]
             else:
@@ -1313,13 +1344,19 @@ def run_pass1_from_research_archive(
 
             # R0-01: calendar expected bucket set diff, duplicate & misaligned audit
             observed_list: list[str] = []
+            # Corrections to one key are versions. Independent keys at one slot are duplicates.
             duplicate_buckets: list[str] = []
+            for source in (local_snaps_env, hist_snaps_env):
+                keys_by_time = {}
+                for env in source:
+                    keys_by_time.setdefault(env["event_at_utc"], set()).add(env["record_key"])
+                duplicate_buckets.extend(t for t, keys in keys_by_time.items() if len(keys) > 1)
             misaligned_buckets: list[str] = []
             seen_obs: set[str] = set()
             for snap in snapshots:
                 b_iso, b_start, _ = snapshot_visible_at(snap)
                 b_et = b_start.astimezone(ET)
-                if b_et.minute % 5 != 0 or b_et.second != 0:
+                if b_et.minute % 5 != 0 or b_et.second != 0 or b_et.microsecond:
                     misaligned_buckets.append(b_iso)
                 if b_iso in seen_obs:
                     duplicate_buckets.append(b_iso)
@@ -1476,15 +1513,20 @@ def parse_contract_at_time_quote(
     """Parse `/v1/options/contract-at-time/{contract}` response with strict OCC, requested_at & quoted_at checks."""
     if not isinstance(payload, dict):
         return None
+    meta = payload.get("_meta") or {}
+    if not isinstance(meta, dict) or meta.get("stale"):
+        return None
     data = payload.get("data", payload)
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("unavailable"):
         return None
     sym = str(data.get("contract_symbol") or data.get("symbol") or "").strip().upper()
     if expected_symbol is not None and sym != expected_symbol.strip().upper():
         return None
     # R0-04: require explicit quoted_at; never substitute `as_of` for missing quote time
     raw_qt = data.get("quoted_at")
-    if expected_requested_at is not None and data.get("requested_at"):
+    if not data.get("requested_at"):
+        return None
+    if expected_requested_at is not None:
         try:
             if _to_utc(str(data["requested_at"])) != _to_utc(expected_requested_at):
                 return None
@@ -1498,6 +1540,8 @@ def parse_contract_at_time_quote(
         return None
     try:
         q_dt = _to_utc(str(raw_qt))
+        if not timedelta(0) <= _to_utc(str(data["requested_at"])) - q_dt <= timedelta(seconds=15):
+            return None
         bid = float(bid_raw)
         ask = float(ask_raw)
     except (InvalidData, TypeError, ValueError):
@@ -1540,25 +1584,15 @@ def evaluate_pass2_entry_screen(
 
         base_by_bucket: dict[tuple[str, str], dict[str, Any]] = {}
         for ds in sorted(cand_by_day):
-            local_snaps = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
+            local_snaps = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX", latest_only=False)
             hist_snaps = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
             bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
-            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
+            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX", latest_only=False)
             bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
-            if local_snaps:
-                snaps = [_unwrap_archived_snapshot(env) for env in local_snaps]
-            else:
-                snaps = []
-                for env in hist_snaps:
-                    norm = normalize_history_heatmap_item(env["payload"], ds)
-                    if norm is not None:
-                        meta = dict(env.get("metadata") or {})
-                        meta.setdefault("received_at_known", False)
-                        norm["_archive_metadata"] = meta
-                        snaps.append(norm)
+            snaps, _ = _session_snapshots(local_snaps, hist_snaps, ds)
             bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
             if bars_1m is None and bars_5m_live_env:
-                bars_5m = [env["payload"] for env in bars_5m_live_env]
+                bars_5m = [dict(env["payload"], received_at_utc=env["received_at_utc"]) for env in bars_5m_live_env if env.get("received_at_utc")]
             elif bars_1m is None and bars_5m_env:
                 bars_5m = [env["payload"] for env in bars_5m_env]
             else:
@@ -1601,12 +1635,12 @@ def evaluate_pass2_entry_screen(
                 evaluated.append({**cand, "passed": False, "reject_reason": reason})
                 continue
 
-            # R0-04: validate EACH leg independently inside [dec_utc - 15s, dec_utc + 2s] BEFORE min()
+            # R0-04: validate EACH leg independently inside [dec_utc - 15s, dec_utc] BEFORE min()
             sq_dt = _to_utc(sq["quoted_at"])
             lq_dt = _to_utc(lq["quoted_at"])
             if not (
-                (dec_utc - timedelta(seconds=15) <= sq_dt <= dec_utc + timedelta(seconds=2))
-                and (dec_utc - timedelta(seconds=15) <= lq_dt <= dec_utc + timedelta(seconds=2))
+                (dec_utc - timedelta(seconds=15) <= sq_dt <= dec_utc)
+                and (dec_utc - timedelta(seconds=15) <= lq_dt <= dec_utc)
             ):
                 reason = "LEG_QUOTE_STALE_OR_FUTURE"
                 reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
@@ -1738,6 +1772,64 @@ def _trading_dates_in_range(start_date: str, end_date: str) -> list[date]:
     return days
 
 
+def load_session_quotes(arch: Any, ds: str) -> OfflineQuoteStore:
+    """PIT is evidence for one exact query. Live versions require receipt before use."""
+    store = OfflineQuoteStore()
+    # Older live monitors archived one validated SPXW spread rather than raw legs.
+    for env in arch.read_latest_records(dataset="spx_candidate_quote", session_date_et=ds,
+                                       ticker="SPX", latest_only=False):
+        spread = env.get("payload")
+        if (not isinstance(spread, dict) or spread.get("root") != "SPXW"
+                or not (env.get("metadata") or {}).get("received_at_known")
+                or not env.get("received_at_utc")):
+            continue
+        for leg in ("short", "long"):
+            try:
+                symbol = mm.osi_option(ds, spread["right"], float(spread[f"{leg}_strike"]))
+                store.add_quote(contract_symbol=symbol, quoted_at=str(spread[f"{leg}_quoted_at"]),
+                                received_at_utc=env["received_at_utc"], bid_usd=spread[f"{leg}_bid"],
+                                ask_usd=spread[f"{leg}_ask"])
+            except (KeyError, ValueError, TypeError, OverflowError, mm.DataUnavailable):
+                continue
+    for dataset in ("spx_option_pit_quote", "ws_option_quote", "spx_rest_quote"):
+        pit = dataset == "spx_option_pit_quote"
+        for env in arch.read_latest_records(dataset=dataset, session_date_et=ds, latest_only=pit):
+            payload = env.get("payload") or {}
+            data = payload.get("data", payload)
+            sym = str(env.get("ticker") or "").upper()
+            if not isinstance(data, dict) or not sym or not data.get("quoted_at"):
+                continue
+            if dataset == "ws_option_quote" and data.get("quote_mode") != "live":
+                # A degraded update invalidates a prior good live state without implying a fill.
+                data = dict(data, bid_usd=None, ask_usd=None)
+            if pit:
+                data = parse_contract_at_time_quote(payload, expected_symbol=sym,
+                                                    expected_requested_at=env["event_at_utc"])
+                if not data:
+                    continue
+                requested = _to_utc(data["requested_at"])
+                received = requested
+            else:
+                requested = None
+                received = env.get("received_at_utc")
+                if not received or not (env.get("metadata") or {}).get("received_at_known", True) or str(data.get("contract_symbol") or "").upper() != sym:
+                    continue
+            try:
+                bid, ask = data.get("bid_usd"), data.get("ask_usd")
+                if isinstance(bid, bool) or isinstance(ask, bool):
+                    raise ValueError("Boolean price")
+                bid, ask = float(bid), float(ask)
+            except (TypeError, ValueError, OverflowError):
+                bid = ask = None
+            try:
+                store.add_quote(contract_symbol=sym, quoted_at=str(data["quoted_at"]),
+                                bid_usd=bid, ask_usd=ask,
+                                received_at_utc=received, requested_at=requested)
+            except (InvalidData, TypeError, ValueError):
+                continue
+    return store
+
+
 def plan_exit_quote_backfill(
     research_dir: Path | str,
     entry_eval_json_path: Path | str,
@@ -1749,10 +1841,8 @@ def plan_exit_quote_backfill(
 
     eval_doc = json.loads(Path(entry_eval_json_path).read_text(encoding="utf-8"))
     passed = list(eval_doc.get("passed_candidates") or [])
-    if not passed:
+    if "passed_candidates" not in eval_doc:
         passed = [c for c in (eval_doc.get("evaluated") or []) if c.get("passed")]
-    if not passed:
-        passed = list(eval_doc.get("candidates") or [])
 
     passed_by_day: dict[str, list[dict[str, Any]]] = {}
     for cand in passed:
@@ -1766,22 +1856,6 @@ def plan_exit_quote_backfill(
 
     arch = ra.ResearchArchive(research_dir)
     try:
-        archived_exact: set[tuple[str, str, str]] = set()
-        for ds_name in ("spx_option_pit_quote", "ws_option_quote"):
-            for env in arch.read_latest_records(dataset=ds_name):
-                sd = str(env.get("session_date_et") or "")
-                sym = str(env.get("ticker") or "").strip().upper()
-                p = env.get("payload") if isinstance(env.get("payload"), dict) else {}
-                data = p.get("data", p) if isinstance(p, dict) else {}
-                q_raw = (data.get("quoted_at") if isinstance(data, dict) else None) or env.get("event_at_utc")
-                if sd and sym and q_raw:
-                    try:
-                        q_et = _to_utc(str(q_raw)).astimezone(ET)
-                        archived_exact.add((sd, _format_et_time_param(q_et), sym))
-                        archived_exact.add((sd, q_et.strftime("%H:%M:00"), sym))
-                    except Exception:
-                        pass
-
         refused_5m_to_1m_split_days: list[str] = []
         missing_spot_1m_days: list[str] = []
         eligible_day_plans: list[dict[str, Any]] = []
@@ -1796,7 +1870,7 @@ def plan_exit_quote_backfill(
             if not bars_1m_env:
                 missing_spot_1m_days.append(ds)
                 has_5m = bool(
-                    arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
+                    arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX", latest_only=False)
                     or arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
                 )
                 if has_5m:
@@ -1819,16 +1893,18 @@ def plan_exit_quote_backfill(
             day_reused = 0
             day_missing_spot: list[str] = []
             max_mark_utc = min(flat_utc, dec_utc + timedelta(minutes=hold_m))
-            cur_t = dec_utc + timedelta(minutes=1)
-            minutes_until_flat = max(0, int((flat_utc - dec_utc).total_seconds() // 60))
+            store = load_session_quotes(arch, ds)
+            cur_t = dec_utc.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            minutes_until_flat = max(0, math.ceil((flat_utc - dec_utc).total_seconds() / 60))
 
             while cur_t <= max_mark_utc:
                 if cur_t.strftime("%Y-%m-%dT%H:%M") not in spot_vis_minutes:
                     day_missing_spot.append(cur_t.isoformat())
                 t_et = _format_et_time_param(cur_t.astimezone(ET))
+                found = {q["contract_symbol"] for q in store.lookup([s_sym, l_sym], cur_t)["data"]["quotes"]}
                 for leg_role, sym in (("short", s_sym), ("long", l_sym)):
                     key = (ds, t_et, sym)
-                    if key in archived_exact:
+                    if sym in found:
                         reused_archived_quotes_count += 1
                         day_reused += 1
                         continue
@@ -1838,7 +1914,8 @@ def plan_exit_quote_backfill(
                     day_new_units += 1
                     exit_queries.append(
                         {
-                            "task_key": f"spx_pit_exit:{ds}:{t_et}:{sym}",
+                            "task_key": f"spx_pit_entry:{ds}:{t_et}:{sym}",
+                            "purpose": "exit",
                             "session_date_et": ds,
                             "time_et": t_et,
                             "at_utc": cur_t.isoformat(),
@@ -1880,6 +1957,7 @@ def plan_exit_quote_backfill(
             "one_trade_pilot_units": first_pilot["new_exit_units"] if first_pilot else 0,
             "first_trade_pilot": first_pilot,
             "per_day_plans": eligible_day_plans,
+            "exit_queries": exit_queries,
             "sample_exit_queries": exit_queries[:40],
         }
     finally:
@@ -1904,69 +1982,48 @@ def run_replay_backtest_from_archive(
     try:
         sessions: dict[str, dict[str, Any]] = {}
         refused_5m_split_days: list[str] = []
+        incomplete_days: list[str] = []
         for d in days:
             ds = d.isoformat()
-            local_snaps = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX")
+            local_snaps = arch.read_latest_records(dataset="spx_heatmap_5m", session_date_et=ds, ticker="SPX", latest_only=False)
             hist_snaps = arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et=ds, ticker="SPX")
-            if local_snaps:
-                snapshots = [_unwrap_archived_snapshot(env) for env in local_snaps]
-                ev_tier = "B_PIT_RECONSTRUCTED"
-            elif hist_snaps:
-                snapshots = []
-                for env in hist_snaps:
-                    norm = normalize_history_heatmap_item(env["payload"], ds)
-                    if norm is not None:
-                        meta = dict(env.get("metadata") or {})
-                        meta.setdefault("received_at_known", False)
-                        norm["_archive_metadata"] = meta
-                        snapshots.append(norm)
-                ev_tier = "B_PIT_RECONSTRUCTED"
-            else:
+            snapshots, _ = _session_snapshots(local_snaps, hist_snaps, ds)
+            if not snapshots:
+                incomplete_days.append(ds)
                 continue
+            ev_tier = "B_PIT_RECONSTRUCTED"
 
             bars_1m_env = arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et=ds, ticker="SPX")
-            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX")
+            bars_5m_live_env = arch.read_latest_records(dataset="spx_bars_5m_live", session_date_et=ds, ticker="SPX", latest_only=False)
             bars_5m_env = arch.read_latest_records(dataset="spx_bars_5m_local_cache", session_date_et=ds, ticker="SPX")
-            live_spot_env = arch.read_latest_records(dataset="spx_spot_1m_live", session_date_et=ds, ticker="SPX")
+            live_spot_env = arch.read_latest_records(dataset="spx_spot_1m_live", session_date_et=ds, ticker="SPX", latest_only=False)
 
             bars_1m = [env["payload"] for env in bars_1m_env] if bars_1m_env else None
             if bars_1m is None and bars_5m_live_env:
-                bars_5m = [env["payload"] for env in bars_5m_live_env]
+                bars_5m = [dict(env["payload"], received_at_utc=env["received_at_utc"]) for env in bars_5m_live_env if env.get("received_at_utc")]
             elif bars_1m is None and bars_5m_env:
                 bars_5m = [env["payload"] for env in bars_5m_env]
             else:
                 bars_5m = None
-            if bars_1m is None and bars_5m is not None:
+            if bars_1m is None and bars_5m is not None and not live_spot_env:
                 refused_5m_split_days.append(ds)
+                continue
+            if not bars_1m and not bars_5m:
+                incomplete_days.append(ds)
+                continue
+            observed = {snapshot_visible_at(snap)[0] for snap in snapshots}
+            if set(_expected_spx_window_buckets(ds)) - observed:
+                incomplete_days.append(ds)
 
             spot_ticks_1m: list[dict[str, Any]] = []
             if bars_1m:
                 spot_ticks_1m.extend(bars_1m)
             for env in live_spot_env:
                 p = env.get("payload") or {}
-                if p.get("spot_usd") is not None and (p.get("spot_at") or env.get("event_at_utc")):
-                    spot_ticks_1m.append({"at": p.get("spot_at") or env.get("event_at_utc"), "spot_usd": p["spot_usd"]})
+                if p.get("spot_usd") is not None and p.get("spot_at") and env.get("received_at_utc"):
+                    spot_ticks_1m.append({"at": p["spot_at"], "spot_usd": p["spot_usd"], "received_at_utc": env["received_at_utc"]})
 
-            q_store = OfflineQuoteStore()
-            for q_ds in ("spx_option_pit_quote", "ws_option_quote"):
-                for env in arch.read_latest_records(dataset=q_ds, session_date_et=ds):
-                    p = env.get("payload") or {}
-                    data = p.get("data", p) if isinstance(p, dict) else {}
-                    if not isinstance(data, dict):
-                        continue
-                    sym = str(data.get("contract_symbol") or data.get("symbol") or env.get("ticker") or "").strip().upper()
-                    q_raw = data.get("quoted_at")
-                    if not sym or not q_raw:
-                        continue
-                    meta = env.get("metadata") or {}
-                    recv_at = env.get("received_at_utc") if meta.get("received_at_known", True) else q_raw
-                    q_store.add_quote(
-                        contract_symbol=sym,
-                        quoted_at=str(q_raw),
-                        bid_usd=data.get("bid_usd"),
-                        ask_usd=data.get("ask_usd"),
-                        received_at_utc=str(recv_at) if recv_at else None,
-                    )
+            q_store = load_session_quotes(arch, ds)
 
             sessions[ds] = {
                 "snapshots": snapshots,
@@ -1982,7 +2039,8 @@ def run_replay_backtest_from_archive(
     if not sessions:
         return {
             "action": "run_replay_backtest_from_archive",
-            "status": "NO_SESSIONS",
+            "status": "PARTIAL" if refused_5m_split_days or incomplete_days else "NO_SESSIONS",
+            "incomplete_days": incomplete_days,
             "start_date": start_date,
             "end_date": end_date,
             "network_calls_made": 0,
@@ -2008,11 +2066,13 @@ def run_replay_backtest_from_archive(
     for d_info in res["by_delay"].values():
         for ds, s_res in d_info["sessions"].items():
             for q_item in s_res["pass2"]["incremental_quote_plan"]:
-                inc_plan.append({"session_date_et": ds, **q_item})
+                inc_plan.append({"session_date_et": ds, "delay_seconds": d_info["delay_seconds"], **q_item})
             miss_spot.extend(s_res["pass2"]["missing_spot_minutes"])
     return {
         "action": "run_replay_backtest_from_archive",
-        "status": "COMPLETED",
+        "incomplete_days": incomplete_days,
+        "status": "PARTIAL" if (inc_plan or miss_spot or incomplete_days or refused_5m_split_days or len(sessions) != len(days)
+                                or any(d["aggregate_summary"]["unresolved_open_count"] for d in res["by_delay"].values())) else "COMPLETED",
         "start_date": start_date,
         "end_date": end_date,
         "network_calls_made": 0,
@@ -2089,7 +2149,7 @@ def main(argv: list[str] | None = None) -> int:
             p_out = Path(args.report_json)
             p_out.parent.mkdir(parents=True, exist_ok=True)
             p_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        compact = {k: v for k, v in report.items() if k not in ("per_day_plans", "sample_exit_queries")}
+        compact = {k: v for k, v in report.items() if k not in ("per_day_plans", "sample_exit_queries", "exit_queries")}
         print(json.dumps(compact, ensure_ascii=False, indent=2))
         return 0
     if args.replay_backtest:
@@ -2114,6 +2174,8 @@ def main(argv: list[str] | None = None) -> int:
             "action": report["action"],
             "status": report["status"],
             "sessions_count": report.get("sessions_count", 0),
+            "incomplete_days": report.get("incomplete_days", []),
+            "blocked_dates": {k: v["blocked_dates"] for k, v in report.get("by_delay", {}).items()},
             "refused_5m_to_1m_split_days": report.get("refused_5m_to_1m_split_days", []),
             "incremental_quote_plan_count": len(report.get("incremental_quote_plan") or []),
             "missing_spot_minutes_count": len(report.get("missing_spot_minutes") or []),

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import socket
@@ -26,7 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
-from market_calendar import is_nyse_trading_day
+from market_calendar import is_nyse_trading_day, nyse_close_hm
 from nightwatch_client import NightwatchClient, NightwatchError, parse_retry_after_seconds
 from secrets_loader import get_secret
 
@@ -115,12 +116,21 @@ def volatility_bundle(
         "low_freq_cache_hits": [],
     }
     if low_freq_cache is not None and as_of_utc is not None:
-        cached_ivr = low_freq_cache.get_visible(
-            ticker=tk,
-            field_group="iv_rank",
-            as_of_utc=as_of_utc,
-            session_date_et=session_date_et,
-        )
+        try:
+            cached_ivr = low_freq_cache.get_visible(
+                ticker=tk, field_group="iv_rank", as_of_utc=as_of_utc, session_date_et=session_date_et)
+        except Exception:
+            cached_ivr = None
+            out["notices"].append("IV rank cache read unavailable")
+        if cached_ivr is not None and session_date_et:
+            from zoneinfo import ZoneInfo
+            as_of = as_of_utc if isinstance(as_of_utc, datetime) else _parse_iso_dt_opt(as_of_utc)
+            if as_of:
+                local = as_of.astimezone(ZoneInfo("America/New_York"))
+                post = (local.hour, local.minute) >= nyse_close_hm(local.date())
+                if (cached_ivr["effective_date_et"] != session_date_et
+                        or post != (cached_ivr["release_phase"] == "POSTMARKET")):
+                    cached_ivr = None
         if cached_ivr is not None:
             out["iv_rank"] = cached_ivr.get("payload")
             out["low_freq_cache_hits"].append("iv_rank")
@@ -491,6 +501,11 @@ class NightwatchStreamManager:
     half_range_pts: int = 75
     coordinator: Any = None
     archive_tap: Any = None
+    position_contracts: Callable[[], set[str]] | None = None
+    _position_pins: set[str] = field(default_factory=set, init=False)
+    _confirmed: set[str] = field(default_factory=set, init=False)
+    _pending: dict[str, tuple[str, list[str]]] = field(default_factory=dict, init=False)
+    _request_number: int = field(default=0, init=False)
 
     _stop: threading.Event = field(default_factory=threading.Event, init=False)
     _token_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -544,16 +559,49 @@ class NightwatchStreamManager:
     def _merged_contracts(self, dashboard_contracts: list[str]) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
-        for sym in dashboard_contracts:
+        for sym in [*sorted(self._position_pins), *sorted(self._protected_contracts), *dashboard_contracts]:
             norm = str(sym or "").strip().upper()
             if norm and norm not in seen:
                 seen.add(norm)
                 out.append(norm)
-        for sym in sorted(self._protected_contracts):
-            if sym not in seen:
-                seen.add(sym)
-                out.append(sym)
-        return out
+        return out[:200]
+
+    def _sync_contracts(self, ws, raw_contracts):
+        """Called under _sub_lock. Separate sent subscriptions from server confirmation."""
+        target = self._merged_contracts(raw_contracts)
+        old = set(self._subscribed_contracts)
+        for op, symbols in (("unsubscribe", sorted(old - set(target))),
+                            ("subscribe", [s for s in target if s not in old])):
+            for offset in range(0, len(symbols), 50):
+                chunk = symbols[offset:offset+50]
+                self._request_number += 1
+                rid = f"opt-{self._request_number}"
+                try:
+                    ws.send_json({"type": op, "id": rid, "channel": "option-quotes", "contracts": chunk})
+                except Exception:
+                    ws.close()
+                    raise
+                self._pending[rid] = (op, chunk)
+                self._record_ws_control(op, {"id": rid, "contracts": chunk})
+        self._subscribed_contracts = target
+        self._set_status(contracts_count=len(target), confirmed_contracts_count=len(self._confirmed),
+                         protected_count=len(self._position_pins | self._protected_contracts))
+
+    def refresh_position_contracts(self, *, reconnect=False):
+        if self.position_contracts is None:
+            return
+        try:
+            current = self.position_contracts()
+        except Exception as exc:
+            self._set_status(last_error=f"Position subscriptions retained ({type(exc).__name__})")
+            return
+        with self._sub_lock:
+            if self._position_pins == current:
+                return
+            self._position_pins = current
+            if self._market_ws is not None and not reconnect:
+                _, raw = build_nearest_contracts(self.active_ticker, self.session_date_et, self._center_spot)
+                self._sync_contracts(self._market_ws, raw)
 
     def _record_ws_control(self, event_kind: str, payload: dict[str, Any]) -> None:
         if self.archive_tap is None:
@@ -576,27 +624,19 @@ class NightwatchStreamManager:
         with self._sub_lock:
             for c in cleaned:
                 self._protected_contracts.add(c)
-            mkt_ws = self._market_ws
-            to_sub = [c for c in cleaned if c not in self._subscribed_contracts]
-            if mkt_ws is not None and to_sub:
-                for i in range(0, len(to_sub), 50):
-                    chunk = to_sub[i:i + 50]
-                    try:
-                        mkt_ws.send_json({"type": "subscribe", "id": f"pin-{i}", "channel": "option-quotes", "contracts": chunk})
-                        self._record_ws_control("subscribe_pinned", {"contracts": chunk})
-                    except Exception:
-                        pass
-                self._subscribed_contracts = self._merged_contracts(self._subscribed_contracts)
-                self._set_status(contracts_count=len(self._subscribed_contracts), protected_count=len(self._protected_contracts))
+            if self._market_ws is not None:
+                self._sync_contracts(self._market_ws, self._subscribed_contracts)
             else:
-                self._set_status(protected_count=len(self._protected_contracts))
+                self._set_status(protected_count=len(self._protected_contracts | self._position_pins))
             return sorted(self._protected_contracts)
 
     def unpin_strategy_contracts(self, contracts: Iterable[str]) -> list[str]:
         cleaned = {str(c or "").strip().upper() for c in contracts if str(c or "").strip()}
         with self._sub_lock:
             self._protected_contracts.difference_update(cleaned)
-            self._set_status(protected_count=len(self._protected_contracts))
+            if self._market_ws is not None:
+                _, raw = build_nearest_contracts(self.active_ticker, self.session_date_et, self._center_spot)
+                self._sync_contracts(self._market_ws, raw)
             return sorted(self._protected_contracts)
 
     def switch_ticker(self, ticker: str, session_date_et: str, center_spot: float) -> None:
@@ -632,27 +672,8 @@ class NightwatchStreamManager:
 
                 _, raw_contracts = build_nearest_contracts(tk, session_date_et, self._center_spot)
                 with self._sub_lock:
-                    target_contracts = self._merged_contracts(raw_contracts)
-                    old_set = set(self._subscribed_contracts)
-                    target_set = set(target_contracts)
-                    to_unsub = sorted(old_set - target_set - self._protected_contracts)
-                    to_sub = sorted(target_set - old_set)
-                    for i in range(0, len(to_unsub), 50):
-                        chunk = to_unsub[i:i + 50]
-                        mkt_ws.send_json({
-                            "type": "unsubscribe", "id": f"uqsw-{i}", "channel": "option-quotes",
-                            "contracts": chunk,
-                        })
-                        self._record_ws_control("unsubscribe", {"id": f"uqsw-{i}", "contracts": chunk})
-                    for i in range(0, len(to_sub), 50):
-                        chunk = to_sub[i:i + 50]
-                        mkt_ws.send_json({
-                            "type": "subscribe", "id": f"sqsw-{i}", "channel": "option-quotes",
-                            "contracts": chunk,
-                        })
-                        self._record_ws_control("subscribe", {"id": f"sqsw-{i}", "contracts": chunk})
-                    self._subscribed_contracts = target_contracts
-                self._set_status(active_ticker=tk, contracts_count=len(target_contracts))
+                    self._sync_contracts(mkt_ws, raw_contracts)
+                self._set_status(active_ticker=tk)
             except Exception:
                 pass
 
@@ -678,34 +699,10 @@ class NightwatchStreamManager:
             return
         _, raw_contracts = build_nearest_contracts(self.active_ticker, self.session_date_et, spot)
         with self._sub_lock:
-            target_contracts = self._merged_contracts(raw_contracts)
-            old = set(self._subscribed_contracts)
-            new_set = set(target_contracts)
-            to_unsub = sorted(old - new_set - self._protected_contracts)
-            to_sub = sorted(new_set - old)
             try:
-                for i in range(0, len(to_unsub), 50):
-                    chunk = to_unsub[i:i + 50]
-                    ws.send_json({
-                        "type": "unsubscribe",
-                        "id": f"uq-{i}",
-                        "channel": "option-quotes",
-                        "contracts": chunk,
-                    })
-                    self._record_ws_control("unsubscribe", {"id": f"uq-{i}", "contracts": chunk})
-                for i in range(0, len(to_sub), 50):
-                    chunk = to_sub[i:i + 50]
-                    ws.send_json({
-                        "type": "subscribe",
-                        "id": f"sq-{i}",
-                        "channel": "option-quotes",
-                        "contracts": chunk,
-                    })
-                    self._record_ws_control("subscribe", {"id": f"sq-{i}", "contracts": chunk})
-                self._subscribed_contracts = target_contracts
-                self._set_status(contracts_count=len(target_contracts))
+                self._sync_contracts(ws, raw_contracts)
             except Exception:
-                pass
+                self._set_status(last_error="Option subscription refresh failed")
 
     def _get_fresh_token(self) -> dict[str, Any]:
         with self._token_lock:
@@ -743,7 +740,13 @@ class NightwatchStreamManager:
                 ws.connect()
                 backoff = 2.0
                 if kind == "market":
-                    self._market_ws = ws
+                    self.refresh_position_contracts(reconnect=True)
+                    with self._sub_lock:
+                        self._subscribed_contracts = []
+                        self._confirmed.clear()
+                        self._pending.clear()
+                        self._market_ws = ws
+                    refresh_at = time.monotonic() + 5
                     self._set_status(market_ws="CONNECTED", active_ticker=self.active_ticker, last_error=None)
                     if self.active_ticker == "SPX":
                         ws.send_json({
@@ -778,18 +781,7 @@ class NightwatchStreamManager:
                         self.active_ticker, self.session_date_et, self._center_spot,
                     )
                     with self._sub_lock:
-                        contracts = self._merged_contracts(raw_contracts)
-                        for i in range(0, len(contracts), 50):
-                            chunk = contracts[i:i + 50]
-                            ws.send_json({
-                                "type": "subscribe",
-                                "id": f"opt-{i}",
-                                "channel": "option-quotes",
-                                "contracts": chunk,
-                            })
-                            self._record_ws_control("subscribe", {"id": f"opt-{i}", "contracts": chunk})
-                        self._subscribed_contracts = contracts
-                    self._set_status(contracts_count=len(contracts))
+                        self._sync_contracts(ws, raw_contracts)
                     if kind in self._disconnect_started_utc:
                         gap_start = self._disconnect_started_utc.pop(kind)
                         gap_end = datetime.now(timezone.utc).isoformat()
@@ -827,8 +819,11 @@ class NightwatchStreamManager:
                 while not self._stop.is_set():
                     if time.time() >= self._token_exp_ts - 45.0:
                         break  # preemptively rotate token cleanly
+                    if kind == "market" and time.monotonic() >= refresh_at:
+                        self.refresh_position_contracts()
+                        refresh_at = time.monotonic() + 5
                     try:
-                        msg = ws.recv_message(timeout=20.0)
+                        msg = ws.recv_message(timeout=5.0 if kind == "market" else 20.0)
                     except (TimeoutError, socket.timeout):
                         if (time.monotonic() - last_ping) >= 20.0:
                             ws.send_ping()
@@ -846,7 +841,12 @@ class NightwatchStreamManager:
                 if ws is not None:
                     ws.close()
                 if kind == "market":
-                    self._market_ws = None
+                    with self._sub_lock:
+                        self._market_ws = None
+                        self._confirmed.clear()
+                        self._pending.clear()
+                        self._subscribed_contracts = []
+                    self._set_status(confirmed_contracts_count=0, contracts_count=0)
                 else:
                     self._flow_ws = None
             if self._stop.wait(timeout=backoff):
@@ -867,8 +867,20 @@ class NightwatchStreamManager:
         if mtype == "error":
             err = msg.get("message") or msg.get("error") or msg.get("code") or "ws_error"
             self._set_status(last_error=f"{kind} WS: {str(err)[:120]}")
+            if kind == "market" and str(msg.get("id")) in self._pending:
+                raise ConnectionError("Option subscription rejected")
             return
         if mtype in ("hello", "subscribed", "unsubscribed", "pong"):
+            if kind == "market" and mtype in ("subscribed", "unsubscribed"):
+                with self._sub_lock:
+                    pending = self._pending.pop(str(msg.get("id")), None)
+                    if pending and mtype == pending[0] + "d":
+                        accepted = set(pending[1]).intersection(msg.get("contracts", pending[1]) or [])
+                        if mtype == "subscribed":
+                            self._confirmed.update(accepted.intersection(self._subscribed_contracts))
+                        else:
+                            self._confirmed.difference_update(accepted)
+                        self._set_status(confirmed_contracts_count=len(self._confirmed))
             if mtype in ("subscribed", "unsubscribed") and self.archive_tap is not None:
                 self._record_ws_control(
                     f"{mtype}_ack",
@@ -922,9 +934,9 @@ class NightwatchStreamManager:
                 saw_quote = True
                 if self.archive_tap is not None:
                     sym = str(payload.get("contract_symbol") or payload.get("symbol") or "").strip().upper()
-                    q_ts = str(payload.get("quoted_at") or payload.get("as_of") or payload.get("timestamp") or now_iso)
-                    q_mode = str(payload.get("quote_mode") or payload.get("mode") or msg.get("mode") or "live").strip().lower()
-                    if sym:
+                    q_ts = str(payload.get("quoted_at") or "")
+                    q_mode = str(payload.get("quote_mode") or payload.get("mode") or msg.get("mode") or "unknown").strip().lower()
+                    if sym and _parse_iso_dt_opt(q_ts) is not None:
                         self.archive_tap.tap_record(
                             record_key=f"ws_option_quote:{sym}:{q_ts}:{now_iso}",
                             dataset="ws_option_quote",
@@ -970,7 +982,7 @@ def _parse_iso_dt_opt(raw: Any) -> datetime | None:
         dt = datetime.fromisoformat(s)
     except ValueError:
         return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
 def compute_ws_dual_leg_freshness(
@@ -986,19 +998,26 @@ def compute_ws_dual_leg_freshness(
         if not isinstance(p, dict):
             continue
         sym = str(p.get("contract_symbol") or rec.get("ticker") or "").strip().upper()
-        q_dt = _parse_iso_dt_opt(p.get("quoted_at") or rec.get("event_at_utc"))
-        r_dt = _parse_iso_dt_opt(p.get("received_at_utc") or rec.get("received_at_utc")) or q_dt
-        if not sym or q_dt is None:
+        q_dt = _parse_iso_dt_opt(p.get("quoted_at"))
+        r_dt = _parse_iso_dt_opt(rec.get("received_at_utc") or p.get("received_at_utc"))
+        if not sym or q_dt is None or r_dt is None:
             continue
-        mode = str(p.get("quote_mode") or p.get("mode") or "live").strip().lower()
-        by_sym.setdefault(sym, []).append({"q_dt": q_dt, "r_dt": r_dt, "mode": mode})
+        mode = str(p.get("quote_mode") or p.get("mode") or "unknown").strip().lower()
+        try:
+            bid, ask = float(p["bid_usd"]), float(p["ask_usd"])
+            valid = (0 < bid <= ask and math.isfinite(ask) and not isinstance(p["bid_usd"], bool)
+                     and not isinstance(p["ask_usd"], bool))
+        except (KeyError, ValueError, TypeError):
+            valid = False
+        by_sym.setdefault(sym, []).append({"q_dt": q_dt, "r_dt": r_dt, "mode": mode, "valid": valid})
     for sym in by_sym:
-        by_sym[sym].sort(key=lambda item: item["q_dt"])
+        by_sym[sym].sort(key=lambda item: (item["q_dt"], item["r_dt"]))
 
     total = 0
     fresh_both = 0
     uncovered = 0
     snapshot_degraded = 0
+    live_valid = 0
     for slot in decision_slots:
         dec_dt = _parse_iso_dt_opt(slot.get("decision_now_utc"))
         s_sym = str(slot.get("short_symbol") or "").strip().upper()
@@ -1013,12 +1032,14 @@ def compute_ws_dual_leg_freshness(
                 item for item in by_sym.get(sym, [])
                 if item["r_dt"] is not None and item["r_dt"] <= dec_dt and 0.0 <= (dec_dt - item["q_dt"]).total_seconds() <= max_age_sec
             ]
-            if not cands:
+            if not cands or not cands[-1]["valid"]:
                 ok_both = False
                 break
             leg_modes.append(cands[-1]["mode"])
         if ok_both:
             fresh_both += 1
+            if all(m == "live" for m in leg_modes):
+                live_valid += 1
             if any(m == "snapshot" for m in leg_modes):
                 snapshot_degraded += 1
         else:
@@ -1030,5 +1051,6 @@ def compute_ws_dual_leg_freshness(
         "uncovered_slots": uncovered,
         "snapshot_degraded_slots": snapshot_degraded,
         "dual_leg_fresh_ratio": round(fresh_both / total, 4) if total > 0 else 0.0,
-        "estimated_rest_units_saved": fresh_both * 2,
+        "live_valid_slots": live_valid,
+        "estimated_rest_units_saved": live_valid * 2,
     }

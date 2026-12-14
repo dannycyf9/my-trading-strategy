@@ -402,6 +402,7 @@ class SpxBacktestTests(unittest.TestCase):
                             "payload": {
                                 "data": {
                                     "contract_symbol": cand0["short_symbol"],
+                                    "requested_at": cand0["decision_now_utc"],
                                     "quoted_at": cand0["decision_now_utc"],
                                     "bid_usd": 3.0,
                                     "ask_usd": 3.1,
@@ -417,6 +418,7 @@ class SpxBacktestTests(unittest.TestCase):
                             "payload": {
                                 "data": {
                                     "contract_symbol": cand0["long_symbol"],
+                                    "requested_at": cand0["decision_now_utc"],
                                     "quoted_at": cand0["decision_now_utc"],
                                     "bid_usd": 1.3,
                                     "ask_usd": 1.4,
@@ -495,6 +497,24 @@ class SpxBacktestTests(unittest.TestCase):
             self.assertEqual(len(gaps), 1)
             self.assertEqual(gaps[0]["task_key"], "spx_hm_5m_gap:2026-10-01:0930_1000")
             self.assertEqual(gaps[0]["missing_buckets_count"], 6)
+            from unittest.mock import Mock
+            client = Mock()
+            client.discover.return_value = {"data": {"quota": {"monthly_remaining": 70000},
+                                                     "capabilities": ["derived.dealer_heatmap_history"]}}
+            client.heatmap_history.return_value = {"data": [
+                dict(items[0]["payload"], minute_at=t) for t in gaps[0]["missing_buckets"]]}
+            arch = ra.ResearchArchive(rdir)
+            cp = rb.BackfillCheckpointStore(rdir / "cp.sqlite3")
+            self.addCleanup(cp.close)
+            self.addCleanup(arch.close)
+            cp.upsert_page(task_key="spx_hm_5m:2026-10-01", page_index=0, bucket="SPX", status="COMPLETED")
+            for _ in range(2):
+                result = rb.execute_spx_gap_repair(client, arch, cp, start_date="2026-10-01",
+                                                   end_date="2026-10-01", execute=True)
+                self.assertEqual(result["status"], "COMPLETED")
+                self.assertEqual(result["remaining"], [])
+            client.heatmap_history.assert_called_once()
+            self.assertEqual(cp.spent_by_bucket()["SPX"], 10)
 
     def test_r0_02_bar_close_causality_and_missing_spot_still_executes_time_exit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -561,6 +581,7 @@ class SpxBacktestTests(unittest.TestCase):
             self.assertIsNone(mark_1255["spot_usd"])
             self.assertEqual(mark_1256["spot_usd"], 7342.0)
             self.assertIsNone(mark_1300["spot_usd"])
+            self.assertEqual(p2["summary"]["unresolved_open_count"], 0)
             self.assertEqual(mark_1300["status"], "SHADOW_CLOSE")
             self.assertEqual(mark_1300["reason"], "TIME_EXIT_13_ET")
             self.assertEqual(p2["summary"]["exit_buckets"]["TIME_FORCE_CLOSE"], 1)
@@ -771,9 +792,8 @@ class SpxBacktestTests(unittest.TestCase):
                             "session_date_et": d2,
                             "ticker": cand0["short_symbol"],
                             "event_at_utc": dec_t.isoformat(),
-                            "received_at_utc": dec_t.isoformat(),
-                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "quoted_at": dec_t.isoformat(), "bid_usd": 3.0, "ask_usd": 3.1}},
-                            "metadata": {"received_at_known": False},
+                            "received_at_utc": "2026-12-13T10:00:00Z",
+                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "requested_at": dec_t.isoformat(), "quoted_at": dec_t.isoformat(), "bid_usd": 3.0, "ask_usd": 3.1}},
                         },
                         {
                             "record_key": f"spx_pit_entry:{d2}:{sb._format_et_time_param(dec_t.astimezone(ET))}:{cand0['long_symbol']}",
@@ -781,8 +801,8 @@ class SpxBacktestTests(unittest.TestCase):
                             "session_date_et": d2,
                             "ticker": cand0["long_symbol"],
                             "event_at_utc": dec_t.isoformat(),
-                            "received_at_utc": dec_t.isoformat(),
-                            "payload": {"data": {"contract_symbol": cand0["long_symbol"], "quoted_at": dec_t.isoformat(), "bid_usd": 1.3, "ask_usd": 1.4}},
+                            "received_at_utc": "2026-12-13T10:00:00Z",
+                            "payload": {"data": {"contract_symbol": cand0["long_symbol"], "requested_at": dec_t.isoformat(), "quoted_at": dec_t.isoformat(), "bid_usd": 1.3, "ask_usd": 1.4}},
                             "metadata": {"received_at_known": False},
                         },
                         # Already-archived exit quote for +1m (should be deduplicated/reused by plan_exit_quote_backfill)
@@ -793,7 +813,7 @@ class SpxBacktestTests(unittest.TestCase):
                             "ticker": cand0["short_symbol"],
                             "event_at_utc": (dec_t + timedelta(minutes=1)).isoformat(),
                             "received_at_utc": (dec_t + timedelta(minutes=1)).isoformat(),
-                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "quoted_at": (dec_t + timedelta(minutes=1)).isoformat(), "bid_usd": 2.9, "ask_usd": 3.0}},
+                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "requested_at": (dec_t + timedelta(minutes=1)).isoformat(), "quoted_at": (dec_t + timedelta(minutes=1)).isoformat(), "bid_usd": 2.9, "ask_usd": 3.0}},
                             "metadata": {"received_at_known": False},
                         },
                     ]
@@ -840,6 +860,9 @@ class SpxBacktestTests(unittest.TestCase):
             self.assertEqual(ep["refused_5m_to_1m_split_days"], [d1])
             self.assertEqual(ep["eligible_1m_days_count"], 1)
             self.assertEqual(ep["reused_archived_quotes_count"], 1)
+            self.assertEqual(len(ep["exit_queries"]), 9)
+            self.assertEqual(ep["exit_queries"][0]["contract_symbol"], cand0["long_symbol"])
+            self.assertEqual(ep["exit_queries"][0]["at_utc"], (dec_t + timedelta(minutes=1)).isoformat())
             # 5 minutes * 2 legs - 1 reused = 9 units
             self.assertEqual(ep["deduplicated_new_exit_units_total"], 9)
 
@@ -859,13 +882,38 @@ class SpxBacktestTests(unittest.TestCase):
             )
             self.assertEqual(rc_rep, 0)
             rep = json.loads(replay_out.read_text(encoding="utf-8"))
-            self.assertEqual(rep["status"], "COMPLETED")
+            self.assertEqual(rep["status"], "PARTIAL")
             self.assertEqual(rep["sessions_count"], 1)
-            self.assertGreaterEqual(len(rep["missing_spot_minutes"]), 1)
+            self.assertEqual(rep["incremental_quote_plan"][0]["missing_symbols"], [cand0["long_symbol"]])
             self.assertGreater(len(rep["incremental_quote_plan"]), 0)
             d0 = rep["by_delay"]["delay_0s"]
             self.assertGreaterEqual(d0["aggregate_summary"]["unresolved_open_count"], 1)
             self.assertGreaterEqual(len(d0["sessions"][d2]["pass2"]["unresolved_open_positions"]), 1)
+
+            # A real writer should buy just the missing long leg and stop after a TP.
+            from unittest.mock import Mock
+            import research_backfill as rb
+            client = Mock()
+            client.discover.return_value = {"data": {"quota": {"monthly_remaining": 70000},
+                                                     "capabilities": ["options.contract_at_time"]}}
+            exit_at = dec_t + timedelta(minutes=1)
+            client.option_contract_at_time.return_value = {"data": {
+                "contract_symbol": cand0["long_symbol"], "requested_at": exit_at.isoformat(),
+                "quoted_at": (exit_at - timedelta(milliseconds=22)).isoformat(), "bid_usd": 2.9, "ask_usd": 3.0}}
+            arch_step = ra.ResearchArchive(arch_dir)
+            cp = rb.BackfillCheckpointStore(arch_dir / "step.sqlite3")
+            try:
+                step = rb.execute_spx_exit_step(client, arch_step, cp, start_date=d2, end_date=d2,
+                                                root_dir=ws, execute=True)
+                self.assertEqual(step["fetched_ok"], 1)
+                self.assertEqual(client.option_contract_at_time.call_args.args[0], cand0["long_symbol"])
+                again = rb.execute_spx_exit_step(client, arch_step, cp, start_date=d2, end_date=d2,
+                                                 root_dir=ws, execute=True)
+                self.assertEqual(again["status"], "NO_ACTIONABLE_EXIT")
+                client.option_contract_at_time.assert_called_once()
+            finally:
+                cp.close()
+                arch_step.close()
 
             # Test normal TP exit in closed-loop archive replay when exit quote hits take-profit
             arch2 = ra.ResearchArchive(arch_dir)
@@ -880,7 +928,7 @@ class SpxBacktestTests(unittest.TestCase):
                             "ticker": cand0["short_symbol"],
                             "event_at_utc": exit_t.isoformat(),
                             "received_at_utc": exit_t.isoformat(),
-                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "quoted_at": exit_t.isoformat(), "bid_usd": 0.2, "ask_usd": 0.3}},
+                            "payload": {"data": {"contract_symbol": cand0["short_symbol"], "requested_at": exit_t.isoformat(), "quoted_at": exit_t.isoformat(), "bid_usd": 0.2, "ask_usd": 0.3}},
                             "metadata": {"received_at_known": False},
                         },
                         {
@@ -890,7 +938,7 @@ class SpxBacktestTests(unittest.TestCase):
                             "ticker": cand0["long_symbol"],
                             "event_at_utc": exit_t.isoformat(),
                             "received_at_utc": exit_t.isoformat(),
-                            "payload": {"data": {"contract_symbol": cand0["long_symbol"], "quoted_at": exit_t.isoformat(), "bid_usd": 0.1, "ask_usd": 0.1}},
+                            "payload": {"data": {"contract_symbol": cand0["long_symbol"], "requested_at": exit_t.isoformat(), "quoted_at": exit_t.isoformat(), "bid_usd": 0.1, "ask_usd": 0.1}},
                             "metadata": {"received_at_known": False},
                         },
                     ]

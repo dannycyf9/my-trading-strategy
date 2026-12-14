@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from nightwatch_client import NightwatchError
 from market_calendar import spx_vertical_flat_by_hm
-from spread_exit import SpreadPosition, evaluate_exit, is_spot_invalidated
+from spread_exit import SpreadPosition, checked_close_debit, evaluate_exit, is_spot_invalidated
 from spx_vertical import (
     CLOSE_SLIPPAGE_POINTS,
     InvalidData,
@@ -311,6 +311,16 @@ class ShadowBook:
                     valid[symbol] = (stamp, prices)
                 if data.get("unavailable") or set(symbols) != set(quotes):
                     raise ShadowError("closing quote unavailable" if data.get("unavailable") else "closing leg quote missing")
+                if len(valid) == 2:
+                    short_at, short = valid[symbols[0]]
+                    long_at, long = valid[symbols[1]]
+                    try:
+                        if abs((short_at - long_at).total_seconds()) > 5:
+                            raise ValueError("closing leg timestamp skew exceeds 5 seconds")
+                        checked_close_debit(position["width_points"], short["ask_usd"], long["bid_usd"],
+                                            short.get("bid_usd"), long.get("ask_usd"))
+                    except ValueError as exc:
+                        raise ShadowError(f"URGENT_MANUAL_REVIEW_BAD_QUOTE: {exc}") from exc
                 break
             except ShadowError:
                 if attempt == 0:
@@ -485,7 +495,8 @@ class ShadowBook:
             }
         next_sq_iso, next_lq_iso = next_seen_sq_iso, next_seen_lq_iso
         q_key = f"{next_sq_iso}|{next_lq_iso}"
-        debit = round(max(0, short_ask - long_bid) + SLIPPAGE_POINTS, 4)
+        debit = checked_close_debit(position["width_points"], short_ask, long_bid,
+                                    short_bid, long_ask, SLIPPAGE_POINTS)
         spread = SpreadPosition(credit_usd=position["credit_points"],
                                 width_points=position["width_points"], quantity=1,
                                 side=position["side"], invalidation_spot=position["invalidation_spot"],

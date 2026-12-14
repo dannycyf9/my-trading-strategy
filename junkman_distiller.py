@@ -780,7 +780,8 @@ def distill_with_gemini(
         with open_fn(req, timeout=60) as resp:
             resp_obj = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:240]
+        with exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
         raise DistillationError(_scrub_secret(f"Gemini API HTTP {exc.code}: {detail}", api_key)) from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise DistillationError(_scrub_secret(f"Gemini API 网络错误: {exc}", api_key)) from None
@@ -848,7 +849,8 @@ def distill_with_openai(
         with open_fn(req, timeout=60) as resp:
             resp_obj = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:240]
+        with exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
         raise DistillationError(_scrub_secret(f"OpenAI API HTTP {exc.code}: {detail}", api_key)) from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise DistillationError(_scrub_secret(f"OpenAI API 网络错误: {exc}", api_key)) from None
