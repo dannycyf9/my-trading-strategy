@@ -2,6 +2,36 @@
 
 当前代码**只输出候选信号和退出判断，不会连接 Robinhood 下单**。尚未完成真实行情与订单接口验收，也没有可证明的胜率或日收益。`$100–200/天`不是系统保证或仓位目标。系统架构蓝图、正数学期望门禁、每日闭环 RSI 方法论、Junkman 拆解路线图及架构变更记录见 [TRADING_SYSTEM_DESIGN.md](TRADING_SYSTEM_DESIGN.md)。
 
+## Antigravity 与 Codex 协作
+
+用 Antigravity 打开本仓库根目录，检查项目级 `.agents/skills/` 中的五个 Skill。若当前会话还未发现它们，重新打开项目或新建会话。默认由 Antigravity 实现、Codex 独立审查，同一任务只保留一位代码写入者。没有后台轮询、自动推送或自动修复循环。
+
+| 在 Antigravity 中输入 | 作用 |
+|---|---|
+| `/align 复述这次修改的目标和边界` | 开发前确定目标、不改项和验收条件 |
+| `/sharpen 把这个想法整理成可以验证的需求` | 只改写需求，保留用户决定项 |
+| `/handoff 为 flow-o2 建立交接单，记录任务开始前的 HEAD` | 在本地 `review/flow-o2/` 创建或更新任务资料，支持中途换手 |
+| `/ask-codex 独立审查 flow-o2 的已提交改动，只审一次` | 预览范围并按本次授权调用一次独立 Codex CLI |
+| `/ketchup 汇总 flow-o2 的版本、证据、未结问题和下一步` | 只读恢复上下文，核对报告是否过期 |
+
+**第一次使用**。开发开始前用 `/handoff` 固定任务起点。已有改动时要指定实际起始提交。实现者在获得授权后提交本地改动，填写交接单的验收条件、测试命令和结果。工作区要干净，未跟踪的根目录 `.DS_Store` 除外。用户明确要求送审后才使用 `/ask-codex`。如果 Codex 接管了实现，改由 Antigravity 复核，记录双方参与范围。
+
+脚本也可以从项目根手动使用。以下为两个不同时点的示例，初始化和预览都不调用模型。
+
+```sh
+# 开发前，只初始化一次
+python3 -B agent_review.py flow-o2 --init "$(git rev-parse HEAD)" --owner antigravity
+
+# 完成开发、提交并填写 review/flow-o2/HANDOFF.md 后
+python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
+```
+
+正式送审只在确认范围和用户授权后，在预览命令末追加 `--send`。复审两步都追加 `--previous 上轮完整SHA`，并在交接单中保留上轮编号和反例。初始 BASE 不变。每轮独立保存 `review/<任务>/rNN-<短SHA>/scope.json`、`status` 和有效的 `report.md`。作者回复写到同目录 `response.md`。若版本变化、模型失败、必需证据缺失或输出不合规，不能视为通过。只有报告与当前任务和完整提交一致才可引用。代码审查、策略晋级和发布授权分别判断。
+
+**判定规则**。无发现才可给 `PASS`，仅有 P2 时为 `PASS_WITH_NOTES`，含 P0 或 P1 时为 `CHANGES_REQUESTED`。关键证据不足时可单列 `BLOCKED`。结论与问题列表矛盾会阻断本轮，不生成有效报告。轮次按现存最大编号加一。CLI 调用失败时查看当轮的 `diagnostic.txt`，其中只记录分类提示及可用的退出码，不保存原始错误输出。分类仅供排查，不自动重试。
+
+**数据范围与费用**。脚本从 Git 对象导出暂存于临时目录的已提交源码快照，含根目录 Python、Markdown、HTML、.gitignore 和作为普通文本的项目技能，以及指定版本的代码差异。只发送交接单隐私分隔符前的文字。不会复制工作区的 .env、行情分片、账本或本地归档。内置检查覆盖常见 Nightwatch 密钥前缀及无引号的环境变量赋值等部分格式，送审前仍需核对全部快照及差异。审查进程通过 [Codex 配置项](https://developers.openai.com/codex/config-reference/) `web_search="disabled"` 关闭网页搜索。CLI 只读沙箱不承诺隔离所有本机读取。仅对可信项目使用。需要已登录的 Codex CLI，正式调用仍需连接模型服务并使用额度，最长等待 15 分钟。运行 `python3 -B -m unittest test_agent_review` 可离线检查协作流程。
+
 ## 多引擎架构总览（统一 Nightwatch 只读接口｜月配额可控）
 
 本仓库现包含三套相互隔离的盘中研究与本地影子模拟引擎，均采用零外部依赖的 Python 3 标准库实现，并通过三个错峰 `LaunchAgent` 在每个交易日开盘前自动就绪：
