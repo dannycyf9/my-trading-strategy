@@ -128,7 +128,7 @@ class AgentReviewTests(unittest.TestCase):
 
     def test_nightwatch_secret_never_sent_or_echoed(self):
         token = "nw_" + "a1-B" * 8
-        token_num = "nw_live_12345678"
+        token_num = "nw_" + "live_12345678"
         token_long = "nw_" + "a" * 20
         assignment = "export YEHANGSHE_API_KEY=" + "Z"*24
         with patch.object(ar, "invoke") as model:
