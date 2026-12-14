@@ -40,7 +40,7 @@ ALLOWED = re.compile(r"(?:[A-Za-z0-9_-]+\.(?:py|md|html)|\.gitignore|\.agents/sk
 SECRET = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|/api/webhooks/\d+/[\w-]{30,}|"
     r"\b(?:gh[pousr]_|github_pat_|sk-|Bearer\s+)[\w.-]{18,}|"
-    r"(?i:\bnw_[a-z0-9_-]{8,}|\b(?:yehangshe|nightwatch)_api_key\s*=\s*[a-z0-9_+/-]{8,})|"
+    r"(?i:\bnw_(?=[a-z0-9_-]*[0-9-])[a-z0-9_-]{8,}|\bnw_[a-z0-9_-]{20,}|\b(?:yehangshe|nightwatch)_api_key\s*=\s*[a-z0-9_+/-]{8,})|"
     r"""(?i:(?:api[_-]?key|password|secret|access[_-]?token|account[_-]?(?:id|number))['"]?\s*[:=]\s*['"][a-z0-9._/@+-]{20,}['"])"""
 )
 REVIEW = """你是独立只读代码审查者，禁止调用其他 Agent、写文件、联网、启动服务、执行项目代码或读取快照以外的资料。
@@ -237,8 +237,21 @@ def run(task, head, previous=None, send=False):
             return f"PREVIEW {base}..{head}，未调用模型\n" + "\n".join(names)
         with (task / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            for prior in task.glob(f"r*-{head[:10]}"):
-                require(not (prior / "report.md").exists(), "该版本已有报告，请先读取原报告")
+            for prior in sorted(task.iterdir()):
+                if not prior.is_dir() or not re.fullmatch(r"r[0-9]+-[0-9a-f]+", prior.name):
+                    continue
+                if not (prior / "report.md").exists():
+                    continue
+                scope_path = prior / "scope.json"
+                if scope_path.is_file():
+                    try:
+                        prior_scope = json.loads(scope_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        prior_scope = None
+                    if isinstance(prior_scope, dict) and isinstance(prior_scope.get("head"), str):
+                        require(prior_scope["head"] != head, "该版本已有报告，请先读取原报告")
+                        continue
+                require(not prior.name.endswith("-" + head[:10]), "该版本已有报告，请先读取原报告")
             rounds = (int(m[1]) for p in task.iterdir()
                       if (m := re.fullmatch(r"r([0-9]+)-.+", p.name)) and p.is_dir())
             out = task / f"r{max(rounds, default=0) + 1:02}-{head[:10]}"

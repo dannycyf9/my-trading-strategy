@@ -128,9 +128,11 @@ class AgentReviewTests(unittest.TestCase):
 
     def test_nightwatch_secret_never_sent_or_echoed(self):
         token = "nw_" + "a1-B" * 8
+        token_num = "nw_live_12345678"
+        token_long = "nw_" + "a" * 20
         assignment = "export YEHANGSHE_API_KEY=" + "Z"*24
         with patch.object(ar, "invoke") as model:
-            for value in (token, assignment):
+            for value in (token, token_num, token_long, assignment):
                 self.handoff.write_text(value + "\n" + ar.PRIVATE)
                 with self.assertRaisesRegex(ValueError, "敏感") as error:
                     ar.run(self.task, self.head, send=True)
@@ -139,7 +141,21 @@ class AgentReviewTests(unittest.TestCase):
             self.head = self.commit(token)
             self.assertRaisesRegex(ValueError, "敏感", ar.run, self.task, self.head, send=True)
             model.assert_not_called()
-        self.assertEqual(ar.checked('get_secret("YEHANGSHE_API_KEY")', "code"), 'get_secret("YEHANGSHE_API_KEY")')
+        for safe_text in ('get_secret("YEHANGSHE_API_KEY")', "nw_ws_market", "nw_client_mock"):
+            self.assertEqual(ar.checked(safe_text, "code"), safe_text)
+
+    def test_duplicate_report_check_uses_full_sha_when_scope_present(self):
+        colliding_other_head = self.head[:10] + ("0" if self.head[-1] != "0" else "1") * 30
+        prior = self.task / f"r01-{self.head[:10]}"
+        prior.mkdir()
+        (prior / "report.md").write_text("# PASS\n")
+        (prior / "scope.json").write_text(json.dumps({"base": self.base, "head": colliding_other_head}) + "\n")
+        with patch.object(ar, "invoke", return_value=self.answer):
+            out = Path(ar.run(self.task, self.head, send=True))
+        self.assertEqual(out.parent.name, f"r02-{self.head[:10]}")
+        with patch.object(ar, "invoke") as model:
+            self.assertRaisesRegex(ValueError, "已有报告", ar.run, self.task, self.head, send=True)
+            model.assert_not_called()
 
     def test_sparse_round_numbers(self):
         for name in ("r01-0123456789", "r03-" + self.head[:10], "r-old"):
