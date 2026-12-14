@@ -128,11 +128,12 @@ class AgentReviewTests(unittest.TestCase):
 
     def test_nightwatch_secret_never_sent_or_echoed(self):
         token = "nw_" + "a1-B" * 8
+        token_dash = "nw_" + "abc-defg"
         token_num = "nw_" + "live_12345678"
         token_long = "nw_" + "a" * 20
         assignment = "export YEHANGSHE_API_KEY=" + "Z"*24
         with patch.object(ar, "invoke") as model:
-            for value in (token, token_num, token_long, assignment):
+            for value in (token, token_dash, token_num, token_long, assignment):
                 self.handoff.write_text(value + "\n" + ar.PRIVATE)
                 with self.assertRaisesRegex(ValueError, "敏感") as error:
                     ar.run(self.task, self.head, send=True)
@@ -156,6 +157,17 @@ class AgentReviewTests(unittest.TestCase):
         with patch.object(ar, "invoke") as model:
             self.assertRaisesRegex(ValueError, "已有报告", ar.run, self.task, self.head, send=True)
             model.assert_not_called()
+
+    def test_duplicate_report_check_falls_back_on_invalid_scope_head(self):
+        prior = self.task / f"r01-{self.head[:10]}"
+        prior.mkdir()
+        (prior / "report.md").write_text("# PASS\n")
+        for bad_head in ("", self.head[:10], "not-a-sha"):
+            with self.subTest(bad_head=bad_head):
+                (prior / "scope.json").write_text(json.dumps({"base": self.base, "head": bad_head}) + "\n")
+                with patch.object(ar, "invoke") as model:
+                    self.assertRaisesRegex(ValueError, "已有报告", ar.run, self.task, self.head, send=True)
+                    model.assert_not_called()
 
     def test_sparse_round_numbers(self):
         for name in ("r01-0123456789", "r03-" + self.head[:10], "r-old"):

@@ -248,8 +248,9 @@ def run(task, head, previous=None, send=False):
                         prior_scope = json.loads(scope_path.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         prior_scope = None
-                    if isinstance(prior_scope, dict) and isinstance(prior_scope.get("head"), str):
-                        require(prior_scope["head"] != head, "该版本已有报告，请先读取原报告")
+                    prior_head = prior_scope.get("head") if isinstance(prior_scope, dict) else None
+                    if isinstance(prior_head, str) and re.fullmatch("[0-9a-f]{40}", prior_head):
+                        require(prior_head != head, "该版本已有报告，请先读取原报告")
                         continue
                 require(not prior.name.endswith("-" + head[:10]), "该版本已有报告，请先读取原报告")
             rounds = (int(m[1]) for p in task.iterdir()
