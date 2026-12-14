@@ -778,6 +778,92 @@ class TestPulseDesk(unittest.TestCase):
                 svc.t3_book.close()
                 svc.store.close()
 
+    def test_16_main_ops_startup_holiday_and_preflight_failure_notifications(self) -> None:
+        import sys
+        import spx_pulse_desk as desk
+
+        def _run_main(argv: list[str], *, trading_day: bool, discover_error: str | None = None):
+            sent: list[tuple[dict, str]] = []
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                db_path = tmp_dir / "spx_pulse_desk.sqlite3"
+                t3_db_path = tmp_dir / "pulse_t3_book.sqlite3"
+
+                class _FakeClient:
+                    def __init__(self) -> None:
+                        self._key = "fake"
+                        self.monthly_remaining = 63000
+
+                class _FakeServer:
+                    def __init__(self, *_a, **_kw) -> None:
+                        pass
+
+                    def serve_forever(self) -> None:
+                        return None
+
+                class _FakeWs:
+                    def __init__(self, *_a, **_kw) -> None:
+                        pass
+
+                    def start(self) -> None:
+                        return None
+
+                    def stop(self) -> None:
+                        return None
+
+                def _fake_deliver(payload, *, db_path=None, channel=None, **_kw):
+                    sent.append((payload, str(channel)))
+                    return {"status": "sent"}
+
+                backfill_res = {"ticker": "SPX", "session_date_et": "2026-12-14"}
+                if discover_error:
+                    backfill_res["discover_error"] = discover_error
+
+                with patch.object(sys, "argv", ["spx_pulse_desk.py", *argv]), \
+                     patch("spx_pulse_desk.DEFAULT_DB_PATH", db_path), \
+                     patch("spx_pulse_desk.DEFAULT_T3_DB_PATH", t3_db_path), \
+                     patch("spx_pulse_desk.is_nyse_trading_day", return_value=trading_day), \
+                     patch("spx_pulse_desk.NightwatchClient", _FakeClient), \
+                     patch("spx_pulse_desk.NightwatchStreamManager", _FakeWs), \
+                     patch("spx_pulse_desk.ThreadingHTTPServer", _FakeServer), \
+                     patch("spx_pulse_desk.ra.create_engine_archive_tap", return_value=(None, None)), \
+                     patch.object(PulseDeskService, "backfill_session", return_value=backfill_res), \
+                     patch("spx_pulse_desk.deliver_event", side_effect=_fake_deliver):
+                    rc = desk.main()
+            return rc, sent
+
+        # 1) Normal live startup with --discord sends ops startup notification
+        rc1, sent1 = _run_main(["--discord", "--t3-shadow", "--auto-exit-close"], trading_day=True)
+        self.assertEqual(rc1, 0)
+        self.assertEqual(len(sent1), 1)
+        self.assertEqual(sent1[0][1], "ops")
+        self.assertEqual(sent1[0][0]["event_type"], "ops")
+        self.assertEqual(sent1[0][0]["signal_id"], "pulse-desk-startup")
+        self.assertEqual(sent1[0][0]["quota_remaining"], 63000)
+        self.assertIn("T3+影子单开启", sent1[0][0]["reason"])
+
+        # 2) Holiday early exit with --auto-exit-close --discord sends ops market-closed notification
+        rc2, sent2 = _run_main(["--discord", "--auto-exit-close"], trading_day=False)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(len(sent2), 1)
+        self.assertEqual(sent2[0][1], "ops")
+        self.assertEqual(sent2[0][0]["event_type"], "ops")
+        self.assertEqual(sent2[0][0]["signal_id"], "pulse-desk-market-closed")
+
+        # 3) Preflight blocked sends fault on ops channel and skips ready notification
+        rc3, sent3 = _run_main(["--discord"], trading_day=True, discover_error="discover HTTP 401")
+        self.assertEqual(rc3, 0)
+        self.assertEqual(len(sent3), 1)
+        self.assertEqual(sent3[0][1], "ops")
+        self.assertEqual(sent3[0][0]["event_type"], "fault")
+        self.assertEqual(sent3[0][0]["signal_id"], "pulse-desk-startup-failure")
+        self.assertIn("discover HTTP 401", sent3[0][0]["reason"])
+
+        # 4) --no-stream sends zero ops startup notifications
+        rc4, sent4 = _run_main(["--discord", "--no-stream"], trading_day=True)
+        self.assertEqual(rc4, 0)
+        self.assertEqual(sent4, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2747,6 +2747,13 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
     return DeskHandler
 
 
+def _safe_deliver_ops(event: dict[str, Any], *, db_path: Path | str) -> None:
+    try:
+        deliver_event(event, db_path=str(db_path), channel="ops")
+    except Exception:
+        pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SPX 0DTE Pulse & Microstructure Read-Only Desk")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
@@ -2768,6 +2775,18 @@ def main() -> int:
         today_et = datetime.now(ET).date()
         if not is_nyse_trading_day(today_et):
             print(json.dumps({"status": "MARKET_CLOSED_HOLIDAY", "session_date_et": today_et.isoformat()}, ensure_ascii=False), flush=True)
+            if args.discord:
+                _safe_deliver_ops(
+                    {
+                        "event_type": "ops",
+                        "title_prefix": "Pulse 观察台",
+                        "signal_id": "pulse-desk-market-closed",
+                        "session_date_et": today_et.isoformat(),
+                        "reason": "周末或 NYSE 法定假日，今日休市跳过 Pulse 观察台",
+                        "embed_username": "Nightwatch 多指标点火观察台",
+                    },
+                    db_path=DEFAULT_DB_PATH.parent / "discord_events.sqlite3",
+                )
             return 0
 
     research_arch, research_tap = ra.create_engine_archive_tap(
@@ -2793,6 +2812,7 @@ def main() -> int:
     stop_ev = threading.Event()
     server_box: list[ThreadingHTTPServer] = []
     preflight_ok = True
+    startup_error: str | None = None
 
     if not args.no_stream:
         try:
@@ -2802,7 +2822,8 @@ def main() -> int:
             print(json.dumps({"startup_backfill": bf}, ensure_ascii=False), flush=True)
             if bf.get("discover_error"):
                 preflight_ok = False
-                print(json.dumps({"startup_preflight_blocked": bf["discover_error"]}, ensure_ascii=False), file=sys.stderr, flush=True)
+                startup_error = str(bf["discover_error"])
+                print(json.dumps({"startup_preflight_blocked": startup_error}, ensure_ascii=False), file=sys.stderr, flush=True)
             else:
                 if args.reconstruct:
                     rec = service.reconstruct_real_session_pulse(
@@ -2828,7 +2849,21 @@ def main() -> int:
                 ws_manager.start()
         except Exception as exc:
             preflight_ok = False
-            print(json.dumps({"stream_warning": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+            startup_error = str(exc)
+            print(json.dumps({"stream_warning": startup_error}, ensure_ascii=False), file=sys.stderr, flush=True)
+        if not preflight_ok and args.discord:
+            _safe_deliver_ops(
+                {
+                    "event_type": "fault",
+                    "title_prefix": "Pulse 观察台",
+                    "signal_id": "pulse-desk-startup-failure",
+                    "session_date_et": service.session_date_et,
+                    "quota_remaining": getattr(client, "monthly_remaining", None),
+                    "reason": f"Pulse 观察台启动预检/连接失败：{startup_error or 'unknown error'}",
+                    "embed_username": "Nightwatch 多指标点火观察台",
+                },
+                db_path=service.store.path.parent / "discord_events.sqlite3",
+            )
 
     if args.demo:
         service.run_demo_replay()
@@ -2914,6 +2949,22 @@ def main() -> int:
         json.dumps({"listening": f"http://{args.host}:{args.port}", "mode": service.mode, "safety": SAFETY_TEXT}, ensure_ascii=False),
         flush=True,
     )
+    if args.discord and not args.no_stream and preflight_ok:
+        _safe_deliver_ops(
+            {
+                "event_type": "ops",
+                "title_prefix": "Pulse 观察台",
+                "signal_id": "pulse-desk-startup",
+                "session_date_et": service.session_date_et,
+                "quota_remaining": getattr(client, "monthly_remaining", None),
+                "reason": (
+                    f"Pulse 观察台已就绪（http://{args.host}:{args.port}｜共振推送≥T{args.discord_min_tier}｜"
+                    f"T3+影子单{'开启' if args.t3_shadow else '关闭'}｜收盘自动退出{'开启' if args.auto_exit_close else '关闭'}）"
+                ),
+                "embed_username": "Nightwatch 多指标点火观察台",
+            },
+            db_path=service.store.path.parent / "discord_events.sqlite3",
+        )
     try:
         server.serve_forever()
     finally:
