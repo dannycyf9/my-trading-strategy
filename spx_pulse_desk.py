@@ -44,6 +44,7 @@ from desk_overlays import (
 )
 from discord_notifier import deliver as deliver_event
 import research_archive as ra
+import spx_forecast
 from flow_revisions import aggregate_key, revision_rank
 from flow_strategy import parse_occ_symbol
 from market_calendar import is_nyse_trading_day, nyse_close_hm, nyse_session_boundaries
@@ -480,6 +481,7 @@ class PulseDeskService:
         self.client: NightwatchClient | None = None
         self.now_fn = now_fn
         self.archive_tap = archive_tap
+        self.forecast_root = ra.DEFAULT_RESEARCH_DIR
         self.low_freq_cache = None
         self._lock = threading.RLock()
         self._t3_mark_lock = threading.Lock()
@@ -2628,6 +2630,25 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "spx_pulse_ui.html missing"})
                 return
+            if parsed.path == "/forecast":
+                try:
+                    template = spx_forecast.UI.read_bytes()
+                except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "spx_forecast_ui.html missing"})
+                    return
+                except OSError:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast template unavailable"})
+                    return
+                self._send_html(template)
+                return
+            if parsed.path == "/api/forecast":
+                try:
+                    report = spx_forecast.payload(service.forecast_root)
+                except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, EOFError):
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast archive unavailable"})
+                    return
+                self._send_json(HTTPStatus.OK, report)
+                return
             if parsed.path == "/api/state":
                 self._send_json(HTTPStatus.OK, service.get_state())
                 return
@@ -2761,6 +2782,7 @@ def main() -> int:
         now_fn=lambda: datetime.now(timezone.utc),
         archive_tap=research_tap,
     )
+    service.forecast_root = Path(args.research_archive_dir)
     if research_arch is not None:
         try:
             service.low_freq_cache = ra.LowFreqMetadataCache(research_arch.root_dir / "low_freq_cache.sqlite3")

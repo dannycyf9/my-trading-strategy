@@ -802,6 +802,13 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
     spot = float(raw["data"]["spot_usd"])
     if ts(bars[-1]["end_at"]) != bucket_end_et:
         raise DataUnavailable("SPX bars and Heatmap bucket are not aligned")
+    if archive_tap is not None and now_fn is not None and bucket_end_et.time() == time(10, 5):
+        try:
+            from spx_forecast import capture
+            capture(archive_tap, session, bars, old, raw, snap_recv_dt, bars_recv_dt, now_fn)
+        except Exception as exc:
+            # A research failure must never interrupt the monitor or exit handling.
+            print(f"SPX forecast skipped ({type(exc).__name__})", file=sys.stderr)
     atr = median(b["high"] - b["low"] for b in bars[-min(14, len(bars)):])
     base_payload = {"bars": bars, "heatmap_30m_ago": old, "heatmap_now": raw,
                     "session_high_usd": max(b["high"] for b in bars),

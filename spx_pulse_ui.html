@@ -63,6 +63,17 @@
     .date-btn:hover { border-color: #475569; background: var(--panel2); color: #fff; }
     .date-btn.open { border-color: var(--blue); background: rgba(59, 130, 246, 0.16); color: #fff; }
     .date-ico { width: 13px; height: 13px; color: #93c5fd; flex-shrink: 0; }
+    .forecast-link {
+      display: inline-flex; align-items: center; gap: 6px; text-decoration: none;
+      background: linear-gradient(135deg, rgba(30, 58, 138, 0.28), rgba(15, 23, 42, 0.92));
+      border: 1px solid #2b4c7e; color: #93c5fd;
+      border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600;
+      transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+    .forecast-link:hover {
+      border-color: #60a5fa; color: #ffffff;
+      background: linear-gradient(135deg, rgba(37, 99, 235, 0.36), rgba(30, 41, 59, 0.95));
+    }
     .cal-pop {
       position: absolute; top: calc(100% + 6px); left: 0; z-index: 60;
       width: 268px; background: #141820; border: 1px solid #2b3548;
@@ -258,6 +269,13 @@
   <div class="topbar">
     <div class="brand">
       <div class="logo">NIGHTWATCH DESK</div>
+      <a class="forecast-link" href="/forecast" target="_blank" rel="noopener">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 17l6-6 4 4 7-8"></path>
+          <path d="M16 7h4v4"></path>
+        </svg>
+        <span>SPX 路径预测</span>
+      </a>
       <div class="ticker-bar" id="watchlistBar"></div>
       <input class="tk-input" id="customTicker" placeholder="代码" onkeydown="if(event.key==='Enter') switchContextFromInput()" />
       <div class="date-wrap" id="datePickerWrap">

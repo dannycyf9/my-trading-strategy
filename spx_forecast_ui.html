@@ -1,0 +1,996 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SPX 路径预测 · Nightwatch</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#090d14;
+  --bg2:#0d131d;
+  --panel:#101723;
+  --panel2:#151f2f;
+  --line:#1f2c40;
+  --line2:#2d3f5b;
+  --ink:#ecf2ff;
+  --dim:#8ea3bf;
+  --muted:#677b96;
+  --up:#34d399;
+  --range:#f59e0b;
+  --down:#fb7185;
+  --accent:#60a5fa;
+  --cyan:#67e8f9;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+button,select,input{font:inherit;color:inherit}
+[hidden]{display:none!important}
+.wrap{width:min(96.5%,1560px);margin:0 auto}
+
+/* Header */
+header{position:sticky;top:0;z-index:40;background:rgba(11,16,25,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 0;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.05em;font-size:14px;color:#f8fbff}
+.logo-sep{width:1px;height:14px;background:var(--line2)}
+.page-name{font-size:13.5px;font-weight:600;color:#cfe2ff}
+.live-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;border:1px solid var(--line2);background:#0c1420;font-size:11.5px;color:var(--dim);white-space:nowrap}
+.live-dot{width:6px;height:6px;border-radius:50%;background:var(--up);box-shadow:0 0 8px var(--up)}
+.live-pill.off .live-dot{background:var(--range);box-shadow:none}
+.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.back-link{display:inline-flex;align-items:center;gap:5px;text-decoration:none;padding:5px 10px;border-radius:7px;border:1px solid var(--line2);background:#121b29;color:#b8d4f5;font-size:12px;font-weight:600;white-space:nowrap}
+.back-link:hover{background:#1b283c;color:#fff;border-color:#425d84}
+.seg{display:inline-flex;align-items:center;gap:3px;padding:3px;border-radius:8px;background:#0a1019;border:1px solid var(--line)}
+.seg button{border:none;background:transparent;color:var(--dim);padding:5px 11px;border-radius:6px;font-size:12.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.seg button .cnt{font:600 11px var(--mono);padding:1px 5px;border-radius:999px;background:#162233;color:#9eb3ce}
+.seg button.active{background:#1d3048;color:#e4f1ff;box-shadow:inset 0 0 0 1px #35557c}
+.seg button.active .cnt{background:#294668;color:#bfe2ff}
+.date-ctrl{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:8px;background:#0a1019;border:1px solid var(--line)}
+.date-ctrl button{border:none;background:transparent;color:var(--dim);width:28px;height:28px;border-radius:6px;font:700 16px/1 var(--mono);cursor:pointer}
+.date-ctrl button:hover:enabled{background:#192638;color:#fff}
+.date-ctrl button:disabled{opacity:.35;cursor:default}
+.date-ctrl select{border:none;background:transparent;color:var(--ink);font:600 12.5px var(--mono);padding:4px 6px;cursor:pointer;outline:none}
+
+/* Hero Strip */
+main{padding:16px 0 36px}
+.hero{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px}
+.hero-left{display:grid;gap:5px}
+.spot-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.spot-sym{font-size:21px;font-weight:700;letter-spacing:.03em;color:#b8cbe3}
+.spot-val{font:700 28px/1.1 var(--mono);color:#ffffff;letter-spacing:-.01em}
+.mode-tag{font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:6px;border:1px solid #2e4a69;background:#122336;color:#9ed4ff}
+.mode-tag.fwd{border-color:#265b4a;background:#102922;color:#7bf0c8}
+.lag-tag{font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:6px;border:1px solid #6b4c1c;background:#291d0c;color:#fbbf24}
+.hero-sub{color:var(--dim);font-size:12.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.kpi-strip{display:grid;grid-template-columns:repeat(4,minmax(118px,auto));gap:10px}
+.kpi-tile{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:8px 12px;display:grid;gap:2px}
+.kpi-tile small{font-size:11px;color:var(--dim)}
+.kpi-tile b{font:600 15.5px var(--mono);color:#eef4ff}
+
+/* Scenario Ribbon */
+.ribbon{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.r-pill{appearance:none;text-align:left;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:linear-gradient(105deg,color-mix(in srgb,var(--c) 9%,var(--panel)),var(--panel) 60%);transition:border-color .15s,opacity .15s,transform .12s}
+.r-pill:hover{border-color:color-mix(in srgb,var(--c) 60%,var(--line2))}
+.r-pill.active{border-color:var(--c);box-shadow:0 0 0 1px color-mix(in srgb,var(--c) 45%,transparent) inset}
+.r-pill.dim{opacity:.38}
+.r-left{display:flex;align-items:center;gap:8px;min-width:0}
+.rank-badge{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;font:700 12px var(--mono);color:#090d14;background:var(--c);flex-shrink:0}
+.r-meta{min-width:0;display:grid;gap:1px}
+.r-title{font-size:12.5px;font-weight:700;color:#f1f6ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r-sub{font:500 11.5px var(--mono);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r-wt{font:700 15px var(--mono);color:var(--c);flex-shrink:0}
+
+/* Panel & Chart */
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--bg2)}
+.panel-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.panel-title h2{margin:0;font-size:14px;font-weight:650;color:#f3f7ff}
+.panel-title small{font-size:12px;color:var(--dim)}
+.legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12px;color:#b8c8df}
+.leg-item{display:inline-flex;align-items:center;gap:6px}
+.leg-line{width:18px;height:0;border-top:2.5px solid}
+.leg-box{width:11px;height:11px;border-radius:2px;background:rgba(96,165,250,.22);border:1px solid rgba(96,165,250,.5)}
+.chart-wrap{position:relative;background:#0a111c}
+#graph{width:100%;display:block;touch-action:pan-y;user-select:none}
+#tip{pointer-events:none;position:absolute;z-index:20;background:rgba(13,20,33,.96);border:1px solid #395071;border-radius:8px;padding:9px 12px;font:11.5px/1.65 var(--mono);box-shadow:0 10px 30px rgba(0,0,0,.55);white-space:nowrap;color:#e7f0ff}
+.tip-hd{font-weight:700;color:#93c5fd;border-bottom:1px solid #24354d;padding-bottom:4px;margin-bottom:4px}
+.tip-row{display:flex;justify-content:space-between;gap:14px}
+
+/* Key Structural Levels Bar */
+.levels-bar{display:flex;align-items:center;justify-content:space-between;gap:10px 18px;flex-wrap:wrap;padding:9px 16px;border-top:1px solid var(--line);background:#0c131f;font-size:12px;color:var(--dim)}
+.levels-list{display:flex;align-items:center;gap:8px 20px;flex-wrap:wrap}
+.lv-item b{font:600 12px var(--mono);color:#e4edfb;margin-left:5px}
+.lv-pos{color:var(--up)!important}
+.lv-neg{color:var(--down)!important}
+.hint-keys{font:500 11px var(--mono);color:var(--muted)}
+
+/* Replay Transport Bar */
+.rail{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--line);background:#0e1522}
+.btn-t{border:1px solid var(--line2);background:#142033;color:#dce9fb;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+.btn-t:hover:enabled{background:#1d2e47;border-color:#456189}
+.btn-t:disabled{opacity:.38;cursor:default}
+.btn-play{min-width:78px;justify-content:center;color:#9ed4ff;border-color:#2d4f73;background:#13253a}
+.btn-speed{font:600 11.5px var(--mono);min-width:46px;justify-content:center;color:#b8cbe3}
+.cursor-pill{font:700 13px var(--mono);color:#7cc0ff;padding:4px 9px;border-radius:6px;background:#0a111b;border:1px solid var(--line);min-width:66px;text-align:center}
+.seek-wrap{flex:1;min-width:120px;display:flex;align-items:center}
+#seek{width:100%;accent-color:var(--accent);cursor:pointer;height:5px}
+.switch-lbl{display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:12.5px;color:#d6e3f5;padding:4px 9px;border-radius:7px;border:1px solid var(--line);background:#101927;white-space:nowrap}
+.switch-lbl input{accent-color:var(--accent);cursor:pointer;margin:0}
+
+/* Telemetry Strip */
+.telemetry{margin:12px 0;padding:10px 14px;border-radius:9px;border:1px solid var(--line);background:var(--panel);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px;color:#d4e1f4}
+.tel-main{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}
+.tel-badge{padding:2px 8px;border-radius:5px;font:600 11.5px var(--mono);border:1px solid var(--line2);background:#162235;color:#cfe3ff}
+.tel-note{font-size:11.5px;color:var(--muted)}
+
+/* Scenario Cards */
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.s-card{background:var(--panel);border:1px solid var(--line);border-top:2.5px solid var(--c);border-radius:11px;padding:14px 16px;cursor:pointer;transition:border-color .15s,opacity .15s;position:relative}
+.s-card:hover{border-color:color-mix(in srgb,var(--c) 55%,var(--line2))}
+.s-card.active{box-shadow:0 0 0 1px color-mix(in srgb,var(--c) 50%,transparent) inset}
+.s-card.dim{opacity:.42}
+.s-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.s-name{display:flex;align-items:center;gap:8px;font-size:14.5px;font-weight:700;color:#f5f8ff}
+.s-rank-tag{font-size:11px;font-weight:600;color:var(--dim);padding:1px 6px;border-radius:4px;border:1px solid var(--line2);background:#0c131e}
+.s-weight{font:700 19px var(--mono);color:var(--c)}
+.wt-track{height:4px;border-radius:999px;background:#192334;overflow:hidden;margin-bottom:10px}
+.wt-fill{height:100%;background:var(--c);border-radius:999px}
+.s-grid{display:grid;gap:5px;font-size:12.5px;margin-bottom:10px}
+.s-row{display:flex;justify-content:space-between;gap:10px;color:var(--dim)}
+.s-row b{font:600 12.5px var(--mono);color:#e7f0ff;text-align:right}
+.cp-strip{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;padding-top:9px;border-top:1px dashed var(--line)}
+.cp-cell{background:#0b121c;border:1px solid #1a2536;border-radius:6px;padding:4px 5px;text-align:center}
+.cp-cell span{display:block;font:500 10px var(--mono);color:var(--muted)}
+.cp-cell b{display:block;font:600 11px var(--mono);color:#dbe6f7;margin-top:1px}
+.s-mae{margin-top:9px;padding-top:8px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--dim)}
+.s-mae b{font:700 12.5px var(--mono);color:#f3f7ff}
+.best-tag{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:4px;background:rgba(52,211,153,.15);color:#6ee7b7;border:1px solid rgba(52,211,153,.4)}
+
+/* Score Panel */
+#scores{padding:15px 18px;margin-bottom:14px}
+.sc-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.sc-head h2{margin:0;font-size:14.5px;font-weight:650}
+.sc-delta{font:600 12px var(--mono);padding:3px 9px;border-radius:6px;border:1px solid var(--line2);background:#0c1420}
+.sc-lock{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--dim);font-size:13px}
+.sc-lock strong{color:#cfe3ff}
+.stats-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.st-box{background:#0c131f;border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:grid;gap:3px}
+.st-box small{font-size:11px;color:var(--dim)}
+.st-box b{font:700 19px var(--mono);color:#f4f8ff}
+.sc-summary{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:#cddaf0;padding:10px 12px;border-radius:8px;background:#0c131f;border:1px solid var(--line);margin-bottom:12px}
+.sc-summary b{font:600 12.5px var(--mono);color:#ffffff}
+.cp-bench{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px}
+.cp-b-card{background:#0c131f;border:1px solid var(--line);border-radius:8px;padding:9px 10px;display:grid;gap:4px}
+.cp-b-top{display:flex;justify-content:space-between;align-items:center;font:700 11.5px var(--mono);color:#9cc9ff}
+.cp-b-line{display:flex;justify-content:space-between;font-size:11.5px;color:var(--dim)}
+.cp-b-line b{font:600 11.5px var(--mono);color:#e6effd}
+.cp-bar{height:4px;border-radius:999px;background:#192334;overflow:hidden;margin-top:2px}
+.cp-bar > i{display:block;height:100%;background:linear-gradient(90deg,#60a5fa,#38bdf8)}
+
+/* Message / Empty State & Methodology */
+.empty-panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px 20px;margin:14px 0;display:grid;gap:8px;max-width:780px}
+.empty-panel h3{margin:0;font-size:15px;color:#e7f0ff}
+.empty-panel p{margin:0;color:var(--dim);font-size:13px;line-height:1.75}
+.empty-panel code{font:600 12px var(--mono);background:#0b111b;border:1px solid var(--line);padding:2px 6px;border-radius:5px;color:#93c5fd}
+details{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 16px;color:#adbed4}
+summary{cursor:pointer;font-size:13px;font-weight:600;color:#dce7f7}
+details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
+
+/* Responsive */
+@media(max-width:1080px){
+  .stats-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .ribbon{grid-template-columns:1fr}
+  .cards{grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
+  .cp-strip{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:740px){
+  .wrap{width:94%}
+  .nav{padding:10px 0;gap:8px}
+  .logo{font-size:13px}
+  .page-name{font-size:12.5px}
+  .back-link{display:none}
+  .controls{width:100%;justify-content:space-between}
+  .seg button{padding:5px 8px;font-size:12px}
+  .spot-val{font-size:23px}
+  .kpi-strip{width:100%;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .panel-head{padding:10px 12px}
+  .legend{gap:8px;font-size:11px}
+  .levels-bar{padding:8px 12px}
+  .hint-keys{display:none}
+  .rail{padding:10px 12px;gap:6px}
+  .seek-wrap{order:8;flex-basis:100%;margin-top:4px}
+  .btn-t{padding:5px 8px;font-size:11.5px}
+  .btn-play{min-width:68px}
+  .cards{grid-template-columns:1fr}
+  .cp-strip{grid-template-columns:repeat(5,minmax(0,1fr))}
+  .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cp-bench{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #scores{padding:12px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap nav">
+    <div class="brand">
+      <div class="logo">
+        <svg width="22" height="20" viewBox="0 0 32 30" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path stroke="#60a5fa" d="M2 25 11 6 18 19 29 4"/>
+          <path stroke="#34d399" d="M11 25 15 18 20 25 29 13"/>
+        </svg>
+        NIGHTWATCH
+      </div>
+      <span class="logo-sep"></span>
+      <span class="page-name">SPX 上午路径预测</span>
+      <span class="live-pill" id="sourcePill"><i class="live-dot"></i><span id="sourceTxt">每分钟刷新</span></span>
+    </div>
+    <div class="controls">
+      <a class="back-link" id="backPulse" href="/">← Pulse 观察台</a>
+      <div class="seg" role="tablist" aria-label="样本模式">
+        <button id="replay" type="button">历史回放 <span class="cnt" id="cntReplay">0</span></button>
+        <button id="forward" type="button">前向记录 <span class="cnt" id="cntForward">0</span></button>
+      </div>
+      <div class="date-ctrl">
+        <button id="prev" type="button" aria-label="上一交易日">‹</button>
+        <select id="date" aria-label="选择交易日"></select>
+        <button id="next" type="button" aria-label="下一交易日">›</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="empty-panel" id="message">
+    <h3>正在读取本地研究归档…</h3>
+    <p>仅从本地研究快照只读加载，不消耗 Nightwatch 实时 API 配额。</p>
+  </div>
+
+  <div id="view" hidden>
+    <section class="hero">
+      <div class="hero-left">
+        <div class="spot-row">
+          <span class="spot-sym">SPX</span>
+          <span class="spot-val" id="price"></span>
+          <span class="mode-tag" id="kind"></span>
+          <span class="lag-tag" id="lagTag" hidden>归档延迟或中断 · 最新走势未知</span>
+        </div>
+        <div class="hero-sub" id="issue"></div>
+      </div>
+      <div class="kpi-strip" id="metrics"></div>
+    </section>
+
+    <section class="ribbon" id="ribbon" aria-label="三路径快速聚焦"></section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div class="panel-title">
+          <h2>09:30–12:30 ET 盘中结构与三路径推演</h2>
+          <small>5 分钟 K 线 · 10:05 ET 锚定 · 对齐可见 0DTE GEX 分布</small>
+        </div>
+        <div class="legend" id="legend"></div>
+      </div>
+
+      <div class="chart-wrap" id="chart">
+        <svg id="graph" role="img" aria-label="SPX 五分钟开盘 K 线、10:05 锚定三情景路径与 0DTE GEX 分布"></svg>
+        <div id="tip" hidden></div>
+      </div>
+
+      <div class="levels-bar">
+        <div class="levels-list" id="levels"></div>
+        <div class="hint-keys">快捷键: Space 播放 · ←/→ 单步 · [/] 切日</div>
+      </div>
+
+      <div class="rail">
+        <button class="btn-t btn-play" id="play" type="button">▶ 回放</button>
+        <button class="btn-t" id="stepBack" type="button" aria-label="后退 5 分钟">‹ 5m</button>
+        <button class="btn-t" id="stepFwd" type="button" aria-label="前进 5 分钟">5m ›</button>
+        <span class="cursor-pill" id="cursor">10:05</span>
+        <div class="seek-wrap"><input type="range" id="seek" min="0" aria-label="回放进度时刻"></div>
+        <button class="btn-t btn-speed" id="speed" type="button" title="切换回放速度">1×</button>
+        <button class="btn-t" id="toAnchor" type="button">锚点</button>
+        <button class="btn-t" id="end" type="button">到最新</button>
+        <label class="switch-lbl"><input type="checkbox" id="show" checked> 实际走势</label>
+      </div>
+    </section>
+
+    <section class="telemetry" id="status"></section>
+    <section class="cards" id="cards"></section>
+    <section class="panel" id="scores"></section>
+
+    <details id="methodBox">
+      <summary>模型口径、数据覆盖与因果约束（ADR-016 研究版 V1）</summary>
+      <p id="coverage"></p>
+      <p>输入严格截断于美东 10:05 ET：仅使用 09:30–10:05 的 7 根已完成 SPX 五分钟 K 线与 09:30、10:00 起始两桶已完成 SPX 0DTE 热图（缺失行权价视为未知，绝不填零或使用 SPY/全链/VWAP 替代）。以 10:05 收盘价为锚，7 根高低差中位数为单位振幅 U，可见节点净 GEX 占绝对值总和比例 D 及 30 分钟变化共同影响排序；震荡路径参考锚点 ±1U 内最强可见节点或 7 根收盘均值。</p>
+      <p>排序权重仅代表三条假设情景的相对顺序，未经概率校准，不代表胜率。正式评分仅在「实际走势开启」且完整揭示 10:30 / 11:00 / 11:30 / 12:00 / 12:30 ET 五个检查点后解锁，等权对比「价格不变」与「开盘均值」基准；回放中途、暂停或隐藏实际走势时严格屏蔽后续价格、坐标轴缩放与评分结果。</p>
+    </details>
+  </div>
+</main>
+
+<script>
+"use strict";
+const snapshot = /*OFFLINE*/null;
+const $ = id => document.getElementById(id);
+const fmt = (v, n = 2) => Number(v).toFixed(n);
+const pct = v => fmt(100 * v, 1) + "%";
+const signed = (v, n = 2) => (v > 0 ? "+" : "") + fmt(v, n);
+const dollars = v => (v >= 0 ? "+" : "-") + (Math.abs(v) >= 1e9 ? fmt(Math.abs(v) / 1e9, 2) + "B" : fmt(Math.abs(v) / 1e6, 1) + "M");
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+
+const DIR_COLOR = { up: "#34d399", range: "#f59e0b", down: "#fb7185" };
+const DIR_NAME = { up: "向上扩展", range: "中枢震荡", down: "向下扩展" };
+const RANK_LETTER = ["A", "B", "C"];
+const RANK_TAG = ["首选", "次选", "备选"];
+const RANK_DASH = ["", "7 4", "3 4"];
+const SPEEDS = [
+  { label: "1×", ms: 460 },
+  { label: "2×", ms: 210 },
+  { label: "0.5×", ms: 850 },
+];
+
+const clock = i => {
+  const m = 605 + 5 * i;
+  return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
+};
+const etTime = iso => new Date(iso).toLocaleTimeString("en-GB", { timeZone: "America/New_York", hour12: false });
+
+let data = null;
+let mode = "replay";
+let days = [];
+let index = 0;
+let day = null;
+let f = null;
+let t = 0;
+let last = 0;
+let timer = null;
+let speedIdx = 0;
+let focusRank = null;
+let plot = null;
+
+if (snapshot) {
+  $("backPulse").hidden = true;
+  $("sourcePill").classList.add("off");
+  $("sourceTxt").textContent = "离线静态快照";
+}
+
+function stop() {
+  clearInterval(timer);
+  timer = null;
+  $("play").textContent = "▶ 回放";
+}
+
+function targetAt(path, stepIdx) {
+  const j = data.checks.findIndex(c => c >= stepIdx);
+  const prev = j ? data.checks[j - 1] : 0;
+  const a = j ? path.targets[j - 1] : f.price;
+  return a + (path.targets[j] - a) * (stepIdx - prev) / (data.checks[j] - prev);
+}
+
+function selectMode(next, keepDate = false) {
+  const savedDate = keepDate && day ? day.forecast.date : null;
+  const wasAtEnd = t === last;
+  stop();
+  mode = next;
+  days = mode === "replay" ? (data.days || []) : (data.forward || []);
+  $("cntReplay").textContent = (data.days || []).length;
+  $("cntForward").textContent = (data.forward || []).length;
+  for (const id of ["replay", "forward"]) {
+    $(id).classList.toggle("active", mode === id);
+  }
+  const opts = days.map((d, i) => new Option(d.forecast.date, String(i))).reverse();
+  $("date").replaceChildren(...opts);
+  $("date").disabled = $("prev").disabled = $("next").disabled = !days.length;
+
+  if (!days.length) {
+    $("view").hidden = true;
+    $("message").hidden = false;
+    $("message").innerHTML = mode === "replay"
+      ? `<h3>暂无历史回放归档</h3><p>请先离线执行 <code>python3 -B spx_forecast.py</code> 读取本地研究库生成历史回放（0 API 消耗）。</p>`
+      : `<h3>尚无前向实盘留存记录</h3><p>前向样本仅在开启研究归档的 <code>market_monitor.py --watch</code> 运行于交易日 10:05–10:08 ET 且开盘 7 根 K 线与两桶热图齐全时自动留存首版预测。${snapshot ? "当前页面为离线静态快照，实时更新请访问本地 Pulse 服务。" : "本页在线每分钟自动轮询本地研究归档。"}</p>`;
+    return;
+  }
+
+  $("message").hidden = true;
+  $("view").hidden = false;
+  const found = savedDate ? days.findIndex(d => d.forecast.date === savedDate) : -1;
+  selectDay(found < 0 ? days.length - 1 : found, found >= 0 && !wasAtEnd ? t : null);
+}
+
+function selectDay(i, position = null) {
+  stop();
+  index = Math.max(0, Math.min(days.length - 1, i));
+  day = days[index];
+  f = day.forecast;
+  $("date").value = String(index);
+  $("prev").disabled = index === 0;
+  $("next").disabled = index === days.length - 1;
+
+  last = day.actual.reduce((n, bar, j) => (bar ? j + 1 : n), 0);
+  $("seek").max = String(last);
+  const noActual = !last;
+  $("seek").disabled = $("play").disabled = $("end").disabled = $("toAnchor").disabled = $("stepBack").disabled = $("stepFwd").disabled = noActual;
+  t = position === null ? last : Math.min(last, Math.max(0, position));
+
+  $("price").textContent = fmt(f.price);
+  const kindEl = $("kind");
+  kindEl.textContent = mode === "replay" ? "历史重建" : "前向留存";
+  kindEl.classList.toggle("fwd", mode === "forward");
+  $("lagTag").hidden = !day.lagging;
+  const issuedEt = etTime(f.issued);
+  const issueDesc = mode === "replay"
+    ? `历史重建可用时刻 ${issuedEt} ET（未知接收时刻按桶末估计）`
+    : `实际留存于 ${issuedEt} ET`;
+  $("issue").textContent = `${f.date} · 10:05 ET 锚点 · ${issueDesc} · 仅观察研究`;
+
+  const dClass = f.balance >= 0 ? "lv-pos" : "lv-neg";
+  const cClass = f.change >= 0 ? "lv-pos" : "lv-neg";
+  $("metrics").innerHTML = [
+    ["开盘均价 (7×5m)", fmt(f.mean), ""],
+    ["典型振幅 (U)", fmt(f.unit), ""],
+    ["可见 GEX 倾向 (D)", pct(f.balance), dClass],
+    ["30m 倾向变化 (ΔD)", signed(100 * f.change, 1) + " pp", cClass],
+  ].map(([k, v, cls]) => `<div class="kpi-tile"><small>${k}</small><b class="${cls}">${v}</b></div>`).join("");
+
+  const strongest = side => f.nodes.filter(([k]) => (k - f.price) * side > 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))[0];
+  const nodeFmt = n => n ? `${fmt(n[0], 0)} <span class="${n[1] >= 0 ? "lv-pos" : "lv-neg"}">(${dollars(n[1])})</span>` : "未知";
+  const openLo = Math.min(...f.opening.map(b => b[2]));
+  const openHi = Math.max(...f.opening.map(b => b[1]));
+  $("levels").innerHTML = [
+    ["上方最强可见 GEX", nodeFmt(strongest(1))],
+    ["下方最强可见 GEX", nodeFmt(strongest(-1))],
+    ["09:30–10:05 区间", `<b>${fmt(openLo)} – ${fmt(openHi)}</b>`],
+    ["震荡参考 (Pivot)", `<b>${fmt(f.pivot)}</b>`],
+  ].map(([k, v]) => `<span class="lv-item">${k}${v.startsWith("<b") ? v : "<b>" + v + "</b>"}</span>`).join("");
+
+  $("legend").innerHTML = f.paths.map((p, j) => {
+    const col = DIR_COLOR[p.id] || "#60a5fa";
+    const style = j === 0 ? "solid" : j === 1 ? "dashed" : "dotted";
+    return `<span class="leg-item"><i class="leg-line" style="border-color:${col};border-top-style:${style}"></i>${RANK_LETTER[j]} ${DIR_NAME[p.id]}</span>`;
+  }).join("") + `<span class="leg-item"><i class="leg-box"></i>±0.5U 触发走廊</span><span class="leg-item">▥ 实际 5m K 线</span>`;
+
+  const skippedTxt = data.skipped && data.skipped.length ? `跳过 ${data.skipped.length} 日（开盘输入不满足条件：${data.skipped.join("、")}）` : "无跳过日";
+  const srcNote = mode === "replay"
+    ? `历史重建：可用时刻取两桶与开盘 K 线已知接收时刻的较晚者，未知接收时刻按桶末（+5m）估计；${skippedTxt}。`
+    : `前向留存：仅收录 10:05–10:08 ET 内实际落盘的 version=1 首版预测，后续 K 线严格受收盘时刻与真实接收时刻门控。`;
+  const statCount = data.stats && data.stats[mode] ? data.stats[mode].n : 0;
+  $("coverage").textContent = `${days[0].forecast.date} 至 ${days.at(-1).forecast.date} · 共 ${days.length} 日（${statCount} 日完成全五点评分）· ${srcNote}`;
+
+  render();
+}
+
+function toggleFocus(j) {
+  focusRank = focusRank === j ? null : j;
+  render();
+}
+
+function render() {
+  $("seek").value = String(t);
+  $("cursor").textContent = clock(t);
+  $("tip").hidden = true;
+  $("stepBack").disabled = !last || t <= 0;
+  $("stepFwd").disabled = !last || t >= last;
+
+  const showActual = $("show").checked;
+  const seen = showActual ? day.actual.slice(0, t) : [];
+  const fullRevealed = showActual && t === data.checks.at(-1);
+  const loBand = Number(fmt(f.price - 0.5 * f.unit));
+  const hiBand = Number(fmt(f.price + 0.5 * f.unit));
+  const triggerTxt = { up: `收盘 > ${fmt(hiBand)}`, range: `${fmt(loBand)} – ${fmt(hiBand)}`, down: `收盘 < ${fmt(loBand)}` };
+  const invalidTxt = { up: `回落至 ${fmt(hiBand)} 及以下`, range: "收盘越出 ±0.5U 走廊", down: `反弹至 ${fmt(loBand)} 及以上` };
+
+  $("ribbon").innerHTML = f.paths.map((p, j) => {
+    const col = DIR_COLOR[p.id] || "#60a5fa";
+    const endTgt = p.targets.at(-1);
+    const cls = focusRank === null ? "" : focusRank === j ? "active" : "dim";
+    return `<button type="button" class="r-pill ${cls}" data-rank="${j}" style="--c:${col}">
+      <span class="r-left">
+        <span class="rank-badge">${RANK_LETTER[j]}</span>
+        <span class="r-meta">
+          <span class="r-title">${RANK_TAG[j]} · ${DIR_NAME[p.id]}</span>
+          <span class="r-sub">12:30目标 ${fmt(endTgt)} (${signed(endTgt - f.price)}) · 触发 ${triggerTxt[p.id]}</span>
+        </span>
+      </span>
+      <span class="r-wt">${pct(p.weight)}</span>
+    </button>`;
+  }).join("");
+  for (const el of $("ribbon").querySelectorAll(".r-pill")) {
+    el.onclick = () => toggleFocus(Number(el.dataset.rank));
+  }
+
+  const count = seen.filter(Boolean).length;
+  let telHtml = "";
+  if (!showActual) {
+    telHtml = `<div class="tel-main"><span class="tel-badge">实际走势已隐藏</span><span>仅展示 10:05 ET 锚定结构与三情景预演路径（后续行情与评分已锁定）</span></div>`;
+  } else if (!t) {
+    telHtml = `<div class="tel-main"><span class="tel-badge">10:05 ET 锚点锁定</span><span>等待 10:10 ET 首根后续 5 分钟 K 线揭示</span></div>`;
+  } else if (!seen.at(-1)) {
+    telHtml = `<div class="tel-main"><span class="tel-badge">${clock(t)} ET</span><span>该时刻缺少已确认实际 K 线，暂停当前路径比对</span></div>`;
+  } else {
+    const lastClose = seen.at(-1)[3];
+    const trigId = lastClose > hiBand ? "up" : lastClose < loBand ? "down" : "range";
+    const trigRank = f.paths.findIndex(p => p.id === trigId);
+    const maes = f.paths.map(p => seen.reduce((acc, b, idx) => acc + (b ? Math.abs(b[3] - targetAt(p, idx + 1)) : 0), 0) / count);
+    const closestIdx = maes.indexOf(Math.min(...maes));
+    const prior = seen.slice(0, -1).findLast(Boolean);
+    let shiftBadge = "";
+    if (prior) {
+      const priorId = prior[3] > hiBand ? "up" : prior[3] < loBand ? "down" : "range";
+      if (priorId !== trigId) {
+        const priorRank = f.paths.findIndex(p => p.id === priorId);
+        shiftBadge = `<span class="tel-badge" style="color:${DIR_COLOR[trigId]}">由 ${RANK_LETTER[priorRank]} 切换 → ${RANK_LETTER[trigId]}</span>`;
+      }
+    }
+    const gapNote = t > count ? `<span class="tel-badge">缺失 ${t - count} 根</span>` : "";
+    telHtml = `<div class="tel-main">
+      <span class="tel-badge">${clock(t)} 收盘 ${fmt(lastClose)} (${signed(lastClose - f.price)})</span>
+      <span>当前触发 <b style="color:${DIR_COLOR[trigId]}">${RANK_LETTER[trigRank]} · ${DIR_NAME[trigId]}</b></span>
+      ${shiftBadge}
+      <span>累计最贴近 <b style="color:${DIR_COLOR[f.paths[closestIdx].id]}">${RANK_LETTER[closestIdx]} · ${DIR_NAME[f.paths[closestIdx].id]}</b>（逐根 MAE ${fmt(maes[closestIdx])} 点）</span>
+      ${gapNote}
+    </div>`;
+  }
+  $("status").innerHTML = `${telHtml}<span class="tel-note">相对排序权重未经概率校准 · 原路径冻结不变</span>`;
+
+  const dayScore = fullRevealed ? day.score : null;
+  const bestDayIdx = dayScore ? dayScore.mae.indexOf(Math.min(...dayScore.mae)) : -1;
+  $("cards").innerHTML = f.paths.map((p, j) => {
+    const col = DIR_COLOR[p.id] || "#60a5fa";
+    const endTgt = p.targets.at(-1);
+    const cls = focusRank === null ? "" : focusRank === j ? "active" : "dim";
+    const cpHtml = p.targets.map((val, k) => `<div class="cp-cell"><span>${clock(data.checks[k])}</span><b>${fmt(val, 0)}</b></div>`).join("");
+    const maeHtml = dayScore
+      ? `<div class="s-mae"><span>当日五点 MAE</span><span><b>${fmt(dayScore.mae[j])} 点</b>${bestDayIdx === j ? ' <span class="best-tag">当日最贴近</span>' : ""}</span></div>`
+      : "";
+    return `<article class="s-card ${cls}" data-rank="${j}" style="--c:${col}">
+      <div class="s-head">
+        <div class="s-name">
+          <span class="rank-badge">${RANK_LETTER[j]}</span>
+          <span>${DIR_NAME[p.id]}</span>
+          <span class="s-rank-tag">${RANK_TAG[j]}</span>
+        </div>
+        <div class="s-weight">${pct(p.weight)}</div>
+      </div>
+      <div class="wt-track"><div class="wt-fill" style="width:${fmt(p.weight * 100, 1)}%"></div></div>
+      <div class="s-grid">
+        <div class="s-row"><span>12:30 目标</span><b>${fmt(endTgt)} (${signed(endTgt - f.price)})</b></div>
+        <div class="s-row"><span>触发条件</span><b>${triggerTxt[p.id]}</b></div>
+        <div class="s-row"><span>失效条件</span><b>${invalidTxt[p.id]}</b></div>
+      </div>
+      <div class="cp-strip">${cpHtml}</div>
+      ${maeHtml}
+    </article>`;
+  }).join("");
+  for (const el of $("cards").querySelectorAll(".s-card")) {
+    el.onclick = () => toggleFocus(Number(el.dataset.rank));
+  }
+
+  draw(seen, loBand, hiBand);
+  renderScores(fullRevealed);
+}
+
+function renderScores(reveal) {
+  const box = $("scores");
+  const s = data.stats[mode];
+  const sc = day.score;
+  if (!reveal) {
+    box.innerHTML = `<div class="sc-lock"><div><strong>评分面板已锁定</strong> · 当前隐藏了实际走势或回放尚未到达 <code>12:30 ET</code>。</div><span>全部 5 个检查点（10:30 / 11:00 / 11:30 / 12:00 / 12:30 ET）揭示后自动展示评分与基准对照</span></div>`;
+    return;
+  }
+  if (!sc || !s || !s.n) {
+    box.innerHTML = `<div class="sc-lock"><div><strong>本日不计入整日评分</strong> · 检查点（10:30 / 11:00 / 11:30 / 12:00 / 12:30 ET）存在缺失 K 线。</div></div>`;
+    return;
+  }
+  const diff = s.mae - s.flat;
+  const diffMean = s.mae - s.mean;
+  const diffCol = diff <= 0 ? "var(--up)" : "var(--down)";
+  const worstAbs = sc.errors.map(Math.abs);
+  const wIdx = worstAbs.indexOf(Math.max(...worstAbs));
+  const stats = [
+    ["首选覆盖 (MAE≤U)", pct(s.top)],
+    ["任一路覆盖 (MAE≤U)", pct(s.any)],
+    ["首选最接近率", pct(s.closest)],
+    ["首选五点 MAE", fmt(s.mae) + " pt"],
+    ["价格不变基准 MAE", fmt(s.flat) + " pt"],
+    ["开盘均值基准 MAE", fmt(s.mean) + " pt"],
+  ];
+  const topTargets = f.paths[0].targets;
+  const maxCheckMae = Math.max(...s.check_mae, 1);
+  const cpCards = data.checks.map((ck, i) => {
+    const actClose = day.actual[ck - 1] ? day.actual[ck - 1][3] : null;
+    const err = sc.errors[i];
+    const barW = Math.min(100, Math.max(6, (s.check_mae[i] / maxCheckMae) * 100));
+    return `<div class="cp-b-card">
+      <div class="cp-b-top"><span>${clock(ck)} ET</span><span>全样本 ${fmt(s.check_mae[i])} pt</span></div>
+      <div class="cp-b-line"><span>首选目标</span><b>${fmt(topTargets[i])}</b></div>
+      <div class="cp-b-line"><span>实际收盘</span><b>${actClose !== null ? fmt(actClose) : "--"}</b></div>
+      <div class="cp-b-line"><span>当日偏差</span><b style="color:${err >= 0 ? "#93c5fd" : "#fda4af"}">${signed(err)} pt</b></div>
+      <div class="cp-bar"><i style="width:${fmt(barW, 1)}%"></i></div>
+    </div>`;
+  }).join("");
+
+  box.innerHTML = `
+    <div class="sc-head">
+      <h2>${mode === "replay" ? "历史重建" : "前向留存"} · ${s.n} 日五点评分与基准对照</h2>
+      <span class="sc-delta" style="color:${diffCol}">首选 MAE 较价格不变基准 ${signed(diff)} pt（较开盘均值 ${signed(diffMean)} pt）</span>
+    </div>
+    <div class="stats-grid">${stats.map(([k, v]) => `<div class="st-box"><small>${k}</small><b>${v}</b></div>`).join("")}</div>
+    <div class="sc-summary">
+      <span>当日五点 MAE：<b>${sc.mae.map((v, i) => `${RANK_LETTER[i]} ${fmt(v)}`).join(" · ")}</b></span>
+      <span>当日基准：<b>价格不变 ${fmt(sc.flat)} · 开盘均值 ${fmt(sc.mean)}</b></span>
+      <span>首选判定：<b>${sc.top ? "已覆盖 (MAE ≤ U)" : "未覆盖 (MAE > U)"}</b>，最大偏差在 <b>${clock(data.checks[wIdx])} ET</b>（实际比首选${sc.errors[wIdx] >= 0 ? "高" : "低"} ${fmt(worstAbs[wIdx])} pt）</span>
+    </div>
+    <div class="cp-bench">${cpCards}</div>
+  `;
+}
+
+function draw(seen, loBand, hiBand) {
+  const svg = $("graph");
+  const w = Math.max(320, svg.clientWidth || 960);
+  const mobile = w < 700;
+  const h = mobile ? 360 : 445;
+
+  const axisW = mobile ? 44 : 58;
+  const gexPanelW = mobile ? 72 : 168;
+  const left = mobile ? 8 : 16;
+  const right = w - axisW - gexPanelW - (mobile ? 8 : 14);
+  const axisX = right + (mobile ? 4 : 8);
+  const gexLeft = right + axisW + (mobile ? 4 : 10);
+  const gx = gexLeft + gexPanelW * 0.5;
+  const gexSpan = gexPanelW * 0.44;
+  const top = mobile ? 36 : 44;
+  const bottom = h - (mobile ? 28 : 34);
+
+  const x = i => left + (right - left) * (i + 7) / 36;
+  const candles = f.opening.concat(seen);
+  const revealedPrices = candles.filter(Boolean).flat().concat(f.paths.flatMap(p => p.targets));
+  const rawLow = Math.min(...revealedPrices);
+  const rawHigh = Math.max(...revealedPrices);
+  const span = Math.max(1, rawHigh - rawLow);
+  const pad = span * 0.11;
+  const yMin = rawLow - pad;
+  const yMax = rawHigh + pad;
+  const y = v => top + (bottom - top) * (yMax - v) / (yMax - yMin);
+
+  const font = mobile ? 10 : 11;
+  let out = `<defs>
+    <filter id="glowA" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.4" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>`;
+  const line = (x1, y1, x2, y2, stroke, width = 1, dash = "", op = 1) => {
+    out += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="${width}" stroke-dasharray="${dash}" stroke-opacity="${op}"/>`;
+  };
+  const rect = (rx, ry, rw, rh, fill, r = 0, op = 1, stroke = "") => {
+    out += `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${Math.max(0, rw).toFixed(1)}" height="${Math.max(0, rh).toFixed(1)}" fill="${fill}" fill-opacity="${op}" rx="${r}"${stroke ? ` stroke="${stroke}" stroke-width="1"` : ""}/>`;
+  };
+  const text = (tx, ty, val, fill = "#8ea3bf", align = "start", size = font, weight = 500) => {
+    out += `<text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" text-anchor="${align}" fill="${fill}" font-family="ui-monospace,Menlo,monospace" font-size="${size}" font-weight="${weight}">${esc(val)}</text>`;
+  };
+
+  // Phase header & backgrounds
+  rect(left, 6, x(0) - left, 22, "#131c2b", 4);
+  rect(x(0), 6, right - x(0), 22, "#112033", 4);
+  text((left + x(0)) / 2, 20.5, mobile ? "开盘实盘" : "09:30–10:05 开盘 (7×5m)", "#9ab0cc", "middle", mobile ? 9.5 : 10.5, 600);
+  text((x(0) + right) / 2, 20.5, mobile ? "10:05–12:30 三路径推演" : "10:05–12:30 ET 锚定推演 · 5 Checkpoints", "#8ec5ff", "middle", mobile ? 9.5 : 10.5, 600);
+
+  rect(left, top, x(0) - left, bottom - top, "#0d1522", 0, 0.75);
+  rect(x(0), top, right - x(0), bottom - top, "#0f1b2c", 0, 0.72);
+  const bands = [[0, 5], [11, 17], [23, 29]];
+  for (const [b1, b2] of bands) {
+    rect(x(b1), top, x(b2) - x(b1), bottom - top, "#132236", 0, 0.34);
+  }
+
+  // Horizontal price grid + axis
+  const tickStep = [1, 2, 5, 10, 15, 20, 25, 50, 100, 200, 500].find(n => n >= span / (mobile ? 6 : 8)) || Math.ceil(span / 7);
+  for (let p = Math.ceil(yMin / tickStep) * tickStep; p <= yMax; p += tickStep) {
+    const py = y(p);
+    if (py < top + 6 || py > bottom - 6) continue;
+    line(left, py, right, py, "#1b283b", 1);
+    text(axisX, py + 3.5, String(Math.round(p)), "#7f96b3", "start", font);
+  }
+
+  // Vertical time grid & checkpoint markers
+  for (const i of [-7, 0, ...data.checks]) {
+    const px = x(i);
+    const isAnchor = i === 0;
+    line(px, top, px, bottom, isAnchor ? "#93c5fd" : "#223248", isAnchor ? 1.25 : 1, isAnchor ? "4 3" : "2 4", isAnchor ? 0.75 : 0.8);
+    if (!mobile || [-7, 0, 11, 23, 29].includes(i)) {
+      text(px, bottom + 17, clock(i), isAnchor ? "#dbeafe" : "#8096b2", i === -7 ? "start" : "middle", mobile ? 9.5 : 10.5, isAnchor ? 700 : 500);
+    }
+  }
+
+  // +/- 0.5U trigger corridor + 10:05 anchor line + strongest visible walls
+  const yHiB = y(hiBand);
+  const yLoB = y(loBand);
+  rect(x(0), Math.min(yHiB, yLoB), right - x(0), Math.abs(yLoB - yHiB), "#3b82f6", 0, 0.08);
+  line(x(0), yHiB, right, yHiB, "#3b82f6", 1, "3 4", 0.45);
+  line(x(0), yLoB, right, yLoB, "#3b82f6", 1, "3 4", 0.45);
+  line(left, y(f.price), right, y(f.price), "#93c5fd", 1, "2 4", 0.65);
+
+  const strongest = side => f.nodes.filter(([k]) => (k - f.price) * side > 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))[0];
+  for (const [node, labelPrefix] of [[strongest(1), "+GEX墙"], [strongest(-1), "-GEX墙"]]) {
+    if (!node) continue;
+    const ny = y(node[0]);
+    if (ny >= top + 6 && ny <= bottom - 6) {
+      const nCol = node[1] >= 0 ? "#34d399" : "#fb7185";
+      line(left, ny, right, ny, nCol, 1, "6 4", 0.36);
+      if (!mobile) {
+        text(left + 4, ny - 3, `${fmt(node[0], 0)} · ${dollars(node[1])}`, nCol, "start", 9.5, 600);
+      }
+    }
+  }
+
+  // Anchor price badge on axis
+  const ay = Math.max(top + 9, Math.min(bottom - 9, y(f.price)));
+  rect(axisX - 2, ay - 8, axisW - 4, 16, "#1b3352", 4, 1, "#5c8cc7");
+  text(axisX + 3, ay + 3.5, fmt(f.price, 1), "#e6f2ff", "start", mobile ? 9.5 : 10, 700);
+
+  // Candlesticks (opening 7 + revealed actual)
+  const cw = Math.max(2.6, Math.min((x(1) - x(0)) * 0.62, 13));
+  candles.forEach((b, j) => {
+    if (!b) return;
+    const [o, hi, lo, c] = b;
+    const mid = x(j - 6.5);
+    const col = c >= o ? "#34d399" : "#fb7185";
+    line(mid, y(hi), mid, y(lo), col, 1.2);
+    rect(mid - cw / 2, y(Math.max(o, c)), cw, Math.max(1.6, Math.abs(y(o) - y(c))), col, 0.8);
+  });
+
+  // 3 Forecast paths + diamond checkpoints + collision-free 12:30 tags
+  const endTags = f.paths.map((p, j) => ({
+    j,
+    p,
+    rawY: y(p.targets.at(-1)),
+    tagY: y(p.targets.at(-1)),
+  })).sort((a, b) => a.rawY - b.rawY);
+  const minEndGap = 18;
+  for (let k = 1; k < endTags.length; k++) {
+    if (endTags[k].tagY - endTags[k - 1].tagY < minEndGap) {
+      endTags[k].tagY = endTags[k - 1].tagY + minEndGap;
+    }
+  }
+  for (let k = endTags.length - 1; k >= 0; k--) {
+    if (endTags[k].tagY > bottom - 10) endTags[k].tagY = bottom - 10;
+    if (k > 0 && endTags[k].tagY - endTags[k - 1].tagY < minEndGap) {
+      endTags[k - 1].tagY = endTags[k].tagY - minEndGap;
+    }
+    if (endTags[k].tagY < top + 10) endTags[k].tagY = top + 10;
+  }
+
+  // Draw non-focused paths first so Rank A / focused path sits on top
+  const drawOrder = [2, 1, 0].sort((a, b) => (focusRank === a ? 1 : 0) - (focusRank === b ? 1 : 0));
+  for (const j of drawOrder) {
+    const p = f.paths[j];
+    const col = DIR_COLOR[p.id] || "#60a5fa";
+    const dimmed = focusRank !== null && focusRank !== j;
+    const op = dimmed ? 0.2 : 1;
+    const pts = [[x(0), y(f.price)], ...p.targets.map((v, k) => [x(data.checks[k]), y(v)])];
+    const width = j === 0 || focusRank === j ? 2.7 : 2.0;
+    const filt = j === 0 && !dimmed ? ' filter="url(#glowA)"' : "";
+    out += `<polyline fill="none" points="${pts.map(pt => pt.map(v => v.toFixed(1)).join(",")).join(" ")}" stroke="${col}" stroke-width="${width}" stroke-linejoin="round" stroke-dasharray="${RANK_DASH[j]}" stroke-opacity="${op}"${filt}/>`;
+    for (const [px, py] of pts.slice(1)) {
+      out += `<polygon points="${px.toFixed(1)},${(py - 4).toFixed(1)} ${(px + 4).toFixed(1)},${py.toFixed(1)} ${px.toFixed(1)},${(py + 4).toFixed(1)} ${(px - 4).toFixed(1)},${py.toFixed(1)}" fill="#0a111c" fill-opacity="${op}" stroke="${col}" stroke-width="1.8" stroke-opacity="${op}"/>`;
+    }
+    const endInfo = endTags.find(item => item.j === j);
+    const [ex, ey] = pts.at(-1);
+    const ty = endInfo ? endInfo.tagY : ey;
+    const tagW = mobile ? 20 : 62;
+    const tagTxt = mobile ? RANK_LETTER[j] : `${RANK_LETTER[j]} ${fmt(p.targets.at(-1), 0)}`;
+    if (Math.abs(ty - ey) > 2) line(ex + 2, ey, ex - tagW - 3, ty, col, 1, "2 2", op * 0.7);
+    rect(ex - tagW - (mobile ? 4 : 6), ty - 8.5, tagW, 17, col, 4, dimmed ? 0.25 : 0.96);
+    text(ex - (mobile ? 4 : 6) - tagW / 2, ty + 3.5, tagTxt, "#090d14", "middle", mobile ? 10 : 10.5, 700);
+  }
+
+  // 10:05 anchor marker
+  out += `<circle cx="${x(0).toFixed(1)}" cy="${y(f.price).toFixed(1)}" r="4.6" fill="#ffffff" stroke="#1e3a5f" stroke-width="2"/>`;
+
+  // Active replay playhead & current bar axis pill
+  if (seen.length > 0 && t > 0) {
+    const cur = seen.at(-1);
+    if (t < 29) {
+      line(x(t), top, x(t), bottom, "#67e8f9", 1.35, "", 0.9);
+      rect(x(t) - 18, top - 16, 36, 15, "#102a3d", 4, 1, "#38bdf8");
+      text(x(t), top - 5.5, clock(t), "#7dd3fc", "middle", 9.5, 700);
+    }
+    if (cur) {
+      const cy = Math.max(top + 9, Math.min(bottom - 9, y(cur[3])));
+      const cCol = cur[3] >= f.price ? "#113d30" : "#441724";
+      const cBdr = cur[3] >= f.price ? "#34d399" : "#fb7185";
+      rect(axisX - 2, cy - 8, axisW - 4, 16, cCol, 4, 1, cBdr);
+      text(axisX + 3, cy + 3.5, fmt(cur[3], 1), "#ffffff", "start", mobile ? 9.5 : 10, 700);
+    }
+  }
+
+  // Right-side 1:1 Y-aligned 0DTE GEX Panel
+  rect(gexLeft, 6, gexPanelW, 22, "#131c2b", 4);
+  text(gx, 20.5, mobile ? "0DTE GEX" : "0DTE GEX ($M)", "#cbd8eb", "middle", mobile ? 9.5 : 10.5, 600);
+  rect(gexLeft, top, gexPanelW, bottom - top, "#0c131f", 4, 0.85, "#1b283b");
+  line(gx, top + 4, gx, bottom - 4, "#2d405a", 1);
+
+  const visibleNodes = f.nodes.filter(([k]) => y(k) >= top + 4 && y(k) <= bottom - 4);
+  const absTotal = f.nodes.reduce((sum, n) => sum + Math.abs(n[1]), 0) || 1;
+  const maxG = Math.max(...f.nodes.map(n => Math.abs(n[1])), 1);
+  const minGap = visibleNodes.length > 1
+    ? Math.min(14, ...visibleNodes.slice(1).map(([k], idx) => y(visibleNodes[idx][0]) - y(k)))
+    : 12;
+  const barH = Math.max(2, Math.min(9, minGap * 0.72));
+
+  let lastLabelY = Infinity;
+  const sortedVis = [...visibleNodes].sort((a, b) => b[0] - a[0]);
+  for (const [k, g] of sortedVis) {
+    const ny = y(k);
+    const barW = Math.max(2, gexSpan * Math.abs(g) / maxG);
+    const col = g >= 0 ? "#34d399" : "#fb7185";
+    rect(g < 0 ? gx - barW : gx, ny - barH / 2, barW, barH, col, 1.5, 0.88);
+    if (!mobile && Math.abs(ny - lastLabelY) >= 13) {
+      const align = g < 0 ? "start" : "end";
+      const lx = g < 0 ? gx + 5 : gx - 5;
+      text(lx, ny + 3.2, `${Math.round(k)}`, "#9cb1cb", align, 9.5, 600);
+      lastLabelY = ny;
+    }
+  }
+  text(gx, bottom + 17, mobile ? `可见 ${visibleNodes.length}/${f.nodes.length}` : `可见 ${visibleNodes.length}/${f.nodes.length} · 缺未知`, "#7c91ad", "middle", mobile ? 9 : 10);
+
+  out += `<g id="cross"></g>`;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.setAttribute("height", String(h));
+  svg.innerHTML = out;
+  plot = { x, y, top, bottom, left, right, w, h, gx, gexLeft, candles, visibleNodes, absTotal };
+}
+
+$("graph").onpointermove = e => {
+  if (!plot) return;
+  const { x, y, top, bottom, left, right, w, gx, gexLeft, candles, visibleNodes, absTotal } = plot;
+  const rectEl = $("graph").getBoundingClientRect();
+  const px = e.clientX - rectEl.left;
+  const py = e.clientY - rectEl.top;
+  const tip = $("tip");
+  let html = "";
+  let crossHtml = "";
+  let anchorX = px;
+
+  if (px >= gexLeft && visibleNodes.length) {
+    const [k, g] = visibleNodes.reduce((best, cur) => Math.abs(y(cur[0]) - py) < Math.abs(y(best[0]) - py) ? cur : best);
+    const ny = y(k);
+    const col = g >= 0 ? "#34d399" : "#fb7185";
+    crossHtml = `<line x1="${left}" y1="${ny.toFixed(1)}" x2="${(w - 6).toFixed(1)}" y2="${ny.toFixed(1)}" stroke="${col}" stroke-dasharray="3 3" stroke-opacity="0.8"/>`;
+    html = `<div class="tip-hd">0DTE GEX 节点 · ${fmt(k, 0)}</div>
+      <div class="tip-row"><span>净 GEX</span><b style="color:${col}">${dollars(g)} USD</b></div>
+      <div class="tip-row"><span>占可见总量</span><b>${pct(Math.abs(g) / absTotal)}</b></div>
+      <div class="tip-row"><span>距 10:05 锚点</span><b>${signed(k - f.price, 1)} pt</b></div>`;
+    anchorX = gx;
+  } else if (px <= right + 8) {
+    const step = Math.min(29, Math.max(-6, Math.round((px - x(0)) / (x(1) - x(0)))));
+    const bar = candles[step + 6];
+    const cx = x(step);
+    anchorX = cx;
+    crossHtml = `<line x1="${cx.toFixed(1)}" y1="${top}" x2="${cx.toFixed(1)}" y2="${bottom}" stroke="#93c5fd" stroke-dasharray="3 4" stroke-opacity="0.75"/>`;
+    html = `<div class="tip-hd">${clock(step)} ET${step <= 0 ? "（开盘）" : ""}</div>`;
+    if (bar) {
+      const chgCol = bar[3] >= bar[0] ? "#34d399" : "#fb7185";
+      html += `<div class="tip-row"><span>开 / 高</span><b>${fmt(bar[0])} / ${fmt(bar[1])}</b></div>
+        <div class="tip-row"><span>低 / 收</span><b style="color:${chgCol}">${fmt(bar[2])} / ${fmt(bar[3])}</b></div>`;
+    } else if (step > 0) {
+      html += `<div class="tip-row"><span>实际 K 线</span><b style="color:#677b96">未揭示</b></div>`;
+    }
+    if (step > 0) {
+      html += f.paths.map((p, j) => `<div class="tip-row"><span style="color:${DIR_COLOR[p.id]}">${RANK_LETTER[j]} ${DIR_NAME[p.id]}</span><b>${fmt(targetAt(p, step))}</b></div>`).join("");
+    }
+  } else {
+    $("tip").hidden = true;
+    $("cross").replaceChildren();
+    return;
+  }
+
+  $("cross").innerHTML = crossHtml;
+  tip.innerHTML = html;
+  tip.hidden = false;
+  const tx = anchorX > w * 0.55 ? anchorX - tip.offsetWidth - 12 : anchorX + 12;
+  tip.style.left = Math.max(6, Math.min(w - tip.offsetWidth - 6, tx)) + "px";
+  tip.style.top = Math.max(top, Math.min(bottom - tip.offsetHeight, py - 28)) + "px";
+};
+
+$("graph").onpointerleave = () => {
+  $("tip").hidden = true;
+  $("cross").replaceChildren();
+};
+
+function setStep(next) {
+  if (!last) return;
+  const clamped = Math.max(0, Math.min(last, next));
+  if (clamped === t) return;
+  stop();
+  t = clamped;
+  render();
+}
+
+function stepBy(delta) {
+  setStep(t + delta);
+}
+
+function togglePlay() {
+  if (!last) return;
+  if (timer) {
+    stop();
+    return;
+  }
+  if (t >= last) t = 0;
+  $("play").textContent = "❚❚ 暂停";
+  render();
+  timer = setInterval(() => {
+    if (++t >= last) stop();
+    render();
+  }, SPEEDS[speedIdx].ms);
+}
+
+$("play").onclick = togglePlay;
+$("prev").onclick = () => selectDay(index - 1);
+$("next").onclick = () => selectDay(index + 1);
+$("date").onchange = e => selectDay(Number(e.target.value));
+$("seek").oninput = e => { stop(); t = Number(e.target.value); render(); };
+$("show").onchange = () => { stop(); render(); };
+$("toAnchor").onclick = () => setStep(0);
+$("end").onclick = () => setStep(last);
+$("stepBack").onclick = () => stepBy(-1);
+$("stepFwd").onclick = () => stepBy(1);
+$("speed").onclick = () => {
+  speedIdx = (speedIdx + 1) % SPEEDS.length;
+  $("speed").textContent = SPEEDS[speedIdx].label;
+  if (timer) {
+    stop();
+    togglePlay();
+  }
+};
+for (const id of ["replay", "forward"]) {
+  $(id).onclick = () => selectMode(id);
+}
+
+document.addEventListener("keydown", e => {
+  if ($("view").hidden || e.altKey || e.ctrlKey || e.metaKey) return;
+  const el = document.activeElement;
+  const tag = el ? el.tagName : "";
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || (el && el.isContentEditable)) return;
+  if (e.code === "Space") {
+    if (tag === "BUTTON") return;
+    e.preventDefault();
+    togglePlay();
+  } else if (e.key === "ArrowLeft" && last) {
+    e.preventDefault();
+    stepBy(-1);
+  } else if (e.key === "ArrowRight" && last) {
+    e.preventDefault();
+    stepBy(1);
+  } else if (e.key === "[" && index > 0) {
+    selectDay(index - 1);
+  } else if (e.key === "]" && index < days.length - 1) {
+    selectDay(index + 1);
+  }
+});
+
+window.addEventListener("resize", () => {
+  if (!$("view").hidden) render();
+});
+
+async function load() {
+  if (timer || (document.hidden && data)) return;
+  try {
+    const response = snapshot ? null : await fetch("/api/forecast", { cache: "no-store" });
+    if (response && !response.ok) throw Error("HTTP " + response.status);
+    const initial = !data;
+    data = snapshot || await response.json();
+    selectMode(initial ? (data.forward && data.forward.length ? "forward" : "replay") : mode, !initial);
+  } catch {
+    stop();
+    $("view").hidden = true;
+    $("message").hidden = false;
+    $("message").innerHTML = `<h3>无法读取本地预测归档</h3><p>已暂停自动刷新，请检查研究目录权限与 <code>spx_forecast_v1.json</code> / <code>index.sqlite3</code> 完整性。</p>`;
+  }
+}
+
+load();
+if (!snapshot) setInterval(load, 60000);
+</script>
+</body>
+</html>
