@@ -42,6 +42,8 @@ def replay_pair(row, observations, *, legacy=False):
     cfg = FlowConfig()
     expected = json.loads(json.dumps(asdict(cfg)))
     opened, closed = instant(row["opened_at"]), instant(row["closed_at"])
+    if closed < opened:
+        raise ValueError("INVALID_CLOSED_ORDER")
     if not 0 <= (opened - instant(row["open_quote_at"])).total_seconds() <= cfg.max_quote_age_sec:
         raise ValueError("INVALID_ENTRY_TIME")
     if not (opened.astimezone(ET).date().isoformat() == row["session_date_et"]
@@ -123,18 +125,44 @@ def replay_pair(row, observations, *, legacy=False):
                 wide_holds=wide, baseline=a, o2=b, delta_usd=round(b["net_usd"] - a["net_usd"], 2))
 
 
-def paired_report(state_dir, as_of, *, legacy=False):
+def _classify_archive_exception(exc: Exception) -> str:
+    if isinstance(exc, sqlite3.Error):
+        msg = str(exc).lower()
+        if "no such table" in msg:
+            return "MISSING_TABLE"
+        if "locked" in msg or "busy" in msg:
+            return "LOCK_TIMEOUT"
+        if "not a database" in msg or "malformed" in msg or "corrupt" in msg:
+            return "CORRUPT_DB"
+        return "ARCHIVE_READ_ERROR"
+    return "CORRUPT_SHARD"
+
+
+def paired_report(
+    state_dir,
+    as_of,
+    *,
+    legacy=False,
+    position_ids=None,
+    session_date_et=None,
+    include_per_position_excluded=False,
+    archive_status=None,
+):
     """Use only closed MAIN rows and evidence visible as of the explicit cutoff."""
     cutoff = instant(as_of)
     root = Path(state_dir)
     target = LEGACY_STRATEGY_VERSION if legacy else STRATEGY_VERSION
+    want_ids = set(position_ids) if position_ids is not None else None
     rows, missing, skipped = [], Counter(), 0
+    per_position_excluded: dict[str, str] = {}
     with closing(sqlite3.connect((root / "flow_book.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         for r in db.execute(
             "SELECT * FROM positions WHERE ledger='MAIN' AND status='CLOSED' ORDER BY position_id"
         ):
             row = dict(r)
+            if want_ids is not None and row.get("position_id") not in want_ids:
+                continue
             version = row.get("strategy_version") or LEGACY_STRATEGY_VERSION
             try:
                 if instant(row["closed_at"]) > cutoff:
@@ -142,6 +170,8 @@ def paired_report(state_dir, as_of, *, legacy=False):
             except (ValueError, TypeError, OverflowError):
                 if version == target:
                     missing["INVALID_CLOSED_AT"] += 1
+                    if row.get("position_id"):
+                        per_position_excluded[str(row["position_id"])] = "INVALID_CLOSED_AT"
                 continue
             if version != target:
                 skipped += 1
@@ -150,27 +180,44 @@ def paired_report(state_dir, as_of, *, legacy=False):
     selected = {r["position_id"] for r in rows}
     paths = defaultdict(list)
     invalid_paths = set()
-    if (root / "research/index.sqlite3").is_file():
-        with closing(ResearchArchive(root / "research", read_only=True)) as archive:
-            for env in archive.read_latest_records(dataset="flow_exit_observation", latest_only=False):
-                payload = env.get("payload")
-                pid = payload.get("position_id") if isinstance(payload, dict) else None
-                if not isinstance(pid, str) or pid not in selected:
-                    continue
-                try:
-                    if instant(env.get("received_at_utc")) <= cutoff:
-                        paths[pid].append(env)
-                except (ValueError, OverflowError):
-                    invalid_paths.add(pid)
+    archive_error: str | None = None
+    if archive_status is not None and archive_status not in ("OK", "MISSING_ARCHIVE"):
+        archive_error = str(archive_status)
+    elif (root / "research/index.sqlite3").is_file() and selected:
+        query_sessions = [session_date_et] if session_date_et is not None else sorted({str(r["session_date_et"]) for r in rows if r.get("session_date_et")})
+        try:
+            with closing(ResearchArchive(root / "research", read_only=True)) as archive:
+                envelopes = []
+                if session_date_et is not None or want_ids is not None:
+                    for sess in query_sessions:
+                        envelopes.extend(archive.read_latest_records(dataset="flow_exit_observation", session_date_et=sess, latest_only=False))
+                else:
+                    envelopes = archive.read_latest_records(dataset="flow_exit_observation", latest_only=False)
+                for env in envelopes:
+                    payload = env.get("payload")
+                    pid = payload.get("position_id") if isinstance(payload, dict) else None
+                    if not isinstance(pid, str) or pid not in selected:
+                        continue
+                    try:
+                        if instant(env.get("received_at_utc")) <= cutoff:
+                            paths[pid].append(env)
+                    except (ValueError, OverflowError):
+                        invalid_paths.add(pid)
+        except (sqlite3.Error, OSError, EOFError, ValueError, KeyError, TypeError) as exc:
+            archive_error = _classify_archive_exception(exc)
     pairs = []
     daily = defaultdict(Counter)
     for row in rows:
         try:
+            if archive_error is not None:
+                raise ValueError(archive_error)
             if row["position_id"] in invalid_paths:
                 raise ValueError("INVALID_OBSERVATION_TIME")
             pair = replay_pair(row, paths[row["position_id"]], legacy=legacy)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
-            missing[str(exc)] += 1
+            reason_code = str(exc)
+            missing[reason_code] += 1
+            per_position_excluded[str(row["position_id"])] = reason_code
             continue
         pairs.append(pair)
         day = daily[pair["day"]]
@@ -180,13 +227,18 @@ def paired_report(state_dir, as_of, *, legacy=False):
                 key = f"{arm}_{metric}"
                 day[key] = round(day[key] + pair[arm][metric], 2)
         day["delta_usd"] = round(day["o2_net_usd"] - day["baseline_net_usd"], 2)
-    return dict(experiment=LEGACY_EXPERIMENT if legacy else EXPERIMENT, as_of_utc=cutoff.isoformat(), advisory_only=True,
-                status="PARTIAL" if missing else ("PAIRED" if pairs else "NO_SAMPLE"),
-                strategy_version=target, other_version_skipped=skipped,
-                closed_main=len(rows) + missing["INVALID_CLOSED_AT"], paired=len(pairs),
-                excluded=missing, daily=daily, pairs=pairs,
-                stress_extra_usd_per_contract=STRESS_USD_PER_CONTRACT,
-                paired_delta_usd=round(sum(p["delta_usd"] for p in pairs), 2) if pairs else None)
+    out = dict(experiment=LEGACY_EXPERIMENT if legacy else EXPERIMENT, as_of_utc=cutoff.isoformat(), advisory_only=True,
+               status="PARTIAL" if (missing or archive_error) else ("PAIRED" if pairs else "NO_SAMPLE"),
+               strategy_version=target, other_version_skipped=skipped,
+               closed_main=len(rows) + missing["INVALID_CLOSED_AT"], paired=len(pairs),
+               excluded=missing, daily=daily, pairs=pairs,
+               stress_extra_usd_per_contract=STRESS_USD_PER_CONTRACT,
+               paired_delta_usd=round(sum(p["delta_usd"] for p in pairs), 2) if pairs else None)
+    if archive_error is not None:
+        out["archive_error"] = archive_error
+    if include_per_position_excluded:
+        out["per_position_excluded"] = per_position_excluded
+    return out
 
 
 def main():

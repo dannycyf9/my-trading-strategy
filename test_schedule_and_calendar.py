@@ -127,6 +127,43 @@ class ScheduleAndCalendarTests(unittest.TestCase):
         xml_text = plistlib.dumps(plist_data).decode("utf-8")
         self.assertNotIn("DISCORD_PULSE_WEBHOOK_URL", xml_text)
 
+    def test_build_trade_review_plist_dual_et_slots(self):
+        pt = ZoneInfo("America/Los_Angeles")
+        sample_now = datetime(2026, 12, 14, 8, 0, tzinfo=pt)
+        hour, minute = default_local_start_hm(sample_now, service="trade-review")
+        self.assertEqual((hour, minute), (13, 20))
+
+        plist_data = build_plist_dict(
+            Path("/tmp/repo"),
+            "/usr/bin/python3",
+            hour,
+            minute,
+            service="trade-review",
+            enabled_since="2026-12-14",
+        )
+        self.assertEqual(plist_data["Label"], "com.mytradingstrategy.daily-trade-review")
+        self.assertEqual(
+            plist_data["ProgramArguments"],
+            [
+                "/usr/bin/caffeinate",
+                "-ims",
+                "/usr/bin/python3",
+                "/tmp/repo/daily_trade_review.py",
+                "--scheduled",
+                "--send",
+                "--enabled-since",
+                "2026-12-14",
+            ],
+        )
+        # Expect both 13:20 ET (10:20 PT) and 16:20 ET (13:20 PT) for weekdays 1..5 -> 10 calendar entries
+        expected_slots = (
+            [{"Weekday": d, "Hour": 10, "Minute": 20} for d in range(1, 6)]
+            + [{"Weekday": d, "Hour": 13, "Minute": 20} for d in range(1, 6)]
+        )
+        self.assertEqual(plist_data["StartCalendarInterval"], expected_slots)
+        xml_text = plistlib.dumps(plist_data).decode("utf-8")
+        self.assertNotIn("DISCORD_REPORT_WEBHOOK_URL", xml_text)
+
 
 if __name__ == "__main__":
     unittest.main()

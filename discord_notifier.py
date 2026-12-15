@@ -332,6 +332,165 @@ def build_payload(event: dict) -> dict:
     }
 
 
+def _strict_webhook_url(channel: str = "report") -> str:
+    """Resolve ONLY the channel's dedicated webhook variable with zero fallback."""
+    env_vars = CHANNEL_ENV_VARS.get(channel)
+    if not env_vars:
+        raise DeliveryError("unknown Discord channel")
+    primary_var = env_vars[0]
+    try:
+        url = get_secret(primary_var) or ""
+    except SecretError as exc:
+        raise DeliveryError(str(exc)) from None
+    if not url or not WEBHOOK_RE.fullmatch(url):
+        raise DeliveryError(f"{primary_var} is missing or invalid")
+    return url
+
+
+def utf16_len(text: str) -> int:
+    return len(str(text or "").encode("utf-16-le")) // 2
+
+
+def validate_embed_budget(
+    payload: dict,
+    *,
+    max_fields: int = 12,
+    max_field_value: int = 900,
+    max_embed_total: int = 4800,
+) -> dict[str, int]:
+    """Ensure a Discord webhook payload stays strictly within safe mobile & API budgets."""
+    if payload.get("allowed_mentions") != {"parse": []}:
+        raise ValueError("allowed_mentions must disable all parses")
+    embeds = payload.get("embeds")
+    if not isinstance(embeds, list) or not embeds:
+        raise ValueError("payload must include embeds")
+    max_used = 0
+    for emb in embeds:
+        fields = emb.get("fields") or []
+        if len(fields) > max_fields:
+            raise ValueError(f"embed exceeds max_fields ({len(fields)} > {max_fields})")
+        total = utf16_len(emb.get("title") or "") + utf16_len(emb.get("description") or "")
+        footer = emb.get("footer") or {}
+        total += utf16_len(footer.get("text") or "")
+        for fld in fields:
+            fname = str(fld.get("name") or "")
+            fval = str(fld.get("value") or "")
+            if utf16_len(fname) > 256:
+                raise ValueError("field name exceeds 256 UTF-16 units")
+            if utf16_len(fval) > max_field_value:
+                raise ValueError(f"field '{fname}' exceeds {max_field_value} UTF-16 units")
+            total += utf16_len(fname) + utf16_len(fval)
+        if total > max_embed_total:
+            raise ValueError(f"embed total UTF-16 length {total} exceeds {max_embed_total}")
+        max_used = max(max_used, total)
+    return {"utf16_total": max_used, "fields_count": len(embeds[0].get("fields") or [])}
+
+
+def deliver_strict(
+    event: dict,
+    *,
+    db_path: str = "state/discord_events.sqlite3",
+    opener=_open_no_redirect,
+    channel: str = "report",
+) -> dict[str, object]:
+    """Strictly route to dedicated channel webhook and return structured delivery status + message_id."""
+    payload = build_payload(event)
+    validate_embed_budget(payload)
+    url = _strict_webhook_url(channel)
+    key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS deliveries "
+            "(event_key TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
+        if "message_id" not in cols:
+            conn.execute("ALTER TABLE deliveries ADD COLUMN message_id TEXT")
+        conn.row_factory = sqlite3.Row
+        prior = conn.execute(
+            "SELECT status, message_id FROM deliveries WHERE event_key = ?", (key,)
+        ).fetchone()
+        if prior:
+            p_status = str(prior["status"])
+            if p_status == "sent":
+                return {"status": "already_sent", "event_key": key, "message_id": prior["message_id"]}
+            if not p_status.startswith("rejected_"):
+                return {
+                    "status": "uncertain",
+                    "event_key": key,
+                    "message_id": prior["message_id"],
+                    "reason": f"prior delivery state is {p_status}; inspect Discord before retry",
+                }
+            conn.execute(
+                "UPDATE deliveries SET status = 'sending', updated_at = ? WHERE event_key = ?",
+                (datetime.now(timezone.utc).isoformat(), key),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO deliveries (event_key, status, updated_at) VALUES (?, 'sending', ?)",
+                (key, datetime.now(timezone.utc).isoformat()),
+            )
+        conn.commit()
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            url + "?wait=true",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "DiscordBot (https://github.com/dannycyf9/my-trading-strategy, 0.3)",
+            },
+            method="POST",
+        )
+        try:
+            with opener(request, timeout=20) as response:
+                reply = json.load(response)
+            msg_id = str(reply.get("id") or "").strip() if isinstance(reply, dict) else ""
+            if not msg_id:
+                return {"status": "uncertain", "event_key": key, "reason": "Discord response lacks message ID"}
+        except urllib.error.HTTPError as exc:
+            headers = exc.headers
+            retry_after = headers.get("Retry-After") if headers else None
+            code = _discord_error_code(exc)
+            if 400 <= exc.code < 500:
+                conn.execute(
+                    "UPDATE deliveries SET status = ?, updated_at = ? WHERE event_key = ?",
+                    (f"rejected_{exc.code}", datetime.now(timezone.utc).isoformat(), key),
+                )
+                conn.commit()
+                if exc.code == 429:
+                    return {
+                        "status": "rate_limited",
+                        "http_status": 429,
+                        "retry_after_raw": retry_after,
+                        "discord_code": code,
+                        "event_key": key,
+                    }
+                return {
+                    "status": "rejected_4xx",
+                    "http_status": exc.code,
+                    "discord_code": code,
+                    "event_key": key,
+                }
+            return {
+                "status": "uncertain",
+                "http_status": exc.code,
+                "discord_code": code,
+                "event_key": key,
+            }
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            return {"status": "uncertain", "event_key": key, "reason": "network timeout or parse error"}
+
+        conn.execute(
+            "UPDATE deliveries SET status = 'sent', message_id = ?, updated_at = ? WHERE event_key = ?",
+            (msg_id, datetime.now(timezone.utc).isoformat(), key),
+        )
+        conn.commit()
+    return {"status": "sent", "event_key": key, "message_id": msg_id}
+
+
 def _webhook_url(channel: str = "spx") -> str:
     env_vars = CHANNEL_ENV_VARS.get(channel)
     if not env_vars:

@@ -14,7 +14,7 @@ import os
 import plistlib
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -65,6 +65,16 @@ SERVICES = {
         "stdout": "junkman_distiller.stdout.log",
         "stderr": "junkman_distiller.stderr.log",
     },
+    "trade-review": {
+        "label": "com.mytradingstrategy.daily-trade-review",
+        "script": "daily_trade_review.py",
+        "args": ["--scheduled", "--send"],
+        "et_hour": 16,
+        "et_minute": 20,
+        "et_times": ((13, 20), (16, 20)),
+        "stdout": "daily_trade_review.stdout.log",
+        "stderr": "daily_trade_review.stderr.log",
+    },
 }
 
 
@@ -85,27 +95,50 @@ def default_local_start_hm(now: datetime | None = None, service: str = "spx") ->
 
 
 def build_plist_dict(
-    repo_dir: Path, python_bin: str, hour: int, minute: int, service: str = "spx"
+    repo_dir: Path,
+    python_bin: str,
+    hour: int,
+    minute: int,
+    service: str = "spx",
+    enabled_since: str | None = None,
 ) -> dict:
     if service not in SERVICES:
         raise ValueError(f"unknown service: {service}")
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("hour must be 0..23 and minute must be 0..59")
     spec = SERVICES[service]
-    calendar_interval: Any = (
-        {"Hour": hour, "Minute": minute}
-        if spec.get("everyday")
-        else [{"Weekday": day, "Hour": hour, "Minute": minute} for day in range(1, 6)]
-    )
+    et_times = spec.get("et_times")
+    if et_times:
+        delta_min = (hour * 60 + minute) - (int(spec["et_hour"]) * 60 + int(spec["et_minute"]))
+        local_slots = [
+            (((int(eh) * 60 + int(em) + delta_min) % 1440) // 60, ((int(eh) * 60 + int(em) + delta_min) % 1440) % 60)
+            for eh, em in et_times
+        ]
+        calendar_interval = [
+            {"Weekday": day, "Hour": lh, "Minute": lm}
+            for lh, lm in local_slots
+            for day in range(1, 6)
+        ]
+    else:
+        calendar_interval = (
+            {"Hour": hour, "Minute": minute}
+            if spec.get("everyday")
+            else [{"Weekday": day, "Hour": hour, "Minute": minute} for day in range(1, 6)]
+        )
+    prog_args = [
+        "/usr/bin/caffeinate",
+        "-ims",
+        python_bin,
+        str(repo_dir / spec["script"]),
+        *spec.get("args", ["--watch", "--shadow", "--discord"]),
+    ]
+    if service == "trade-review":
+        eff_enabled = enabled_since or datetime.now(ET).date().isoformat()
+        date.fromisoformat(eff_enabled)
+        prog_args.extend(["--enabled-since", eff_enabled])
     return {
         "Label": spec["label"],
-        "ProgramArguments": [
-            "/usr/bin/caffeinate",
-            "-ims",
-            python_bin,
-            str(repo_dir / spec["script"]),
-            *spec.get("args", ["--watch", "--shadow", "--discord"]),
-        ],
+        "ProgramArguments": prog_args,
         "WorkingDirectory": str(repo_dir),
         "StartCalendarInterval": calendar_interval,
         "StandardOutPath": str(repo_dir / "logs" / spec["stdout"]),
@@ -136,6 +169,7 @@ def main() -> int:
                         help="which monitor LaunchAgent to manage (default: spx)")
     parser.add_argument("--hour", type=int, help="override local start hour (0-23)")
     parser.add_argument("--minute", type=int, help="override local start minute (0-59)")
+    parser.add_argument("--enabled-since", help="earliest YYYY-MM-DD eligible for trade-review catch-up (default: today ET)")
     args = parser.parse_args()
 
     label = SERVICES[args.service]["label"]
@@ -145,7 +179,7 @@ def main() -> int:
     target_plist = plist_path(args.service)
 
     if args.preview:
-        payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service)
+        payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service, enabled_since=args.enabled_since)
         print(plistlib.dumps(payload).decode("utf-8"), end="")
         return 0
 
@@ -185,7 +219,7 @@ def main() -> int:
     # --install
     (REPO_DIR / "logs").mkdir(parents=True, exist_ok=True)
     target_plist.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service)
+    payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service, enabled_since=args.enabled_since)
     target_plist.write_bytes(plistlib.dumps(payload))
 
     _run_launchctl(["bootout", f"{domain}/{label}"])
