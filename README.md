@@ -32,7 +32,7 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
 
 **数据范围与费用**。脚本从 Git 对象导出暂存于临时目录的已提交源码快照，含根目录 Python、Markdown、HTML、.gitignore 和作为普通文本的项目技能，以及指定版本的代码差异。只发送交接单隐私分隔符前的文字。不会复制工作区的 .env、行情分片、账本或本地归档。内置检查覆盖常见 Nightwatch 密钥前缀及无引号的环境变量赋值等部分格式，送审前仍需核对全部快照及差异。审查进程通过 [Codex 配置项](https://developers.openai.com/codex/config-reference/) `web_search="disabled"` 关闭网页搜索。CLI 只读沙箱不承诺隔离所有本机读取。仅对可信项目使用。需要已登录的 Codex CLI，正式调用仍需连接模型服务并使用额度，最长等待 15 分钟。运行 `python3 -B -m unittest test_agent_review` 可离线检查协作流程。
 
-## 多引擎架构总览（统一 Nightwatch 只读接口｜月配额可控）
+## 多引擎架构总览（盘中 Nightwatch 优先｜历史 K 线独立补缺）
 
 本仓库现包含三套相互隔离的盘中研究与本地影子模拟引擎，均采用零外部依赖的 Python 3 标准库实现，并通过三个错峰 `LaunchAgent` 在每个交易日开盘前自动就绪：
 
@@ -49,7 +49,7 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
 4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
    - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。
    - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离、开盘池双扫顺势 (`DUAL_SWEEP_CONT`) / 单扫反转 (`SINGLE_SWEEP_REVERSAL`) 与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt` / `compute_dual_index_opening_sweep`，单指陷阱或逆双扫触发升档限制 ≤ T2）、**Daye QT 季度序列 (`3-6-9` / `T90mO`) 与每小时 Q4 末端衰竭防追锁 (`q4_climax_locked`)** 与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`**、**25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**、**`Liq` 双边撤单红牌 `liq_bilateral_withdrawal_shock`**、**Ep.4 五步回踩门铃状态机 `ep4_pullback_ready_bull/bear`** 与 1m `skew_history` N 日基线持久化），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
-   - **Pulse T3+ 0DTE 本地影子模拟 (`pulse_t3_paper.py` / `--t3-shadow`)**：美东 `09:40–15:20 ET` 内监测到 `SPX` 出现 **T3+** 强共振（需满足 `|z_vwap| ≤ 1.0`、期权入场 `Ask ≤ $20`、未命中 `Q4` 衰竭禁追锁与 `Liq` 双边撤单红牌、最新完成 1m K 线不滞后且取价后仍处于入场窗及运行期 `>= 3,000` 配额守卫；`11:45–13:15 ET` 午间震荡窗要求 `T4+` 确信度）且当前空仓时，自动在本地 `state/pulse_t3_book.sqlite3` 模拟买入 1 张平值 0DTE `SPXW` Call/Put（实时 Ask 入场、Bid 出场、往返 `$2` 手续费，盯市前先执行 UTC 严格单调报价戳检查防乱序/重复报价误触移动止损，同步记录 **5 步决策思维链 CoT** 与平仓 **`loss_reflection`** 护栏），沿用升级后的 GEX 0DTE 退出引擎（独立 5s T3 盯市线程不被 sibling 回补阻塞、429 冷却期自动跳过 sibling REST、`15s` WS 实时报价优先盯市 + `TRAILING_STOP` / `BREAKEVEN_STOP` 1-tick 立即锁利 + `1.3 × ATR_5m` 标端初始保护 + Delta 自适应吊灯 + `-22%` 2-tick 确认硬止损 + 宽点差 >15% `Stops-on-Hold` + `25m` 钝化截断 + `15:40 ET` / 半日市 `12:40 ET` 强平），启动 `/v1/discover` 预检失败时跳过 `--reconstruct`/WS/GEX 后台拉取，并通过 `GET /api/t3-shadow` 与 `pulse_t3_paper.py --summary` 查看胜率与资金收益率，将开平仓信号推送至 `#pulse观察台`（`pulse`）、收盘汇总统一推送至每日复盘频道（`report`）、启动就绪/休市通知及预检/盯市异常故障告警推送至系统运维频道（`ops`）（**严格本地模拟，不发送券商订单**）。
+   - **Pulse T3+ 0DTE 本地影子模拟 (`pulse_t3_paper.py` / `--t3-shadow`)**：美东 `09:40–15:20 ET` 内监测到 `SPX` 出现 **T3+** 强共振（需满足 `|z_vwap| ≤ 1.0`、期权入场 `Ask ≤ $20`、未命中 `Q4` 衰竭禁追锁与 `Liq` 双边撤单红牌、最新完成 1m K 线不滞后且取价后仍处于入场窗及运行期 `>= 3,000` 配额守卫；`11:45–13:15 ET` 午间震荡窗要求 `T4+` 确信度）且当前空仓时，自动在本地 `state/pulse_t3_book.sqlite3` 模拟买入 1 张平值 0DTE `SPXW` Call/Put（实时 Ask 入场、Bid 出场、往返 `$2` 手续费，盯市前先执行 UTC 严格单调报价戳检查防乱序/重复报价误触移动止损，同步记录 **5 步决策思维链 CoT** 与平仓 **`loss_reflection`** 护栏），沿用升级后的 GEX 0DTE 退出引擎（独立 5s T3 盯市线程、QQQ 对照仅用新鲜 WS、`15s` WS 实时报价优先盯市 + `TRAILING_STOP` / `BREAKEVEN_STOP` 1-tick 立即锁利 + `1.3 × ATR_5m` 标端初始保护 + Delta 自适应吊灯 + `-22%` 2-tick 确认硬止损 + 宽点差 >15% `Stops-on-Hold` + `25m` 钝化截断 + `15:40 ET` / 半日市 `12:40 ET` 强平），启动 `/v1/discover` 预检失败时跳过 `--reconstruct`/WS/GEX 后台拉取，并通过 `GET /api/t3-shadow` 与 `pulse_t3_paper.py --summary` 查看胜率与资金收益率，将开平仓信号推送至 `#pulse观察台`（`pulse`）、收盘汇总统一推送至每日复盘频道（`report`）、启动就绪/休市通知及预检/盯市异常故障告警推送至系统运维频道（`ops`）（**严格本地模拟，不发送券商订单**）。
    - **每日闭环 RSI 复盘 (`daily_rsi_review.py`)**：0 API 消耗离线严格按成交平仓日（`closed_at < 次日 00:00 ET`）读取 4 本独立本地影子账本（同步记录 SPX 垂直价差 5 步 CoT 与引擎分化的 `loss_reflection` 归因，统一无论是否附带诊断 JSON 均以可执行借方阈值精确判定 `LOSS_LIMIT_125_PER_CONTRACT` 与 clean-mid 止损，缺证据样本独立归入 `unverified_losses` 且不污染 `loss_buckets`），计算 Expectancy 与 Profit Factor、打标 5 类根因并与当日 Junkman 蒸馏笔记按引文级完整 ET 时间戳（严格保留原始秒级精度，分钟级 ISO 如 `09:50-05:00` 同分钟均判为 `UNKNOWN_TIME`；禁止把无时间戳引文借给早期引文时间，且图片必须直属 `PRE_TRADE` 引文或全 KP 均为事前并通过魔数校验才可升级为 `图文已确认`）做严格交叉归因，受多日重复初筛阈值与真实 Walk-Forward 样本外晋级门禁约束输出 `knowledge_hub/rsi_reviews/YYYY-MM-DD.md` 与稳定根因 ID 的 `rsi_proposals.json`（历史日回放默认隔离不污染提案账本，已接入 `20:00 ET` 定时蒸馏任务 `--run-rsi-review`）。
    - **每日盘后逐笔复盘与分页投递 (`daily_trade_review.py` / `trade_review_data.py` / `trade_investigation.py` / `trade_review_render.py`)**：0 API 消耗离线按 `mode=ro` 读取四本独立本地账本与 `state/research/index.sqlite3`，默认截止 `收盘 + 20 分钟`（常规 `16:20 ET`、半日市 `13:20 ET`；盘中预览强制截断为当前时钟且禁止 `--send`、续传与未来 `--as-of`），区分**今日开仓 / 今日全平 / 跨日未平**并按十进制逐笔与数量守恒对账（对 `OPEN` 及截止后平仓遮蔽未来可变字段并用全量 O2 协议帧校验因果重算 Flow 在途状态、缺库/字段不全或非法/倒序 `opened_at`/`closed_at` 隔离入异常卡片且完整总额显式为未知并单独列已知小计而非 `$0.00`、优先结构化现货并严限带“现货”标签的旧 CoT 上下文且时间标未知、GEX 严格按整数校验分批/终平数量守恒，研究索引/分片损坏优雅降级 `PARTIAL`；排除 Flow `F1_SHADOW`、按版本独立重放 Flow O2 与 `flow-ict-exhaustion-v2` 观察状态），为每笔净亏损独立重建时间线（严格限定持仓窗口 `[opened, closed]` 与 15s 鲜度，抽样时严守“样本中首次观察”与 `证据不足`），输出 `state/trade_reviews/YYYY-MM-DD/rNNN/` 冻结文件与 `state/trade_review_runs.sqlite3` 隔离批次（严格区分 `preview` / `official` / `revision`，每日仅允许一个 `official` 批次进入投递且 `--revise` 仅生成草稿不可连带 `--send`，陈旧或已被取代未投递 `official` 预览禁止续发，前置 `HALTED_UNCERTAIN`/`HALTED_4XX` 阻塞日隔离上浮至 `blocked_prior_sessions`）；显式传入 `--send`（或 `--resume --send` / 修订批次须 `--resume --revision N --send`）才在校验当前时钟 ≥ 收盘+20m、未发送草稿 `input_hash` 一致性及全批冻结页 SHA-256 哈希后按严格无回退路由（仅 `DISCORD_REPORT_WEBHOOK_URL`）按序分页推送至 `#每日复盘与样本外`。
    - **全景叠加指标与底部面板**：VWAP `±1σ / ±2σ`（个股成交量加权、SPX 期权流加权或 TWAP，绝不以 SPY 替代 SPX）、GEX 磁吸/三维墙体诊断、GEX/VEX 二维热力图（`/api/heatmap`）、波动率/IV Rank 与期限结构（`/api/volatility`）、完整 **RTH 全时段 ICT Macro 窗口（含 `09:30 1st P.FVG` / 因果 `IFVG` 反转、`CISD` + `50% C.E` 识别、`15:30 预谋 CM-1` / `MOC 海龟汤 CM-3` 与 `CBP/SRP` 前兆评分）**、因果 ICT 结构（`IBH/IBL`、`Gap Mid`、`FVG` 失衡区回补追踪、`BSL/SSL` 扫流动性），支持 `state/spx_pulse_desk.sqlite3` 本地缓存免配额快速复盘与 `--reconstruct` 当日历史点火还原。
@@ -77,6 +77,23 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ```
 
 四套本地组件共享跨进程 Nightwatch 限流协调器（`state/nightwatch_rate_limit.json` 文件锁：全账户 60s 内 ≤55 RPM、Heatmap `/snapshot` ≥1.05s 间隔、429 `Retry-After` 完整跨进程冷却不截断）与月度配额保护（`/v1/discover` 启动预检 + `< 15,000` 预警、`< 3,000` 暂停开新仓），4 本本地影子账本彼此资金隔离（`spx_vertical` / `pulse_t3` / `gex_buyer` 各 `$5,000`，`flow` MAIN `$7,500`），正常交易日合计月消耗约占 100,000 配额的 35%–40%。
+
+## 历史 K 线与实时行情
+
+历史价格补缺在 `bar_history.py` 中执行，夜航社 REST 消耗为 0。默认只读本地 Pulse 缓存和原生 SPX 分钟归档。SPX Pass-1 只向夜航社请求 Heatmap 并做权限、余额核对。缺分钟线时显示 `LOCAL_GAPS`，不得拿 SPY 替代 SPX 或把 5 分钟线拆成 1 分钟。
+
+```bash
+python3 -B bar_history.py --ticker SPX --date 2026-12-14
+python3 -B bar_history.py --ticker QQQ --date 2026-12-14
+# 仅在需要免费个股或 ETF 补缺时设置 APCA_API_KEY_ID 和 APCA_API_SECRET_KEY，其他项回车保留
+python3 secrets_loader.py --setup
+python3 -B bar_history.py --ticker QQQ --date 2026-12-14 --alpaca
+```
+
+- `--alpaca` 仅在常规或半日交易结束 20 分钟后、存在缺口时请求单个美股或 ETF 的未复权 SIP。最多 5 页，403、429、超时或分页异常不回退到夜航社。没有自动定时下载。参考 [Alpaca 数据权限](https://docs.alpaca.markets/docs/market-data-faq) 和 [历史 K 线接口](https://docs.alpaca.markets/reference/stockbars)。
+- 输出的 `missing` 和 `conflicts` 使用分钟起始 Unix 秒。仅统计已收完的常规时段分钟，退出码 2 表示有缺口或输入错误。新取到的数据分源记录于 `state/bar_history/<ticker>/<日期>.json`，旧值优先，价格冲突留待核查。Pulse 查看早于当前会话的日期时读取补缺结果。延迟数据禁止进入盘中决策、实时模拟成交和策略晋级。日线沿用本地缓存，上一交易日缺日线时只从完整的本地分钟序列合成。
+- Pulse 的 `/api/state` 提供 `bar_health`，包含加载时缺口、最近接收延迟毫秒、QQQ 鲜度和拒绝计数。WS 指数与正股 tick 的接收延迟须在 0 至 15 秒之间。QQQ 停更时跳过该对照，保留持仓盯市。SPX 监控读取同目录 `spx_pulse_desk.sqlite3` 的专用秒覆盖表，要求从开盘到当前已结束桶每分钟 60 个不同秒、每条延迟最多 2 秒、写入不晚于判断。未命中时仍使用原实时价格路径。
+- 以上零额度范围只含历史价格补缺。实时风控、Heatmap、期权报价、Flow、GEX、显式 `--reconstruct` 和接口探针仍可能用额度。运行中的进程在下次启动时加载改动。测试见 `test_bar_history.py`、`test_spx_pulse_desk.py` 与 `test_research_backfill.py`。
 
 ## 策略版本 2.3（SPX 0DTE 双向垂直价差）
 
@@ -157,7 +174,7 @@ python3 market_monitor.py --watch --discord
 
 输出 `WAITING` 表示尚无 30 分钟前的本次会话快照；`NO_TRADE` 表示规则不满足；`RESEARCH_CANDIDATE` 只表示研究候选，含两腿指示性报价和理论最大亏损，**不代表账户状态已核对、订单已提交或已成交**。`DATA_FAILURE` 时不能开新仓，任何已持仓必须立即人工核查。程序需要在交易日由操作者启动并保持运行；目前没有安装每天自动启动的系统任务。
 
-Nightwatch 公共 REST/OpenAPI 当前没有模拟账户下单、订单状态或持仓查询接口。因此本程序**不会提交 Nightwatch 模拟单**，也无法自动管理网页里已有的仓位。不能用网页账户的现金余额代替策略专用 $5,000 风险额度。SPX 日内价格 K 线已切换并验收为 `GET /v1/stocks/bars/SPX?interval=1m&from=YYYY-MM-DD&to=YYYY-MM-DD&limit=500`：按 `bar_at`（1 分钟 UTC 开始时间）与 `open_usd/high_usd/low_usd/close_usd` 严格因果聚合为完整 5 分钟 K 线（任一分钟缺失或未完成均安全返回 `DATA_FAILURE`）。不能从缺席的 Top 节点或模糊时间戳推断数据。
+Nightwatch 公共 REST/OpenAPI 当前没有模拟账户下单、订单状态或持仓查询接口。因此本程序**不会提交 Nightwatch 模拟单**，也无法自动管理网页里已有的仓位。不能用网页账户的现金余额代替策略专用 $5,000 风险额度。SPX 盘中优先检查 Pulse 的原生 SPX 秒覆盖，未命中时实时价格接口为 `GET /v1/stocks/bars/SPX?interval=1m&from=YYYY-MM-DD&to=YYYY-MM-DD&limit=500`：按 `bar_at`（1 分钟 UTC 开始时间）与 `open_usd/high_usd/low_usd/close_usd` 严格因果聚合为完整 5 分钟 K 线（任一分钟缺失或未完成均安全返回 `DATA_FAILURE`）。不能从缺席的 Top 节点或模糊时间戳推断数据。
 
 ### 本地影子模拟（需显式开启）
 
@@ -319,7 +336,7 @@ python3 research_backfill.py --execute --execute-flow-history --start 2026-10-02
 
 - 历史时点报价只对同一 OCC 和精确的 `requested_at` 有效。两腿各自的报价年龄须在 0 到 15 秒之间。下载时间保留供核账。实时 REST 和 WS 还要求已经收到数据，WS 只有明确的 `live` 报价可抵扣。延迟在决策时只加一次。
 - `--plan-exit-quotes` 的 `exit_queries` 是每天首个过筛候选按假设持有时长生成的预算明细。实际补价由 `--execute-spx-exit-step` 在本地重算首个阻塞点。每次执行后重新回放，提前平仓后不会继续为原持仓取价。没有可补退出时返回 `NO_ACTIONABLE_EXIT`，请结合 `first_gap` 和 `replay_status` 判断是否缺入场数据。
-- 结果为 `PARTIAL` 时，查看 `incremental_quote_plan`、`blocked_dates`、`incomplete_days` 和 `refused_5m_to_1m_split_days`。未决持仓会冻结该延迟路径。只有 5m 的日期可进行信号研究，不能拆成 1m 盯市。预览将这部分分钟线成本单列为 `replay_only_1m_units`。入场筛选数与部分回放均不能用于策略晋级。
+- 结果为 `PARTIAL` 时，查看 `incremental_quote_plan`、`blocked_dates`、`incomplete_days` 和 `refused_5m_to_1m_split_days`。未决持仓会冻结该延迟路径。只有 5m 的日期可进行信号研究，不能拆成 1m 盯市。预览在 `replay_only_missing_1m_dates` 列出缺口，`replay_only_1m_units` 为 0。入场筛选数与部分回放均不能用于策略晋级。
 - 每个付费任务先验证 `/v1/discover` 权限与余额。任务已被领取会暂停，超时或落盘失败的预留保留待核账。重启时可根据归档中的精确 PIT 响应恢复检查点。无法确认的请求须先核对服务端用量和分片，避免手动删除检查点重跑。分页达到本轮上限可从游标续跑。Flow 按 ET 交易日查询，异常时间原文进入 `flow_quarantine`，历史结果只用于研究。
 - Pulse 已有的行情连接每约 5 秒只读检查四本本地持仓，优先保留持仓合约。已发送订阅与已确认订阅分开计数。IV Rank 只复用当日当前阶段已可见的数据。SPX REST 在取价处逐腿归档。归档初始化失败会告警并停用旁路，写入失败的时间窗在进程存活且存储恢复后写入 `archive_gaps`。
 

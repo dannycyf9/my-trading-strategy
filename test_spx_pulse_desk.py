@@ -168,6 +168,7 @@ class TestPulseDesk(unittest.TestCase):
                 svc.bars_1m = bars
                 fake_client = MagicMock()
                 fake_client.monthly_remaining = 90000
+                fake_client.discover.return_value = {"data": {"quota": {"monthly_remaining": 90000}, "user": {"access_scope": ["data-api:read"]}}}
                 fake_client.get.return_value = {"data": gex_hist, "_meta": {"next_cursor": None}}
                 fake_client.flow_trades.return_value = {"data": flow_orders, "_meta": {"next_cursor": None}}
 
@@ -180,11 +181,13 @@ class TestPulseDesk(unittest.TestCase):
                 # Second call uses SQLite cache -> 0 API calls!
                 fake_client.get.reset_mock()
                 fake_client.flow_trades.reset_mock()
+                fake_client.discover.reset_mock()
                 summary_cached = svc.reconstruct_real_session_pulse(fake_client, "2026-12-02")
                 self.assertEqual(summary_cached["pages_fetched"], 0)
                 self.assertEqual(summary_cached["markers_count"], summary["markers_count"])
                 fake_client.get.assert_not_called()
                 fake_client.flow_trades.assert_not_called()
+                fake_client.discover.assert_not_called()
             finally:
                 svc.store.close()
 
@@ -197,28 +200,14 @@ class TestPulseDesk(unittest.TestCase):
             fake_client._key = "test_key_never_used"
             fake_client.monthly_remaining = 98000
 
-            def _fake_stock_bars(ticker: str, params: dict) -> dict:
-                interval = params.get("interval", "1m")
-                if interval == "1d":
-                    return {
-                        "data": {
-                            "bars": [
-                                {"bar_at": "2026-12-01T05:00:00Z", "open_usd": 144.0, "high_usd": 146.5, "low_usd": 143.5, "close_usd": 145.0, "volume_shares": 100000},
-                                {"bar_at": "2026-12-02T05:00:00Z", "open_usd": 146.0, "high_usd": 149.0, "low_usd": 145.8, "close_usd": 148.5, "volume_shares": 120000},
-                            ]
-                        }
-                    }
-                return {
-                    "data": {
-                        "bars": [
-                            {"bar_at": "2026-12-02T14:30:00Z", "open_usd": 146.0, "high_usd": 147.0, "low_usd": 145.8, "close_usd": 146.8, "volume_shares": 15000},
-                            {"bar_at": "2026-12-02T14:31:00Z", "open_usd": 146.8, "high_usd": 147.9, "low_usd": 146.7, "close_usd": 147.6, "volume_shares": 18000},
-                            {"bar_at": "2026-12-02T14:32:00Z", "open_usd": 147.6, "high_usd": 149.0, "low_usd": 147.5, "close_usd": 148.5, "volume_shares": 21000},
-                        ]
-                    }
-                }
-
-            fake_client.stock_bars.side_effect = _fake_stock_bars
+            opened = int(datetime(2026, 12, 2, 9, 30, tzinfo=ET).timestamp())
+            svc.now_fn = lambda: datetime(2026, 12, 2, 10, 0, tzinfo=ET)
+            svc.store.save_bars_1m("2026-12-02", [
+                dict(time=opened + i * 60, open=146, high=149, low=145, close=147, volume=15000)
+                for i in range(3)], ticker="NVDA")
+            svc.store.save_bars_1d("NVDA", [
+                dict(time=day, open=144, high=147, low=143, close=145, volume=100000)
+                for day in ("2026-11-30", "2026-12-01", "2026-12-02")])
             fake_client.discover.return_value = {"data": {"quota": {"monthly_remaining": 98000}, "user": {"access_scope": ["data-api:read"]}}}
             fake_client.heatmap_live.return_value = {
                 "data": {
@@ -273,13 +262,14 @@ class TestPulseDesk(unittest.TestCase):
                 return status_box["code"], json.loads(raw.decode("utf-8"))
 
             try:
-                with patch("spx_pulse_desk.dealer_gex_live", return_value=({"data": {"spot_usd": 148.5, "summary": {"total_gex_usd": 5e6, "king_strike_usd": 150.0, "gamma_flip_usd": 146.0}, "strikes": []}}, '"e1"', 98000)):
+                with patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-02"), patch("spx_pulse_desk.dealer_gex_live", return_value=({"data": {"spot_usd": 148.5, "summary": {"total_gex_usd": 5e6, "king_strike_usd": 150.0, "gamma_flip_usd": 146.0}, "strikes": []}}, '"e1"', 98000)):
                     ctx_payload = json.dumps({"ticker": "NVDA", "session_date_et": "2026-12-02"}).encode("utf-8")
                     code, ctx_res = _invoke("POST", "/api/context", body=ctx_payload)
                 self.assertEqual(code, 200)
                 self.assertTrue(ctx_res["ok"])
                 self.assertEqual(ctx_res["ticker"], "NVDA")
                 self.assertEqual(ctx_res["bars_1m"], 3)
+                fake_client.stock_bars.assert_not_called()
 
                 _, state = _invoke("GET", "/api/state")
                 self.assertEqual(state["ticker"], "NVDA")
@@ -392,7 +382,9 @@ class TestPulseDesk(unittest.TestCase):
             "type": "data",
             "channel": "index-price",
             "rows": [{"ticker": "SPX", "as_of": "2026-12-03T14:55:40.000Z", "index_points": 7374.71}],
-        })
+        }, received_at=datetime(2026, 12, 3, 14, 55, 41, tzinfo=timezone.utc))
+        mgr._dispatch_message("market", {"channel": "stock-trades", "rows": [
+            {"price_usd": 500, "ticker": "SPX"}, {"price_usd": 500}]})
         self.assertEqual(len(idx_seen), 1)
         self.assertEqual(idx_seen[0], ("SPX", 7374.71, "2026-12-03T14:55:40.000Z"))
         self.assertEqual(mgr._status["last_index_at"], "2026-12-03T14:55:40.000Z")
@@ -417,28 +409,16 @@ class TestPulseDesk(unittest.TestCase):
         self.assertEqual(len(f_seen), 1)
         self.assertIsNotNone(mgr._status["last_flow_at"])
 
-    def test_9_spx_index_ticks_1m_aggregation_fallback(self) -> None:
-        from nightwatch_client import NightwatchError
+    def test_9_historical_context_never_fetches_paid_bars_or_ticks(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            svc = PulseDeskService(db_path=Path(tmpdir) / "ticks_fb.sqlite3")
-            fake_client = MagicMock()
-            fake_client.stock_bars.side_effect = NightwatchError("read model unavailable")
-            fake_client.spx_index_ticks_window.return_value = [
-                {"observed_at": "2026-12-03T14:30:05Z", "index_points": 7360.0},
-                {"observed_at": "2026-12-03T14:30:40Z", "index_points": 7365.5},
-                {"observed_at": "2026-12-03T14:30:55Z", "index_points": 7363.2},
-                {"observed_at": "2026-12-03T14:31:10Z", "index_points": 7364.0},
-            ]
-            try:
-                bars = svc._fetch_1m_bars_resilient(fake_client, "2026-12-02", "SPX")
-                # 1m aggregation builds separate candles cleanly instead of one giant OHLC day bar
-                self.assertEqual(len(bars), 2)
-                self.assertEqual(bars[0]["open"], 7360.0)
-                self.assertEqual(bars[0]["high"], 7365.5)
-                self.assertEqual(bars[0]["close"], 7363.2)
-                self.assertEqual(bars[1]["open"], 7364.0)
-            finally:
-                svc.store.close()
+            svc = PulseDeskService(db_path=Path(tmpdir) / "desk.sqlite3")
+            self.addCleanup(svc.store.close)
+            client = MagicMock()
+            with patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-03"):
+                info = svc.backfill_session(client, "2026-12-02", "SPX")
+            self.assertEqual(client.mock_calls, [])
+            self.assertEqual(info["bars_loaded"], 0)
+            self.assertIsNone(svc.spot)
 
     def test_10_qqq_sibling_ws_aggregation_avoids_rest_polling(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -459,21 +439,19 @@ class TestPulseDesk(unittest.TestCase):
             try:
                 # Stream QQQ tick -> builds sibling_bars_1m without changing SPX spot
                 t1 = datetime(2026, 12, 3, 14, 31, 15, tzinfo=timezone.utc)
-                svc.ingest_index_price("QQQ", 521.4, t1.isoformat())
+                svc.ingest_index_price("QQQ", 521.4, t1.isoformat(), now_utc=t1)
                 self.assertIsNone(svc.spot)
                 self.assertEqual(len(svc.sibling_bars_1m), 1)
                 self.assertEqual(svc.sibling_bars_1m[0]["close"], 521.4)
 
-                # While WS QQQ is fresh (<180s), _maybe_refresh_sibling_bars makes 0 REST calls
-                svc._maybe_refresh_sibling_bars(t1 + timedelta(seconds=60))
-                self.assertEqual(fake_client.stock_bars.call_count, 0)
-
-                # If WS QQQ goes silent >=180s, falls back once per 300s and merges bars
-                svc._maybe_refresh_sibling_bars(t1 + timedelta(seconds=200))
-                self.assertEqual(fake_client.stock_bars.call_count, 1)
-                self.assertEqual(len(svc.sibling_bars_1m), 2)
-                svc._maybe_refresh_sibling_bars(t1 + timedelta(seconds=260))
-                self.assertEqual(fake_client.stock_bars.call_count, 1)
+                self.assertTrue(svc._fresh_sibling_locked(t1))
+                for age in (60, 200, 260):
+                    now = t1 + timedelta(seconds=age)
+                    svc._maybe_refresh_sibling_bars(now)
+                    self.assertFalse(svc._fresh_sibling_locked(now))
+                fake_client.stock_bars.assert_not_called()
+                self.assertEqual(len(svc.sibling_bars_1m), 1)
+                self.assertEqual(svc.store.load_bars_1m("2026-12-03", ticker="QQQ")[0]["close"], 521.4)
             finally:
                 svc.store.close()
 
@@ -673,7 +651,8 @@ class TestPulseDesk(unittest.TestCase):
                         return {"data": {"bars": []}}
                 c_low = _Client({"data": {"quota": {"monthly_remaining": 2999}, "user": {"access_scope": ["data-api:read"]}}})
                 self.assertFalse(svc.verify_startup_quota(c_low))
-                bf_low = svc.backfill_session(c_low, session_date_et="2026-12-03", ticker="SPX")
+                with patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-03"):
+                    bf_low = svc.backfill_session(c_low, session_date_et="2026-12-03", ticker="SPX")
                 self.assertIn("below minimum 3000", str(bf_low.get("discover_error") or ""))
                 self.assertEqual(c_low.bar_calls, 0)  # skipped non-essential backfill on failed preflight
 
@@ -770,8 +749,6 @@ class TestPulseDesk(unittest.TestCase):
                 # 4) Active coordinator 429 cooldown skips QQQ sibling REST refresh
                 c_cd = _Client(rem_quota=5000, cd=45.0)
                 svc.client = c_cd
-                svc._last_sibling_fetch_at = 0.0
-                svc._last_sibling_ws_at = 0.0
                 svc._maybe_refresh_sibling_bars(t_stale_bar)
                 self.assertEqual(c_cd.bar_calls, 0)
             finally:

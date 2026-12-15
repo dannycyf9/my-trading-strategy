@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import closing
 import fcntl
 import inspect
 import json
@@ -217,6 +218,8 @@ def snapshot_bucket(response: dict, now: datetime) -> str:
 class Store:
     def __init__(self, path: Path = STATE):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.ws_path = path.parent / "spx_pulse_desk.sqlite3"
+        self.bar_source = "nightwatch_rest"
         self.db = sqlite3.connect(path)
         self.db.execute("CREATE TABLE IF NOT EXISTS snapshots "
                         "(bucket_at TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, payload TEXT NOT NULL)")
@@ -685,6 +688,30 @@ def indicative_quote(client: NightwatchClient, bars: list[dict], spot: float,
     return out
 
 
+def _native_ws_bars(path: Path, session: str, end: datetime, now: datetime) -> list[dict]:
+    """Reuse only complete native SPX seconds observed before this live decision."""
+    start = end.astimezone(ET).replace(hour=9, minute=30, second=0, microsecond=0)
+    if (not path.is_file() or start.date().isoformat() != session
+            or not 0 <= (now - end).total_seconds() <= 60 or end <= start):
+        return []
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.02)) as db:
+            rows = db.execute("""
+                SELECT start_sec,open,high,low,close FROM spx_ws_minutes
+                WHERE start_sec>=? AND start_sec<? AND seconds_seen=60
+                  AND max_delay_ms BETWEEN 0 AND 2000
+                  AND recorded_at BETWEEN start_sec+60 AND ?
+                ORDER BY start_sec""", (int(start.timestamp()), int(end.timestamp()), now.timestamp())).fetchall()
+        if [r[0] for r in rows] != list(range(int(start.timestamp()), int(end.timestamp()), 60)):
+            return []
+        minutes = [dict(bar_at=datetime.fromtimestamp(t, timezone.utc).isoformat(),
+                        open=o, high=h, low=l, close=c) for t, o, h, l, c in rows]
+        bars = _validate_spx_5m_bars(_aggregate_1m_to_5m(minutes, start.date(), end))
+        return bars if ts(bars[-1]["end_at"]) == end else []
+    except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
+        return []
+
+
 def fetch_spx_5m_bars(
     client: NightwatchClient,
     store: Store,
@@ -693,6 +720,12 @@ def fetch_spx_5m_bars(
     now: datetime,
 ) -> list[dict]:
     """Fetch SPX 5m bars from 1m bars or fall back to cached native SPX 1s ticks."""
+    bars = _native_ws_bars(store.ws_path, session, bucket_end_et, now)
+    if bars:
+        store.bar_source = "pulse_spx_ws_1s"
+        store.save_bars_5m(session, bars, store.bar_source)
+        return bars
+    store.bar_source = "nightwatch_rest"
     cooldown_raw = store.get_meta("bars_503_cooldown_until")
     in_cooldown = False
     if cooldown_raw:
@@ -797,7 +830,7 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
                 event_at_utc=str(bar["end_at"]),
                 received_at_utc=bars_recv_iso,
                 payload=bar,
-                metadata={"source": "live.run_once", "received_at_known": now_fn is not None},
+                metadata={"source": "live.run_once", "bar_source": store.bar_source, "received_at_known": now_fn is not None},
             )
     spot = float(raw["data"]["spot_usd"])
     if ts(bars[-1]["end_at"]) != bucket_end_et:

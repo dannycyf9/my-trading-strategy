@@ -28,6 +28,7 @@ from typing import Any, Callable, Sequence
 import uuid
 from zoneinfo import ZoneInfo
 
+import bar_history
 import market_calendar as mcal
 from flow_revisions import revision_rank
 from flow_strategy import parse_ts_tz
@@ -157,10 +158,7 @@ def plan_backfill(
     # Compute SPX day-by-day checklist and unit formulas
     spx_day_rows: list[dict[str, Any]] = []
     alt_reuse_window_hm_units = 0
-    alt_reuse_window_1m_units = 0
-    alt_reuse_fullday_1m_units = 0
     alt_nocache_fullday_hm_units = 0
-    alt_nocache_fullday_1m_units = 0
 
     for d in trading_days:
         ds = d.isoformat()
@@ -173,18 +171,13 @@ def plan_backfill(
         hm_full_buckets = rth_mins // 5
         hm_full_pages = math.ceil(hm_full_buckets / 24)
         hm_full_units = hm_full_pages * 10
-        bars_win_pages = math.ceil(strat_mins / 20)
-        bars_full_pages = math.ceil(rth_mins / 20)
 
         is_cached = ds in cached_full_spx
         is_partial = ds in partial_spx
 
         alt_nocache_fullday_hm_units += hm_full_units
-        alt_nocache_fullday_1m_units += bars_full_pages
         if not is_cached:
             alt_reuse_window_hm_units += hm_win_units
-            alt_reuse_window_1m_units += bars_win_pages
-            alt_reuse_fullday_1m_units += bars_full_pages
 
         day_info = days_inv.get(ds, {})
         snap_obs = day_info.get("spx_snapshots", {}).get("observed", 0)
@@ -198,36 +191,36 @@ def plan_backfill(
                 "observed_bars_5m": bar_obs,
                 "window_heatmap_pages": 0 if is_cached else hm_win_pages,
                 "window_heatmap_units": 0 if is_cached else hm_win_units,
-                "window_1m_pages_units": 0 if is_cached else bars_win_pages,
-                "full_day_1m_pages_units": 0 if is_cached else bars_full_pages,
+                "window_1m_pages_units": 0,
+                "full_day_1m_pages_units": 0,
                 "priority_note": "fill missing snapshots/bars first before full download" if is_partial else "",
             }
         )
 
     spx_pass1_alternatives = {
         "reuse_9d_window": {
-            "description": "Reuse complete 9-day local cache; backfill remaining days 09:30-13:00 ET window (5m Heatmap + 1m SPX bars)",
+            "description": "Reuse complete 9-day local cache; backfill remaining days 09:30-13:00 ET window (5m Heatmap + local-only 1m SPX bars)",
             "target_days": len(trading_days) - len(cached_full_spx),
             "cached_days_reused": len(cached_full_spx),
             "heatmap_units": alt_reuse_window_hm_units,
-            "bars_1m_units": alt_reuse_window_1m_units,
-            "total_units": alt_reuse_window_hm_units + alt_reuse_window_1m_units,
+            "bars_1m_units": 0,
+            "total_units": alt_reuse_window_hm_units,
         },
         "reuse_9d_full_day_1m": {
-            "description": "Reuse complete 9-day local cache; strategy-window 5m Heatmap + full-day RTH 1m SPX bars",
+            "description": "Reuse complete 9-day local cache; strategy-window 5m Heatmap + local-only full-day RTH 1m SPX bars",
             "target_days": len(trading_days) - len(cached_full_spx),
             "cached_days_reused": len(cached_full_spx),
             "heatmap_units": alt_reuse_window_hm_units,
-            "bars_1m_units": alt_reuse_fullday_1m_units,
-            "total_units": alt_reuse_window_hm_units + alt_reuse_fullday_1m_units,
+            "bars_1m_units": 0,
+            "total_units": alt_reuse_window_hm_units,
         },
         "no_cache_full_day": {
-            "description": "Ignore cache; download all trading days full-day RTH single-exp 5m Heatmap + full-day 1m bars",
+            "description": "Ignore cache; download all trading days full-day RTH single-exp 5m Heatmap + local-only full-day 1m bars",
             "target_days": len(trading_days),
             "cached_days_reused": 0,
             "heatmap_units": alt_nocache_fullday_hm_units,
-            "bars_1m_units": alt_nocache_fullday_1m_units,
-            "total_units": alt_nocache_fullday_hm_units + alt_nocache_fullday_1m_units,
+            "bars_1m_units": 0,
+            "total_units": alt_nocache_fullday_hm_units,
         },
     }
 
@@ -344,7 +337,6 @@ def plan_backfill(
 
     # Incremental remaining cost calculation against archive & expected bucket sets
     inc_hm_units = 0
-    inc_1m_units = 0
     replay_only_1m = []
     gap_days_list: list[dict[str, Any]] = []
     for d in trading_days:
@@ -361,11 +353,8 @@ def plan_backfill(
         if need_1m and (ds in cached_full_spx or coverage.get(("spx_bars_5m_local_cache", ds, "SPX"))):
             replay_only_1m.append(ds)
         elif need_1m:
-            # The bars API starts at the session date, even for an isolated hole.
-            units = math.ceil(_spx_strategy_minutes(d) / 20)
-            inc_1m_units += units
             gap_days_list.append({"session_date_et": ds, "dataset": "spx_bars_1m_history",
-                                   "missing_bars": need_1m, "estimated_units": units})
+                                   "missing_bars": need_1m, "estimated_units": 0, "policy": "LOCAL_ONLY"})
 
     spx_eff = effective_budget("SPX", monthly_remaining, cp_spent_by_bucket, policy=policy, pilot=spx_pilot)
     flow_eff = effective_budget("FLOW", monthly_remaining, cp_spent_by_bucket, policy=policy)
@@ -377,9 +366,8 @@ def plan_backfill(
         else None
     )
 
-    pulse_bars_est = sum(3 * math.ceil(_rth_minutes(d) / 20) for d in trading_days)
     pulse_gex_est = sum(10 * math.ceil(_rth_minutes(d) / 60) for d in trading_days)
-    pulse_total_est = pulse_bars_est + pulse_gex_est
+
     gex_15_single_exp_est = 0
     for d in trading_days:
         ds = d.isoformat()
@@ -428,11 +416,10 @@ def plan_backfill(
         "first_time_full_cost": spx_pass1_alternatives["reuse_9d_window"]["total_units"],
         "incremental_remaining_cost": {
             "spx_pass1_heatmap_gap_units": inc_hm_units,
-            "spx_pass1_bars_1m_gap_units": inc_1m_units,
-            "spx_pass1_total_gap_units": inc_hm_units + inc_1m_units,
+            "spx_pass1_bars_1m_gap_units": 0,
+            "spx_pass1_total_gap_units": inc_hm_units,
             "replay_only_missing_1m_dates": replay_only_1m,
-            "replay_only_1m_units": sum(math.ceil(_spx_strategy_minutes(date.fromisoformat(ds))/20)
-                                        for ds in replay_only_1m),
+            "replay_only_1m_units": 0,
             "archived_pit_quotes_count": arch_pit_count,
             "completed_pages_count": cp_completed_pages,
             "paused_permission_pages": cp_paused_permission_pages,
@@ -457,10 +444,10 @@ def plan_backfill(
         },
         "phase2_engines": {
             "PULSE": {
-                "scope": "Phase-2 pilot (SPX/QQQ/VIX 1m bars + SPX Dealer GEX 1m history)",
-                "estimated_units": pulse_total_est,
+                "scope": "Phase-2 pilot (local-only SPX/QQQ/VIX 1m bars + SPX Dealer GEX 1m history)",
+                "estimated_units": pulse_gex_est,
                 "cap": policy.pulse_cap,
-                "executable": pulse_total_est <= pulse_eff,
+                "executable": pulse_gex_est <= pulse_eff,
             },
             "GEX": {
                 "scope": "15 tickers, one same-day expiration, 65 buckets per regular day or 42 per half-day",
@@ -499,7 +486,7 @@ def render_plan_markdown(plan: dict[str, Any]) -> str:
         f"- 当前分项可执行上限: SPX `{eff['SPX']}` (`{eff['spx_mode']}`), Flow `{eff['FLOW']}`, Pulse `{eff['PULSE']}`, GEX `{eff['GEX']}`",
         f"- 首次全量 SPX Pass-1 成本: `{plan.get('first_time_full_cost')}` units · **当前归档后剩余增量补洞成本**: `{plan.get('incremental_remaining_cost', {}).get('spx_pass1_total_gap_units', 0)}` units · 已归档 PIT 报价数: `{plan.get('incremental_remaining_cost', {}).get('archived_pit_quotes_count', 0)}`",
         "",
-        f"- 有 5m 缓存但分钟线不完整的日期共 {len(plan['incremental_remaining_cost']['replay_only_missing_1m_dates'])} 天，补齐分钟线另估 {plan['incremental_remaining_cost']['replay_only_1m_units']} units。",
+        f"- 有 5m 缓存但分钟线不完整的日期共 {len(plan['incremental_remaining_cost']['replay_only_missing_1m_dates'])} 天，仅本地检查，缺口不调用夜航社，预算 {plan['incremental_remaining_cost']['replay_only_1m_units']} units。",
         "",
         "## 1. SPX Pass-1 三种互斥替代方案 (不可累加)",
         "",
@@ -1728,7 +1715,7 @@ def execute_spx_pass1_window(
     )
     disc_before = runner.preflight_discover(
         execute=True,
-        required_commands=("derived.dealer_heatmap_history", "stocks.stocks_bars"),
+        required_commands=("derived.dealer_heatmap_history",),
     )
     quota_before = int(disc_before["data"]["quota"]["monthly_remaining"])
 
@@ -1736,16 +1723,6 @@ def execute_spx_pass1_window(
     halted_status: str | None = None
     had_partial = False
     reconcile_points: list[dict[str, Any]] = []
-
-    def _stop_1m_after_1259(rows: list[dict[str, Any]], _written_total: int) -> bool:
-        if len(rows) >= 210:
-            return True
-        for row in rows:
-            raw_ts = row.get("bar_at") or row.get("t") or row.get("timestamp")
-            dt = ra._parse_iso_dt(raw_ts)
-            if dt is not None and dt.astimezone(ET).time() >= dtime(12, 59):
-                return True
-        return False
 
     for idx, d in enumerate(target_days):
         ds = d.isoformat()
@@ -1792,46 +1769,16 @@ def execute_spx_pass1_window(
             day_results.append({"session_date_et": ds, "heatmap": hm_res, "bars_1m": None})
             break
 
-        bar_res = runner.run_paginated_task(
-            execute=True,
-            task_key=f"spx_bars_1m:{ds}",
-            bucket="SPX",
-            dataset="spx_bars_1m_history",
-            session_date_et=ds,
-            ticker="SPX",
-            fetch_page=lambda cur, day=ds: client.stock_bars(
-                "SPX",
-                {
-                    "interval": "1m",
-                    "from": day,
-                    "to": day,
-                    "limit": 210,
-                    **({"cursor": cur} if cur else {}),
-                },
-            ),
-            estimated_units_per_page=11,
-            make_record=lambda row, _p, day=ds: {
-                "record_key": f"spx_bars_1m_history:{day}:{row['bar_at']}",
-                "dataset": "spx_bars_1m_history",
-                "session_date_et": day,
-                "ticker": "SPX",
-                "event_at_utc": str(row["bar_at"]),
-                "payload": row,
-                "metadata": {"source": "backfill.stock_bars_1m"},
-            },
-            pilot=pilot,
-            max_pages=2,
-            should_stop_after_page=_stop_1m_after_1259,
-            required_command="stocks.stocks_bars",
-            retry_paused_permission=retry_paused_permission,
-        )
-
-        if bar_res["status"] not in ("COMPLETED", "COMPLETED_FROM_CHECKPOINT"):
-            had_partial = True
+        # Backtests consume the native archive only. Never upgrade sparse WS or proxy
+        # candles to point-in-time SPX evidence just to make the coverage check pass.
+        rows = bar_history.spx_archive_minutes(archive, ds, datetime.now(UTC))
+        first = int(datetime.fromisoformat(from_iso).timestamp())
+        missing = sorted(set(range(first, first + _spx_strategy_minutes(d) * 60, 60))
+                         - {row["time"] for row in rows})
+        bar_res = {"status": "LOCAL_GAPS" if missing else "LOCAL_COMPLETE",
+                   "missing_minutes": missing, "estimated_units": 0, "source": "local_spx_archive"}
+        had_partial |= bool(missing)
         day_results.append({"session_date_et": ds, "heatmap": hm_res, "bars_1m": bar_res})
-        if bar_res["status"] in ("PAUSED_BUDGET", "STOPPED_QUOTA_EXHAUSTED", "STOPPED_SERVICE_SHUTDOWN", "PAUSED_RATE_LIMIT", "PAUSED_PERMISSION_403"):
-            halted_status = bar_res["status"]
-            break
 
         if (idx + 1) % max(1, int(reconcile_every_days)) == 0:
             disc_mid = runner.preflight_discover(execute=True)

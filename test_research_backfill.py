@@ -108,27 +108,27 @@ class ResearchBackfillTests(unittest.TestCase):
             self.assertEqual(plan["effective_budgets"]["GEX"], 5_000)
 
             alts = plan["spx_pass1_alternatives_non_additive"]
-            self.assertEqual(alts["reuse_9d_window"]["total_units"], 1_984)
+            self.assertEqual(alts["reuse_9d_window"]["total_units"], 1_280)
             self.assertEqual(alts["reuse_9d_window"]["heatmap_units"], 1_280)
-            self.assertEqual(alts["reuse_9d_window"]["bars_1m_units"], 704)
-            self.assertEqual(alts["reuse_9d_full_day_1m"]["total_units"], 2_551)
-            self.assertEqual(alts["no_cache_full_day"]["total_units"], 4_351)
+            self.assertEqual(alts["reuse_9d_window"]["bars_1m_units"], 0)
+            self.assertEqual(alts["reuse_9d_full_day_1m"]["total_units"], 1_280)
+            self.assertEqual(alts["no_cache_full_day"]["total_units"], 2_900)
 
             pit_by_n = {row["simulated_positions"]: row for row in plan["spx_pass2_pit_quote_scenarios"]["matrix"]}
-            self.assertEqual(pit_by_n[10]["total_with_base_20m"], 2_404)
-            self.assertEqual(pit_by_n[10]["total_with_base_60m"], 3_204)
-            self.assertEqual(pit_by_n[30]["total_with_base_20m"], 3_244)
-            self.assertEqual(pit_by_n[30]["total_with_base_60m"], 5_644)
-            self.assertEqual(pit_by_n[50]["total_with_base_20m"], 4_084)
-            self.assertEqual(pit_by_n[50]["total_with_base_60m"], 8_084)
-            self.assertEqual(pit_by_n[73]["total_with_base_20m"], 5_050)
-            self.assertEqual(pit_by_n[73]["total_with_base_60m"], 10_890)
+            self.assertEqual(pit_by_n[10]["total_with_base_20m"], 1_700)
+            self.assertEqual(pit_by_n[10]["total_with_base_60m"], 2_500)
+            self.assertEqual(pit_by_n[30]["total_with_base_20m"], 2_540)
+            self.assertEqual(pit_by_n[30]["total_with_base_60m"], 4_940)
+            self.assertEqual(pit_by_n[50]["total_with_base_20m"], 3_380)
+            self.assertEqual(pit_by_n[50]["total_with_base_60m"], 7_380)
+            self.assertEqual(pit_by_n[73]["total_with_base_20m"], 4_346)
+            self.assertEqual(pit_by_n[73]["total_with_base_60m"], 10_186)
 
             self.assertEqual(plan["phase2_engines"]["FULL_MATRIX_1M"]["status"], "BLOCKED_BY_POLICY")
             md = rb.render_plan_markdown(plan)
-            self.assertIn("1,984", md)
-            self.assertIn("2,551", md)
-            self.assertIn("4,351", md)
+            self.assertIn("1,280", md)
+            self.assertEqual(plan["incremental_remaining_cost"]["replay_only_1m_units"], 0)
+            self.assertIn("2,900", md)
 
             # Unknown quota -> effective_budget == 0; below reserves -> 0
             self.assertEqual(rb.effective_budget("SPX", None, {}), 0)
@@ -422,7 +422,7 @@ class ResearchBackfillTests(unittest.TestCase):
             finally:
                 fvs.close()
 
-    def test_execute_spx_pass1_window_stops_1m_after_1259_and_reuses_cache(self) -> None:
+    def test_execute_spx_pass1_window_never_buys_1m_and_reuses_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td)
             _create_9d_spx_cache(ws)
@@ -435,7 +435,7 @@ class ResearchBackfillTests(unittest.TestCase):
                     url = req.full_url
                     api_calls.append(url)
                     if url.endswith("/v1/discover"):
-                        return _FakeHTTPResponse({"data": {"available": True, "capabilities": ["stocks.bars", "derived.dealer_heatmap_history"], "quota": {"monthly_remaining": 70_180}}})
+                        return _FakeHTTPResponse({"data": {"available": True, "capabilities": ["derived.dealer_heatmap_history"], "quota": {"monthly_remaining": 70_180}}})
                     if "/v1/derived/heatmap/SPX/history" in url:
                         return _FakeHTTPResponse(
                             {
@@ -450,21 +450,7 @@ class ResearchBackfillTests(unittest.TestCase):
                                 "_meta": {},
                             }
                         )
-                    if "/v1/stocks/bars/SPX" in url:
-                        # 1m bars reaching 12:59 ET on page 0 -> stop early even though next_cursor exists for afternoon!
-                        base = datetime(2026, 11, 30, 9, 30, tzinfo=ET)
-                        bars = [
-                            {
-                                "bar_at": (base + timedelta(minutes=m)).astimezone(UTC).isoformat(),
-                                "open_usd": 7390.0,
-                                "high_usd": 7392.0,
-                                "low_usd": 7389.0,
-                                "close_usd": 7391.0,
-                            }
-                            for m in range(210)
-                        ]
-                        return _FakeHTTPResponse({"data": {"bars": bars, "next_cursor": "afternoon-should-skip"}})
-                    raise AssertionError(f"Unexpected URL: {url}")
+                    raise AssertionError("unexpected endpoint")
 
                 cli = nightwatch_client.NightwatchClient(
                     key="k",
@@ -494,16 +480,17 @@ class ResearchBackfillTests(unittest.TestCase):
                     local_root=ws,
                     execute=True,
                 )
-                self.assertEqual(res["status"], "COMPLETED")
+                self.assertEqual(res["status"], "PARTIAL")
+                self.assertEqual(len(res["day_results"][0]["bars_1m"]["missing_minutes"]), 210)
                 # Dec 1 is already in 9d cache -> only Nov 30 fetched!
                 self.assertEqual(res["cached_days_reused"], 1)
                 self.assertEqual(res["target_days_count"], 1)
                 self.assertEqual(res["processed_days_count"], 1)
-                # Afternoon 1m cursor must NOT be fetched (1 hm call + 1 bar call + 2 discover calls)
+                # No paid history even with an empty bar archive.
                 bar_calls = [u for u in api_calls if "/v1/stocks/bars/SPX" in u]
-                self.assertEqual(len(bar_calls), 1)
+                self.assertEqual(len(bar_calls), 0)
                 self.assertEqual(len(arch.read_latest_records(dataset="spx_heatmap_5m_history", session_date_et="2026-11-30")), 1)
-                self.assertEqual(len(arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et="2026-11-30")), 210)
+                self.assertEqual(len(arch.read_latest_records(dataset="spx_bars_1m_history", session_date_et="2026-11-30")), 0)
             finally:
                 cp.close()
                 arch.close()

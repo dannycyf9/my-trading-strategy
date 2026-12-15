@@ -25,6 +25,8 @@ SERVICE_NAME = "my-trading-strategy"
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
 MANAGED_KEYS = (
     "YEHANGSHE_API_KEY",
+    "APCA_API_KEY_ID",
+    "APCA_API_SECRET_KEY",
     "DISCORD_SPX_WEBHOOK_URL",
     "DISCORD_OPS_WEBHOOK_URL",
     "DISCORD_REPORT_WEBHOOK_URL",

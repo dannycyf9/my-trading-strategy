@@ -177,7 +177,7 @@ class ResearchSafetyTests(unittest.TestCase):
     def test_preview_calendar_disjoint_gaps_and_corruption(self):
         def plan(day):
             return rb.plan_backfill(day, day, monthly_remaining=None, local_root=self.root)
-        for ds, expected in [(DAY, (130, 450)), ("2026-11-27", (73, 300))]:
+        for ds, expected in [(DAY, (70, 450)), ("2026-11-27", (40, 300))]:
             engines = plan(ds)["phase2_engines"]
             self.assertEqual((engines["PULSE"]["estimated_units"], engines["GEX"]["estimated_sample_15_calc"]), expected)
         self.arch.append_records([dict(record_key=t, dataset="spx_heatmap_5m_history", session_date_et=DAY,

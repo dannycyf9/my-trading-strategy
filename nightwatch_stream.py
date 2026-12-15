@@ -853,7 +853,7 @@ class NightwatchStreamManager:
                 break
             backoff = min(30.0, backoff * 1.6)
 
-    def _dispatch_message(self, kind: str, msg: dict[str, Any]) -> None:
+    def _dispatch_message(self, kind: str, msg: dict[str, Any], *, received_at: datetime | None = None) -> None:
         mtype = str(msg.get("type") or "").lower()
         ch = str(msg.get("channel") or "").lower()
         if mtype == "ping":
@@ -902,7 +902,8 @@ class NightwatchStreamManager:
         else:
             rows = [msg]
 
-        now_iso = datetime.now(timezone.utc).isoformat()
+        received_at = received_at or datetime.now(timezone.utc)
+        now_iso = received_at.isoformat()
         latest_idx_ts: str | None = None
         saw_quote = False
         saw_flow = False
@@ -917,18 +918,23 @@ class NightwatchStreamManager:
                     break
 
             if ch in ("index-price", "stock-trades") or (kind == "market" and payload.get("ticker") and raw_p is not None and not payload.get("contract_symbol")):
-                tk = str(payload.get("ticker") or self.active_ticker).upper()
+                # Multiple subscriptions share this socket. Never relabel an anonymous trade as SPX.
+                tk = str(payload.get("ticker") or "").strip().upper()
+                if not tk or (ch == "stock-trades" and tk in ("SPX", "VIX")):
+                    continue
                 raw_ts = payload.get("as_of") or payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts")
                 ts_str = str(raw_ts).strip() if raw_ts not in (None, "") else None
                 try:
                     px = float(raw_p)
                 except (TypeError, ValueError):
                     continue
-                if px > 0:
-                    if tk == self.active_ticker:
+                if math.isfinite(px) and px > 0 and not isinstance(raw_p, bool):
+                    at = _parse_iso_dt_opt(ts_str)
+                    last = _parse_iso_dt_opt(latest_idx_ts or self._status.get("last_index_at"))
+                    if (tk == self.active_ticker and at is not None and (last is None or at >= last)
+                            and 0 <= (received_at - at).total_seconds() <= 15):
                         self.update_center_spot(px)
-                        if ts_str:
-                            latest_idx_ts = ts_str
+                        latest_idx_ts = ts_str
                     self.on_index_price(tk, px, ts_str)
             elif ch == "option-quotes" or (kind == "market" and (payload.get("contract_symbol") or payload.get("bid_usd") is not None)):
                 saw_quote = True
