@@ -502,8 +502,12 @@ class NightwatchStreamManager:
     coordinator: Any = None
     archive_tap: Any = None
     position_contracts: Callable[[], set[str]] | None = None
+    on_tail_event: Callable[[dict[str, Any]], None] | None = None
     _position_pins: set[str] = field(default_factory=set, init=False)
     _confirmed: set[str] = field(default_factory=set, init=False)
+    _confirmed_snapshot: frozenset[str] = field(default_factory=frozenset, init=False)
+    _market_epoch: int = field(default=0, init=False)
+    _flow_epoch: int = field(default=0, init=False)
     _pending: dict[str, tuple[str, list[str]]] = field(default_factory=dict, init=False)
     _request_number: int = field(default=0, init=False)
 
@@ -639,6 +643,15 @@ class NightwatchStreamManager:
                 self._sync_contracts(self._market_ws, raw)
             return sorted(self._protected_contracts)
 
+    def _emit_tail_event(self, event: dict[str, Any]) -> None:
+        cb = self.on_tail_event
+        if cb is None:
+            return
+        try:
+            cb(event)
+        except Exception:
+            pass
+
     def switch_ticker(self, ticker: str, session_date_et: str, center_spot: float) -> None:
         """Dynamically switch WS price, quote, and flow subscriptions while protecting strategy contracts."""
         tk = str(ticker or "SPX").strip().upper()
@@ -646,6 +659,17 @@ class NightwatchStreamManager:
         self.session_date_et = session_date_et
         if center_spot > 0:
             self._center_spot = float(center_spot)
+        self._market_epoch += 1
+        self._flow_epoch += 1
+        self._emit_tail_event({
+            "domain": "control",
+            "event_kind": "ticker_switch",
+            "active_ticker": tk,
+            "session_date_et": session_date_et,
+            "market_epoch": self._market_epoch,
+            "flow_epoch": self._flow_epoch,
+            "received_at": datetime.now(timezone.utc),
+        })
 
         mkt_ws = self._market_ws
         if mkt_ws is not None:
@@ -744,8 +768,20 @@ class NightwatchStreamManager:
                     with self._sub_lock:
                         self._subscribed_contracts = []
                         self._confirmed.clear()
+                        self._confirmed_snapshot = frozenset()
                         self._pending.clear()
                         self._market_ws = ws
+                        self._market_epoch += 1
+                        mkt_ep = self._market_epoch
+                    self._emit_tail_event({
+                        "domain": "control",
+                        "event_kind": "connected",
+                        "stream_kind": "market",
+                        "active_ticker": self.active_ticker,
+                        "session_date_et": self.session_date_et,
+                        "epoch": mkt_ep,
+                        "received_at": datetime.now(timezone.utc),
+                    })
                     refresh_at = time.monotonic() + 5
                     self._set_status(market_ws="CONNECTED", active_ticker=self.active_ticker, last_error=None)
                     if self.active_ticker == "SPX":
@@ -805,6 +841,16 @@ class NightwatchStreamManager:
                                     pass
                 else:
                     self._flow_ws = ws
+                    self._flow_epoch += 1
+                    self._emit_tail_event({
+                        "domain": "control",
+                        "event_kind": "connected",
+                        "stream_kind": "flow",
+                        "active_ticker": self.active_ticker,
+                        "session_date_et": self.session_date_et,
+                        "epoch": self._flow_epoch,
+                        "received_at": datetime.now(timezone.utc),
+                    })
                     self._set_status(flow_ws="CONNECTED", last_error=None)
                     want_flow = ["SPX", "SPXW"] if self.active_ticker == "SPX" else [self.active_ticker]
                     self._subscribed_flow_tickers = want_flow
@@ -844,11 +890,33 @@ class NightwatchStreamManager:
                     with self._sub_lock:
                         self._market_ws = None
                         self._confirmed.clear()
+                        self._confirmed_snapshot = frozenset()
                         self._pending.clear()
                         self._subscribed_contracts = []
+                        self._market_epoch += 1
+                        mkt_ep = self._market_epoch
+                    self._emit_tail_event({
+                        "domain": "control",
+                        "event_kind": "disconnected",
+                        "stream_kind": "market",
+                        "active_ticker": self.active_ticker,
+                        "session_date_et": self.session_date_et,
+                        "epoch": mkt_ep,
+                        "received_at": datetime.now(timezone.utc),
+                    })
                     self._set_status(confirmed_contracts_count=0, contracts_count=0)
                 else:
                     self._flow_ws = None
+                    self._flow_epoch += 1
+                    self._emit_tail_event({
+                        "domain": "control",
+                        "event_kind": "disconnected",
+                        "stream_kind": "flow",
+                        "active_ticker": self.active_ticker,
+                        "session_date_et": self.session_date_et,
+                        "epoch": self._flow_epoch,
+                        "received_at": datetime.now(timezone.utc),
+                    })
             if self._stop.wait(timeout=backoff):
                 break
             backoff = min(30.0, backoff * 1.6)
@@ -880,7 +948,19 @@ class NightwatchStreamManager:
                             self._confirmed.update(accepted.intersection(self._subscribed_contracts))
                         else:
                             self._confirmed.difference_update(accepted)
+                        self._confirmed_snapshot = frozenset(self._confirmed)
                         self._set_status(confirmed_contracts_count=len(self._confirmed))
+                        self._emit_tail_event({
+                            "domain": "control",
+                            "event_kind": "sub_ack",
+                            "ack_type": mtype,
+                            "accepted": sorted(accepted),
+                            "confirmed": sorted(self._confirmed_snapshot),
+                            "active_ticker": self.active_ticker,
+                            "session_date_et": self.session_date_et,
+                            "epoch": self._market_epoch,
+                            "received_at": received_at or datetime.now(timezone.utc),
+                        })
             if mtype in ("subscribed", "unsubscribed") and self.archive_tap is not None:
                 self._record_ws_control(
                     f"{mtype}_ack",
@@ -907,6 +987,11 @@ class NightwatchStreamManager:
         latest_idx_ts: str | None = None
         saw_quote = False
         saw_flow = False
+        tail_cb = self.on_tail_event
+        outer_mode = msg.get("mode")
+        cur_mkt_epoch = self._market_epoch
+        cur_flow_epoch = self._flow_epoch
+        cur_confirmed = self._confirmed_snapshot if tail_cb is not None else frozenset()
 
         for payload in rows:
             if not isinstance(payload, dict):
@@ -924,6 +1009,21 @@ class NightwatchStreamManager:
                     continue
                 raw_ts = payload.get("as_of") or payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts")
                 ts_str = str(raw_ts).strip() if raw_ts not in (None, "") else None
+                if tail_cb is not None:
+                    self._emit_tail_event({
+                        "domain": "index",
+                        "channel": ch or "index-price",
+                        "ticker": tk,
+                        "raw_price": raw_p,
+                        "raw_ts": raw_ts,
+                        "outer_mode": outer_mode,
+                        "inner_mode": payload.get("mode"),
+                        "supplier_visible_at": payload.get("available_at"),
+                        "epoch": cur_mkt_epoch,
+                        "active_ticker": self.active_ticker,
+                        "session_date_et": self.session_date_et,
+                        "received_at": received_at,
+                    })
                 try:
                     px = float(raw_p)
                 except (TypeError, ValueError):
@@ -938,8 +1038,28 @@ class NightwatchStreamManager:
                     self.on_index_price(tk, px, ts_str)
             elif ch == "option-quotes" or (kind == "market" and (payload.get("contract_symbol") or payload.get("bid_usd") is not None)):
                 saw_quote = True
+                sym = str(payload.get("contract_symbol") or payload.get("symbol") or "").strip().upper()
+                if tail_cb is not None:
+                    raw_in_mode = payload.get("quote_mode") if payload.get("quote_mode") is not None else payload.get("mode")
+                    self._emit_tail_event({
+                        "domain": "option_quote",
+                        "channel": ch or "option-quotes",
+                        "symbol": sym,
+                        "bid": payload.get("bid_usd") if payload.get("bid_usd") is not None else payload.get("bid"),
+                        "ask": payload.get("ask_usd") if payload.get("ask_usd") is not None else payload.get("ask"),
+                        "bid_size": payload.get("bid_size"),
+                        "ask_size": payload.get("ask_size"),
+                        "raw_ts": payload.get("quoted_at") if payload.get("quoted_at") is not None else (payload.get("as_of") or payload.get("timestamp")),
+                        "supplier_visible_at": payload.get("available_at"),
+                        "outer_mode": outer_mode,
+                        "inner_mode": raw_in_mode,
+                        "confirmed": sym in cur_confirmed,
+                        "epoch": cur_mkt_epoch,
+                        "active_ticker": self.active_ticker,
+                        "session_date_et": self.session_date_et,
+                        "received_at": received_at,
+                    })
                 if self.archive_tap is not None:
-                    sym = str(payload.get("contract_symbol") or payload.get("symbol") or "").strip().upper()
                     q_ts = str(payload.get("quoted_at") or "")
                     q_mode = str(payload.get("quote_mode") or payload.get("mode") or msg.get("mode") or "unknown").strip().lower()
                     if sym and _parse_iso_dt_opt(q_ts) is not None:
@@ -965,6 +1085,37 @@ class NightwatchStreamManager:
                 self.on_option_quote(payload)
             elif ch == "flow" or kind == "flow" or payload.get("contract_symbol"):
                 saw_flow = True
+                if tail_cb is not None:
+                    self._emit_tail_event({
+                        "domain": "flow",
+                        "channel": ch or "flow",
+                        "aggregate_id": payload.get("aggregate_id"),
+                        "id": payload.get("id"),
+                        "contract_symbol": payload.get("contract_symbol") or payload.get("option_symbol"),
+                        "ticker": payload.get("ticker"),
+                        "occurred_at": payload.get("occurred_at") if payload.get("occurred_at") is not None else payload.get("occurredAt"),
+                        "timestamp": payload.get("timestamp"),
+                        "available_at": payload.get("available_at"),
+                        "revision": payload.get("revision"),
+                        "version": payload.get("version"),
+                        "seq": payload.get("seq"),
+                        "status": payload.get("status"),
+                        "revision_status": payload.get("revision_status"),
+                        "is_busted": payload.get("is_busted"),
+                        "is_cancelled": payload.get("is_cancelled"),
+                        "cancelled": payload.get("cancelled"),
+                        "canceled": payload.get("canceled"),
+                        "kind": payload.get("kind"),
+                        "side": payload.get("side"),
+                        "premium_usd": payload.get("premium_usd"),
+                        "contracts": payload.get("contracts") if payload.get("contracts") is not None else payload.get("size"),
+                        "outer_mode": outer_mode,
+                        "inner_mode": payload.get("mode"),
+                        "epoch": cur_flow_epoch,
+                        "active_ticker": self.active_ticker,
+                        "session_date_et": self.session_date_et,
+                        "received_at": received_at,
+                    })
                 self.on_flow_trade(payload)
 
         status_updates: dict[str, Any] = {}

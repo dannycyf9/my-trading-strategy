@@ -479,6 +479,7 @@ class PulseDeskService:
         t3_book_path: Path | None = None,
         now_fn: Callable[[], datetime] | None = None,
         archive_tap: Any | None = None,
+        tail_observer: Any | None = None,
     ) -> None:
         self.store = DeskStore(db_path)
         self.enable_discord = enable_discord
@@ -490,6 +491,7 @@ class PulseDeskService:
         self.client: NightwatchClient | None = None
         self.now_fn = now_fn
         self.archive_tap = archive_tap
+        self.tail_observer = tail_observer
         self.forecast_root = ra.DEFAULT_RESEARCH_DIR
         self.low_freq_cache = None
         self._lock = threading.RLock()
@@ -848,6 +850,12 @@ class PulseDeskService:
             self.latest_micro_frame = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
 
         self.backfill_session(client, session_date_et=sess, ticker=tk)
+        if self.tail_observer is not None:
+            try:
+                eff_mode = "HISTORICAL" if self._manual_historical else self.mode
+                self.tail_observer.on_context_change(mode=eff_mode, ticker=tk, session_date_et=sess)
+            except Exception:
+                pass
         if self.ws_manager is not None and sess == _latest_trading_date_et():
             self.ws_manager.switch_ticker(tk, sess, self.spot or (7400.0 if tk == "SPX" else 100.0))
 
@@ -2187,6 +2195,11 @@ class PulseDeskService:
             self.mode = "DEMO"
             sess = _latest_trading_date_et()
             self.session_date_et = sess
+            if self.tail_observer is not None:
+                try:
+                    self.tail_observer.on_context_change(mode="DEMO", ticker=self.ticker, session_date_et=sess)
+                except Exception:
+                    pass
             self.bars_1m = []
             self.flow_bars_1m = []
             self.recent_tape.clear()
@@ -2369,6 +2382,11 @@ class PulseDeskService:
                 self.cached_flow_orders = list(self._live_backup.get("cached_flow_orders") or [])
                 self._live_backup = None
         self._seed_resonance_cursor()
+        if self.tail_observer is not None:
+            try:
+                self.tail_observer.on_context_change(mode=self.mode, ticker=self.ticker, session_date_et=self.session_date_et)
+            except Exception:
+                pass
         state = self.get_state()
         self._broadcast("state_full", state)
         return state
@@ -2656,6 +2674,8 @@ def main() -> int:
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
     parser.add_argument("--no-research-archive", action="store_true", help="Disable automatic passive research archive tap")
     parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="Research archive root directory")
+    parser.add_argument("--tail-observe", action="store_true", help="Enable isolated Stage-A SPX tail observer bypass (default OFF)")
+    parser.add_argument("--tail-observer-db", default=str(ra.DEFAULT_RESEARCH_DIR / "spx_tail_observer.sqlite3"), help="Isolated SQLite path for --tail-observe")
     args = parser.parse_args()
 
     if args.auto_exit_close:
@@ -2696,10 +2716,25 @@ def main() -> int:
             print("IV rank cache unavailable", file=sys.stderr)
     ws_manager: NightwatchStreamManager | None = None
     client: NightwatchClient | None = None
+    tail_obs: Any | None = None
     stop_ev = threading.Event()
     server_box: list[ThreadingHTTPServer] = []
     preflight_ok = True
     startup_error: str | None = None
+
+    if args.tail_observe and not args.no_stream and not args.demo:
+        try:
+            from tail_observer import TailObserverRuntime
+            tail_obs = TailObserverRuntime(
+                db_path=args.tail_observer_db,
+                session_date_et=service.session_date_et,
+                active_ticker=service.ticker,
+                now_fn=lambda: datetime.now(timezone.utc),
+            )
+            service.tail_observer = tail_obs
+        except Exception as exc:
+            tail_obs = None
+            print(json.dumps({"tail_observer_init_error": str(exc)[:140]}, ensure_ascii=False), file=sys.stderr, flush=True)
 
     if not args.no_stream:
         try:
@@ -2731,6 +2766,7 @@ def main() -> int:
                     coordinator=getattr(client, "_coordinator", None),
                     archive_tap=research_tap,
                     position_contracts=open_strategy_contracts,
+                    on_tail_event=(tail_obs.ingest_raw_event if tail_obs is not None else None),
                 )
                 service.ws_manager = ws_manager
                 ws_manager.start()
@@ -2858,6 +2894,11 @@ def main() -> int:
         stop_ev.set()
         if ws_manager is not None:
             ws_manager.stop()
+        if tail_obs is not None:
+            try:
+                tail_obs.close()
+            except Exception:
+                pass
         if service.t3_book is not None:
             service.t3_book.close()
         service.store.close()

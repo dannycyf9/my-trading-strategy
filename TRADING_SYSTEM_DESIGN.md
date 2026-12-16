@@ -247,3 +247,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 - Pulse 的原生 SPX WS 采样在 5 秒循环中落盘，行情回调不等待外部数据源。监控只接受决策前已落盘、开盘至截止连续、每分钟覆盖 60 个不同秒且最大延迟不超过 2 秒的同日原生数据，桶结束后最多 60 秒内复用。按整段选择来源。每秒有样本不保证涵盖全部逐笔，记录来源以便比较。覆盖不足走原实时接口，无法确认有效行情时阻止新仓并保留持仓告警。
 - Pulse 现货新入场和微结构使用 15 秒鲜度，入场最近 7 根已完成分钟线需连续，持仓标的检查沿用原有独立限制。QQQ 断流不触发 REST 价格补缺。真实命中率、延迟分位数和费用节约须按实际运行核对。
 - 单独历史价格视图使用原始缓存优先、可选盘后 Alpaca SIP 的规则，拒绝未来分钟、冲突覆盖和代理指数。外部迟到修复不改变当时已见数据。Pass-1 只验证本地原生价格归档，缺失保持部分覆盖。新增来源不提供自动策略晋级依据。
+
+### 2026-12-15 · ADR-020 · SPX 尾盘观察研究 A 阶段（独立采样、质量核验与离线确定性回放）
+
+- **ADR 编号说明**：`ADR-019` 保留给已暂停的 `SPX Forecast V2`；本决策记录 SPX 尾盘观察研究旁路首期（A 阶段）。
+- **边界与零新增消费**：默认关闭（需于 LIVE Pulse 显式传入 `--tail-observe`）。严禁修改四套策略 Alpha/风控/仓位/账本、原有通知路由、分享站、`spx_forecast` 与 Pulse 正式 UI。不创建 Nightwatch 客户端，新增 REST 请求、WS 连接与订阅变更均为 0；禁从 `SPY`/`QQQ`/`ES` 折算 SPX，禁把收盘前价格反应宣称为官方交易所 MOC 失衡。
+- **独立隔离通道与 T0-01..04 数据约束**：
+  1. 在 `nightwatch_stream.py` 原始分发点保留极轻只读旁路 `on_tail_event`，不阻塞主锁与 WS 收包线程，完全不与 `AsyncArchiveTap` 或高频期权队列共享容量；分指数+控制（4096）、SPXW 报价（2048，同批按合约覆盖最新有效与最新无效状态且禁止回退旧值）、Flow 修订（2048）三路独立有界队列，队满/异常仅降级对应域并记录 `QUEUE_DROP` 与精确计账守恒（`received = rejected + coalesced + dropped + pending + persisted`）。
+  2. 独立持久化至 `state/research/spx_tail_observer.sqlite3`（WAL、`busy_timeout=1500`、批写与留存上限），记录连接/切标/切历史模式代次 `connection_epoch`，保留外层与内层 `quote_mode`、合约确认状态、`event_at <= received_at <= available_at` 及 `supplier_visible_at`；Flow 忽略外层 `ticker='SPX'` 索引标签，严格校验 `SPXW` 当日 PM 到期、显式 `occurred_at` 与截止时刻撤销重建。
+  3. 分钟三层分离展示：`OBSERVED_ONLY`（样本 OHLC、独立源秒数、最大间隙、最大延迟与翻面次数）、`VERIFIED_MINUTE`（须满 60 个不同源秒、`max_delay <= 2000ms`、单连接代次且无重叠缺口/丢包）及 `UNAVAILABLE`（绝不填成中性）；`15:51:00` 不混入 `[15:50, 15:51)`，`15:55` 首笔独立采自 `[T, T+3s)`、`delay <= 2s` 合格首点，`16:01` 对账标注“最后可见 SPX”。
+- **独立调度与离线复现**：独立事件时钟在 `[T, T+3s)` 首次签发冻结并附 `input_digest_sha256`（重启动错过只记 `MISSED` 不补签方向），与 `spx_pulse_desk.py` 5s 轮询解耦；`tail_observer.py --replay/--preview/--diagnose-archive` 全部离线 0 配额，旧 `index.sqlite3` 诊断严格采用前缀索引（先查 `archive_gaps`、仅取已完成分片且不扫全表或 `bars_1m_v2`）并一律标 `UNVERIFIED`。B/C 阶段方向基准、Flow 增强与可控 Discord 推送须待 A 阶段至少 5 个交易日纯运行质量核验后再另行立项审批。
