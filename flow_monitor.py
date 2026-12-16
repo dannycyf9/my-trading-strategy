@@ -962,7 +962,7 @@ def _safe_deliver(event: dict[str, Any], *, channel: str | None = None) -> None:
     try:
         status = deliver(event, channel=channel)
         print(json.dumps({"discord": status, "channel": channel}, ensure_ascii=False), flush=True)
-    except (DeliveryError, ValueError) as exc:
+    except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
         print(
             json.dumps({"discord": "FAILED", "channel": channel, "reason": str(exc)}, ensure_ascii=False),
             file=sys.stderr,
@@ -1454,7 +1454,7 @@ def main() -> int:
                             book, datetime.now(ET).date().isoformat(), client.monthly_remaining
                         )
                         print(json.dumps({"discord": status, "channel": "report"}, ensure_ascii=False), flush=True)
-                    except (DeliveryError, ValueError) as exc:
+                    except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
                         print(json.dumps({"discord": "FAILED", "channel": "report", "reason": str(exc)}),
                               file=sys.stderr)
             finally:

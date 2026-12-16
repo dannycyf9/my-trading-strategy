@@ -413,7 +413,7 @@ def deliver_strict(
     key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+    with contextlib.closing(sqlite3.connect(path, timeout=5.0)) as conn, conn:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS deliveries "
             "(event_key TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL)"
@@ -528,7 +528,7 @@ def deliver(event: dict, *, db_path: str = "state/discord_events.sqlite3",
     key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+    with contextlib.closing(sqlite3.connect(path, timeout=5.0)) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS deliveries "
                      "(event_key TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL)")
         prior = conn.execute("SELECT status FROM deliveries WHERE event_key = ?", (key,)).fetchone()
@@ -539,7 +539,7 @@ def deliver(event: dict, *, db_path: str = "state/discord_events.sqlite3",
             conn.execute("UPDATE deliveries SET status = 'sending', updated_at = ? WHERE event_key = ?",
                          (datetime.now(timezone.utc).isoformat(), key))
         else:
-            conn.execute("INSERT INTO deliveries VALUES (?, 'sending', ?)",
+            conn.execute("INSERT INTO deliveries (event_key, status, updated_at) VALUES (?, 'sending', ?)",
                          (key, datetime.now(timezone.utc).isoformat()))
         conn.commit()
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

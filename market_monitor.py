@@ -1000,7 +1000,7 @@ def _safe_deliver(event: dict) -> None:
     try:
         status = deliver(event)
         print(json.dumps({"discord": status}, ensure_ascii=False), flush=True)
-    except (DeliveryError, ValueError) as exc:
+    except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
         print(json.dumps({"discord": "FAILED", "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
 
 
@@ -1611,7 +1611,7 @@ def main() -> int:
                                         ]
                                         event["embed_footer"] = f"{sig_id} · 本地模拟盘（假设成交，非券商订单）"
                                 print(json.dumps({"discord": deliver(event)}), flush=True)
-                        except (DeliveryError, ValueError) as exc:
+                        except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
                             print(json.dumps({"discord": "FAILED", "reason": str(exc)}), file=sys.stderr)
                     if args.once:
                         return 0 if result["status"] != "DATA_FAILURE" else 2
@@ -1625,7 +1625,7 @@ def main() -> int:
                             book, datetime.now(ET).date().isoformat(), client.monthly_remaining
                         )
                         print(json.dumps({"discord": status}, ensure_ascii=False), flush=True)
-                    except (DeliveryError, ValueError) as exc:
+                    except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
                         print(json.dumps({"discord": "FAILED", "reason": str(exc)}), file=sys.stderr)
             finally:
                 if research_tap is not None:

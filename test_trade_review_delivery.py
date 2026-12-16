@@ -781,6 +781,48 @@ class TradeReviewDeliveryTests(unittest.TestCase):
             self.assertTrue(r_fri["is_catchup"])
             self.assertEqual(r_done["delivery"]["status"], "ALREADY_SENT")
 
+    def test_deliver_after_deliver_strict_four_columns(self):
+        import discord_notifier as dn
+
+        db_path = self.root / "shared_discord.sqlite3"
+        env = {
+            "DISCORD_REPORT_WEBHOOK_URL": "https://discord.com/api/webhooks/111111/test_report_tok_1234567890",
+            "DISCORD_OPS_WEBHOOK_URL": "https://discord.com/api/webhooks/222222/test_ops_tok_1234567890",
+        }
+        calls: list[str] = []
+
+        def fake_open(req, timeout=20):
+            calls.append(req.full_url)
+            return FakeResp({"id": f"msg-{len(calls)}"})
+
+        with patch("secrets_loader.DEFAULT_ENV_PATH", self.root / "missing.env"), \
+             patch("secrets_loader.read_keychain", return_value=None), \
+             patch.dict("os.environ", env, clear=True):
+            strict_res = dn.deliver_strict(
+                {
+                    "event_type": "report",
+                    "session_date_et": "2026-12-16",
+                    "signal_id": "strict-1",
+                    "reason": "strict report schema check",
+                },
+                db_path=str(db_path),
+                opener=fake_open,
+                channel="report",
+            )
+            self.assertEqual(strict_res["status"], "sent")
+            legacy_res = dn.deliver(
+                {
+                    "event_type": "ops",
+                    "session_date_et": "2026-12-16",
+                    "signal_id": "ops-startup-1",
+                    "reason": "monitor startup ops notification",
+                },
+                db_path=str(db_path),
+                opener=fake_open,
+                channel="ops",
+            )
+            self.assertEqual(legacy_res, "sent")
+
 
 if __name__ == "__main__":
     unittest.main()
