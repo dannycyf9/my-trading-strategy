@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from flow_revisions import revision_rank
 from flow_strategy import parse_occ_symbol
 import market_calendar as mcal
+from tail_stage_bc import evaluate_stage_b_checkpoint, evaluate_stage_c_votes
 
 ET = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -1037,6 +1038,8 @@ def evaluate_checkpoint(
     worker_healthy: bool = True,
     storage_degraded: bool = False,
     persisted_at_utc: str | None = None,
+    prior_checkpoints: dict[str, dict[str, Any]] | None = None,
+    gex_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one Stage-A checkpoint snapshot strictly at `issued_at`.
 
@@ -1306,8 +1309,46 @@ def evaluate_checkpoint(
                     }
                 )
 
+    stage_b = evaluate_stage_b_checkpoint(
+        session_date_et=session_date_et,
+        checkpoint_id=checkpoint_id,
+        issued_at=issued_at,
+        scheduled_dt=sched_dt,
+        minutes=minutes,
+        extra_obs=extra_obs,
+        ref_spot=ref_spot,
+        ref_spot_dt=ref_spot_dt,
+        effective_missed=effective_missed,
+        prior_checkpoints=prior_checkpoints,
+    )
+    stage_c_cutoff = sched_dt if is_cp50 else issued_at
+    stage_c, gex_health = evaluate_stage_c_votes(
+        stage_b=stage_b,
+        flow_health=flow_health,
+        gex_snapshot=gex_snapshot,
+        session_date_et=session_date_et,
+        issued_at=stage_c_cutoff,
+        ref_spot=ref_spot,
+        strict_lt=is_cp50,
+    )
+
     visible_gap_ids = sorted(str(g.get("gap_id") or f"{g.get('domain')}:{g.get('gap_kind')}:{g.get('window_start_utc')}") for g in visible_gaps)
     wm = dict(domain_watermarks or {})
+    gex_canon = (
+        {
+            "source": gex_snapshot.get("source"),
+            "session_date_et": gex_snapshot.get("session_date_et"),
+            "generated_at_utc": gex_snapshot.get("generated_at_utc"),
+            "available_at_utc": gex_snapshot.get("available_at_utc"),
+            "is_304_unmodified": bool(gex_snapshot.get("is_304_unmodified")),
+            "call_wall": gex_snapshot.get("call_wall"),
+            "put_wall": gex_snapshot.get("put_wall"),
+            "zero_gamma": gex_snapshot.get("zero_gamma"),
+            "near_spot_net_gex": gex_snapshot.get("near_spot_net_gex"),
+        }
+        if isinstance(gex_snapshot, dict)
+        else None
+    )
 
     canonical_inputs = {
         "session_date_et": session_date_et,
@@ -1329,6 +1370,9 @@ def evaluate_checkpoint(
         "extra_obs": extra_obs,
         "straddle_space": straddle_space,
         "flow_health": flow_health,
+        "gex_input": gex_canon,
+        "stage_b": stage_b,
+        "stage_c": stage_c,
     }
     digest = compute_input_digest(canonical_inputs)
 
@@ -1353,7 +1397,9 @@ def evaluate_checkpoint(
         "extra_obs": extra_obs,
         "straddle_space": straddle_space,
         "flow_health": flow_health,
-        "gex_health": {"status": "UNVERIFIED_NOT_IN_STAGE_A", "note": "5m Heatmap/GEX 于 B/C 阶段按完成桶独立接入"},
+        "gex_health": gex_health,
+        "stage_b": stage_b,
+        "stage_c": stage_c,
         "domain_watermarks": wm,
         "persisted_watermarks": wm,
         "consumed_audit": dict(consumed_audit or {}),

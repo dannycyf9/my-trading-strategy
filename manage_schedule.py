@@ -101,6 +101,9 @@ def build_plist_dict(
     minute: int,
     service: str = "spx",
     enabled_since: str | None = None,
+    with_tail_observe: bool = False,
+    with_tail_discord: bool = False,
+    with_tail_reversals: bool = False,
 ) -> dict:
     if service not in SERVICES:
         raise ValueError(f"unknown service: {service}")
@@ -136,6 +139,12 @@ def build_plist_dict(
         eff_enabled = enabled_since or datetime.now(ET).date().isoformat()
         date.fromisoformat(eff_enabled)
         prog_args.extend(["--enabled-since", eff_enabled])
+    if service == "pulse" and (with_tail_observe or with_tail_discord or with_tail_reversals):
+        prog_args.append("--tail-observe")
+        if with_tail_discord or with_tail_reversals:
+            prog_args.append("--tail-discord")
+        if with_tail_reversals:
+            prog_args.append("--tail-discord-reversals")
     return {
         "Label": spec["label"],
         "ProgramArguments": prog_args,
@@ -170,6 +179,9 @@ def main() -> int:
     parser.add_argument("--hour", type=int, help="override local start hour (0-23)")
     parser.add_argument("--minute", type=int, help="override local start minute (0-59)")
     parser.add_argument("--enabled-since", help="earliest YYYY-MM-DD eligible for trade-review catch-up (default: today ET)")
+    parser.add_argument("--with-tail-observe", action="store_true", help="for --service pulse, append --tail-observe")
+    parser.add_argument("--with-tail-discord", action="store_true", help="for --service pulse, append --tail-observe --tail-discord")
+    parser.add_argument("--with-tail-reversals", action="store_true", help="for --service pulse, also append --tail-discord-reversals")
     args = parser.parse_args()
 
     label = SERVICES[args.service]["label"]
@@ -179,7 +191,13 @@ def main() -> int:
     target_plist = plist_path(args.service)
 
     if args.preview:
-        payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service, enabled_since=args.enabled_since)
+        payload = build_plist_dict(
+            REPO_DIR, sys.executable, hour, minute, service=args.service,
+            enabled_since=args.enabled_since,
+            with_tail_observe=bool(args.with_tail_observe),
+            with_tail_discord=bool(args.with_tail_discord),
+            with_tail_reversals=bool(args.with_tail_reversals),
+        )
         print(plistlib.dumps(payload).decode("utf-8"), end="")
         return 0
 
@@ -219,7 +237,13 @@ def main() -> int:
     # --install
     (REPO_DIR / "logs").mkdir(parents=True, exist_ok=True)
     target_plist.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_plist_dict(REPO_DIR, sys.executable, hour, minute, service=args.service, enabled_since=args.enabled_since)
+    payload = build_plist_dict(
+        REPO_DIR, sys.executable, hour, minute, service=args.service,
+        enabled_since=args.enabled_since,
+        with_tail_observe=bool(args.with_tail_observe),
+        with_tail_discord=bool(args.with_tail_discord),
+        with_tail_reversals=bool(args.with_tail_reversals),
+    )
     target_plist.write_bytes(plistlib.dumps(payload))
 
     _run_launchctl(["bootout", f"{domain}/{label}"])

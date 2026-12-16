@@ -123,6 +123,35 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
         f"未知撤销 `{fl.get('unattributable_cancels', 0)}`）；"
         f"`GEX {snap.get('gex_health', {}).get('status', 'UNVERIFIED')}`"
     )
+    sb = snap.get("stage_b") or {}
+    bl = sb.get("baseline") or {}
+    if cid != "CP_61":
+        lines.append(f"- Stage B 预设基线：`{bl.get('direction') or 'UNAVAILABLE'}`（`{bl.get('status', 'UNAVAILABLE')}`"
+                     + (f"，未认证参考 `{bl.get('observed_hint')}`" if bl.get("status") != "OK" and bl.get("observed_hint") else "")
+                     + "）")
+    if sb.get("comparison"):
+        cmp_d = sb["comparison"]
+        lines.append(f"- Stage B 对照 `{cmp_d['pair']}`：`{cmp_d['label']}`")
+    if sb.get("period_55_hypothesis"):
+        h55 = sb["period_55_hypothesis"]
+        lines.append(f"- 55 分延续假设：`{h55.get('verdict')}`（分段 Δ `{sb.get('segments', {}).get('seg_50_54_delta_pts')}`）")
+    if sb.get("minute_55_local_check"):
+        m55c = sb["minute_55_local_check"]
+        lines.append(f"- 55 分完整本地复核：`{m55c.get('status')}`（上影 `{m55c.get('upper_wick_pts')}` · 下影 `{m55c.get('lower_wick_pts')}` · 最大反向 `{m55c.get('max_adverse_excursion_pts')}`）")
+    if (sb.get("close_reconciliation") or {}).get("status") == "OK":
+        rec = sb["close_reconciliation"]
+        hits = sum(1 for r in (rec.get("checkpoints") or {}).values() if r.get("hit") is True)
+        denom = sum(1 for r in (rec.get("checkpoints") or {}).values() if r.get("hit") is not None)
+        lines.append(f"- 收盘方向对账：命中 `{hits}/{denom}`（终值 `{_fmt_num(rec.get('end_price_usd'))}`，非官方结算）")
+    sc = snap.get("stage_c") or {}
+    if sc.get("status") == "OK":
+        lines.append(
+            f"- Stage C 独立票表 (`{sc.get('spec_version')}`)：`CALL {sc.get('call_score')}` vs `PUT {sc.get('put_score')}` · "
+            f"分差 `{sc.get('spread')}/{sc.get('threshold')}` → `{sc.get('verdict')}`"
+            f"（Struct={sc.get('structure_vote')}, Flow={sc.get('flow_vote')}, GEX={sc.get('gex_key_level_vote')}, -Gamma={sc.get('negative_gamma_amplifier')}）"
+        )
+    elif sc:
+        lines.append(f"- Stage C 独立票表 (`{sc.get('spec_version')}`)：`{sc.get('status')}`（缺失：`{', '.join(sc.get('missing_components') or [])}`）")
     lines.append(
         f"- 摘要与声明：digest `{str(snap.get('input_digest_sha256') or '')[:12]}` · "
         f"持久化水线 `{json.dumps(snap.get('persisted_watermarks') or snap.get('domain_watermarks') or {}, sort_keys=True)}` · {snap.get('disclaimer')}"
@@ -141,6 +170,7 @@ def render_quality_report(
     runtime_stats: dict[str, Any],
     accounting_status: str = "VERIFIED",
     live_match_summary: dict[str, Any] | None = None,
+    reversals: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render full Stage-A sampling quality, accounting conservation, latency, and gap report."""
     lines = [
@@ -232,11 +262,56 @@ def render_quality_report(
                 f"- `[{g.get('domain')}]` `{g.get('gap_kind')}`{src_u} (lost={g.get('lost_count', 0)}, {g.get('window_start_utc')} .. {g.get('window_end_utc')}): {g.get('notes')}"
             )
 
-    lines.extend(["", "## 5. 默认三张本地预览卡（15:51 / 15:55 / 16:01 或半日市等价点）", ""])
+    lines.extend(["", "## 5. 盘中 A/V 反转观察实验（15:30–15:50 ET，Section 7.1）", ""])
+    rev_rows = reversals or []
+    if not rev_rows:
+        lines.append("- 本日无触发的 A/V 反转候选或失效记录。")
+    else:
+        for r in rev_rows:
+            if r.get("event_kind") == "REVERSAL_INVALIDATED":
+                lines.append(f"- `[INVALIDATED]` `{r.get('direction')}` 拐点 `{r.get('pivot_price')}` 被 `{r.get('breach_price')}` @ `{_fmt_et(r.get('invalidated_at_utc'))}` 突破")
+            else:
+                lines.append(
+                    f"- `[{r.get('direction')} 候选]` 起点 `{r.get('origin_price')}` → 拐点 `{r.get('pivot_price')}` @ `{_fmt_et(r.get('pivot_at_utc'))}` → "
+                    f"触发 `{r.get('trigger_price')}` @ `{_fmt_et(r.get('observed_at_utc'))}`（Flow=`{r.get('flow_alignment')}`, 报价=`{r.get('quote_evaluability')}`）"
+                )
+
+    lines.extend(["", "## 6. 默认三张本地预览卡（15:51 / 15:55 / 16:01 或半日市等价点）", ""])
     preview_cps = [cp for cp in checkpoints if cp["checkpoint_id"] in PREVIEW_CHECKPOINTS]
     for cp in preview_cps:
         lines.append(render_checkpoint_card(cp))
         lines.append("")
+    return "\n".join(lines)
+
+
+def render_evaluation_report(ev: dict[str, Any]) -> str:
+    """Render offline Stage B3 multi-day coverage, paired 50->51 & 51->55 increment, and A/V counts."""
+    lines = [
+        f"# SPX 尾盘观察多日配对增量与覆盖评估（共 {ev.get('sessions_count', 0)} 个交易日）",
+        "",
+        f"- A/V 反转候选 `{ev.get('reversals_count', 0)}` 次 · 失效 `{ev.get('reversals_invalidated_count', 0)}` 次",
+        "",
+        "## 1. 逐点数据覆盖与方向命中统计（小样本仅列分子分母）",
+        "",
+        "| 检查点 | 应有 | 有效认证 | 有方向 | 中性 | 缺失 | 有收盘标签 | 命中 | 分母 | 平盘 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for cid, row in (ev.get("coverage") or {}).items():
+        lines.append(
+            f"| `{cid}` | {row['expected']} | {row['valid_minute']} | {row['directional']} | {row['neutral']} | "
+            f"{row['missing']} | {row['labeled']} | {row['hits']} | {row['denominator']} | {row['flats']} |"
+        )
+    lines.extend(["", "## 2. 同起点配对复核增量（固定采用后次签发时同一参考价）", ""])
+    lines.extend([
+        "| 配对 | 共同有效日 | 可评估日 | 纠对数 | 改错数 | 未改变 | 单侧缺失 | 中性/平盘 | 早期命中 | 后次命中 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for pname, ps in (ev.get("paired_increments") or {}).items():
+        lines.append(
+            f"| `{pname}` | {ps['common_days']} | {ps['directional_evaluable_days']} | {ps['corrected_right']} | {ps['flipped_wrong']} | "
+            f"{ps['unchanged']} | {ps['one_sided_missing']} | {ps['neutral']}/{ps['flats']} | "
+            f"{ps['early_baseline_hits_on_common_ref']} | {ps['late_hits_on_common_ref']} |"
+        )
     return "\n".join(lines)
 
 

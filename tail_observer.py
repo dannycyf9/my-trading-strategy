@@ -31,11 +31,19 @@ import uuid
 from flow_strategy import parse_occ_symbol
 import market_calendar as mcal
 from research_archive import DEFAULT_RESEARCH_DIR
+from tail_discord import (
+    TailDiscordDispatcher,
+    build_tail_checkpoint_event,
+    build_tail_reversal_event,
+    build_tail_summary_event,
+    enqueue_tail_outbox_conn,
+)
 from tail_engine import (
     ALL_CHECKPOINTS,
     ET,
     ISSUE_GRACE_SEC,
     MAX_DELAY_SEC,
+    PREVIEW_CHECKPOINTS,
     UTC,
     VERSION,
     FlowStateReducer,
@@ -47,7 +55,8 @@ from tail_engine import (
     safe_epoch,
     session_checkpoints,
 )
-from tail_report import render_quality_report, write_local_preview_bundle
+from tail_report import render_evaluation_report, render_quality_report, write_local_preview_bundle
+from tail_stage_bc import AVReversalTracker, evaluate_multi_day_sessions
 
 DEFAULT_OBSERVER_DB = DEFAULT_RESEARCH_DIR / "spx_tail_observer.sqlite3"
 DEFAULT_DESK_DB = Path("state/spx_pulse_desk.sqlite3")
@@ -449,6 +458,54 @@ class TailObserverStore:
                     payload_json TEXT NOT NULL,
                     UNIQUE (session_date_et, version, mode, event_type, checkpoint_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS gex_snapshots (
+                    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ingest_seq INTEGER NOT NULL,
+                    run_id TEXT NOT NULL,
+                    session_date_et TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    generated_at_utc TEXT NOT NULL,
+                    available_at_utc TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    UNIQUE (session_date_et, source, generated_at_utc)
+                );
+                CREATE INDEX IF NOT EXISTS idx_gex_session_avail
+                    ON gex_snapshots (session_date_et, available_at_utc, ingest_seq);
+
+                CREATE TABLE IF NOT EXISTS reversal_events (
+                    event_id TEXT PRIMARY KEY,
+                    dedup_key TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    session_date_et TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    pivot_at_utc TEXT NOT NULL,
+                    pivot_price REAL NOT NULL,
+                    observed_at_utc TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rev_session_obs
+                    ON reversal_events (session_date_et, observed_at_utc, event_id);
+
+                CREATE TABLE IF NOT EXISTS tail_outbox (
+                    outbox_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    session_date_et TEXT NOT NULL,
+                    event_kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at_utc TEXT,
+                    message_id TEXT,
+                    last_error TEXT,
+                    created_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_pending
+                    ON tail_outbox (status, created_at_utc);
                 """
             )
             self._ensure_column("quote_snapshots", "outer_mode", "TEXT NOT NULL DEFAULT ''")
@@ -461,7 +518,7 @@ class TailObserverStore:
 
     def next_seq_base(self) -> int:
         mx = 0
-        for tbl in ("control_events", "index_ticks", "quote_snapshots", "flow_events"):
+        for tbl in ("control_events", "index_ticks", "quote_snapshots", "flow_events", "gex_snapshots"):
             row = self.conn.execute(f"SELECT COALESCE(MAX(ingest_seq), 0) FROM {tbl}").fetchone()
             if row and int(row[0]) > mx:
                 mx = int(row[0])
@@ -481,7 +538,7 @@ class TailObserverStore:
         if keep_days > 0:
             cutoff_day = (date.fromisoformat(ref_day_et) - timedelta(days=keep_days)).isoformat()
             with self.conn:
-                for tbl in ("control_events", "index_ticks", "quote_snapshots", "flow_events", "domain_gaps", "domain_counters", "checkpoint_snapshots", "observer_runs"):
+                for tbl in ("control_events", "index_ticks", "quote_snapshots", "flow_events", "domain_gaps", "domain_counters", "checkpoint_snapshots", "observer_runs", "gex_snapshots", "reversal_events", "tail_outbox"):
                     self.conn.execute(f"DELETE FROM {tbl} WHERE session_date_et < ?", (cutoff_day,))
         if max_db_mb > 0 and self.db_and_wal_bytes() > max_db_mb * 1024 * 1024:
             old_days = [r[0] for r in self.conn.execute("SELECT DISTINCT session_date_et FROM index_ticks WHERE session_date_et < ? ORDER BY session_date_et ASC LIMIT 2", (ref_day_et,)).fetchall()]
@@ -516,6 +573,10 @@ class TailObserverRuntime:
         restrict_to_tail_window: bool = True,
         busy_timeout_ms: int = 1500,
         out_dir: Path | str | None = DEFAULT_PREVIEW_OUT_DIR,
+        enable_discord: bool = False,
+        discord_reversal_cards: bool = False,
+        discord_db_path: Path | str = "state/discord_events.sqlite3",
+        discord_opener=None,
     ) -> None:
         self.db_path = Path(db_path)
         self.store = TailObserverStore(self.db_path, busy_timeout_ms=busy_timeout_ms)
@@ -525,6 +586,10 @@ class TailObserverRuntime:
         self.now_fn = now_fn or (lambda: datetime.now(UTC))
         self.out_dir = Path(out_dir) if out_dir is not None else None
         self.restrict_to_tail_window = bool(restrict_to_tail_window)
+        self.enable_discord = bool(enable_discord)
+        self.discord_reversal_cards = bool(discord_reversal_cards)
+        self.discord_db_path = str(discord_db_path)
+        self._discord_opener = discord_opener
 
         self.batch_size = max(1, int(batch_size))
         self.flush_interval_sec = max(0.02, float(flush_interval_sec))
@@ -534,6 +599,7 @@ class TailObserverRuntime:
         self.index_control_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(index_queue_size)))
         self.quote_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(quote_queue_size)))
         self.flow_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(flow_queue_size)))
+        self._gex_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=128)
         self._cmd_q: queue.Queue[tuple[str, dict[str, Any], threading.Event, dict[str, Any]]] = queue.Queue()
 
         self._seq_lock = threading.Lock()
@@ -561,6 +627,10 @@ class TailObserverRuntime:
         self._persisted_watermarks: dict[str, int] = {d: 0 for d in DOMAINS}
         self._consumed_watermarks: dict[str, int] = {d: 0 for d in DOMAINS}
         self._issued_checkpoints: set[str] = set()
+        self._prior_checkpoints: dict[str, dict[str, Any]] = {}
+        self._gex_history: deque[dict[str, Any]] = deque(maxlen=64)
+        self._av_tracker: AVReversalTracker | None = None
+        self._rev_events: list[dict[str, Any]] = []
         self._worker_healthy = True
         self._storage_degraded = False
 
@@ -575,12 +645,25 @@ class TailObserverRuntime:
         self._last_counter_persist = 0.0
 
         self._sched_lock = threading.Lock()
+        self._discord_dispatcher: TailDiscordDispatcher | None = (
+            TailDiscordDispatcher(
+                db_path=self.db_path,
+                discord_db_path=self.discord_db_path,
+                now_fn=self.now_fn,
+                opener=self._discord_opener,
+                busy_timeout_ms=busy_timeout_ms,
+            )
+            if self.enable_discord
+            else None
+        )
         self._init_run_for_session(self.session_date_et, initial=True)
 
         self._stop = threading.Event()
         self._wake_worker = threading.Event()
         self._worker_thread = threading.Thread(target=self._worker_loop, name="tail-obs-worker", daemon=True)
         self._worker_thread.start()
+        if self._discord_dispatcher is not None:
+            self._discord_dispatcher.start()
         self._sched_thread: threading.Thread | None = None
         if enable_scheduler:
             self._mark_missed_before_startup(self.now_fn().astimezone(UTC))
@@ -634,9 +717,21 @@ class TailObserverRuntime:
                 cp50_cutoff_utc=cp50_cutoff_dt,
             )
             self._issued_checkpoints.clear()
+            self._prior_checkpoints.clear()
             self._index_ticks.clear()
             self._quote_history.clear()
             self._gaps_by_id.clear()
+            self._gex_history.clear()
+            self._rev_events.clear()
+            self._av_tracker = (
+                AVReversalTracker(
+                    session_date_et=sess,
+                    warmup_dt=warmup_dt,
+                    cp50_dt=cp50_cutoff_dt,
+                )
+                if sched["is_trading_day"] and cp50_cutoff_dt is not None
+                else None
+            )
             self._storage_degraded = False
             # A date change alone does not reconnect either socket. Reset
             # subscriptions, keeping each epoch until its own control event.
@@ -770,12 +865,38 @@ class TailObserverRuntime:
             else:
                 self._add_coalesced_gap(restart_gap, target_unpersisted=False)
             existing = self.store.conn.execute(
-                "SELECT checkpoint_id FROM checkpoint_snapshots WHERE session_date_et=? AND version=? AND mode='live' AND event_type='checkpoint_preview'",
+                "SELECT checkpoint_id, payload_json FROM checkpoint_snapshots WHERE session_date_et=? AND version=? AND mode='live' AND event_type='checkpoint_preview' ORDER BY issued_at_utc ASC, snapshot_id ASC",
                 (sess, VERSION),
             ).fetchall()
+            hydrated_gex = [
+                json.loads(str(r["payload_json"]))
+                for r in self.store.conn.execute(
+                    "SELECT payload_json FROM gex_snapshots WHERE session_date_et=? ORDER BY available_at_utc ASC, ingest_seq ASC",
+                    (sess,),
+                ).fetchall()
+            ]
+            hydrated_revs = [
+                json.loads(str(r["payload_json"]))
+                for r in self.store.conn.execute(
+                    "SELECT payload_json FROM reversal_events WHERE session_date_et=? ORDER BY observed_at_utc ASC, event_id ASC",
+                    (sess,),
+                ).fetchall()
+            ]
             with self._state_lock:
                 for r in existing:
-                    self._issued_checkpoints.add(str(r[0]))
+                    cid_r = str(r["checkpoint_id"])
+                    self._issued_checkpoints.add(cid_r)
+                    if r["payload_json"]:
+                        try:
+                            self._prior_checkpoints[cid_r] = json.loads(str(r["payload_json"]))
+                        except ValueError:
+                            pass
+                for gex_r in hydrated_gex:
+                    self._gex_history.append(gex_r)
+                if self._av_tracker is not None and hydrated_revs:
+                    self._av_tracker.load_persisted_events(hydrated_revs)
+                    self._av_tracker.reset_window()
+                    self._rev_events.extend(hydrated_revs)
         try:
             self.store.prune_old_days(keep_days=self.retention_days, max_db_mb=self.max_db_mb, ref_day_et=sess)
         except sqlite3.Error:
@@ -963,6 +1084,120 @@ class TailObserverRuntime:
             "session_date_et": str(session_date_et),
             "received_at": self.now_fn(),
         })
+
+    def ingest_gex_snapshot(
+        self,
+        gex_data: dict[str, Any],
+        *,
+        source: str = "pulse_dealer_gex_live",
+        session_date_et: str | None = None,
+        received_at: datetime | None = None,
+        is_304_unmodified: bool = False,
+    ) -> None:
+        """Non-blocking passive GEX/Heatmap tap (Stage C). Never makes REST calls."""
+        if self._stop.is_set() or not isinstance(gex_data, dict):
+            return
+        rx_dt = received_at if (isinstance(received_at, datetime) and received_at.tzinfo is not None) else self.now_fn()
+        rx_utc = rx_dt.astimezone(UTC)
+        summary = gex_data.get("summary") or {}
+        cw = finite_float(gex_data.get("call_wall") if gex_data.get("call_wall") is not None else summary.get("call_wall_strike_usd"), positive=True)
+        pw = finite_float(gex_data.get("put_wall") if gex_data.get("put_wall") is not None else summary.get("put_wall_strike_usd"), positive=True)
+        zg = finite_float(gex_data.get("zero_gamma") if gex_data.get("zero_gamma") is not None else summary.get("gamma_flip_usd"), positive=True)
+        near_net = finite_float(gex_data.get("near_spot_net_gex") if gex_data.get("near_spot_net_gex") is not None else summary.get("total_gex_usd"))
+        gen_raw = gex_data.get("generated_at_utc") or gex_data.get("generated_at") or gex_data.get("as_of_utc") or gex_data.get("as_of")
+        spot_val = finite_float(gex_data.get("spot_usd"), positive=True)
+        seq = self._next_seq()
+        norm = {
+            "source": str(source or "pulse_dealer_gex_live"),
+            "session_date_et": str(session_date_et or self.session_date_et),
+            "generated_at_utc": str(gen_raw) if gen_raw is not None else "",
+            "is_304_unmodified": bool(is_304_unmodified),
+            "bucket_completed": bool(gex_data.get("bucket_completed", True)),
+            "spot_usd": spot_val,
+            "call_wall": cw,
+            "put_wall": pw,
+            "zero_gamma": zg,
+            "near_spot_net_gex": near_net,
+            "_rx_utc": rx_utc,
+        }
+        try:
+            self._gex_q.put_nowait((seq, norm))
+        except queue.Full:
+            try:
+                self._gex_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._gex_q.put_nowait((seq, norm))
+            except queue.Full:
+                pass
+        self._wake_worker.set()
+
+    def _drain_gex_queue(
+        self,
+        def_gex: list[tuple[int, dict[str, Any]]],
+        *,
+        max_seq: int | None = None,
+        max_rx_utc: datetime | None = None,
+    ) -> None:
+        ready: list[tuple[int, dict[str, Any]]] = []
+        kept: list[tuple[int, dict[str, Any]]] = []
+        for s, item in def_gex:
+            if (max_seq is None or s <= max_seq) and (max_rx_utc is None or item["_rx_utc"] <= max_rx_utc):
+                ready.append((s, item))
+            else:
+                kept.append((s, item))
+        def_gex[:] = kept
+
+        while True:
+            try:
+                s, item = self._gex_q.get_nowait()
+            except queue.Empty:
+                break
+            if (max_seq is not None and s > max_seq) or (max_rx_utc is not None and item["_rx_utc"] > max_rx_utc):
+                def_gex.append((s, item))
+            else:
+                ready.append((s, item))
+        if not ready or self._storage_degraded:
+            return
+        ready.sort(key=lambda pair: pair[0])
+        rows_to_persist = []
+        norm_objs = []
+        avail_now = self.now_fn().astimezone(UTC)
+        for seq, item in ready:
+            rx_dt = item["_rx_utc"]
+            av_dt = max(avail_now, rx_dt)
+            obj = {
+                "ingest_seq": seq,
+                "session_date_et": str(item["session_date_et"]),
+                "source": str(item["source"]),
+                "generated_at_utc": str(item["generated_at_utc"]),
+                "available_at_utc": av_dt.isoformat(),
+                "is_304_unmodified": bool(item["is_304_unmodified"]),
+                "bucket_completed": bool(item["bucket_completed"]),
+                "spot_usd": item["spot_usd"],
+                "call_wall": item["call_wall"],
+                "put_wall": item["put_wall"],
+                "zero_gamma": item["zero_gamma"],
+                "near_spot_net_gex": item["near_spot_net_gex"],
+            }
+            norm_objs.append(obj)
+            rows_to_persist.append((
+                seq, self.run_id, obj["session_date_et"], obj["source"],
+                obj["generated_at_utc"], obj["available_at_utc"],
+                json.dumps(obj, ensure_ascii=False, allow_nan=False),
+            ))
+        try:
+            with self.store.conn:
+                self.store.conn.executemany(
+                    "INSERT OR IGNORE INTO gex_snapshots (ingest_seq, run_id, session_date_et, source, generated_at_utc, available_at_utc, payload_json) VALUES (?,?,?,?,?,?,?)",
+                    rows_to_persist,
+                )
+            with self._state_lock:
+                for obj in norm_objs:
+                    self._gex_history.append(obj)
+        except sqlite3.Error:
+            pass
 
     def _roll_session(self, sess: str, now: datetime) -> None:
         """Called after flushing the old prefix, before staging the switch itself."""
@@ -1714,6 +1949,62 @@ class TailObserverRuntime:
                             self._persisted_watermarks["index"] = max(self._persisted_watermarks["index"], it["seq"])
                         if len(self._index_ticks) > 30000:
                             del self._index_ticks[:5000]
+                        tracker = self._av_tracker
+                        cur_sess = self.session_date_et
+                        cur_mode = self.context_mode
+                        cur_tk = self.active_ticker
+                        cur_ep = self._ws_market_epoch
+                        cur_gaps = list(self._gaps_by_id.values())
+                        cur_flow = self._flow_reducer.snapshot()
+                        cur_sched = self._sched
+                        cur_q_ok = bool(any(q.get("status") == "VALID" for dq in self._quote_history.values() for q in dq))
+                    if tracker is not None and cur_mode == "LIVE" and cur_tk == "SPX":
+                        new_revs: list[dict[str, Any]] = []
+                        for it in staged_idx:
+                            new_revs.extend(
+                                tracker.on_index_tick(
+                                    it["tick"],
+                                    gaps=cur_gaps,
+                                    flow_snap=cur_flow,
+                                    quote_evaluability="OK" if cur_q_ok else "UNAVAILABLE",
+                                    active_epoch=cur_ep,
+                                )
+                            )
+                        if new_revs:
+                            exp_rev = (cur_sched["close_dt"] + timedelta(minutes=30)) if cur_sched.get("is_trading_day") else (self.now_fn().astimezone(UTC) + timedelta(minutes=30))
+                            rev_rows = [
+                                (
+                                    rv["event_id"], rv["dedup_key"], self.run_id, cur_sess, rv["version"],
+                                    rv["event_kind"], rv["direction"], rv["pivot_at_utc"], float(rv["pivot_price"]),
+                                    rv["observed_at_utc"], json.dumps(rv, ensure_ascii=False, allow_nan=False),
+                                )
+                                for rv in new_revs
+                            ]
+                            try:
+                                with self.store.conn:
+                                    self.store.conn.executemany(
+                                        "INSERT OR IGNORE INTO reversal_events (event_id, dedup_key, run_id, session_date_et, version, event_kind, direction, pivot_at_utc, pivot_price, observed_at_utc, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                                        rev_rows,
+                                    )
+                                    if self.enable_discord and self.discord_reversal_cards:
+                                        for rv in new_revs:
+                                            ev_pay = build_tail_reversal_event(rv)
+                                            enqueue_tail_outbox_conn(
+                                                self.store.conn,
+                                                outbox_id=f"rev:{rv['event_id']}",
+                                                run_id=self.run_id,
+                                                session_date_et=cur_sess,
+                                                event_kind="tail_reversal",
+                                                event_payload=ev_pay,
+                                                created_at_utc=self.now_fn().astimezone(UTC),
+                                                expires_at_utc=exp_rev,
+                                            )
+                                with self._state_lock:
+                                    self._rev_events.extend(new_revs)
+                                if self._discord_dispatcher is not None and self.discord_reversal_cards:
+                                    self._discord_dispatcher.wake()
+                            except sqlite3.Error:
+                                pass
                     with self._cnt_lock:
                         self._counters["index"]["persisted"] += len(staged_idx)
                         self._counters["index"]["buffered"] -= len(staged_idx)
@@ -1784,6 +2075,8 @@ class TailObserverRuntime:
                             self._seen_sub_ack = True
                         if it["clear_quotes"]:
                             self._quote_history.clear()
+                            if self._av_tracker is not None:
+                                self._av_tracker.reset_window(new_epoch=it["next_mkt_ep"])
                         elif it["removed_quotes"]:
                             for sym_rem in it["removed_quotes"]:
                                 self._quote_history.pop(sym_rem, None)
@@ -1912,6 +2205,13 @@ class TailObserverRuntime:
                 flow_snap = self._flow_reducer.snapshot_pre_50(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
             else:
                 flow_snap = self._flow_reducer.snapshot(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
+            gex_cut = cp50_sched_dt if (is_cp50 and cp50_sched_dt is not None) else issued_at
+            chosen_gex = None
+            for gx in self._gex_history:
+                gx_av = parse_ts_utc(gx.get("available_at_utc"))
+                if gx_av is not None and (gx_av < gex_cut if is_cp50 else gx_av <= gex_cut):
+                    chosen_gex = gx
+            prior_cps_snap = dict(self._prior_checkpoints)
             healthy = self._worker_healthy
             stor_deg = self._storage_degraded
 
@@ -1938,12 +2238,15 @@ class TailObserverRuntime:
             worker_healthy=healthy,
             storage_degraded=stor_deg,
             persisted_at_utc=pre_persist_dt.isoformat(),
+            prior_checkpoints=prior_cps_snap,
+            gex_snapshot=chosen_gex,
         )
         if cancel_ev is not None and cancel_ev.is_set():
             return None
         # Bind a freeze to the gap segments actually visible, including ties
         # and later reports of older source times. Replay still reads the rows.
         snap["gap_ids_at_freeze"] = [g["gap_id"] for g in gaps]
+        outbox_enqueued = False
         try:
             with self.store.conn:
                 cur = self.store.conn.execute(
@@ -1962,7 +2265,23 @@ class TailObserverRuntime:
                         json.dumps(snap, ensure_ascii=False, allow_nan=False),
                     ),
                 )
-            inserted = (cur.rowcount == 1)
+                inserted = (cur.rowcount == 1)
+                if inserted and self.enable_discord and checkpoint_id in PREVIEW_CHECKPOINTS:
+                    sched_cp = (sched.get("checkpoints") or {}).get(checkpoint_id) or {}
+                    w_end = sched_cp.get("window_end_dt") or issued_at
+                    ttl_delta = timedelta(hours=2) if checkpoint_id == "CP_61" else timedelta(seconds=120)
+                    card_ev = build_tail_checkpoint_event(snap)
+                    enqueue_tail_outbox_conn(
+                        self.store.conn,
+                        outbox_id=f"cp:{sess}:{VERSION}:{checkpoint_id}",
+                        run_id=self.run_id,
+                        session_date_et=sess,
+                        event_kind="tail_card",
+                        event_payload=card_ev,
+                        created_at_utc=pre_persist_dt,
+                        expires_at_utc=w_end + ttl_delta,
+                    )
+                    outbox_enqueued = True
             freeze_to_persist_ms = max(0.0, (time.monotonic() - freeze_mono) * 1000.0)
             persist_dt = self.now_fn().astimezone(UTC)
             if persist_dt > pre_persist_dt:
@@ -1983,6 +2302,10 @@ class TailObserverRuntime:
             self._persist_counters_now()
             with self._state_lock:
                 self._issued_checkpoints.add(checkpoint_id)
+                if inserted:
+                    self._prior_checkpoints[checkpoint_id] = snap
+            if outbox_enqueued and self._discord_dispatcher is not None:
+                self._discord_dispatcher.wake()
             return snap if inserted else None
         except sqlite3.Error as exc:
             now_iso = self.now_fn().astimezone(UTC).isoformat()
@@ -2055,6 +2378,7 @@ class TailObserverRuntime:
         staged_quotes: dict[str, list[dict[str, Any]]] = {}
         staged_flow: list[dict[str, Any]] = []
         def_lists: dict[str, list[tuple[int, dict[str, Any]]]] = {"idx_ctrl": [], "flow": [], "quote": []}
+        def_gex: list[tuple[int, dict[str, Any]]] = []
         last_flush = time.monotonic()
 
         while (
@@ -2062,7 +2386,9 @@ class TailObserverRuntime:
             or not self.index_control_q.empty()
             or not self.quote_q.empty()
             or not self.flow_q.empty()
+            or not self._gex_q.empty()
             or any(def_lists.values())
+            or def_gex
             or not self._cmd_q.empty()
         ):
             try:
@@ -2073,6 +2399,7 @@ class TailObserverRuntime:
                         staged_ctrl, staged_idx, staged_quotes, staged_flow,
                         def_lists=def_lists,
                     )
+                    self._drain_gex_queue(def_gex)
                     has_cmd = not self._cmd_q.empty()
 
                 total_buf = len(staged_ctrl) + len(staged_idx) + len(staged_quotes) + len(staged_flow)
@@ -2105,6 +2432,7 @@ class TailObserverRuntime:
                         ):
                             if cancel_ev is not None and cancel_ev.is_set():
                                 break
+                        self._drain_gex_queue(def_gex, max_seq=cmd_max_seq, max_rx_utc=cmd_max_rx)
                         if cancel_ev is not None and cancel_ev.is_set():
                             box["result"] = None
                             continue
@@ -2112,6 +2440,8 @@ class TailObserverRuntime:
                         last_flush = time.monotonic()
                         if cmd_name == "ISSUE_CP":
                             box["result"] = self._issue_checkpoint_on_worker(params)
+                        elif cmd_name == "ENQUEUE_SUMMARY":
+                            box["result"] = self._enqueue_summary_on_worker()
                         elif cmd_name == "FLUSH":
                             box["result"] = True
                         elif cmd_name == "CLOSE_SAVE":
@@ -2146,9 +2476,11 @@ class TailObserverRuntime:
                 }
                 self._add_coalesced_gap(gap, target_unpersisted=True)
 
-        while any(def_lists.values()) or not self.index_control_q.empty() or not self.flow_q.empty() or not self.quote_q.empty():
+        while any(def_lists.values()) or def_gex or not self.index_control_q.empty() or not self.flow_q.empty() or not self.quote_q.empty() or not self._gex_q.empty():
+            self._drain_gex_queue(def_gex)
             if not self._drain_queues_step(staged_ctrl, staged_idx, staged_quotes, staged_flow, def_lists=def_lists):
-                break
+                if not def_gex and self._gex_q.empty():
+                    break
         if staged_ctrl or staged_idx or staged_quotes or staged_flow or self._unpersisted_gaps or self._pending_drop_gaps:
             self._flush_batches(staged_ctrl, staged_idx, staged_quotes, staged_flow)
 
@@ -2272,6 +2604,49 @@ class TailObserverRuntime:
                     if res is None and self.now_fn().astimezone(UTC) >= win_end_dt:
                         self.issue_checkpoint_now(cid, issued_at=self.now_fn().astimezone(UTC), missed=True)
 
+    def _enqueue_summary_on_worker(self) -> bool:
+        if not self.enable_discord:
+            return False
+        with self._state_lock:
+            sess = self.session_date_et
+            cps = [self._prior_checkpoints[c] for c in ALL_CHECKPOINTS if c in self._prior_checkpoints]
+            revs = list(self._rev_events)
+        if not cps:
+            return False
+        now_utc = self.now_fn().astimezone(UTC)
+        summary_ev = build_tail_summary_event({
+            "session_date_et": sess,
+            "version": VERSION,
+            "checkpoints": cps,
+            "reversals": revs,
+            "accounting_status": "LIVE_OPEN",
+        })
+        try:
+            with self.store.conn:
+                inserted = enqueue_tail_outbox_conn(
+                    self.store.conn,
+                    outbox_id=f"summary:{sess}:{VERSION}",
+                    run_id=self.run_id,
+                    session_date_et=sess,
+                    event_kind="tail_report",
+                    event_payload=summary_ev,
+                    created_at_utc=now_utc,
+                    expires_at_utc=now_utc + timedelta(hours=4),
+                )
+            if inserted and self._discord_dispatcher is not None:
+                self._discord_dispatcher.wake()
+            return bool(inserted)
+        except sqlite3.Error:
+            return False
+
+    def enqueue_post_close_summary(self, timeout_sec: float = 2.0) -> bool:
+        if not self.enable_discord or not self._worker_thread.is_alive():
+            return False
+        try:
+            return bool(self._run_cmd("ENQUEUE_SUMMARY", {}, timeout_sec=timeout_sec))
+        except TimeoutError:
+            return False
+
     def flush(self, timeout_sec: float = 2.0) -> None:
         if not self._worker_thread.is_alive():
             return
@@ -2316,6 +2691,12 @@ class TailObserverRuntime:
         self._worker_thread.join(timeout=3.0)
         if self._sched_thread is not None:
             self._sched_thread.join(timeout=2.0)
+        if self._discord_dispatcher is not None:
+            try:
+                self._discord_dispatcher.drain_once()
+            except Exception:
+                pass
+            self._discord_dispatcher.stop(timeout_sec=3.0)
 
         acc = self.accounting_snapshot()
         with self._cnt_lock:
@@ -2450,6 +2831,32 @@ def replay_session(
                 (session_date_et,),
             ).fetchall()
         ]
+        existing_tbls = {
+            str(r[0])
+            for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        gex_rows = (
+            [
+                json.loads(str(r["payload_json"]))
+                for r in store.conn.execute(
+                    "SELECT payload_json FROM gex_snapshots WHERE session_date_et=? ORDER BY available_at_utc ASC, ingest_seq ASC",
+                    (session_date_et,),
+                ).fetchall()
+            ]
+            if "gex_snapshots" in existing_tbls
+            else []
+        )
+        persisted_rev_rows = (
+            [
+                json.loads(str(r["payload_json"]))
+                for r in store.conn.execute(
+                    "SELECT payload_json FROM reversal_events WHERE session_date_et=? ORDER BY observed_at_utc ASC, event_id ASC",
+                    (session_date_et,),
+                ).fetchall()
+            ]
+            if "reversal_events" in existing_tbls
+            else []
+        )
 
         # Single monotonic streaming pass across all 8 checkpoints ordered by cutoff timestamp
         cp_order = sorted(
@@ -2470,6 +2877,11 @@ def replay_session(
             close_dt=sched["close_dt"],
             cp50_cutoff_utc=cp50_cutoff_dt,
         )
+        av_tracker = AVReversalTracker(
+            session_date_et=session_date_et,
+            warmup_dt=sched["warmup_dt"],
+            cp50_dt=cp50_cutoff_dt,
+        )
         watermarks = {d: 0 for d in DOMAINS}
         active_ep = 0
         active_flow_ep = 0
@@ -2478,6 +2890,8 @@ def replay_session(
 
         timeline = _ReplayTimeline(store.conn, session_date_et)
         snaps_by_cid: dict[str, dict[str, Any]] = {}
+        replay_gex_idx = 0
+        latest_gex: dict[str, Any] | None = None
 
         for cid in cp_order:
             cp_meta = sched["checkpoints"][cid]
@@ -2500,7 +2914,8 @@ def replay_session(
 
             limits = live_payload.get("persisted_watermarks") or {}
             for av_s, seq, dom, r in timeline.through(cutoff_dt, limits):
-                if parse_ts_utc(av_s) is not None:
+                av_ev_dt = parse_ts_utc(av_s)
+                if av_ev_dt is not None:
                     watermarks[dom] = max(watermarks[dom], seq)
                     if dom == "control":
                         ek = str(r.get("event_kind") or "")
@@ -2511,6 +2926,7 @@ def replay_session(
                             replay_quotes.clear()
                             confirmed_contracts = None
                             seen_sub_ack = False
+                            av_tracker.reset_window(new_epoch=0)
                         elif ek in ("connected", "disconnected", "ticker_switch", "context_change"):
                             active_ep = safe_epoch(r.get("market_epoch"), active_ep)
                             active_flow_ep = safe_epoch(r.get("flow_epoch"), active_flow_ep)
@@ -2520,8 +2936,10 @@ def replay_session(
                                 confirmed_contracts = set()
                                 seen_sub_ack = True
                                 replay_quotes.clear()
+                                av_tracker.reset_window(new_epoch=active_ep)
                             elif ek == "context_change":
                                 replay_quotes.clear()
+                                av_tracker.reset_window(new_epoch=active_ep)
                         elif ek == "sub_ack":
                             payload_d = json.loads(r["payload_json"]) if r.get("payload_json") else {}
                             # market_epoch in the row is the resulting context, not the ACK's origin.
@@ -2535,16 +2953,34 @@ def replay_session(
                                 seen_sub_ack = True
                     elif dom == "index":
                         replay_ticks.append(r)
+                        vis_gaps_so_far = [g for g in gap_rows if (parse_ts_utc(g.get("available_at_utc")) or av_ev_dt) <= av_ev_dt]
+                        q_ok_so_far = any(str(q.get("status") or "").upper() == "VALID" for q in replay_quotes.values())
+                        av_tracker.on_index_tick(
+                            r,
+                            gaps=vis_gaps_so_far,
+                            flow_snap=flow_reducer.snapshot(),
+                            quote_evaluability="OK" if q_ok_so_far else "UNAVAILABLE",
+                            active_epoch=active_ep,
+                        )
                     elif dom == "option_quote":
                         sym = str(r["symbol"]).upper()
                         replay_quotes[sym] = r
                     elif dom == "flow":
                         flow_reducer.ingest(r, cutoff_utc=cutoff_dt)
 
+            is_cp50 = (cid == "CP_50")
+            gex_cut = cp50_cutoff_dt if is_cp50 else cutoff_dt
+            while replay_gex_idx < len(gex_rows):
+                gex_av_d = parse_ts_utc(gex_rows[replay_gex_idx].get("available_at_utc"))
+                if gex_av_d is not None and (gex_av_d < gex_cut if is_cp50 else gex_av_d <= gex_cut):
+                    latest_gex = gex_rows[replay_gex_idx]
+                    replay_gex_idx += 1
+                else:
+                    break
+
             frozen_gaps = set(live_payload["gap_ids_at_freeze"]) if "gap_ids_at_freeze" in live_payload else None
             vis_gaps = []
             flow_gap_reasons: list[str] = []
-            is_cp50 = (cid == "CP_50")
             for g in gap_rows:
                 if frozen_gaps is not None and g["gap_id"] not in frozen_gaps:
                     continue
@@ -2583,6 +3019,8 @@ def replay_session(
                 worker_healthy=worker_healthy,
                 storage_degraded=storage_degraded_flag,
                 persisted_at_utc=persisted_at_s or None,
+                prior_checkpoints=dict(snaps_by_cid),
+                gex_snapshot=latest_gex,
             )
             if live_row is not None:
                 digest_match = snap["input_digest_sha256"] == live_row["input_digest_sha256"]
@@ -2688,6 +3126,7 @@ def replay_session(
         "all_expected_matched": (live_frozen_cnt == expected_cnt and matched_cnt == expected_cnt),
     }
 
+    reversals_out = persisted_rev_rows if persisted_rev_rows else list(av_tracker.events)
     peak_rss = max((float(r.get("peak_rss_mb") or 0.0) for r in run_rows), default=0.0)
     runtime_stats = {"peak_rss_mb": peak_rss, "db_size_bytes": db_bytes}
     report_md = render_quality_report(
@@ -2700,6 +3139,7 @@ def replay_session(
         gaps=gap_rows,
         checkpoints=replay_snaps,
         runtime_stats=runtime_stats,
+        reversals=reversals_out,
     )
     report_payload = {
         "version": VERSION,
@@ -2710,6 +3150,7 @@ def replay_session(
         "accounting": agg_acc,
         "latencies": lat_summary,
         "gaps": gap_rows,
+        "reversals": reversals_out,
         "checkpoints": replay_snaps,
         "live_match": live_match_details,
         "live_match_summary": live_match_summary,
@@ -2735,10 +3176,30 @@ def replay_session(
         "live_match": live_match_details,
         "accounting": agg_acc,
         "gaps_count": len(gap_rows),
+        "reversals": reversals_out,
         "bundle": bundle_info,
         "report": report_payload,
         "report_md": report_md,
     }
+
+
+def evaluate_sessions(
+    dates: list[str],
+    *,
+    db_path: Path | str = DEFAULT_OBSERVER_DB,
+) -> dict[str, Any]:
+    """Zero-network offline Stage-B3 multi-day coverage & paired increment evaluator."""
+    sessions_data: list[dict[str, Any]] = []
+    for d in dates:
+        rep = replay_session(d, db_path=db_path, out_dir=None)
+        sessions_data.append({
+            "session_date_et": d,
+            "checkpoints": rep["report"]["checkpoints"],
+            "reversals": rep["reversals"],
+        })
+    eval_res = evaluate_multi_day_sessions(sessions_data)
+    eval_res["report_md"] = render_evaluation_report(eval_res)
+    return eval_res
 
 
 def _query_dataset_prefix(
@@ -3063,11 +3524,14 @@ def diagnose_legacy_archive(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Stage-A SPX Tail Observer offline replay, preview & archive diagnostics (0 REST / 0 WS)")
+    parser = argparse.ArgumentParser(description="SPX Tail Observer offline replay, multi-day evaluation, archive diagnostics & Discord test (0 REST / 0 WS)")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--replay", metavar="YYYY-MM-DD", help="Deterministically replay isolated observer DB for YYYY-MM-DD")
-    group.add_argument("--preview", metavar="YYYY-MM-DD", help="Generate 3 local preview cards & Stage-A report for YYYY-MM-DD")
+    group.add_argument("--preview", metavar="YYYY-MM-DD", help="Generate 3 local preview cards & Stage-A/B/C report for YYYY-MM-DD")
     group.add_argument("--diagnose-archive", metavar="YYYY-MM-DD", help="Read-only indexed-prefix diagnostic of legacy archive for YYYY-MM-DD")
+    group.add_argument("--evaluate", nargs="+", metavar="YYYY-MM-DD", help="Offline Stage-B3 paired increment & coverage report across dates")
+    group.add_argument("--test-discord", action="store_true", help="Preview (or with --send, deliver) one no-trade test card to `tail` channel")
+    parser.add_argument("--send", action="store_true", help="Explicitly deliver `--test-discord` payload to Discord `tail` webhook")
     parser.add_argument("--db", default=str(DEFAULT_OBSERVER_DB), help="Isolated spx_tail_observer.sqlite3 path")
     parser.add_argument("--out-dir", default=str(DEFAULT_PREVIEW_OUT_DIR), help="Local preview output directory")
     parser.add_argument("--research-dir", default=str(DEFAULT_RESEARCH_DIR), help="Legacy research archive directory")
@@ -3079,6 +3543,39 @@ def main(argv: list[str] | None = None) -> int:
         res = diagnose_legacy_archive(args.diagnose_archive, research_dir=args.research_dir, desk_db=args.desk_db)
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
+
+    if args.evaluate:
+        ev = evaluate_sessions(args.evaluate, db_path=args.db)
+        if args.json:
+            print(json.dumps({k: v for k, v in ev.items() if k != "report_md"}, indent=2, ensure_ascii=False))
+        else:
+            print(ev["report_md"])
+        return 0
+
+    if args.test_discord:
+        from discord_notifier import build_payload, deliver_strict
+        today_et = datetime.now(ET).date().isoformat()
+        ev = {
+            "event_type": "tail_card",
+            "title_prefix": "SPX 尾盘观察",
+            "session_date_et": today_et,
+            "signal_id": f"tail-test-{today_et}-{uuid.uuid4().hex[:6]}",
+            "strategy_version": VERSION,
+            "embed_username": "SPX 尾盘观察 Bot",
+            "embed_title": "🧪 SPX 尾盘 Bot 连接测试（无交易）",
+            "embed_description": "Stage A+B+C 独立尾盘通道测试消息，确认路由至 `DISCORD_TAIL_WEBHOOK_URL`（仅研究观察）。",
+            "embed_fields": [
+                {"name": "通道隔离", "value": "strict no-fallback (`tail`)", "inline": True},
+                {"name": "默认开关", "value": "--tail-observe / --tail-discord 默认关闭", "inline": True},
+            ],
+            "embed_footer": f"{VERSION} · 连接测试 · 无自动交易",
+        }
+        if not args.send:
+            print(json.dumps(build_payload(ev), indent=2, ensure_ascii=False))
+            return 0
+        out = deliver_strict(ev, channel="tail")
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0 if out.get("status") in ("sent", "already_sent") else 1
 
     target_day = args.replay or args.preview
     res = replay_session(target_day, db_path=args.db, out_dir=args.out_dir)

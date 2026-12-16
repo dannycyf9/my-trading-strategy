@@ -37,6 +37,9 @@ ALLOWED_EVENTS = {
     "fault": "数据或执行故障",
     "ops": "系统运维｜状态通知",
     "report": "盘后报告",
+    "tail_card": "尾盘观察｜仅研究非交易",
+    "tail_reversal": "尾盘反转观察｜仅研究非交易",
+    "tail_report": "尾盘复盘报告｜仅研究非交易",
 }
 CHANNEL_ENV_VARS = {
     "spx": ("DISCORD_SPX_WEBHOOK_URL",),
@@ -46,11 +49,14 @@ CHANNEL_ENV_VARS = {
     "gex_buyer": ("DISCORD_GEX_BUYER_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
     "flow": ("DISCORD_FLOW_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
     "pulse": ("DISCORD_PULSE_WEBHOOK_URL", "DISCORD_SPX_WEBHOOK_URL"),
+    "tail": ("DISCORD_TAIL_WEBHOOK_URL",),
 }
 WEBHOOK_RE = re.compile(r"https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+\Z")
 
 
 def default_channel_for_event(event_type: str) -> str:
+    if event_type in ("tail_card", "tail_reversal", "tail_report"):
+        return "tail"
     if event_type in ("fault", "ops"):
         return "ops"
     if event_type == "report":
@@ -185,8 +191,15 @@ def _default_embed_color(kind: str, event: dict) -> int:
         return 0xF59E0B
     if kind == "fault":
         return 0xEF4444
-    if kind == "report":
+    if kind == "report" or kind == "tail_report":
         return 0x3B82F6
+    if kind in ("tail_card", "tail_reversal"):
+        direction = str(event.get("direction") or "").strip().upper()
+        if direction in ("BEAR", "PUT", "SHORT", "A"):
+            return 0xEF4444
+        if direction in ("BULL", "CALL", "LONG", "V"):
+            return 0x22C55E
+        return 0x64748B
     return 0x6366F1
 
 

@@ -651,6 +651,17 @@ class PulseDeskService:
                         if isinstance(sp, (int, float)) and sp > 0 and self.spot is None:
                             self.spot = float(sp)
                         info["gex_loaded"] = True
+                if info.get("gex_loaded") and tk == "SPX" and self.tail_observer is not None:
+                    now_gex = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
+                    try:
+                        self.tail_observer.ingest_gex_snapshot(
+                            self.gex_live,
+                            source="pulse_dealer_gex_live",
+                            session_date_et=sess,
+                            received_at=now_gex,
+                        )
+                    except Exception:
+                        pass
             else:
                 cached_gex = self.store.load_hist_gex_1m(sess, ticker=tk)
                 if cached_gex:
@@ -1256,6 +1267,17 @@ class PulseDeskService:
                             metadata={"source": "spx_pulse_desk.poll_gex_once"},
                         )
                     if self.mode == "LIVE":
+                        if tk == "SPX" and self.tail_observer is not None:
+                            now_gex = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
+                            try:
+                                self.tail_observer.ingest_gex_snapshot(
+                                    self.gex_live,
+                                    source="pulse_dealer_gex_live",
+                                    session_date_et=self.session_date_et,
+                                    received_at=now_gex,
+                                )
+                            except Exception:
+                                pass
                         self._broadcast("state_patch", {
                             "gex_live": self.gex_live,
                             "gex_diag": compute_gex_diagnostics(self.gex_live, self.spot),
@@ -2674,8 +2696,10 @@ def main() -> int:
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
     parser.add_argument("--no-research-archive", action="store_true", help="Disable automatic passive research archive tap")
     parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="Research archive root directory")
-    parser.add_argument("--tail-observe", action="store_true", help="Enable isolated Stage-A SPX tail observer bypass (default OFF)")
+    parser.add_argument("--tail-observe", action="store_true", help="Enable isolated Stage-A/B/C SPX tail observer bypass (default OFF)")
     parser.add_argument("--tail-observer-db", default=str(ra.DEFAULT_RESEARCH_DIR / "spx_tail_observer.sqlite3"), help="Isolated SQLite path for --tail-observe")
+    parser.add_argument("--tail-discord", action="store_true", help="Enable strict Discord `tail` channel delivery for tail observer cards (default OFF)")
+    parser.add_argument("--tail-discord-reversals", action="store_true", help="Include Section 7.1 A/V reversal observation cards on `tail` channel (default OFF)")
     args = parser.parse_args()
 
     if args.auto_exit_close:
@@ -2730,6 +2754,8 @@ def main() -> int:
                 session_date_et=service.session_date_et,
                 active_ticker=service.ticker,
                 now_fn=lambda: datetime.now(timezone.utc),
+                enable_discord=bool(args.tail_discord),
+                discord_reversal_cards=bool(args.tail_discord_reversals),
             )
             service.tail_observer = tail_obs
         except Exception as exc:
@@ -2802,6 +2828,11 @@ def main() -> int:
                 if now_et >= exit_dt:
                     if args.t3_shadow and args.discord:
                         service.publish_t3_daily_report(now_et.date().isoformat())
+                    if tail_obs is not None and getattr(tail_obs, "enable_discord", False):
+                        try:
+                            tail_obs.enqueue_post_close_summary(timeout_sec=2.0)
+                        except Exception:
+                            pass
                     print(json.dumps({"status": "AUTO_EXIT_POST_CLOSE", "et": now_et.isoformat()}, ensure_ascii=False), flush=True)
                     stop_ev.set()
                     if server_box:
