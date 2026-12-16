@@ -248,6 +248,23 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 - Pulse 现货新入场和微结构使用 15 秒鲜度，入场最近 7 根已完成分钟线需连续，持仓标的检查沿用原有独立限制。QQQ 断流不触发 REST 价格补缺。真实命中率、延迟分位数和费用节约须按实际运行核对。
 - 单独历史价格视图使用原始缓存优先、可选盘后 Alpaca SIP 的规则，拒绝未来分钟、冲突覆盖和代理指数。外部迟到修复不改变当时已见数据。Pass-1 只验证本地原生价格归档，缺失保持部分覆盖。新增来源不提供自动策略晋级依据。
 
+### 2026-12-15 · ADR-019 · SPX 盘中滚动路径预测 V2（严格因果滚动重锚与 60fps 交互回放）
+
+- **范围与隔离**：独立研究/观察版本 `spx_forecast_v2`（`spx_forecast_v2.py`），完整保留 `V1`（`ADR-016`、`spx_forecast.py`、`GET /api/forecast` 及 `state/research/spx_forecast_v1.*`）不变。零策略/账本/风控/券商/Discord 耦合；零新增 Nightwatch REST/WS 请求；严格只用 `SPX` 0DTE Heatmap 与已完成 `SPX` 5m K 线（禁 `SPY` 折算或伪造 VWAP，缺失格记未知）。
+- **锚点窗口与半日市截断**：默认美东 `10:05–12:25 ET` 每 5 分钟一帧（`ANCHOR_START_HM=(10,5)`、`ANCHOR_END_HM=(12,25)`，按 `market_calendar.nyse_close_hm(d)` 自动截断 `< 收盘时刻`），`GRACE = 3m`；归档键 `spx_forecast_v2:{ds}:{HHMM}`，读取侧仅采纳 `version == 1`。单帧缺桶/迟到/乱序/退化仅将当帧标 `status="SKIPPED"` 及 `unavailable_reason`，绝不顺延旧热图或借用未来 K 线。
+- **冻结特征、路径与通道公式（运行回放前冻结，严禁事后调参）**：
+  1. `unit`：截至锚点 `t_k` 最近至多 14 根（至少 7 根）已完成 5m K 线高低差中位数（`unit > 0`）；`intraday_mean`：当日 `09:30 ET` 起至 `t_k` 所有已完成 5m K 线收盘算术均值。
+  2. 可见 GEX：`balance`（`D`）为 `t_k - 5m` 桶可见 0DTE 节点净值除以绝对值总和；`change`（`ΔD`）为与 `t_k - 35m` 共有节点平衡变化，当两侧共有绝对 GEX 覆盖率最小值 `< 0.80` 时置 `change = 0.0` 且标 `gex_30m_degraded = true`。
+  3. 排序倾向：`drift_mean = (price - intraday_mean) / unit`，`open_drift = (price - open_0930) / (4*unit)`，`recent_3 = (price - close[-4]) / (2*unit)`；`bias = clamp(-1, 1, 0.55*drift_mean + 0.25*open_drift + 0.35*recent_3)`，`rotation = balance + (0 if gex_30m_degraded else 0.25*change)`。
+  4. `pivot`：距离 `price` `1.5*unit` 内绝对 GEX 最大可见节点（等值取较低行权价），无则 `intraday_mean`；`pull = clamp(-0.8, 0.8, (pivot - price) / unit)`。
+  5. 原始权重（单路下限 `>= 0.05` 后归一化为总和 `1.0`，非概率校准）：`up = 1.0 + 0.55*bias - 0.20*rotation`、`range = 1.40 - 0.55*|bias| + 0.35*rotation`、`down = 1.0 - 0.55*bias - 0.20*rotation`。
+  6. 前瞻步长与置信通道：`HORIZON_STEPS = (1, 2, 3, 6, 9, 12)`（`+5m/+10m/+15m/+30m/+45m/+60m`，超当日收盘置 `null`）；`vol_scale = clamp(0.75, 1.25, 1.0 - 0.20*balance)`；`up` 偏移 `(0.28, 0.52, 0.72, 1.20, 1.55, 1.90) * vol_scale`（`down` 取负），`range` 偏移 `(0.30*pull, 0.55*pull+0.14, 0.75*pull-0.16, 0.90*pull+0.18, 0.95*pull-0.12, pull)`；半宽 `hw(h) = unit * 0.42 * sqrt(h / 3.0) * vol_scale`（`band_low = target - hw`、`band_high = target + hw`）；`reference_box` 标 `"kind": "OBSERVATION_ONLY"`。
+- **防作弊评分口径**：`replay` 与 `forward` 严格分离；对 `SCORE_HORIZONS = (3, 6, 12)`（`+15m / +30m / +60m`）分别仅在对应目标 K 线真实完成可见时配对计分（Top MAE、Any MAE、Band 命中率、方向命中率），并输出 `flip_rate` 与 2 帧内回翻 `whipsaw_count`；同样本对比 `flat`、`intraday_mean` 与重叠时段（`10:05–12:30 ET`）的 `v1_fixed` 基线，明确声明不可用于实盘策略晋级。
+- **R2 修订（延伸至收盘动态推演与全天覆盖，冻结后运行回放）**：
+  1. **锚点窗口与区间划分**：`ANCHOR_START_HM = (10, 5)`，按可用完整实盘/归档覆盖自动选择终止线：`FULL_DAY_1600`（实盘日及具备下午 SPX K 线与 `pulse_gex_live` 覆盖日：`10:05–15:55 ET` 共 71 帧，下午被动复用零配额 `pulse_gex_live` `snapshot_at <= anchor_et`）、`HALF_DAY_1300`（半日市：`10:05–12:55 ET`）或 `MORNING_ARCHIVE_1300`（`08/31–12/11` 仅含上午归档日：`10:05–12:55 ET` 共 35 帧）；所有帧从当前锚点 `t_k` 严格向当日 `horizon_end_et` 延伸（不再固定截断 +60m）。
+  2. **动态延伸至收盘的 $\sqrt{\tau}$ 偏移与渐进结构波**：令 `rem_steps = (horizon_end_et - t_k) // 5m`（`>= 1`），`horizon_steps` 由 `[s for s in (1,2,3,6,9,12) if s <= rem_steps]` 并入每 30m 节点 `(18, 24, ... < rem_steps)` 并在 `rem_steps` 收口；对每步 `s` 令 `frac = s / rem_steps`、`tau_h = s / 12.0`、`amp(s) = 1.90 * sqrt(tau_h) * vol_scale`、`wave(frac) = 0.10 * sin(2*pi*frac) * (1 - 0.35*frac)`（`rem_steps >= 6` 时启用，否则为 `0`），`up` 取 `+amp*(1-wave)`、`down` 取负、`range` 取 `pull*(1 - exp(-s/4.0)) + (0.18*sin(2.5*pi*frac)*(1-0.5*frac) if rem_steps >= 4 else 0)`，半宽 `hw(s) = unit * 0.42 * sqrt(s / 3.0) * vol_scale`。
+  3. **全天评分补充**：除 `+15m / +30m / +60m` 外新增 `"close"` 维度（直接检验每帧末尾延伸至 `horizon_end_et` 收盘目标的 MAE vs `flat` 与 `intraday_mean`）。
+
 ### 2026-12-15 · ADR-020 · SPX 尾盘观察研究 A 阶段（独立采样、质量核验与离线确定性回放）
 
 - **ADR 编号说明**：`ADR-019` 保留给已暂停的 `SPX Forecast V2`；本决策记录 SPX 尾盘观察研究旁路首期（A 阶段）。

@@ -3,19 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SPX 路径预测 · Nightwatch</title>
+<title>SPX 盘中动态路径预测 · Nightwatch</title>
 <style>
 :root{
   color-scheme:dark;
-  --bg:#090d14;
-  --bg2:#0d131d;
-  --panel:#101723;
-  --panel2:#151f2f;
-  --line:#1f2c40;
-  --line2:#2d3f5b;
-  --ink:#ecf2ff;
-  --dim:#8ea3bf;
-  --muted:#677b96;
+  --bg:#080c13;
+  --bg2:#0d1420;
+  --panel:#101825;
+  --panel2:#152032;
+  --line:#1e2c42;
+  --line2:#2d405e;
+  --ink:#eef4ff;
+  --dim:#8ea4c2;
+  --muted:#657b98;
   --up:#34d399;
   --range:#f59e0b;
   --down:#fb7185;
@@ -30,48 +30,50 @@ button,select,input{font:inherit;color:inherit}
 .wrap{width:min(96.5%,1560px);margin:0 auto}
 
 /* Header */
-header{position:sticky;top:0;z-index:40;background:rgba(11,16,25,.94);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
-.nav{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 0;flex-wrap:wrap}
+header{position:sticky;top:0;z-index:40;background:rgba(10,15,24,.94);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;min-width:0}
-.logo{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.05em;font-size:14px;color:#f8fbff}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.05em;font-size:14px;color:#f8fbff;white-space:nowrap}
 .logo-sep{width:1px;height:14px;background:var(--line2)}
-.page-name{font-size:13.5px;font-weight:600;color:#cfe2ff}
-.live-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;border:1px solid var(--line2);background:#0c1420;font-size:11.5px;color:var(--dim);white-space:nowrap}
+.page-name{font-size:13.5px;font-weight:650;color:#cfe2ff;white-space:nowrap}
+.live-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;border:1px solid var(--line2);background:#0c1420;font-size:11.5px;color:var(--dim);white-space:nowrap}
 .live-dot{width:6px;height:6px;border-radius:50%;background:var(--up);box-shadow:0 0 8px var(--up)}
 .live-pill.off .live-dot{background:var(--range);box-shadow:none}
-.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.live-pill.stream .live-dot{background:#22d3ee;box-shadow:0 0 10px #22d3ee}
+.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .back-link{display:inline-flex;align-items:center;gap:5px;text-decoration:none;padding:5px 10px;border-radius:7px;border:1px solid var(--line2);background:#121b29;color:#b8d4f5;font-size:12px;font-weight:600;white-space:nowrap}
 .back-link:hover{background:#1b283c;color:#fff;border-color:#425d84}
 .seg{display:inline-flex;align-items:center;gap:3px;padding:3px;border-radius:8px;background:#0a1019;border:1px solid var(--line)}
-.seg button{border:none;background:transparent;color:var(--dim);padding:5px 11px;border-radius:6px;font-size:12.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.seg button{border:none;background:transparent;color:var(--dim);padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
 .seg button .cnt{font:600 11px var(--mono);padding:1px 5px;border-radius:999px;background:#162233;color:#9eb3ce}
 .seg button.active{background:#1d3048;color:#e4f1ff;box-shadow:inset 0 0 0 1px #35557c}
 .seg button.active .cnt{background:#294668;color:#bfe2ff}
 .date-ctrl{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:8px;background:#0a1019;border:1px solid var(--line)}
-.date-ctrl button{border:none;background:transparent;color:var(--dim);width:28px;height:28px;border-radius:6px;font:700 16px/1 var(--mono);cursor:pointer}
+.date-ctrl button{border:none;background:transparent;color:var(--dim);width:26px;height:26px;border-radius:6px;font:700 15px/1 var(--mono);cursor:pointer}
 .date-ctrl button:hover:enabled{background:#192638;color:#fff}
 .date-ctrl button:disabled{opacity:.35;cursor:default}
-.date-ctrl select{border:none;background:transparent;color:var(--ink);font:600 12.5px var(--mono);padding:4px 6px;cursor:pointer;outline:none}
+.date-ctrl select{border:none;background:transparent;color:var(--ink);font:600 12px var(--mono);padding:4px 6px;cursor:pointer;outline:none}
 
 /* Hero Strip */
-main{padding:16px 0 36px}
-.hero{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px}
-.hero-left{display:grid;gap:5px}
-.spot-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.spot-sym{font-size:21px;font-weight:700;letter-spacing:.03em;color:#b8cbe3}
+main{padding:14px 0 36px}
+.hero{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:12px}
+.hero-left{display:grid;gap:4px}
+.spot-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.spot-sym{font-size:20px;font-weight:700;letter-spacing:.03em;color:#b8cbe3}
 .spot-val{font:700 28px/1.1 var(--mono);color:#ffffff;letter-spacing:-.01em}
 .mode-tag{font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:6px;border:1px solid #2e4a69;background:#122336;color:#9ed4ff}
 .mode-tag.fwd{border-color:#265b4a;background:#102922;color:#7bf0c8}
+.ver-tag{font:600 11px var(--mono);padding:2px 8px;border-radius:6px;border:1px solid #30496b;background:#0f1c2d;color:#7dd3fc}
 .lag-tag{font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:6px;border:1px solid #6b4c1c;background:#291d0c;color:#fbbf24}
-.hero-sub{color:var(--dim);font-size:12.5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.kpi-strip{display:grid;grid-template-columns:repeat(4,minmax(118px,auto));gap:10px}
-.kpi-tile{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:8px 12px;display:grid;gap:2px}
+.hero-sub{color:var(--dim);font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.kpi-strip{display:grid;grid-template-columns:repeat(5,minmax(108px,auto));gap:9px}
+.kpi-tile{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:7px 11px;display:grid;gap:2px}
 .kpi-tile small{font-size:11px;color:var(--dim)}
-.kpi-tile b{font:600 15.5px var(--mono);color:#eef4ff}
+.kpi-tile b{font:600 15px var(--mono);color:#eef4ff}
 
 /* Scenario Ribbon */
-.ribbon{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:12px}
-.r-pill{appearance:none;text-align:left;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:linear-gradient(105deg,color-mix(in srgb,var(--c) 9%,var(--panel)),var(--panel) 60%);transition:border-color .15s,opacity .15s,transform .12s}
+.ribbon{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:11px}
+.r-pill{appearance:none;text-align:left;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:9px;border:1px solid var(--line);background:linear-gradient(105deg,color-mix(in srgb,var(--c) 9%,var(--panel)),var(--panel) 60%);transition:border-color .15s,opacity .15s}
 .r-pill:hover{border-color:color-mix(in srgb,var(--c) 60%,var(--line2))}
 .r-pill.active{border-color:var(--c);box-shadow:0 0 0 1px color-mix(in srgb,var(--c) 45%,transparent) inset}
 .r-pill.dim{opacity:.38}
@@ -82,85 +84,98 @@ main{padding:16px 0 36px}
 .r-sub{font:500 11.5px var(--mono);color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .r-wt{font:700 15px var(--mono);color:var(--c);flex-shrink:0}
 
-/* Panel & Chart */
+/* Main Chart Panel */
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}
-.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--bg2)}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:11px 16px;border-bottom:1px solid var(--line);background:var(--bg2)}
 .panel-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .panel-title h2{margin:0;font-size:14px;font-weight:650;color:#f3f7ff}
 .panel-title small{font-size:12px;color:var(--dim)}
-.legend{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12px;color:#b8c8df}
+.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11.5px;color:#b8c8df}
 .leg-item{display:inline-flex;align-items:center;gap:6px}
-.leg-line{width:18px;height:0;border-top:2.5px solid}
+.leg-line{width:17px;height:0;border-top:2.5px solid}
 .leg-box{width:11px;height:11px;border-radius:2px;background:rgba(96,165,250,.22);border:1px solid rgba(96,165,250,.5)}
-.chart-wrap{position:relative;background:#0a111c}
-#graph{width:100%;display:block;touch-action:pan-y;user-select:none}
-#tip{pointer-events:none;position:absolute;z-index:20;background:rgba(13,20,33,.96);border:1px solid #395071;border-radius:8px;padding:9px 12px;font:11.5px/1.65 var(--mono);box-shadow:0 10px 30px rgba(0,0,0,.55);white-space:nowrap;color:#e7f0ff}
+.chart-wrap{position:relative;background:#09101b;overflow:hidden}
+#graphCanvas{width:100%;display:block;touch-action:none;user-select:none;cursor:grab}
+#graphCanvas.dragging{cursor:ew-resize}
+.drag-hint{position:absolute;top:10px;right:186px;z-index:5;pointer-events:none;font:500 11px var(--mono);color:#86a0c2;background:rgba(9,16,27,.78);border:1px solid #21324b;border-radius:999px;padding:2px 9px}
+#tip{pointer-events:none;position:absolute;z-index:20;background:rgba(11,18,30,.96);border:1px solid #395071;border-radius:8px;padding:9px 12px;font:11.5px/1.65 var(--mono);box-shadow:0 10px 30px rgba(0,0,0,.55);white-space:nowrap;color:#e7f0ff}
 .tip-hd{font-weight:700;color:#93c5fd;border-bottom:1px solid #24354d;padding-bottom:4px;margin-bottom:4px}
 .tip-row{display:flex;justify-content:space-between;gap:14px}
 
-/* Key Structural Levels Bar */
-.levels-bar{display:flex;align-items:center;justify-content:space-between;gap:10px 18px;flex-wrap:wrap;padding:9px 16px;border-top:1px solid var(--line);background:#0c131f;font-size:12px;color:var(--dim)}
-.levels-list{display:flex;align-items:center;gap:8px 20px;flex-wrap:wrap}
+/* Levels & Flip History */
+.levels-bar{display:flex;align-items:center;justify-content:space-between;gap:8px 18px;flex-wrap:wrap;padding:8px 16px;border-top:1px solid var(--line);background:#0c131f;font-size:12px;color:var(--dim)}
+.levels-list{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap}
 .lv-item b{font:600 12px var(--mono);color:#e4edfb;margin-left:5px}
 .lv-pos{color:var(--up)!important}
 .lv-neg{color:var(--down)!important}
 .hint-keys{font:500 11px var(--mono);color:var(--muted)}
 
-/* Replay Transport Bar */
+/* Scrubber & Transport */
 .rail{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 16px;border-top:1px solid var(--line);background:#0e1522}
 .btn-t{border:1px solid var(--line2);background:#142033;color:#dce9fb;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
 .btn-t:hover:enabled{background:#1d2e47;border-color:#456189}
 .btn-t:disabled{opacity:.38;cursor:default}
-.btn-play{min-width:78px;justify-content:center;color:#9ed4ff;border-color:#2d4f73;background:#13253a}
-.btn-speed{font:600 11.5px var(--mono);min-width:46px;justify-content:center;color:#b8cbe3}
-.cursor-pill{font:700 13px var(--mono);color:#7cc0ff;padding:4px 9px;border-radius:6px;background:#0a111b;border:1px solid var(--line);min-width:66px;text-align:center}
-.seek-wrap{flex:1;min-width:120px;display:flex;align-items:center}
-#seek{width:100%;accent-color:var(--accent);cursor:pointer;height:5px}
-.switch-lbl{display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:12.5px;color:#d6e3f5;padding:4px 9px;border-radius:7px;border:1px solid var(--line);background:#101927;white-space:nowrap}
+.btn-play{min-width:74px;justify-content:center;color:#9ed4ff;border-color:#2d4f73;background:#13253a}
+.btn-speed{font:600 11.5px var(--mono);min-width:44px;justify-content:center;color:#b8cbe3}
+.cursor-pill{font:700 13px var(--mono);color:#7cc0ff;padding:4px 9px;border-radius:6px;background:#0a111b;border:1px solid var(--line);min-width:64px;text-align:center}
+.seek-wrap{flex:1;min-width:150px;position:relative;display:flex;align-items:center;height:24px}
+#seek{width:100%;accent-color:var(--accent);cursor:pointer;height:5px;position:relative;z-index:2;margin:0}
+.flip-dots{position:absolute;left:7px;right:7px;top:50%;height:0;pointer-events:none;z-index:3}
+.flip-dot{position:absolute;width:7px;height:7px;border-radius:50%;transform:translate(-50%,-50%);border:1px solid #090d14;pointer-events:auto;cursor:pointer}
+.switch-lbl{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#d6e3f5;padding:4px 9px;border-radius:7px;border:1px solid var(--line);background:#101927;white-space:nowrap;user-select:none}
 .switch-lbl input{accent-color:var(--accent);cursor:pointer;margin:0}
 
-/* Telemetry Strip */
-.telemetry{margin:12px 0;padding:10px 14px;border-radius:9px;border:1px solid var(--line);background:var(--panel);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12.5px;color:#d4e1f4}
-.tel-main{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap}
+/* Telemetry & Flip Strip */
+.telemetry{margin:11px 0;padding:10px 14px;border-radius:9px;border:1px solid var(--line);background:var(--panel);display:grid;gap:7px;font-size:12.5px;color:#d4e1f4}
+.tel-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.tel-main{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
 .tel-badge{padding:2px 8px;border-radius:5px;font:600 11.5px var(--mono);border:1px solid var(--line2);background:#162235;color:#cfe3ff}
 .tel-note{font-size:11.5px;color:var(--muted)}
+.flip-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:6px;border-top:1px dashed var(--line);font-size:11.5px}
+.flip-chip{border:1px solid var(--line2);background:#0c1421;color:#cbdcf2;border-radius:6px;padding:2px 8px;font:600 11px var(--mono);cursor:pointer;display:inline-flex;align-items:center;gap:5px}
+.flip-chip:hover{background:#18273e;border-color:#496993}
+.flip-chip.current{border-color:var(--accent);background:#162a45;color:#fff}
 
 /* Scenario Cards */
-.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px}
-.s-card{background:var(--panel);border:1px solid var(--line);border-top:2.5px solid var(--c);border-radius:11px;padding:14px 16px;cursor:pointer;transition:border-color .15s,opacity .15s;position:relative}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:13px}
+.s-card{background:var(--panel);border:1px solid var(--line);border-top:2.5px solid var(--c);border-radius:11px;padding:13px 15px;cursor:pointer;transition:border-color .15s,opacity .15s;position:relative}
 .s-card:hover{border-color:color-mix(in srgb,var(--c) 55%,var(--line2))}
 .s-card.active{box-shadow:0 0 0 1px color-mix(in srgb,var(--c) 50%,transparent) inset}
 .s-card.dim{opacity:.42}
-.s-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.s-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
 .s-name{display:flex;align-items:center;gap:8px;font-size:14.5px;font-weight:700;color:#f5f8ff}
 .s-rank-tag{font-size:11px;font-weight:600;color:var(--dim);padding:1px 6px;border-radius:4px;border:1px solid var(--line2);background:#0c131e}
 .s-weight{font:700 19px var(--mono);color:var(--c)}
-.wt-track{height:4px;border-radius:999px;background:#192334;overflow:hidden;margin-bottom:10px}
+.wt-track{height:4px;border-radius:999px;background:#192334;overflow:hidden;margin-bottom:9px}
 .wt-fill{height:100%;background:var(--c);border-radius:999px}
-.s-grid{display:grid;gap:5px;font-size:12.5px;margin-bottom:10px}
+.s-grid{display:grid;gap:5px;font-size:12px;margin-bottom:9px}
 .s-row{display:flex;justify-content:space-between;gap:10px;color:var(--dim)}
-.s-row b{font:600 12.5px var(--mono);color:#e7f0ff;text-align:right}
-.cp-strip{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px;padding-top:9px;border-top:1px dashed var(--line)}
-.cp-cell{background:#0b121c;border:1px solid #1a2536;border-radius:6px;padding:4px 5px;text-align:center}
-.cp-cell span{display:block;font:500 10px var(--mono);color:var(--muted)}
+.s-row b{font:600 12px var(--mono);color:#e7f0ff;text-align:right}
+.cp-strip{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px;padding-top:8px;border-top:1px dashed var(--line)}
+.cp-strip.v1-grid{grid-template-columns:repeat(5,minmax(0,1fr))}
+.cp-cell{background:#0b121c;border:1px solid #1a2536;border-radius:6px;padding:4px 4px;text-align:center}
+.cp-cell span{display:block;font:500 9.5px var(--mono);color:var(--muted)}
 .cp-cell b{display:block;font:600 11px var(--mono);color:#dbe6f7;margin-top:1px}
-.s-mae{margin-top:9px;padding-top:8px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--dim)}
+.s-mae{margin-top:8px;padding-top:7px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--dim)}
 .s-mae b{font:700 12.5px var(--mono);color:#f3f7ff}
 .best-tag{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:4px;background:rgba(52,211,153,.15);color:#6ee7b7;border:1px solid rgba(52,211,153,.4)}
 
 /* Score Panel */
-#scores{padding:15px 18px;margin-bottom:14px}
-.sc-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+#scores{padding:14px 17px;margin-bottom:13px}
+.sc-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:11px}
 .sc-head h2{margin:0;font-size:14.5px;font-weight:650}
 .sc-delta{font:600 12px var(--mono);padding:3px 9px;border-radius:6px;border:1px solid var(--line2);background:#0c1420}
 .sc-lock{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;color:var(--dim);font-size:13px}
 .sc-lock strong{color:#cfe3ff}
-.stats-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:12px}
-.st-box{background:#0c131f;border:1px solid var(--line);border-radius:8px;padding:10px 12px;display:grid;gap:3px}
+.stats-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:9px;margin-bottom:11px}
+.st-box{background:#0c131f;border:1px solid var(--line);border-radius:8px;padding:9px 11px;display:grid;gap:2px}
 .st-box small{font-size:11px;color:var(--dim)}
-.st-box b{font:700 19px var(--mono);color:#f4f8ff}
-.sc-summary{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12.5px;color:#cddaf0;padding:10px 12px;border-radius:8px;background:#0c131f;border:1px solid var(--line);margin-bottom:12px}
-.sc-summary b{font:600 12.5px var(--mono);color:#ffffff}
+.st-box b{font:700 18px var(--mono);color:#f4f8ff}
+.h-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.h-card{background:#0c131f;border:1px solid var(--line);border-radius:9px;padding:11px 13px;display:grid;gap:6px}
+.h-card-hd{display:flex;justify-content:space-between;align-items:center;font:700 12.5px var(--mono);color:#9cc9ff;border-bottom:1px solid #1b283b;padding-bottom:5px}
+.h-row{display:flex;justify-content:space-between;font-size:12px;color:var(--dim)}
+.h-row b{font:600 12px var(--mono);color:#e6effd}
 .cp-bench{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px}
 .cp-b-card{background:#0c131f;border:1px solid var(--line);border-radius:8px;padding:9px 10px;display:grid;gap:4px}
 .cp-b-top{display:flex;justify-content:space-between;align-items:center;font:700 11.5px var(--mono);color:#9cc9ff}
@@ -169,8 +184,8 @@ main{padding:16px 0 36px}
 .cp-bar{height:4px;border-radius:999px;background:#192334;overflow:hidden;margin-top:2px}
 .cp-bar > i{display:block;height:100%;background:linear-gradient(90deg,#60a5fa,#38bdf8)}
 
-/* Message / Empty State & Methodology */
-.empty-panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px 20px;margin:14px 0;display:grid;gap:8px;max-width:780px}
+/* Empty / Methodology */
+.empty-panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:22px 20px;margin:14px 0;display:grid;gap:8px;max-width:820px}
 .empty-panel h3{margin:0;font-size:15px;color:#e7f0ff}
 .empty-panel p{margin:0;color:var(--dim);font-size:13px;line-height:1.75}
 .empty-panel code{font:600 12px var(--mono);background:#0b111b;border:1px solid var(--line);padding:2px 6px;border-radius:5px;color:#93c5fd}
@@ -179,33 +194,38 @@ summary{cursor:pointer;font-size:13px;font-weight:600;color:#dce7f7}
 details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
 
 /* Responsive */
-@media(max-width:1080px){
+@media(max-width:1120px){
+  .kpi-strip{grid-template-columns:repeat(3,minmax(100px,1fr))}
   .stats-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
   .ribbon{grid-template-columns:1fr}
   .cards{grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
-  .cp-strip{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .h-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media(max-width:740px){
   .wrap{width:94%}
-  .nav{padding:10px 0;gap:8px}
+  .nav{padding:9px 0;gap:7px}
+  .brand{flex-wrap:wrap;gap:6px 8px}
   .logo{font-size:13px}
-  .page-name{font-size:12.5px}
+  .page-name{font-size:12px}
+  .live-pill{padding:2px 7px;font-size:10.5px}
   .back-link{display:none}
   .controls{width:100%;justify-content:space-between}
-  .seg button{padding:5px 8px;font-size:12px}
+  .seg button{padding:4px 7px;font-size:11.5px}
   .spot-val{font-size:23px}
   .kpi-strip{width:100%;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
   .panel-head{padding:10px 12px}
   .legend{gap:8px;font-size:11px}
+  .drag-hint{display:none}
   .levels-bar{padding:8px 12px}
   .hint-keys{display:none}
   .rail{padding:10px 12px;gap:6px}
-  .seek-wrap{order:8;flex-basis:100%;margin-top:4px}
+  .seek-wrap{order:9;flex-basis:100%;margin-top:4px}
   .btn-t{padding:5px 8px;font-size:11.5px}
-  .btn-play{min-width:68px}
+  .btn-play{min-width:64px}
   .cards{grid-template-columns:1fr}
-  .cp-strip{grid-template-columns:repeat(5,minmax(0,1fr))}
+  .cp-strip{grid-template-columns:repeat(3,minmax(0,1fr))}
   .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .h-grid{grid-template-columns:1fr}
   .cp-bench{grid-template-columns:repeat(2,minmax(0,1fr))}
   #scores{padding:12px}
 }
@@ -223,14 +243,18 @@ details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
         NIGHTWATCH
       </div>
       <span class="logo-sep"></span>
-      <span class="page-name">SPX 上午路径预测</span>
-      <span class="live-pill" id="sourcePill"><i class="live-dot"></i><span id="sourceTxt">每分钟刷新</span></span>
+      <span class="page-name" id="pageTitle">SPX 盘中动态路径预测</span>
+      <span class="live-pill" id="sourcePill"><i class="live-dot"></i><span id="sourceTxt">每10秒刷新</span></span>
     </div>
     <div class="controls">
       <a class="back-link" id="backPulse" href="/">← Pulse 观察台</a>
+      <div class="seg" id="modelSeg" role="tablist" aria-label="预测模型版本">
+        <button id="modV2" type="button" class="active">V2 盘中滚动</button>
+        <button id="modV1" type="button">V1 10:05锁定</button>
+      </div>
       <div class="seg" role="tablist" aria-label="样本模式">
+        <button id="forward" type="button">前向实时 <span class="cnt" id="cntForward">0</span></button>
         <button id="replay" type="button">历史回放 <span class="cnt" id="cntReplay">0</span></button>
-        <button id="forward" type="button">前向记录 <span class="cnt" id="cntForward">0</span></button>
       </div>
       <div class="date-ctrl">
         <button id="prev" type="button" aria-label="上一交易日">‹</button>
@@ -253,6 +277,7 @@ details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
         <div class="spot-row">
           <span class="spot-sym">SPX</span>
           <span class="spot-val" id="price"></span>
+          <span class="ver-tag" id="verTag">V2 滚动</span>
           <span class="mode-tag" id="kind"></span>
           <span class="lag-tag" id="lagTag" hidden>归档延迟或中断 · 最新走势未知</span>
         </div>
@@ -266,20 +291,21 @@ details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
     <section class="panel">
       <div class="panel-head">
         <div class="panel-title">
-          <h2>09:30–12:30 ET 盘中结构与三路径推演</h2>
-          <small>5 分钟 K 线 · 10:05 ET 锚定 · 对齐可见 0DTE GEX 分布</small>
+          <h2 id="chartHeading">09:30–13:00 ET 盘中滚动推演与实时变向</h2>
+          <small id="chartSub">可直接左右拖动图表 · 5m 完成 K 线严格因果重锚 · 右侧对齐 0DTE GEX</small>
         </div>
         <div class="legend" id="legend"></div>
       </div>
 
       <div class="chart-wrap" id="chart">
-        <svg id="graph" role="img" aria-label="SPX 五分钟开盘 K 线、10:05 锚定三情景路径与 0DTE GEX 分布"></svg>
+        <canvas id="graphCanvas" aria-label="SPX 滚动路径预测与 0DTE GEX 交互画布"></canvas>
+        <div class="drag-hint" id="dragHint">按住图表左右拖动查看推演</div>
         <div id="tip" hidden></div>
       </div>
 
       <div class="levels-bar">
         <div class="levels-list" id="levels"></div>
-        <div class="hint-keys">快捷键: Space 播放 · ←/→ 单步 · [/] 切日</div>
+        <div class="hint-keys">Space 播放 · 拖动图表 · ←/→ 单步 · 1/2/3 聚焦 · [/] 切日</div>
       </div>
 
       <div class="rail">
@@ -287,11 +313,17 @@ details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
         <button class="btn-t" id="stepBack" type="button" aria-label="后退 5 分钟">‹ 5m</button>
         <button class="btn-t" id="stepFwd" type="button" aria-label="前进 5 分钟">5m ›</button>
         <span class="cursor-pill" id="cursor">10:05</span>
-        <div class="seek-wrap"><input type="range" id="seek" min="0" aria-label="回放进度时刻"></div>
+        <div class="seek-wrap">
+          <input type="range" id="seek" min="0" step="0.01" aria-label="回放进度时刻">
+          <div class="flip-dots" id="flipDots"></div>
+        </div>
         <button class="btn-t btn-speed" id="speed" type="button" title="切换回放速度">1×</button>
-        <button class="btn-t" id="toAnchor" type="button">锚点</button>
+        <button class="btn-t" id="toAnchor" type="button">10:05</button>
         <button class="btn-t" id="end" type="button">到最新</button>
         <label class="switch-lbl"><input type="checkbox" id="show" checked> 实际走势</label>
+        <label class="switch-lbl" id="lblBand"><input type="checkbox" id="showBand" checked> 置信带</label>
+        <label class="switch-lbl" id="lblBox"><input type="checkbox" id="showBox" checked> 参考框</label>
+        <label class="switch-lbl" id="lblV1Ghost"><input type="checkbox" id="showV1Ghost" checked> V1 基准</label>
       </div>
     </section>
 
@@ -300,10 +332,10 @@ details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
     <section class="panel" id="scores"></section>
 
     <details id="methodBox">
-      <summary>模型口径、数据覆盖与因果约束（ADR-016 研究版 V1）</summary>
+      <summary>模型口径、严格因果规则与防作弊评分说明（ADR-019 / ADR-016）</summary>
       <p id="coverage"></p>
-      <p>输入严格截断于美东 10:05 ET：仅使用 09:30–10:05 的 7 根已完成 SPX 五分钟 K 线与 09:30、10:00 起始两桶已完成 SPX 0DTE 热图（缺失行权价视为未知，绝不填零或使用 SPY/全链/VWAP 替代）。以 10:05 收盘价为锚，7 根高低差中位数为单位振幅 U，可见节点净 GEX 占绝对值总和比例 D 及 30 分钟变化共同影响排序；震荡路径参考锚点 ±1U 内最强可见节点或 7 根收盘均值。</p>
-      <p>排序权重仅代表三条假设情景的相对顺序，未经概率校准，不代表胜率。正式评分仅在「实际走势开启」且完整揭示 10:30 / 11:00 / 11:30 / 12:00 / 12:30 ET 五个检查点后解锁，等权对比「价格不变」与「开盘均值」基准；回放中途、暂停或隐藏实际走势时严格屏蔽后续价格、坐标轴缩放与评分结果。</p>
+      <p><strong>V2 盘中滚动引擎（ADR-019）</strong>：自美东 10:05 ET 起每 5 分钟对已完成 SPX 5m K 线与可见 0DTE 热图严格因果重锚（前瞻 +5m / +10m / +15m / +30m / +45m / +60m，自动截断半日市收盘）；当 30 分钟共有节点覆盖率 &lt; 80% 时自动降级置零 ΔD，避免 Top 截断偏差误判；缺桶或迟到仅标记当帧 <code>SKIPPED</code>，绝不顺延旧热图或读取未来 K 线。</p>
+      <p><strong>防作弊评分</strong>：<code>replay</code> 与 <code>forward</code> 严格分开汇总；分 +15m / +30m / +60m 三个独立前瞻步长，仅在目标 K 线真实完成可见时配对比较 Preferred/Any MAE、通道命中率与方向命中率，并与 Flat、Intraday Mean 及同区间 V1 锁死基线对照；同时统计日内方向切换率与 2 帧内回翻数。仅作观察研究，不可用于策略晋级。</p>
     </details>
   </div>
 </main>
@@ -312,116 +344,542 @@ details p{margin:8px 0 0;font-size:12.5px;line-height:1.8;color:var(--dim)}
 "use strict";
 const snapshot = /*OFFLINE*/null;
 const $ = id => document.getElementById(id);
-const fmt = (v, n = 2) => Number(v).toFixed(n);
-const pct = v => fmt(100 * v, 1) + "%";
-const signed = (v, n = 2) => (v > 0 ? "+" : "") + fmt(v, n);
+const fmt = (v, n = 2) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? "--" : Number(v).toFixed(n);
+const pct = (v, digits = 1) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? "--" : fmt(100 * Number(v), digits) + "%";
+const signed = (v, n = 2) => (v === null || v === undefined || !Number.isFinite(Number(v))) ? "--" : (Number(v) > 0 ? "+" : "") + fmt(v, n);
 const dollars = v => (v >= 0 ? "+" : "-") + (Math.abs(v) >= 1e9 ? fmt(Math.abs(v) / 1e9, 2) + "B" : fmt(Math.abs(v) / 1e6, 1) + "M");
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+const lerp = (a, b, alpha) => a + (b - a) * alpha;
 
 const DIR_COLOR = { up: "#34d399", range: "#f59e0b", down: "#fb7185" };
 const DIR_NAME = { up: "向上扩展", range: "中枢震荡", down: "向下扩展" };
 const RANK_LETTER = ["A", "B", "C"];
 const RANK_TAG = ["首选", "次选", "备选"];
-const RANK_DASH = ["", "7 4", "3 4"];
 const SPEEDS = [
-  { label: "1×", ms: 460 },
-  { label: "2×", ms: 210 },
-  { label: "0.5×", ms: 850 },
+  { label: "0.5×", ms: 780 },
+  { label: "1×", ms: 420 },
+  { label: "2×", ms: 200 },
+  { label: "4×", ms: 95 },
 ];
 
-const clock = i => {
+const clockV1 = i => {
   const m = 605 + 5 * i;
   return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
 };
 const etTime = iso => new Date(iso).toLocaleTimeString("en-GB", { timeZone: "America/New_York", hour12: false });
 
-let data = null;
-let mode = "replay";
-let days = [];
-let index = 0;
-let day = null;
-let f = null;
-let t = 0;
-let last = 0;
-let timer = null;
-let speedIdx = 0;
-let focusRank = null;
-let plot = null;
+const state = {
+  model: "v2", // "v2" | "v1"
+  mode: "replay", // "forward" | "replay"
+  v2Meta: null,
+  v2Day: null,
+  v2V1Day: null,
+  v2Cache: new Map(),
+  v1Data: null,
+  v1Day: null,
+  dates: [],
+  dateIdx: 0,
+  scrubPos: 0, // continuous float cursor (slot index for V2, step index 0..last for V1)
+  maxPos: 0,
+  playTimer: null,
+  speedIdx: 1,
+  focusRank: null,
+  renderedDomKey: "",
+  hover: null, // { px, py, gexMode, barSlot }
+  dragging: false,
+  dragStartX: 0,
+  dragMoved: false,
+  liveTicker: null,
+  sse: null,
+  animState: null,
+  rafId: null,
+  lastRafTs: 0,
+  plotMeta: null,
+};
 
 if (snapshot) {
   $("backPulse").hidden = true;
   $("sourcePill").classList.add("off");
   $("sourceTxt").textContent = "离线静态快照";
+  if (snapshot.version !== "spx_forecast_v2") {
+    state.model = "v1";
+    $("modelSeg").hidden = true;
+  }
 }
 
-function stop() {
-  clearInterval(timer);
-  timer = null;
+function stopPlay() {
+  clearInterval(state.playTimer);
+  state.playTimer = null;
   $("play").textContent = "▶ 回放";
 }
 
-function targetAt(path, stepIdx) {
-  const j = data.checks.findIndex(c => c >= stepIdx);
-  const prev = j ? data.checks[j - 1] : 0;
-  const a = j ? path.targets[j - 1] : f.price;
-  return a + (path.targets[j] - a) * (stepIdx - prev) / (data.checks[j] - prev);
+function currentDates() {
+  if (state.model === "v2") {
+    const m = state.v2Meta;
+    if (!m) return [];
+    return state.mode === "forward" ? (m.forward_dates || []) : (m.replay_dates || []);
+  }
+  const d = state.v1Data;
+  if (!d) return [];
+  const arr = state.mode === "forward" ? (d.forward || []) : (d.days || []);
+  return arr.map(x => x.forecast.date);
 }
 
-function selectMode(next, keepDate = false) {
-  const savedDate = keepDate && day ? day.forecast.date : null;
-  const wasAtEnd = t === last;
-  stop();
-  mode = next;
-  days = mode === "replay" ? (data.days || []) : (data.forward || []);
-  $("cntReplay").textContent = (data.days || []).length;
-  $("cntForward").textContent = (data.forward || []).length;
-  for (const id of ["replay", "forward"]) {
-    $(id).classList.toggle("active", mode === id);
+function updateHeaderCounts() {
+  if (state.model === "v2" && state.v2Meta) {
+    $("cntForward").textContent = (state.v2Meta.forward_dates || []).length;
+    $("cntReplay").textContent = (state.v2Meta.replay_dates || []).length;
+  } else if (state.v1Data) {
+    $("cntForward").textContent = (state.v1Data.forward || []).length;
+    $("cntReplay").textContent = (state.v1Data.days || []).length;
   }
-  const opts = days.map((d, i) => new Option(d.forecast.date, String(i))).reverse();
-  $("date").replaceChildren(...opts);
-  $("date").disabled = $("prev").disabled = $("next").disabled = !days.length;
+  $("modV2").classList.toggle("active", state.model === "v2");
+  $("modV1").classList.toggle("active", state.model === "v1");
+  $("forward").classList.toggle("active", state.mode === "forward");
+  $("replay").classList.toggle("active", state.mode === "replay");
+  $("lblBand").hidden = state.model !== "v2";
+  $("lblBox").hidden = state.model !== "v2";
+  $("lblV1Ghost").hidden = state.model !== "v2";
+  $("pageTitle").textContent = state.model === "v2" ? "SPX 盘中动态路径预测 V2" : "SPX 上午路径预测 V1";
+  $("verTag").textContent = state.model === "v2" ? "V2 滚动重锚" : "V1 10:05锁定";
+}
 
-  if (!days.length) {
-    $("view").hidden = true;
-    $("message").hidden = false;
-    $("message").innerHTML = mode === "replay"
-      ? `<h3>暂无历史回放归档</h3><p>请先离线执行 <code>python3 -B spx_forecast.py</code> 读取本地研究库生成历史回放（0 API 消耗）。</p>`
-      : `<h3>尚无前向实盘留存记录</h3><p>前向样本仅在开启研究归档的 <code>market_monitor.py --watch</code> 运行于交易日 10:05–10:08 ET 且开盘 7 根 K 线与两桶热图齐全时自动留存首版预测。${snapshot ? "当前页面为离线静态快照，实时更新请访问本地 Pulse 服务。" : "本页在线每分钟自动轮询本地研究归档。"}</p>`;
+function populateDateSelect(preferredDate = null) {
+  state.dates = currentDates();
+  const opts = state.dates.map((ds, i) => new Option(ds, String(i))).reverse();
+  $("date").replaceChildren(...opts);
+  $("date").disabled = $("prev").disabled = $("next").disabled = !state.dates.length;
+  if (!state.dates.length) return -1;
+  let idx = preferredDate ? state.dates.indexOf(preferredDate) : -1;
+  if (idx < 0) idx = state.dates.length - 1;
+  state.dateIdx = idx;
+  $("date").value = String(idx);
+  $("prev").disabled = idx === 0;
+  $("next").disabled = idx === state.dates.length - 1;
+  return idx;
+}
+
+function showEmptyMessage() {
+  $("view").hidden = true;
+  $("message").hidden = false;
+  if (state.model === "v2") {
+    $("message").innerHTML = state.mode === "replay"
+      ? `<h3>暂无 V2 历史滚动回放归档</h3><p>请先离线执行 <code>python3 -B spx_forecast_v2.py</code> 读取本地研究库生成 V2 历史回放（0 API 消耗）。</p>`
+      : `<h3>尚无 V2 前向实盘滚动记录</h3><p>交易日 10:05–12:25 ET 开启研究归档的 <code>market_monitor.py --watch</code> 每 5 分钟自动收集滚动预测帧。${snapshot ? "当前为离线静态快照。" : "本页在线每 10 秒自动检查本地研究归档，也可右上切换查看「历史回放」。"}</p>`;
+  } else {
+    $("message").innerHTML = state.mode === "replay"
+      ? `<h3>暂无 V1 历史回放归档</h3><p>请先离线执行 <code>python3 -B spx_forecast.py</code> 生成 V1 回放。</p>`
+      : `<h3>尚无 V1 前向实盘留存记录</h3><p>等待交易日 10:05–10:08 ET 首版留存。</p>`;
+  }
+}
+
+async function fetchV2Day(mode, ds, force = false) {
+  const key = `${mode}:${ds || "latest"}`;
+  if (!force && ds && state.v2Cache.has(key)) return state.v2Cache.get(key);
+  if (snapshot && snapshot.version === "spx_forecast_v2") {
+    const pool = mode === "forward" ? (snapshot.forward || []) : (snapshot.days || []);
+    const dayObj = ds ? pool.find(d => d.date === ds) : pool.at(-1);
+    const v1Obj = dayObj && snapshot.v1_by_date ? snapshot.v1_by_date[dayObj.date] : null;
+    const res = { meta: snapshot, day: dayObj || null, v1_day: v1Obj || null };
+    if (ds) state.v2Cache.set(key, res);
+    return res;
+  }
+  const params = new URLSearchParams({ mode });
+  if (ds) params.set("date", ds);
+  const resp = await fetch(`/api/forecast/v2?${params.toString()}`, { cache: "no-store" });
+  if (!resp.ok) throw Error("HTTP " + resp.status);
+  const meta = await resp.json();
+  const res = { meta, day: meta.day || null, v1_day: meta.v1_day || null };
+  if (meta.selected_date) {
+    state.v2Cache.set(`${meta.selected_mode}:${meta.selected_date}`, res);
+  }
+  return res;
+}
+
+function getLatestOkSlot(frames) {
+  let lastOk = -1;
+  for (let i = 0; i < frames.length; i++) {
+    if (frames[i] && frames[i].status === "OK") lastOk = i;
+  }
+  return Math.max(0, lastOk);
+}
+
+function bindCurrentDay(keepScrub = false) {
+  const hadEnd = Math.abs(state.scrubPos - state.maxPos) < 0.05;
+  state.renderedDomKey = "";
+  if (state.model === "v2") {
+    const d = state.v2Day;
+    if (!d || !d.frames || !d.frames.length) {
+      showEmptyMessage();
+      return;
+    }
+    $("message").hidden = true;
+    $("view").hidden = false;
+    state.maxPos = Math.max(0, d.frames.length - 1);
+    $("seek").max = String(state.maxPos);
+    const noDrag = state.maxPos <= 0;
+    $("seek").disabled = $("play").disabled = $("end").disabled = $("toAnchor").disabled = $("stepBack").disabled = $("stepFwd").disabled = noDrag;
+    const defaultPos = getLatestOkSlot(d.frames);
+    if (!keepScrub || hadEnd) {
+      state.scrubPos = defaultPos;
+    } else {
+      state.scrubPos = Math.min(state.maxPos, Math.max(0, state.scrubPos));
+    }
+    renderFlipDots(d.frames);
+    $("chartHeading").textContent = `${d.date} · 09:30–${d.horizon_end_hm || d.close_hm || "13:00"} ET 盘中滚动推演`;
+    $("chartSub").textContent = d.session_scope === "FULL_DAY_1600"
+      ? "全天实盘路径（每 5m 因果重锚 · 预测延伸至 16:00 收盘 · 右侧对齐 0DTE GEX）"
+      : d.session_scope === "HALF_DAY_1300"
+      ? "半日市路径（每 5m 因果重锚 · 预测延伸至 13:00 收盘 · 右侧对齐 0DTE GEX）"
+      : "历史上午归档（该时段原始数据截止 13:00 ET · 预测延伸至 13:00 收盘）";
+  } else {
+    const d = state.v1Day;
+    if (!d) {
+      showEmptyMessage();
+      return;
+    }
+    $("message").hidden = true;
+    $("view").hidden = false;
+    const lastV1 = d.actual.reduce((n, bar, j) => (bar ? j + 1 : n), 0);
+    state.maxPos = lastV1;
+    $("seek").max = String(lastV1);
+    const noActual = !lastV1;
+    $("seek").disabled = $("play").disabled = $("end").disabled = $("toAnchor").disabled = $("stepBack").disabled = $("stepFwd").disabled = noActual;
+    if (!keepScrub || hadEnd) {
+      state.scrubPos = lastV1;
+    } else {
+      state.scrubPos = Math.min(lastV1, Math.max(0, state.scrubPos));
+    }
+    $("flipDots").replaceChildren();
+    $("chartHeading").textContent = `${d.forecast.date} · 09:30–12:30 ET 锚定三路径推演 (V1)`;
+    $("chartSub").textContent = "5 分钟 K 线 · 10:05 ET 锁定 · 对齐可见 0DTE GEX 分布";
+  }
+  updateStaticDayChrome();
+  syncDomForCursor(true);
+  scheduleDraw(true);
+}
+
+function renderFlipDots(frames) {
+  const box = $("flipDots");
+  const denom = Math.max(1, frames.length - 1);
+  const html = [];
+  for (let i = 0; i < frames.length; i++) {
+    const fr = frames[i];
+    if (fr && fr.status === "OK" && fr.flipped_from) {
+      const pctX = (i / denom) * 100;
+      const col = DIR_COLOR[fr.dominant_id] || "#60a5fa";
+      html.push(`<span class="flip-dot" data-slot="${i}" title="${esc(fr.anchor_hm)} ${esc(fr.switch_reason || "")}" style="left:${pctX.toFixed(2)}%;background:${col}"></span>`);
+    }
+  }
+  box.innerHTML = html.join("");
+  for (const el of box.querySelectorAll(".flip-dot")) {
+    el.onclick = e => {
+      e.stopPropagation();
+      setCursor(Number(el.dataset.slot));
+    };
+  }
+}
+
+function updateStaticDayChrome() {
+  if (state.model === "v2") {
+    const d = state.v2Day;
+    const kindEl = $("kind");
+    kindEl.textContent = state.mode === "replay" ? "历史滚动重建" : "前向实盘滚动";
+    kindEl.classList.toggle("fwd", state.mode === "forward");
+    $("lagTag").hidden = true;
+    const m = state.v2Meta;
+    const st = m && m.stats ? m.stats[state.mode] : null;
+    const skipTxt = m && m.skipped && m.skipped.length ? `跳过 ${m.skipped.length} 日（${m.skipped.slice(0, 6).join("、")}${m.skipped.length > 6 ? "…" : ""}）` : "无跳过日";
+    if (st) {
+      $("coverage").textContent = `${state.dates[0]} 至 ${state.dates.at(-1)} · 共 ${state.dates.length} 日，有效帧 ${st.valid_frames}/${st.total_slots}（缺失 ${st.skipped_frames}），翻转 ${st.flip_count} 次（翻转率 ${pct(st.flip_rate)}，回翻 ${st.whipsaw_count} 次）· ${skipTxt}。`;
+    }
+  } else {
+    const d = state.v1Day;
+    const f = d.forecast;
+    const kindEl = $("kind");
+    kindEl.textContent = state.mode === "replay" ? "历史重建" : "前向留存";
+    kindEl.classList.toggle("fwd", state.mode === "forward");
+    $("lagTag").hidden = !d.lagging;
+    const statCount = state.v1Data.stats && state.v1Data.stats[state.mode] ? state.v1Data.stats[state.mode].n : 0;
+    $("coverage").textContent = `${state.dates[0]} 至 ${state.dates.at(-1)} · 共 ${state.dates.length} 日（${statCount} 日完成全五点 V1 评分）。`;
+    const strongest = side => f.nodes.filter(([k]) => (k - f.price) * side > 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))[0];
+    const nodeFmt = n => n ? `${fmt(n[0], 0)} <span class="${n[1] >= 0 ? "lv-pos" : "lv-neg"}">(${dollars(n[1])})</span>` : "未知";
+    const openLo = Math.min(...f.opening.map(b => b[2]));
+    const openHi = Math.max(...f.opening.map(b => b[1]));
+    $("levels").innerHTML = [
+      ["上方最强可见 GEX", nodeFmt(strongest(1))],
+      ["下方最强可见 GEX", nodeFmt(strongest(-1))],
+      ["09:30–10:05 区间", `<b>${fmt(openLo)} – ${fmt(openHi)}</b>`],
+      ["震荡参考 (Pivot)", `<b>${fmt(f.pivot)}</b>`],
+    ].map(([k, v]) => `<span class="lv-item">${k}${v.startsWith("<b") ? v : "<b>" + v + "</b>"}</span>`).join("");
+  }
+}
+
+function activeV2SlotIndex() {
+  if (!state.v2Day || !state.v2Day.frames.length) return 0;
+  return Math.max(0, Math.min(state.v2Day.frames.length - 1, Math.round(state.scrubPos)));
+}
+
+function nearestOkFrame(frames, idx) {
+  if (frames[idx] && frames[idx].status === "OK") return { frame: frames[idx], exactOk: true, refIdx: idx };
+  for (let d = 1; d < frames.length; d++) {
+    if (idx - d >= 0 && frames[idx - d] && frames[idx - d].status === "OK") {
+      return { frame: frames[idx - d], exactOk: false, refIdx: idx - d };
+    }
+  }
+  return { frame: null, exactOk: false, refIdx: -1 };
+}
+
+function v1TargetAt(v1Day, path, stepIdx) {
+  const checks = (state.v1Data && state.v1Data.checks) || [5, 11, 17, 23, 29];
+  const j = checks.findIndex(c => c >= stepIdx);
+  if (j < 0) return path.targets.at(-1);
+  const prev = j ? checks[j - 1] : 0;
+  const a = j ? path.targets[j - 1] : v1Day.forecast.price;
+  return a + (path.targets[j] - a) * (stepIdx - prev) / (checks[j] - prev);
+}
+
+function syncDomForCursor(force = false) {
+  if ($("view").hidden) return;
+  const k = state.model === "v2" ? activeV2SlotIndex() : Math.round(state.scrubPos);
+  $("seek").value = String(state.scrubPos);
+  if (state.model === "v2") {
+    const curFrame = state.v2Day.frames[k];
+    $("cursor").textContent = curFrame ? curFrame.anchor_hm : "10:05";
+  } else {
+    $("cursor").textContent = clockV1(k);
+  }
+  $("stepBack").disabled = !state.maxPos || k <= 0;
+  $("stepFwd").disabled = !state.maxPos || k >= state.maxPos;
+
+  const showActual = $("show").checked ? 1 : 0;
+  const domKey = `${state.model}:${state.mode}:${state.dates[state.dateIdx] || ""}:${k}:${state.focusRank}:${showActual}`;
+  if (!force && domKey === state.renderedDomKey) return;
+  state.renderedDomKey = domKey;
+
+  if (state.model === "v2") {
+    syncV2Dom(k);
+  } else {
+    syncV1Dom(k);
+  }
+}
+
+function syncV2Dom(k) {
+  const d = state.v2Day;
+  const curSlot = d.frames[k];
+  const { frame: fr, exactOk } = nearestOkFrame(d.frames, k);
+  const lt = state.liveTicker && state.liveTicker.session_date_et === d.date ? state.liveTicker : null;
+
+  const displaySpot = lt ? lt.spot : (fr ? fr.price : null);
+  $("price").textContent = displaySpot !== null ? fmt(displaySpot) : "--";
+  const issuedTxt = fr && fr.issued ? `${etTime(fr.issued)} ET` : "缺失";
+  const liveSuffix = lt ? ` · 实盘现货更新 ${lt.updated_at_utc ? etTime(lt.updated_at_utc) + " ET" : "实时"}` : "";
+  const scopeMap = { FULL_DAY_1600: "全天 09:30–16:00", HALF_DAY_1300: "半日市 09:30–13:00", MORNING_ARCHIVE_1300: "上午归档 09:30–13:00" };
+  const scopeTxt = scopeMap[d.session_scope] || `截止 ${d.horizon_end_hm || "13:00"} ET`;
+  $("issue").textContent = `${d.date} (${scopeTxt}) · 锚点 ${curSlot ? curSlot.anchor_hm : "--"} → ${d.horizon_end_hm || "16:00"} ET · 签发 ${issuedTxt}${liveSuffix} · 仅观察研究`;
+
+  if (!fr) {
+    $("metrics").innerHTML = [["有效帧", "0", ""], ["当前锚点", curSlot ? curSlot.anchor_hm : "--", ""], ["状态", "SKIPPED", "lv-neg"], ["日内翻转", "0", ""], ["回翻", "0", ""]].map(([a, b, c]) => `<div class="kpi-tile"><small>${a}</small><b class="${c}">${b}</b></div>`).join("");
+    $("ribbon").innerHTML = "";
+    $("cards").innerHTML = `<div class="empty-panel"><h3>${curSlot ? curSlot.anchor_hm : ""} ET 帧数据缺失</h3><p>原因：${esc(curSlot ? curSlot.unavailable_reason : "无有效帧")}</p></div>`;
+    renderScoresV2();
     return;
   }
 
-  $("message").hidden = true;
-  $("view").hidden = false;
-  const found = savedDate ? days.findIndex(d => d.forecast.date === savedDate) : -1;
-  selectDay(found < 0 ? days.length - 1 : found, found >= 0 && !wasAtEnd ? t : null);
+  const dClass = fr.balance >= 0 ? "lv-pos" : "lv-neg";
+  const cVal = fr.gex_30m_degraded ? "降级 0.0" : signed(100 * fr.change, 1) + " pp";
+  const cClass = fr.gex_30m_degraded ? "" : (fr.change >= 0 ? "lv-pos" : "lv-neg");
+  $("metrics").innerHTML = [
+    ["均价基准 (累计5m)", fmt(fr.intraday_mean), ""],
+    ["滚动振幅 (U)", fmt(fr.unit), ""],
+    ["可见 GEX 倾向 (D)", pct(fr.balance), dClass],
+    ["30m 变化 (ΔD)", cVal, cClass],
+    ["日内翻转 / 回翻", `${d.telemetry.flip_count} / ${d.telemetry.whipsaw_count}`, ""],
+  ].map(([label, val, cls]) => `<div class="kpi-tile"><small>${label}</small><b class="${cls}">${val}</b></div>`).join("");
+
+  const fmtWall = (w) => w ? `${fmt(w[0], 0)} <span class="${w[1] >= 0 ? "lv-pos" : "lv-neg"}">(${dollars(w[1])})</span>` : "未知";
+  const anchorCloseIdx = Math.min(d.bars.length - 1, 6 + k);
+  const visBars = d.bars.slice(0, anchorCloseIdx + 1).filter(b => b && b.ohlc);
+  const sessLo = visBars.length ? Math.min(...visBars.map(b => b.ohlc[2])) : fr.price;
+  const sessHi = visBars.length ? Math.max(...visBars.map(b => b.ohlc[1])) : fr.price;
+  $("levels").innerHTML = [
+    ["上方最强可见 GEX", fmtWall(fr.wall_above)],
+    ["下方最强可见 GEX", fmtWall(fr.wall_below)],
+    [`09:30–${fr.anchor_hm} 区间`, `<b>${fmt(sessLo)} – ${fmt(sessHi)}</b>`],
+    ["震荡中枢 (Pivot)", `<b>${fmt(fr.pivot)}</b>`],
+    ["参考观察区", `<b>${fmt(fr.reference_box.lower)} – ${fmt(fr.reference_box.upper)}</b>`],
+  ].map(([kTxt, vTxt]) => `<span class="lv-item">${kTxt}${vTxt.startsWith("<b") ? vTxt : "<b>" + vTxt + "</b>"}</span>`).join("");
+
+  $("legend").innerHTML = fr.paths.map((p, j) => {
+    const col = DIR_COLOR[p.id] || "#60a5fa";
+    const style = j === 0 ? "solid" : j === 1 ? "dashed" : "dotted";
+    return `<span class="leg-item"><i class="leg-line" style="border-color:${col};border-top-style:${style}"></i>${RANK_LETTER[j]} ${DIR_NAME[p.id]}</span>`;
+  }).join("") + `<span class="leg-item"><i class="leg-box"></i>滚动置信带 / 参考框</span><span class="leg-item">┄┄ V1 10:05 基准</span>`;
+
+  const hEndHm = fr.horizon_end_hm || d.horizon_end_hm || "16:00";
+  $("ribbon").innerHTML = fr.paths.map((p, j) => {
+    const col = DIR_COLOR[p.id] || "#60a5fa";
+    const endTgt = p.targets.at(-1);
+    const cls = state.focusRank === null ? "" : state.focusRank === j ? "active" : "dim";
+    return `<button type="button" class="r-pill ${cls}" data-rank="${j}" style="--c:${col}">
+      <span class="r-left">
+        <span class="rank-badge">${RANK_LETTER[j]}</span>
+        <span class="r-meta">
+          <span class="r-title">${RANK_TAG[j]} · ${DIR_NAME[p.id]}</span>
+          <span class="r-sub">${hEndHm}收盘目标 ${fmt(endTgt)} (${signed(endTgt !== null && endTgt !== undefined ? endTgt - fr.price : null)})</span>
+        </span>
+      </span>
+      <span class="r-wt">${pct(p.weight)}</span>
+    </button>`;
+  }).join("");
+  for (const el of $("ribbon").querySelectorAll(".r-pill")) {
+    el.onclick = () => {
+      const r = Number(el.dataset.rank);
+      state.focusRank = state.focusRank === r ? null : r;
+      syncDomForCursor(true);
+      scheduleDraw(true);
+    };
+  }
+
+  // Telemetry & Flip history strip
+  const statusTag = exactOk
+    ? `<span class="tel-badge">${fr.anchor_hm} ET 重锚 · 锚点 ${fmt(fr.price)}</span>`
+    : `<span class="tel-badge" style="color:#fbbf24">${curSlot ? curSlot.anchor_hm : ""} 缺失 (${esc(curSlot ? curSlot.unavailable_reason : "")}) · 暂显 ${fr.anchor_hm}</span>`;
+  const flipBadge = fr.flipped_from
+    ? `<span class="tel-badge" style="color:${DIR_COLOR[fr.dominant_id]}">多空切换：${esc(fr.switch_reason)}</span>`
+    : `<span style="color:var(--dim)">主方向 <b style="color:${DIR_COLOR[fr.dominant_id]}">${DIR_NAME[fr.dominant_id]}</b>（${pct(fr.paths[0].weight)}）</span>`;
+  const degBadge = fr.gex_30m_degraded ? `<span class="tel-badge" style="color:#fbbf24">共有节点 &lt;80% · ΔD 降级置零</span>` : "";
+
+  const flipEvents = [];
+  d.frames.forEach((item, idx) => {
+    if (item && item.status === "OK" && (idx === 0 || item.flipped_from)) {
+      flipEvents.push({ idx, hm: item.anchor_hm, dom: item.dominant_id, flipped: Boolean(item.flipped_from), reason: item.switch_reason || "开盘初判" });
+    }
+  });
+  const flipStrip = flipEvents.length
+    ? `<div class="flip-bar"><span style="color:var(--muted)">日内变向节点：</span>${flipEvents.map(ev => `<button type="button" class="flip-chip ${ev.idx === k ? "current" : ""}" data-slot="${ev.idx}" title="${esc(ev.reason)}" style="border-left:3px solid ${DIR_COLOR[ev.dom]}">${ev.hm} ${DIR_NAME[ev.dom]}</button>`).join("")}</div>`
+    : "";
+
+  $("status").innerHTML = `<div class="tel-top"><div class="tel-main">${statusTag}${flipBadge}${degBadge}</div><span class="tel-note">${esc(state.v2Meta ? state.v2Meta.note : "")}</span></div>${flipStrip}`;
+  for (const el of $("status").querySelectorAll(".flip-chip")) {
+    el.onclick = () => setCursor(Number(el.dataset.slot));
+  }
+
+  // Scenario cards (show up to 6 representative checkpoints ending at horizon_end)
+  const hSteps = fr.horizon_steps || [];
+  let pickIndices = hSteps.map((_, idx) => idx);
+  if (pickIndices.length > 6) {
+    const chosen = new Set([0, pickIndices.length - 1]);
+    for (let m = 1; m <= 4; m++) {
+      chosen.add(Math.round((m * (pickIndices.length - 1)) / 5));
+    }
+    pickIndices = [...chosen].sort((a, b) => a - b);
+  }
+  const fmtStepLabel = (s, idx) => idx === hSteps.length - 1 ? `${hEndHm}` : `+${s * 5}m`;
+  $("cards").innerHTML = fr.paths.map((p, j) => {
+    const col = DIR_COLOR[p.id] || "#60a5fa";
+    const cls = state.focusRank === null ? "" : state.focusRank === j ? "active" : "dim";
+    const endTgt = p.targets.at(-1);
+    const endLo = p.band_low.at(-1);
+    const endHi = p.band_high.at(-1);
+    const cpHtml = pickIndices.map(hIdx => `<div class="cp-cell"><span>${fmtStepLabel(hSteps[hIdx], hIdx)}</span><b>${p.targets[hIdx] !== null ? fmt(p.targets[hIdx], 0) : "--"}</b></div>`).join("");
+    return `<article class="s-card ${cls}" data-rank="${j}" style="--c:${col}">
+      <div class="s-head">
+        <div class="s-name"><span class="rank-badge">${RANK_LETTER[j]}</span><span>${DIR_NAME[p.id]}</span><span class="s-rank-tag">${RANK_TAG[j]}</span></div>
+        <div class="s-weight">${pct(p.weight)}</div>
+      </div>
+      <div class="wt-track"><div class="wt-fill" style="width:${fmt(p.weight * 100, 1)}%"></div></div>
+      <div class="s-grid">
+        <div class="s-row"><span>${hEndHm} 收盘目标</span><b>${fmt(endTgt)} (${signed(endTgt !== null ? endTgt - fr.price : null)})</b></div>
+        <div class="s-row"><span>收盘置信区间</span><b>${endLo !== null ? `${fmt(endLo, 1)} – ${fmt(endHi, 1)}` : "--"}</b></div>
+      </div>
+      <div class="cp-strip" style="grid-template-columns:repeat(${pickIndices.length},minmax(0,1fr))">${cpHtml}</div>
+    </article>`;
+  }).join("");
+  for (const el of $("cards").querySelectorAll(".s-card")) {
+    el.onclick = () => {
+      const r = Number(el.dataset.rank);
+      state.focusRank = state.focusRank === r ? null : r;
+      syncDomForCursor(true);
+      scheduleDraw(true);
+    };
+  }
+
+  renderScoresV2();
 }
 
-function selectDay(i, position = null) {
-  stop();
-  index = Math.max(0, Math.min(days.length - 1, i));
-  day = days[index];
-  f = day.forecast;
-  $("date").value = String(index);
-  $("prev").disabled = index === 0;
-  $("next").disabled = index === days.length - 1;
+function renderScoresV2() {
+  const box = $("scores");
+  const d = state.v2Day;
+  const agg = state.v2Meta && state.v2Meta.stats ? state.v2Meta.stats[state.mode] : null;
+  if (!agg || !d || !d.score) {
+    box.innerHTML = `<div class="sc-lock"><strong>暂无 V2 评分数据</strong></div>`;
+    return;
+  }
+  const dayH = d.score.by_horizon || {};
+  const aggH = agg.by_horizon || {};
+  const horizonList = [
+    ["15", "+15 分钟前瞻"],
+    ["30", "+30 分钟前瞻"],
+    ["60", "+60 分钟前瞻"],
+    ["close", `收盘 (${d.horizon_end_hm || "16:00"}) 目标`],
+  ];
+  const h30 = aggH["30"] || {};
+  const vsFlat = (h30.top_mae !== null && h30.flat_mae !== null) ? h30.top_mae - h30.flat_mae : null;
+  const vsV1 = (h30.v2_on_v1_mae !== null && h30.v1_fixed_mae !== null) ? h30.v2_on_v1_mae - h30.v1_fixed_mae : null;
 
-  last = day.actual.reduce((n, bar, j) => (bar ? j + 1 : n), 0);
-  $("seek").max = String(last);
-  const noActual = !last;
-  $("seek").disabled = $("play").disabled = $("end").disabled = $("toAnchor").disabled = $("stepBack").disabled = $("stepFwd").disabled = noActual;
-  t = position === null ? last : Math.min(last, Math.max(0, position));
+  const stats = [
+    ["+30m 首选 MAE", h30.top_mae !== null && h30.top_mae !== undefined ? fmt(h30.top_mae) + " pt" : "--"],
+    ["+30m Flat 基线", h30.flat_mae !== null && h30.flat_mae !== undefined ? fmt(h30.flat_mae) + " pt" : "--"],
+    ["+30m V1 重叠对比", h30.v2_on_v1_mae !== null && h30.v1_fixed_mae !== null ? `${fmt(h30.v2_on_v1_mae)} / ${fmt(h30.v1_fixed_mae)}` : "--"],
+    ["+30m 通道命中率", pct(h30.band_hit_rate)],
+    ["+30m 方向命中率", pct(h30.dir_hit_rate)],
+    ["日均切换率 / 回翻", `${pct(agg.flip_rate)} / ${agg.whipsaw_count}`],
+  ];
+
+  const cardsHtml = horizonList.map(([hMin, title]) => {
+    const a = aggH[hMin] || {};
+    const cur = dayH[hMin] || {};
+    return `<div class="h-card">
+      <div class="h-card-hd"><span>${title}</span><span>当日 ${cur.n || 0} 帧 · 全样 ${a.n || 0} 帧</span></div>
+      <div class="h-row"><span>首选 MAE（当日 / 全样）</span><b>${cur.top_mae !== null && cur.top_mae !== undefined ? fmt(cur.top_mae) : "--"} / ${a.top_mae !== null && a.top_mae !== undefined ? fmt(a.top_mae) : "--"} pt</b></div>
+      <div class="h-row"><span>任一路最小 MAE（全样）</span><b>${a.any_mae !== null && a.any_mae !== undefined ? fmt(a.any_mae) : "--"} pt</b></div>
+      <div class="h-row"><span>通道命中 / 方向命中（全样）</span><b>${pct(a.band_hit_rate)} / ${pct(a.dir_hit_rate)}</b></div>
+      <div class="h-row"><span>Flat / Mean 基线 MAE（全样）</span><b>${fmt(a.flat_mae)} / ${fmt(a.mean_mae)} pt</b></div>
+      <div class="h-row"><span>V1 锁死重叠对照（V2 vs V1）</span><b>${a.v2_on_v1_mae !== null && a.v1_fixed_mae !== null ? `${fmt(a.v2_on_v1_mae)} vs ${fmt(a.v1_fixed_mae)} pt (n=${a.v1_overlap_n})` : "无重叠样本"}</b></div>
+    </div>`;
+  }).join("");
+
+  const deltaTxt = vsFlat !== null
+    ? `+30m 较 Flat ${signed(vsFlat)} pt${vsV1 !== null ? ` · 重叠时段较 V1 ${signed(vsV1)} pt` : ""}`
+    : "等待完整闭环前瞻标签";
+  const deltaCol = vsFlat !== null && vsFlat <= 0 ? "var(--up)" : "var(--down)";
+
+  box.innerHTML = `
+    <div class="sc-head">
+      <h2>${state.mode === "replay" ? "历史滚动重建" : "前向实盘滚动"} · ${agg.days_with_frames} 日防作弊分步长客观评分（严格分离 replay / forward）</h2>
+      <span class="sc-delta" style="color:${deltaCol}">${deltaTxt}</span>
+    </div>
+    <div class="stats-grid">${stats.map(([label, val]) => `<div class="st-box"><small>${label}</small><b>${val}</b></div>`).join("")}</div>
+    <div class="h-grid">${cardsHtml}</div>
+  `;
+}
+
+function syncV1Dom(k) {
+  const d = state.v1Day;
+  const f = d.forecast;
+  const checks = state.v1Data.checks;
+  const showActual = $("show").checked;
+  const seen = showActual ? d.actual.slice(0, k) : [];
+  const fullRevealed = showActual && k === checks.at(-1);
+  const loBand = Number(fmt(f.price - 0.5 * f.unit));
+  const hiBand = Number(fmt(f.price + 0.5 * f.unit));
+  const triggerTxt = { up: `收盘 > ${fmt(hiBand)}`, range: `${fmt(loBand)} – ${fmt(hiBand)}`, down: `收盘 < ${fmt(loBand)}` };
+  const invalidTxt = { up: `回落至 ${fmt(hiBand)} 及以下`, range: "收盘越出 ±0.5U 走廊", down: `反弹至 ${fmt(loBand)} 及以上` };
 
   $("price").textContent = fmt(f.price);
-  const kindEl = $("kind");
-  kindEl.textContent = mode === "replay" ? "历史重建" : "前向留存";
-  kindEl.classList.toggle("fwd", mode === "forward");
-  $("lagTag").hidden = !day.lagging;
   const issuedEt = etTime(f.issued);
-  const issueDesc = mode === "replay"
-    ? `历史重建可用时刻 ${issuedEt} ET（未知接收时刻按桶末估计）`
-    : `实际留存于 ${issuedEt} ET`;
-  $("issue").textContent = `${f.date} · 10:05 ET 锚点 · ${issueDesc} · 仅观察研究`;
+  $("issue").textContent = `${f.date} · 10:05 ET 锁定 · 签发 ${issuedEt} ET · 仅观察研究`;
 
   const dClass = f.balance >= 0 ? "lv-pos" : "lv-neg";
   const cClass = f.change >= 0 ? "lv-pos" : "lv-neg";
@@ -430,87 +888,47 @@ function selectDay(i, position = null) {
     ["典型振幅 (U)", fmt(f.unit), ""],
     ["可见 GEX 倾向 (D)", pct(f.balance), dClass],
     ["30m 倾向变化 (ΔD)", signed(100 * f.change, 1) + " pp", cClass],
-  ].map(([k, v, cls]) => `<div class="kpi-tile"><small>${k}</small><b class="${cls}">${v}</b></div>`).join("");
-
-  const strongest = side => f.nodes.filter(([k]) => (k - f.price) * side > 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))[0];
-  const nodeFmt = n => n ? `${fmt(n[0], 0)} <span class="${n[1] >= 0 ? "lv-pos" : "lv-neg"}">(${dollars(n[1])})</span>` : "未知";
-  const openLo = Math.min(...f.opening.map(b => b[2]));
-  const openHi = Math.max(...f.opening.map(b => b[1]));
-  $("levels").innerHTML = [
-    ["上方最强可见 GEX", nodeFmt(strongest(1))],
-    ["下方最强可见 GEX", nodeFmt(strongest(-1))],
-    ["09:30–10:05 区间", `<b>${fmt(openLo)} – ${fmt(openHi)}</b>`],
-    ["震荡参考 (Pivot)", `<b>${fmt(f.pivot)}</b>`],
-  ].map(([k, v]) => `<span class="lv-item">${k}${v.startsWith("<b") ? v : "<b>" + v + "</b>"}</span>`).join("");
+    ["五点状态", fullRevealed ? "已完整揭示" : "回放中", ""],
+  ].map(([a, b, cls]) => `<div class="kpi-tile"><small>${a}</small><b class="${cls}">${b}</b></div>`).join("");
 
   $("legend").innerHTML = f.paths.map((p, j) => {
     const col = DIR_COLOR[p.id] || "#60a5fa";
     const style = j === 0 ? "solid" : j === 1 ? "dashed" : "dotted";
     return `<span class="leg-item"><i class="leg-line" style="border-color:${col};border-top-style:${style}"></i>${RANK_LETTER[j]} ${DIR_NAME[p.id]}</span>`;
-  }).join("") + `<span class="leg-item"><i class="leg-box"></i>±0.5U 触发走廊</span><span class="leg-item">▥ 实际 5m K 线</span>`;
-
-  const skippedTxt = data.skipped && data.skipped.length ? `跳过 ${data.skipped.length} 日（开盘输入不满足条件：${data.skipped.join("、")}）` : "无跳过日";
-  const srcNote = mode === "replay"
-    ? `历史重建：可用时刻取两桶与开盘 K 线已知接收时刻的较晚者，未知接收时刻按桶末（+5m）估计；${skippedTxt}。`
-    : `前向留存：仅收录 10:05–10:08 ET 内实际落盘的 version=1 首版预测，后续 K 线严格受收盘时刻与真实接收时刻门控。`;
-  const statCount = data.stats && data.stats[mode] ? data.stats[mode].n : 0;
-  $("coverage").textContent = `${days[0].forecast.date} 至 ${days.at(-1).forecast.date} · 共 ${days.length} 日（${statCount} 日完成全五点评分）· ${srcNote}`;
-
-  render();
-}
-
-function toggleFocus(j) {
-  focusRank = focusRank === j ? null : j;
-  render();
-}
-
-function render() {
-  $("seek").value = String(t);
-  $("cursor").textContent = clock(t);
-  $("tip").hidden = true;
-  $("stepBack").disabled = !last || t <= 0;
-  $("stepFwd").disabled = !last || t >= last;
-
-  const showActual = $("show").checked;
-  const seen = showActual ? day.actual.slice(0, t) : [];
-  const fullRevealed = showActual && t === data.checks.at(-1);
-  const loBand = Number(fmt(f.price - 0.5 * f.unit));
-  const hiBand = Number(fmt(f.price + 0.5 * f.unit));
-  const triggerTxt = { up: `收盘 > ${fmt(hiBand)}`, range: `${fmt(loBand)} – ${fmt(hiBand)}`, down: `收盘 < ${fmt(loBand)}` };
-  const invalidTxt = { up: `回落至 ${fmt(hiBand)} 及以下`, range: "收盘越出 ±0.5U 走廊", down: `反弹至 ${fmt(loBand)} 及以上` };
+  }).join("") + `<span class="leg-item"><i class="leg-box"></i>±0.5U 触发走廊</span>`;
 
   $("ribbon").innerHTML = f.paths.map((p, j) => {
     const col = DIR_COLOR[p.id] || "#60a5fa";
     const endTgt = p.targets.at(-1);
-    const cls = focusRank === null ? "" : focusRank === j ? "active" : "dim";
+    const cls = state.focusRank === null ? "" : state.focusRank === j ? "active" : "dim";
     return `<button type="button" class="r-pill ${cls}" data-rank="${j}" style="--c:${col}">
-      <span class="r-left">
-        <span class="rank-badge">${RANK_LETTER[j]}</span>
-        <span class="r-meta">
-          <span class="r-title">${RANK_TAG[j]} · ${DIR_NAME[p.id]}</span>
-          <span class="r-sub">12:30目标 ${fmt(endTgt)} (${signed(endTgt - f.price)}) · 触发 ${triggerTxt[p.id]}</span>
-        </span>
-      </span>
-      <span class="r-wt">${pct(p.weight)}</span>
-    </button>`;
+      <span class="r-left"><span class="rank-badge">${RANK_LETTER[j]}</span>
+      <span class="r-meta"><span class="r-title">${RANK_TAG[j]} · ${DIR_NAME[p.id]}</span>
+      <span class="r-sub">12:30目标 ${fmt(endTgt)} (${signed(endTgt - f.price)}) · 触发 ${triggerTxt[p.id]}</span></span></span>
+      <span class="r-wt">${pct(p.weight)}</span></button>`;
   }).join("");
   for (const el of $("ribbon").querySelectorAll(".r-pill")) {
-    el.onclick = () => toggleFocus(Number(el.dataset.rank));
+    el.onclick = () => {
+      const r = Number(el.dataset.rank);
+      state.focusRank = state.focusRank === r ? null : r;
+      syncDomForCursor(true);
+      scheduleDraw(true);
+    };
   }
 
   const count = seen.filter(Boolean).length;
   let telHtml = "";
   if (!showActual) {
-    telHtml = `<div class="tel-main"><span class="tel-badge">实际走势已隐藏</span><span>仅展示 10:05 ET 锚定结构与三情景预演路径（后续行情与评分已锁定）</span></div>`;
-  } else if (!t) {
+    telHtml = `<div class="tel-main"><span class="tel-badge">实际走势已隐藏</span><span>仅展示 10:05 ET 锚定结构与三情景预演路径（后续评分已锁定）</span></div>`;
+  } else if (!k) {
     telHtml = `<div class="tel-main"><span class="tel-badge">10:05 ET 锚点锁定</span><span>等待 10:10 ET 首根后续 5 分钟 K 线揭示</span></div>`;
   } else if (!seen.at(-1)) {
-    telHtml = `<div class="tel-main"><span class="tel-badge">${clock(t)} ET</span><span>该时刻缺少已确认实际 K 线，暂停当前路径比对</span></div>`;
+    telHtml = `<div class="tel-main"><span class="tel-badge">${clockV1(k)} ET</span><span>该时刻缺少已确认实际 K 线</span></div>`;
   } else {
     const lastClose = seen.at(-1)[3];
     const trigId = lastClose > hiBand ? "up" : lastClose < loBand ? "down" : "range";
     const trigRank = f.paths.findIndex(p => p.id === trigId);
-    const maes = f.paths.map(p => seen.reduce((acc, b, idx) => acc + (b ? Math.abs(b[3] - targetAt(p, idx + 1)) : 0), 0) / count);
+    const maes = f.paths.map(p => seen.reduce((acc, b, idx) => acc + (b ? Math.abs(b[3] - v1TargetAt(d, p, idx + 1)) : 0), 0) / count);
     const closestIdx = maes.indexOf(Math.min(...maes));
     const prior = seen.slice(0, -1).findLast(Boolean);
     let shiftBadge = "";
@@ -518,74 +936,54 @@ function render() {
       const priorId = prior[3] > hiBand ? "up" : prior[3] < loBand ? "down" : "range";
       if (priorId !== trigId) {
         const priorRank = f.paths.findIndex(p => p.id === priorId);
-        shiftBadge = `<span class="tel-badge" style="color:${DIR_COLOR[trigId]}">由 ${RANK_LETTER[priorRank]} 切换 → ${RANK_LETTER[trigId]}</span>`;
+        shiftBadge = `<span class="tel-badge" style="color:${DIR_COLOR[trigId]}">由 ${RANK_LETTER[priorRank]} 切换 → ${RANK_LETTER[trigRank]}</span>`;
       }
     }
-    const gapNote = t > count ? `<span class="tel-badge">缺失 ${t - count} 根</span>` : "";
-    telHtml = `<div class="tel-main">
-      <span class="tel-badge">${clock(t)} 收盘 ${fmt(lastClose)} (${signed(lastClose - f.price)})</span>
-      <span>当前触发 <b style="color:${DIR_COLOR[trigId]}">${RANK_LETTER[trigRank]} · ${DIR_NAME[trigId]}</b></span>
-      ${shiftBadge}
-      <span>累计最贴近 <b style="color:${DIR_COLOR[f.paths[closestIdx].id]}">${RANK_LETTER[closestIdx]} · ${DIR_NAME[f.paths[closestIdx].id]}</b>（逐根 MAE ${fmt(maes[closestIdx])} 点）</span>
-      ${gapNote}
-    </div>`;
+    telHtml = `<div class="tel-main"><span class="tel-badge">${clockV1(k)} 收盘 ${fmt(lastClose)} (${signed(lastClose - f.price)})</span><span>当前触发 <b style="color:${DIR_COLOR[trigId]}">${RANK_LETTER[trigRank]} · ${DIR_NAME[trigId]}</b></span>${shiftBadge}<span>累计最贴近 <b style="color:${DIR_COLOR[f.paths[closestIdx].id]}">${RANK_LETTER[closestIdx]}</b>（MAE ${fmt(maes[closestIdx])} 点）</span></div>`;
   }
-  $("status").innerHTML = `${telHtml}<span class="tel-note">相对排序权重未经概率校准 · 原路径冻结不变</span>`;
+  $("status").innerHTML = `<div class="tel-top">${telHtml}<span class="tel-note">V1 相对排序权重未经概率校准</span></div>`;
 
-  const dayScore = fullRevealed ? day.score : null;
+  const dayScore = fullRevealed ? d.score : null;
   const bestDayIdx = dayScore ? dayScore.mae.indexOf(Math.min(...dayScore.mae)) : -1;
   $("cards").innerHTML = f.paths.map((p, j) => {
     const col = DIR_COLOR[p.id] || "#60a5fa";
     const endTgt = p.targets.at(-1);
-    const cls = focusRank === null ? "" : focusRank === j ? "active" : "dim";
-    const cpHtml = p.targets.map((val, k) => `<div class="cp-cell"><span>${clock(data.checks[k])}</span><b>${fmt(val, 0)}</b></div>`).join("");
-    const maeHtml = dayScore
-      ? `<div class="s-mae"><span>当日五点 MAE</span><span><b>${fmt(dayScore.mae[j])} 点</b>${bestDayIdx === j ? ' <span class="best-tag">当日最贴近</span>' : ""}</span></div>`
-      : "";
+    const cls = state.focusRank === null ? "" : state.focusRank === j ? "active" : "dim";
+    const cpHtml = p.targets.map((val, ckIdx) => `<div class="cp-cell"><span>${clockV1(checks[ckIdx])}</span><b>${fmt(val, 0)}</b></div>`).join("");
+    const maeHtml = dayScore ? `<div class="s-mae"><span>当日五点 MAE</span><span><b>${fmt(dayScore.mae[j])} 点</b>${bestDayIdx === j ? ' <span class="best-tag">当日最贴近</span>' : ""}</span></div>` : "";
     return `<article class="s-card ${cls}" data-rank="${j}" style="--c:${col}">
-      <div class="s-head">
-        <div class="s-name">
-          <span class="rank-badge">${RANK_LETTER[j]}</span>
-          <span>${DIR_NAME[p.id]}</span>
-          <span class="s-rank-tag">${RANK_TAG[j]}</span>
-        </div>
-        <div class="s-weight">${pct(p.weight)}</div>
-      </div>
+      <div class="s-head"><div class="s-name"><span class="rank-badge">${RANK_LETTER[j]}</span><span>${DIR_NAME[p.id]}</span><span class="s-rank-tag">${RANK_TAG[j]}</span></div><div class="s-weight">${pct(p.weight)}</div></div>
       <div class="wt-track"><div class="wt-fill" style="width:${fmt(p.weight * 100, 1)}%"></div></div>
-      <div class="s-grid">
-        <div class="s-row"><span>12:30 目标</span><b>${fmt(endTgt)} (${signed(endTgt - f.price)})</b></div>
-        <div class="s-row"><span>触发条件</span><b>${triggerTxt[p.id]}</b></div>
-        <div class="s-row"><span>失效条件</span><b>${invalidTxt[p.id]}</b></div>
-      </div>
-      <div class="cp-strip">${cpHtml}</div>
-      ${maeHtml}
-    </article>`;
+      <div class="s-grid"><div class="s-row"><span>12:30 目标</span><b>${fmt(endTgt)} (${signed(endTgt - f.price)})</b></div><div class="s-row"><span>触发条件</span><b>${triggerTxt[p.id]}</b></div><div class="s-row"><span>失效条件</span><b>${invalidTxt[p.id]}</b></div></div>
+      <div class="cp-strip v1-grid">${cpHtml}</div>${maeHtml}</article>`;
   }).join("");
   for (const el of $("cards").querySelectorAll(".s-card")) {
-    el.onclick = () => toggleFocus(Number(el.dataset.rank));
+    el.onclick = () => {
+      const r = Number(el.dataset.rank);
+      state.focusRank = state.focusRank === r ? null : r;
+      syncDomForCursor(true);
+      scheduleDraw(true);
+    };
   }
-
-  draw(seen, loBand, hiBand);
-  renderScores(fullRevealed);
+  renderScoresV1(fullRevealed);
 }
 
-function renderScores(reveal) {
+function renderScoresV1(reveal) {
   const box = $("scores");
-  const s = data.stats[mode];
-  const sc = day.score;
+  const s = state.v1Data.stats[state.mode];
+  const sc = state.v1Day.score;
+  const f = state.v1Day.forecast;
+  const checks = state.v1Data.checks;
   if (!reveal) {
-    box.innerHTML = `<div class="sc-lock"><div><strong>评分面板已锁定</strong> · 当前隐藏了实际走势或回放尚未到达 <code>12:30 ET</code>。</div><span>全部 5 个检查点（10:30 / 11:00 / 11:30 / 12:00 / 12:30 ET）揭示后自动展示评分与基准对照</span></div>`;
+    box.innerHTML = `<div class="sc-lock"><div><strong>评分面板已锁定</strong> · 拖动至 <code>12:30 ET</code> 并开启实际走势后揭示 V1 五点评分。</div></div>`;
     return;
   }
   if (!sc || !s || !s.n) {
-    box.innerHTML = `<div class="sc-lock"><div><strong>本日不计入整日评分</strong> · 检查点（10:30 / 11:00 / 11:30 / 12:00 / 12:30 ET）存在缺失 K 线。</div></div>`;
+    box.innerHTML = `<div class="sc-lock"><div><strong>本日不计入 V1 整日评分</strong> · 检查点存在缺失 K 线。</div></div>`;
     return;
   }
   const diff = s.mae - s.flat;
-  const diffMean = s.mae - s.mean;
   const diffCol = diff <= 0 ? "var(--up)" : "var(--down)";
-  const worstAbs = sc.errors.map(Math.abs);
-  const wIdx = worstAbs.indexOf(Math.max(...worstAbs));
   const stats = [
     ["首选覆盖 (MAE≤U)", pct(s.top)],
     ["任一路覆盖 (MAE≤U)", pct(s.any)],
@@ -594,358 +992,932 @@ function renderScores(reveal) {
     ["价格不变基准 MAE", fmt(s.flat) + " pt"],
     ["开盘均值基准 MAE", fmt(s.mean) + " pt"],
   ];
-  const topTargets = f.paths[0].targets;
   const maxCheckMae = Math.max(...s.check_mae, 1);
-  const cpCards = data.checks.map((ck, i) => {
-    const actClose = day.actual[ck - 1] ? day.actual[ck - 1][3] : null;
+  const cpCards = checks.map((ck, i) => {
+    const actClose = state.v1Day.actual[ck - 1] ? state.v1Day.actual[ck - 1][3] : null;
     const err = sc.errors[i];
     const barW = Math.min(100, Math.max(6, (s.check_mae[i] / maxCheckMae) * 100));
-    return `<div class="cp-b-card">
-      <div class="cp-b-top"><span>${clock(ck)} ET</span><span>全样本 ${fmt(s.check_mae[i])} pt</span></div>
-      <div class="cp-b-line"><span>首选目标</span><b>${fmt(topTargets[i])}</b></div>
-      <div class="cp-b-line"><span>实际收盘</span><b>${actClose !== null ? fmt(actClose) : "--"}</b></div>
-      <div class="cp-b-line"><span>当日偏差</span><b style="color:${err >= 0 ? "#93c5fd" : "#fda4af"}">${signed(err)} pt</b></div>
-      <div class="cp-bar"><i style="width:${fmt(barW, 1)}%"></i></div>
-    </div>`;
+    return `<div class="cp-b-card"><div class="cp-b-top"><span>${clockV1(ck)} ET</span><span>全样 ${fmt(s.check_mae[i])} pt</span></div><div class="cp-b-line"><span>首选目标</span><b>${fmt(f.paths[0].targets[i])}</b></div><div class="cp-b-line"><span>实际收盘</span><b>${actClose !== null ? fmt(actClose) : "--"}</b></div><div class="cp-b-line"><span>当日偏差</span><b style="color:${err >= 0 ? "#93c5fd" : "#fda4af"}">${signed(err)} pt</b></div><div class="cp-bar"><i style="width:${fmt(barW, 1)}%"></i></div></div>`;
   }).join("");
-
-  box.innerHTML = `
-    <div class="sc-head">
-      <h2>${mode === "replay" ? "历史重建" : "前向留存"} · ${s.n} 日五点评分与基准对照</h2>
-      <span class="sc-delta" style="color:${diffCol}">首选 MAE 较价格不变基准 ${signed(diff)} pt（较开盘均值 ${signed(diffMean)} pt）</span>
-    </div>
-    <div class="stats-grid">${stats.map(([k, v]) => `<div class="st-box"><small>${k}</small><b>${v}</b></div>`).join("")}</div>
-    <div class="sc-summary">
-      <span>当日五点 MAE：<b>${sc.mae.map((v, i) => `${RANK_LETTER[i]} ${fmt(v)}`).join(" · ")}</b></span>
-      <span>当日基准：<b>价格不变 ${fmt(sc.flat)} · 开盘均值 ${fmt(sc.mean)}</b></span>
-      <span>首选判定：<b>${sc.top ? "已覆盖 (MAE ≤ U)" : "未覆盖 (MAE > U)"}</b>，最大偏差在 <b>${clock(data.checks[wIdx])} ET</b>（实际比首选${sc.errors[wIdx] >= 0 ? "高" : "低"} ${fmt(worstAbs[wIdx])} pt）</span>
-    </div>
-    <div class="cp-bench">${cpCards}</div>
-  `;
+  box.innerHTML = `<div class="sc-head"><h2>V1 · ${s.n} 日五点评分与基准对照</h2><span class="sc-delta" style="color:${diffCol}">首选 MAE 较价格不变基准 ${signed(diff)} pt</span></div><div class="stats-grid">${stats.map(([k, v]) => `<div class="st-box"><small>${k}</small><b>${v}</b></div>`).join("")}</div><div class="cp-bench">${cpCards}</div>`;
 }
 
-function draw(seen, loBand, hiBand) {
-  const svg = $("graph");
-  const w = Math.max(320, svg.clientWidth || 960);
-  const mobile = w < 700;
-  const h = mobile ? 360 : 445;
+/* ==================== 60fps HiDPI Canvas Renderer + Smooth State Lerp ==================== */
+function computeTargetVisualState() {
+  if (state.model === "v2") {
+    const d = state.v2Day;
+    const k = activeV2SlotIndex();
+    const { frame: fr } = nearestOkFrame(d.frames, k);
+    const totalBars = Math.max(42, d.bars.length);
+    const anchorBarFloat = 6 + state.scrubPos; // bar index (0-based, where 6 is 10:05 ET = bar 7)
+    const anchorBarCeil = Math.min(d.bars.length - 1, 6 + k);
+    const showActual = $("show").checked;
+    const priceList = [];
+    for (let i = 0; i < d.bars.length; i++) {
+      const b = d.bars[i];
+      if (!b || !b.ohlc) continue;
+      if (showActual || i <= anchorBarCeil) {
+        priceList.push(b.ohlc[1], b.ohlc[2]);
+      }
+    }
+    const lt = state.liveTicker && state.liveTicker.session_date_et === d.date ? state.liveTicker : null;
+    if (lt && lt.spot) priceList.push(lt.spot);
+    if (fr) {
+      fr.paths.forEach(p => {
+        p.targets.forEach(v => { if (v !== null) priceList.push(v); });
+        p.band_low.forEach(v => { if (v !== null) priceList.push(v); });
+        p.band_high.forEach(v => { if (v !== null) priceList.push(v); });
+      });
+    }
+    const rawLo = priceList.length ? Math.min(...priceList) : 6000;
+    const rawHi = priceList.length ? Math.max(...priceList) : 6050;
+    const span = Math.max(2, rawHi - rawLo);
+    const pad = span * 0.11;
+    const nodesMap = {};
+    if (fr && fr.nodes) {
+      for (const [strike, gex] of fr.nodes) nodesMap[String(strike)] = gex;
+    }
+    return {
+      isV2: true,
+      k,
+      anchorBarFloat,
+      anchorBarCeil,
+      totalSlots: totalBars + 3,
+      endBarIdx: totalBars - 1,
+      horizonEndHm: d.horizon_end_hm || "16:00",
+      yMin: rawLo - pad,
+      yMax: rawHi + pad,
+      fr,
+      nodesMap,
+      bars: d.bars,
+      showActual,
+      v1Day: state.v2V1Day,
+      liveTicker: lt,
+    };
+  }
+  const d = state.v1Day;
+  const f = d.forecast;
+  const showActual = $("show").checked;
+  const k = Math.round(state.scrubPos);
+  const seen = showActual ? d.actual.slice(0, k) : [];
+  const candles = f.opening.concat(seen);
+  const prices = candles.filter(Boolean).flat().concat(f.paths.flatMap(p => p.targets));
+  const rawLo = Math.min(...prices);
+  const rawHi = Math.max(...prices);
+  const span = Math.max(1, rawHi - rawLo);
+  const pad = span * 0.11;
+  const nodesMap = {};
+  for (const [strike, gex] of f.nodes) nodesMap[String(strike)] = gex;
+  return {
+    isV2: false,
+    k,
+    anchorBarFloat: 6 + state.scrubPos,
+    anchorBarCeil: 6 + k,
+    totalSlots: 36,
+    yMin: rawLo - pad,
+    yMax: rawHi + pad,
+    fr: f,
+    nodesMap,
+    candles,
+    showActual,
+  };
+}
 
-  const axisW = mobile ? 44 : 58;
-  const gexPanelW = mobile ? 72 : 168;
+function scheduleDraw(snapImmediately = false) {
+  if ($("view").hidden) return;
+  if (snapImmediately) {
+    state.animState = null;
+  }
+  if (!state.rafId) {
+    state.lastRafTs = performance.now();
+    state.rafId = requestAnimationFrame(drawLoop);
+  }
+}
+
+const N_MORPH_PTS = 25;
+
+function samplePathToClose(basePrice, hSteps, vals) {
+  if (!vals || !vals.length) return new Array(N_MORPH_PTS).fill(basePrice);
+  const rem = hSteps && hSteps.length ? hSteps.at(-1) : vals.length;
+  const xs = [0];
+  const ys = [basePrice];
+  for (let i = 0; i < vals.length; i++) {
+    if (vals[i] === null || vals[i] === undefined) continue;
+    xs.push((hSteps ? hSteps[i] : (i + 1)) / rem);
+    ys.push(vals[i]);
+  }
+  const out = [];
+  for (let m = 0; m < N_MORPH_PTS; m++) {
+    const u = m / (N_MORPH_PTS - 1);
+    let idx = xs.findIndex(x => x >= u);
+    if (idx <= 0) { out.push(ys[0]); continue; }
+    const x0 = xs[idx - 1], x1 = xs[idx];
+    const ratio = x1 > x0 ? (u - x0) / (x1 - x0) : 1;
+    out.push(ys[idx - 1] + (ys[idx] - ys[idx - 1]) * ratio);
+  }
+  return out;
+}
+
+function buildNormPaths(target) {
+  if (!target.fr) return {};
+  const f = target.fr;
+  const hSteps = target.isV2 ? f.horizon_steps : ((state.v1Data && state.v1Data.checks) || [5, 11, 17, 23, 29]);
+  const out = {};
+  for (const p of f.paths) {
+    out[p.id] = {
+      weight: p.weight,
+      targets: samplePathToClose(f.price, hSteps, p.targets),
+      band_low: p.band_low ? samplePathToClose(f.price, hSteps, p.band_low) : null,
+      band_high: p.band_high ? samplePathToClose(f.price, hSteps, p.band_high) : null,
+    };
+  }
+  return out;
+}
+
+function drawLoop(nowTs) {
+  state.rafId = null;
+  if ($("view").hidden) return;
+  const dt = Math.min(60, Math.max(4, nowTs - (state.lastRafTs || nowTs)));
+  state.lastRafTs = nowTs;
+  const target = computeTargetVisualState();
+  const alpha = state.dragging ? 0.56 : (1 - Math.exp(-dt / 60));
+  const normPaths = buildNormPaths(target);
+
+  if (!state.animState || state.animState.isV2 !== target.isV2) {
+    state.animState = {
+      isV2: target.isV2,
+      yMin: target.yMin,
+      yMax: target.yMax,
+      cursorBar: target.anchorBarFloat,
+      price: target.fr ? target.fr.price : 0,
+      pivot: target.fr ? target.fr.pivot : 0,
+      boxLo: target.fr && target.fr.reference_box ? target.fr.reference_box.lower : 0,
+      boxHi: target.fr && target.fr.reference_box ? target.fr.reference_box.upper : 0,
+      paths: normPaths,
+      nodesMap: { ...target.nodesMap },
+    };
+  } else {
+    const a = state.animState;
+    a.yMin = lerp(a.yMin, target.yMin, alpha);
+    a.yMax = lerp(a.yMax, target.yMax, alpha);
+    a.cursorBar = lerp(a.cursorBar, target.anchorBarFloat, state.dragging ? 0.80 : alpha);
+    if (target.fr) {
+      a.price = lerp(a.price, target.fr.price, alpha);
+      a.pivot = lerp(a.pivot, target.fr.pivot, alpha);
+      if (target.fr.reference_box) {
+        a.boxLo = lerp(a.boxLo, target.fr.reference_box.lower, alpha);
+        a.boxHi = lerp(a.boxHi, target.fr.reference_box.upper, alpha);
+      }
+      for (const pid of Object.keys(normPaths)) {
+        const dst = normPaths[pid];
+        if (!a.paths[pid]) {
+          a.paths[pid] = dst;
+        } else {
+          const ap = a.paths[pid];
+          ap.weight = lerp(ap.weight, dst.weight, alpha);
+          for (let i = 0; i < N_MORPH_PTS; i++) {
+            ap.targets[i] = lerp(ap.targets[i], dst.targets[i], alpha);
+            if (dst.band_low && dst.band_high) {
+              if (!ap.band_low) ap.band_low = [...dst.band_low];
+              if (!ap.band_high) ap.band_high = [...dst.band_high];
+              ap.band_low[i] = lerp(ap.band_low[i], dst.band_low[i], alpha);
+              ap.band_high[i] = lerp(ap.band_high[i], dst.band_high[i], alpha);
+            }
+          }
+        }
+      }
+      const keys = new Set([...Object.keys(a.nodesMap), ...Object.keys(target.nodesMap)]);
+      for (const sk of keys) {
+        const dst = target.nodesMap[sk] || 0;
+        const cur = a.nodesMap[sk] || 0;
+        const nxt = lerp(cur, dst, alpha);
+        if (Math.abs(nxt) < 1 && dst === 0) delete a.nodesMap[sk];
+        else a.nodesMap[sk] = nxt;
+      }
+    }
+  }
+
+  renderCanvas(target, state.animState);
+
+  const a = state.animState;
+  let moving = state.dragging || Boolean(state.playTimer);
+  if (!moving) {
+    if (Math.abs(a.yMin - target.yMin) > 0.03 || Math.abs(a.yMax - target.yMax) > 0.03 || Math.abs(a.cursorBar - target.anchorBarFloat) > 0.004) {
+      moving = true;
+    } else if (target.fr) {
+      for (const pid of Object.keys(normPaths)) {
+        const ap = a.paths[pid];
+        const dst = normPaths[pid];
+        if (!ap) continue;
+        for (let i = 0; i < N_MORPH_PTS; i++) {
+          if (Math.abs(dst.targets[i] - ap.targets[i]) > 0.03) {
+            moving = true;
+            break;
+          }
+        }
+        if (moving) break;
+      }
+    }
+  }
+  if (moving) {
+    state.rafId = requestAnimationFrame(drawLoop);
+  }
+}
+
+function drawSmoothCurve(ctx, pts) {
+  if (pts.length < 2) return;
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  if (pts.length === 2) {
+    ctx.lineTo(pts[1][0], pts[1][1]);
+    return;
+  }
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const cp1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const cp1y = p1[1] + (p2[1] - p0[1]) / 6;
+    const cp2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const cp2y = p2[1] - (p3[1] - p1[1]) / 6;
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2[0], p2[1]);
+  }
+}
+
+function renderCanvas(target, anim) {
+  const canvas = $("graphCanvas");
+  const wrap = $("chart");
+  const w = Math.max(320, wrap.clientWidth || 960);
+  const mobile = w < 700;
+  const h = mobile ? 360 : 456;
+  const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    canvas.style.height = `${h}px`;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const axisW = mobile ? 46 : 60;
+  const gexPanelW = mobile ? 76 : 172;
   const left = mobile ? 8 : 16;
   const right = w - axisW - gexPanelW - (mobile ? 8 : 14);
   const axisX = right + (mobile ? 4 : 8);
   const gexLeft = right + axisW + (mobile ? 4 : 10);
   const gx = gexLeft + gexPanelW * 0.5;
-  const gexSpan = gexPanelW * 0.44;
-  const top = mobile ? 36 : 44;
+  const gexSpan = gexPanelW * 0.43;
+  const top = mobile ? 36 : 42;
   const bottom = h - (mobile ? 28 : 34);
 
-  const x = i => left + (right - left) * (i + 7) / 36;
-  const candles = f.opening.concat(seen);
-  const revealedPrices = candles.filter(Boolean).flat().concat(f.paths.flatMap(p => p.targets));
-  const rawLow = Math.min(...revealedPrices);
-  const rawHigh = Math.max(...revealedPrices);
-  const span = Math.max(1, rawHigh - rawLow);
-  const pad = span * 0.11;
-  const yMin = rawLow - pad;
-  const yMax = rawHigh + pad;
-  const y = v => top + (bottom - top) * (yMax - v) / (yMax - yMin);
+  const slots = target.totalSlots;
+  const xBar = barIdx => left + (right - left) * (barIdx + 0.5) / slots;
+  const yMin = anim.yMin;
+  const yMax = anim.yMax;
+  const span = Math.max(1, yMax - yMin);
+  const y = val => top + (bottom - top) * (yMax - val) / span;
+  const cxPlay = xBar(anim.cursorBar);
 
-  const font = mobile ? 10 : 11;
-  let out = `<defs>
-    <filter id="glowA" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="2.4" result="blur"/>
-      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-  </defs>`;
-  const line = (x1, y1, x2, y2, stroke, width = 1, dash = "", op = 1) => {
-    out += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="${width}" stroke-dasharray="${dash}" stroke-opacity="${op}"/>`;
-  };
-  const rect = (rx, ry, rw, rh, fill, r = 0, op = 1, stroke = "") => {
-    out += `<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${Math.max(0, rw).toFixed(1)}" height="${Math.max(0, rh).toFixed(1)}" fill="${fill}" fill-opacity="${op}" rx="${r}"${stroke ? ` stroke="${stroke}" stroke-width="1"` : ""}/>`;
-  };
-  const text = (tx, ty, val, fill = "#8ea3bf", align = "start", size = font, weight = 500) => {
-    out += `<text x="${tx.toFixed(1)}" y="${ty.toFixed(1)}" text-anchor="${align}" fill="${fill}" font-family="ui-monospace,Menlo,monospace" font-size="${size}" font-weight="${weight}">${esc(val)}</text>`;
-  };
+  // Header phase bands
+  ctx.fillStyle = "#121b2a";
+  ctx.beginPath(); ctx.roundRect(left, 6, Math.max(10, cxPlay - left - 2), 22, 4); ctx.fill();
+  ctx.fillStyle = "#112237";
+  ctx.beginPath(); ctx.roundRect(cxPlay + 2, 6, Math.max(10, right - cxPlay - 2), 22, 4); ctx.fill();
 
-  // Phase header & backgrounds
-  rect(left, 6, x(0) - left, 22, "#131c2b", 4);
-  rect(x(0), 6, right - x(0), 22, "#112033", 4);
-  text((left + x(0)) / 2, 20.5, mobile ? "开盘实盘" : "09:30–10:05 开盘 (7×5m)", "#9ab0cc", "middle", mobile ? 9.5 : 10.5, 600);
-  text((x(0) + right) / 2, 20.5, mobile ? "10:05–12:30 三路径推演" : "10:05–12:30 ET 锚定推演 · 5 Checkpoints", "#8ec5ff", "middle", mobile ? 9.5 : 10.5, 600);
+  ctx.font = `600 ${mobile ? 9.5 : 10.5}px ui-monospace, Menlo, monospace`;
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#9ab0cc";
+  if (cxPlay - left > 70) ctx.fillText(mobile ? "已走过行情" : "已发生 5m 行情（因果已知）", (left + cxPlay) / 2, 20.5);
+  ctx.fillStyle = "#8ec5ff";
+  const projTxt = target.isV2
+    ? (mobile ? `延伸至${target.horizonEndHm || "收盘"}` : `实时滚动预测 · 延伸至 ${target.horizonEndHm || "收盘"} ET`)
+    : (mobile ? "未来推演通道" : "10:05–12:30 ET 锚定三路径");
+  if (right - cxPlay > 70) ctx.fillText(projTxt, (cxPlay + right) / 2, 20.5);
 
-  rect(left, top, x(0) - left, bottom - top, "#0d1522", 0, 0.75);
-  rect(x(0), top, right - x(0), bottom - top, "#0f1b2c", 0, 0.72);
-  const bands = [[0, 5], [11, 17], [23, 29]];
-  for (const [b1, b2] of bands) {
-    rect(x(b1), top, x(b2) - x(b1), bottom - top, "#132236", 0, 0.34);
-  }
+  // Plot backgrounds
+  ctx.fillStyle = "rgba(13,21,34,0.82)";
+  ctx.fillRect(left, top, Math.max(0, cxPlay - left), bottom - top);
+  ctx.fillStyle = "rgba(15,28,46,0.75)";
+  ctx.fillRect(cxPlay, top, Math.max(0, right - cxPlay), bottom - top);
 
-  // Horizontal price grid + axis
+  // Horizontal price grid & labels
   const tickStep = [1, 2, 5, 10, 15, 20, 25, 50, 100, 200, 500].find(n => n >= span / (mobile ? 6 : 8)) || Math.ceil(span / 7);
+  ctx.font = `500 ${mobile ? 10 : 11}px ui-monospace, Menlo, monospace`;
+  ctx.textAlign = "left";
   for (let p = Math.ceil(yMin / tickStep) * tickStep; p <= yMax; p += tickStep) {
     const py = y(p);
     if (py < top + 6 || py > bottom - 6) continue;
-    line(left, py, right, py, "#1b283b", 1);
-    text(axisX, py + 3.5, String(Math.round(p)), "#7f96b3", "start", font);
+    ctx.strokeStyle = "#1a273a";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(left, py); ctx.lineTo(right, py); ctx.stroke();
+    ctx.fillStyle = "#7f96b3";
+    ctx.fillText(String(Math.round(p)), axisX, py + 3.5);
   }
 
-  // Vertical time grid & checkpoint markers
-  for (const i of [-7, 0, ...data.checks]) {
-    const px = x(i);
-    const isAnchor = i === 0;
-    line(px, top, px, bottom, isAnchor ? "#93c5fd" : "#223248", isAnchor ? 1.25 : 1, isAnchor ? "4 3" : "2 4", isAnchor ? 0.75 : 0.8);
-    if (!mobile || [-7, 0, 11, 23, 29].includes(i)) {
-      text(px, bottom + 17, clock(i), isAnchor ? "#dbeafe" : "#8096b2", i === -7 ? "start" : "middle", mobile ? 9.5 : 10.5, isAnchor ? 700 : 500);
+  // Vertical time grid (every 60m on full-day 78-bar sessions, 30m on 42-bar sessions)
+  const barCount = target.isV2 ? target.bars.length : 36;
+  const gridStep = barCount > 52 ? 12 : 6;
+  ctx.textAlign = "center";
+  for (let bi = 0; bi < barCount; bi += gridStep) {
+    const px = xBar(bi);
+    if (px < left || px > right) continue;
+    const is1005 = bi === 6;
+    ctx.strokeStyle = is1005 ? "rgba(147,197,253,0.45)" : "#213147";
+    ctx.lineWidth = is1005 ? 1.2 : 1;
+    ctx.setLineDash(is1005 ? [4, 3] : [2, 4]);
+    ctx.beginPath(); ctx.moveTo(px, top); ctx.lineTo(px, bottom); ctx.stroke();
+    ctx.setLineDash([]);
+    const lbl = target.isV2 ? (target.bars[bi] ? target.bars[bi].end_hm : "") : clockV1(bi - 6);
+    if (!mobile || bi === 0 || bi === Math.floor(barCount / 2) || bi === barCount - 1) {
+      ctx.fillStyle = is1005 ? "#dbeafe" : "#8096b2";
+      ctx.font = `${is1005 ? 700 : 500} ${mobile ? 9.5 : 10.5}px ui-monospace, Menlo, monospace`;
+      ctx.fillText(lbl, Math.max(left + 14, Math.min(right - 14, px)), bottom + 17);
+    }
+  }
+  if (target.isV2 && barCount > 1 && (barCount - 1) % gridStep !== 0) {
+    const pxEnd = xBar(barCount - 1);
+    const lblEnd = target.bars[barCount - 1] ? target.bars[barCount - 1].end_hm : "";
+    ctx.strokeStyle = "rgba(148,163,184,0.35)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(pxEnd, top); ctx.lineTo(pxEnd, bottom); ctx.stroke();
+    ctx.setLineDash([]);
+    if (lblEnd) {
+      ctx.fillStyle = "#cbd5e1";
+      ctx.font = `600 ${mobile ? 9.5 : 10.5}px ui-monospace, Menlo, monospace`;
+      ctx.fillText(lblEnd, Math.min(right - 14, pxEnd), bottom + 17);
     }
   }
 
-  // +/- 0.5U trigger corridor + 10:05 anchor line + strongest visible walls
-  const yHiB = y(hiBand);
-  const yLoB = y(loBand);
-  rect(x(0), Math.min(yHiB, yLoB), right - x(0), Math.abs(yLoB - yHiB), "#3b82f6", 0, 0.08);
-  line(x(0), yHiB, right, yHiB, "#3b82f6", 1, "3 4", 0.45);
-  line(x(0), yLoB, right, yLoB, "#3b82f6", 1, "3 4", 0.45);
-  line(left, y(f.price), right, y(f.price), "#93c5fd", 1, "2 4", 0.65);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, right - left, bottom - top);
+  ctx.clip();
 
-  const strongest = side => f.nodes.filter(([k]) => (k - f.price) * side > 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))[0];
-  for (const [node, labelPrefix] of [[strongest(1), "+GEX墙"], [strongest(-1), "-GEX墙"]]) {
-    if (!node) continue;
-    const ny = y(node[0]);
-    if (ny >= top + 6 && ny <= bottom - 6) {
-      const nCol = node[1] >= 0 ? "#34d399" : "#fb7185";
-      line(left, ny, right, ny, nCol, 1, "6 4", 0.36);
+  // Reference Box (V2) or +/- 0.5U Corridor (V1)
+  if (target.isV2 && target.fr && $("showBox").checked) {
+    const yTop = y(anim.boxHi);
+    const yBot = y(anim.boxLo);
+    const col = DIR_COLOR[target.fr.dominant_id] || "#60a5fa";
+    ctx.fillStyle = col + "14";
+    ctx.fillRect(cxPlay, Math.min(yTop, yBot), right - cxPlay, Math.abs(yBot - yTop));
+    ctx.strokeStyle = col + "55";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.strokeRect(cxPlay, Math.min(yTop, yBot), right - cxPlay, Math.abs(yBot - yTop));
+    ctx.setLineDash([]);
+  } else if (!target.isV2 && target.fr) {
+    const loB = y(target.fr.price - 0.5 * target.fr.unit);
+    const hiB = y(target.fr.price + 0.5 * target.fr.unit);
+    ctx.fillStyle = "rgba(59,130,246,0.08)";
+    ctx.fillRect(cxPlay, Math.min(hiB, loB), right - cxPlay, Math.abs(loB - hiB));
+  }
+
+  // Strongest visible GEX walls
+  if (target.fr) {
+    const nodesEntries = Object.entries(anim.nodesMap).map(([s, g]) => [Number(s), g]);
+    const pickWall = side => nodesEntries.filter(([k]) => (k - anim.price) * side > 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))[0];
+    for (const wall of [pickWall(1), pickWall(-1)]) {
+      if (!wall) continue;
+      const ny = y(wall[0]);
+      if (ny < top + 6 || ny > bottom - 6) continue;
+      const nCol = wall[1] >= 0 ? "#34d399" : "#fb7185";
+      ctx.strokeStyle = nCol + "66";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.moveTo(left, ny); ctx.lineTo(right, ny); ctx.stroke();
+      ctx.setLineDash([]);
       if (!mobile) {
-        text(left + 4, ny - 3, `${fmt(node[0], 0)} · ${dollars(node[1])}`, nCol, "start", 9.5, 600);
+        ctx.font = "600 9.5px ui-monospace, Menlo, monospace";
+        ctx.textAlign = "left";
+        ctx.fillStyle = nCol;
+        ctx.fillText(`${Math.round(wall[0])} · ${dollars(wall[1])}`, left + 5, ny - 4);
       }
     }
-  }
 
-  // Anchor price badge on axis
-  const ay = Math.max(top + 9, Math.min(bottom - 9, y(f.price)));
-  rect(axisX - 2, ay - 8, axisW - 4, 16, "#1b3352", 4, 1, "#5c8cc7");
-  text(axisX + 3, ay + 3.5, fmt(f.price, 1), "#e6f2ff", "start", mobile ? 9.5 : 10, 700);
-
-  // Candlesticks (opening 7 + revealed actual)
-  const cw = Math.max(2.6, Math.min((x(1) - x(0)) * 0.62, 13));
-  candles.forEach((b, j) => {
-    if (!b) return;
-    const [o, hi, lo, c] = b;
-    const mid = x(j - 6.5);
-    const col = c >= o ? "#34d399" : "#fb7185";
-    line(mid, y(hi), mid, y(lo), col, 1.2);
-    rect(mid - cw / 2, y(Math.max(o, c)), cw, Math.max(1.6, Math.abs(y(o) - y(c))), col, 0.8);
-  });
-
-  // 3 Forecast paths + diamond checkpoints + collision-free 12:30 tags
-  const endTags = f.paths.map((p, j) => ({
-    j,
-    p,
-    rawY: y(p.targets.at(-1)),
-    tagY: y(p.targets.at(-1)),
-  })).sort((a, b) => a.rawY - b.rawY);
-  const minEndGap = 18;
-  for (let k = 1; k < endTags.length; k++) {
-    if (endTags[k].tagY - endTags[k - 1].tagY < minEndGap) {
-      endTags[k].tagY = endTags[k - 1].tagY + minEndGap;
+    // V1 ghost overlay on V2 chart
+    if (target.isV2 && $("showV1Ghost").checked && target.v1Day && target.v1Day.forecast && target.v1Day.forecast.paths) {
+      const v1f = target.v1Day.forecast;
+      const v1Top = v1f.paths[0];
+      const checks = (state.v1Data && state.v1Data.checks) || [5, 11, 17, 23, 29];
+      const ptsV1 = [[xBar(6), y(v1f.price)]];
+      for (let i = 0; i < checks.length; i++) {
+        ptsV1.push([xBar(6 + checks[i]), y(v1Top.targets[i])]);
+      }
+      ctx.strokeStyle = "rgba(226,232,240,0.45)";
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      drawSmoothCurve(ctx, ptsV1);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
   }
-  for (let k = endTags.length - 1; k >= 0; k--) {
-    if (endTags[k].tagY > bottom - 10) endTags[k].tagY = bottom - 10;
-    if (k > 0 && endTags[k].tagY - endTags[k - 1].tagY < minEndGap) {
-      endTags[k - 1].tagY = endTags[k].tagY - minEndGap;
+
+  // Candlesticks (5m completed bars; future bars dimmed when showActual is on, hidden when off)
+  const barStepPx = (right - left) / slots;
+  const cw = Math.max(2.5, Math.min(barStepPx * 0.62, 12));
+  if (target.isV2) {
+    target.bars.forEach((b, i) => {
+      if (!b || !b.ohlc) return;
+      const isFuture = i > target.anchorBarCeil;
+      if (isFuture && !target.showActual) return;
+      const [o, hi, lo, c] = b.ohlc;
+      const mx = xBar(i);
+      const col = c >= o ? "#34d399" : "#fb7185";
+      ctx.globalAlpha = isFuture ? 0.28 : 0.94;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.moveTo(mx, y(hi)); ctx.lineTo(mx, y(lo)); ctx.stroke();
+      ctx.fillStyle = col;
+      const yTop = y(Math.max(o, c));
+      const bh = Math.max(1.8, Math.abs(y(o) - y(c)));
+      ctx.fillRect(mx - cw / 2, yTop, cw, bh);
+    });
+    // Live forming candle (only if LIVE mode and cursor at latest)
+    if (target.liveTicker && target.liveTicker.forming_bar_5m && target.k === state.maxPos) {
+      const fb = target.liveTicker.forming_bar_5m;
+      const [o, hi, lo, c] = fb.ohlc;
+      const mx = xBar(Math.min(slots - 1.5, target.anchorBarCeil + 1));
+      const col = c >= o ? "#34d399" : "#fb7185";
+      ctx.globalAlpha = 0.85;
+      ctx.strokeStyle = "#67e8f9";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(mx, y(hi)); ctx.lineTo(mx, y(lo)); ctx.stroke();
+      ctx.fillStyle = col;
+      ctx.fillRect(mx - cw / 2, y(Math.max(o, c)), cw, Math.max(2, Math.abs(y(o) - y(c))));
     }
-    if (endTags[k].tagY < top + 10) endTags[k].tagY = top + 10;
+    ctx.globalAlpha = 1;
+  } else {
+    target.candles.forEach((b, i) => {
+      if (!b) return;
+      const [o, hi, lo, c] = b;
+      const mx = xBar(i);
+      const col = c >= o ? "#34d399" : "#fb7185";
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.moveTo(mx, y(hi)); ctx.lineTo(mx, y(lo)); ctx.stroke();
+      ctx.fillStyle = col;
+      ctx.fillRect(mx - cw / 2, y(Math.max(o, c)), cw, Math.max(1.8, Math.abs(y(o) - y(c))));
+    });
   }
 
-  // Draw non-focused paths first so Rank A / focused path sits on top
-  const drawOrder = [2, 1, 0].sort((a, b) => (focusRank === a ? 1 : 0) - (focusRank === b ? 1 : 0));
-  for (const j of drawOrder) {
-    const p = f.paths[j];
-    const col = DIR_COLOR[p.id] || "#60a5fa";
-    const dimmed = focusRank !== null && focusRank !== j;
-    const op = dimmed ? 0.2 : 1;
-    const pts = [[x(0), y(f.price)], ...p.targets.map((v, k) => [x(data.checks[k]), y(v)])];
-    const width = j === 0 || focusRank === j ? 2.7 : 2.0;
-    const filt = j === 0 && !dimmed ? ' filter="url(#glowA)"' : "";
-    out += `<polyline fill="none" points="${pts.map(pt => pt.map(v => v.toFixed(1)).join(",")).join(" ")}" stroke="${col}" stroke-width="${width}" stroke-linejoin="round" stroke-dasharray="${RANK_DASH[j]}" stroke-opacity="${op}"${filt}/>`;
-    for (const [px, py] of pts.slice(1)) {
-      out += `<polygon points="${px.toFixed(1)},${(py - 4).toFixed(1)} ${(px + 4).toFixed(1)},${py.toFixed(1)} ${px.toFixed(1)},${(py + 4).toFixed(1)} ${(px - 4).toFixed(1)},${py.toFixed(1)}" fill="#0a111c" fill-opacity="${op}" stroke="${col}" stroke-width="1.8" stroke-opacity="${op}"/>`;
+  // Forecast Curves + Dynamic Confidence Envelope pinned to session close
+  const endTags = [];
+  if (target.fr) {
+    const drawOrder = [2, 1, 0].sort((a, b) => (a === state.focusRank ? 1 : 0) - (b === state.focusRank ? 1 : 0));
+    const endX = target.isV2
+      ? xBar(target.endBarIdx)
+      : xBar(6 + (((state.v1Data && state.v1Data.checks) || [29]).at(-1)));
+
+    for (const j of drawOrder) {
+      const p = target.fr.paths[j];
+      const ap = anim.paths[p.id];
+      if (!ap) continue;
+      const col = DIR_COLOR[p.id] || "#60a5fa";
+      const dimmed = state.focusRank !== null && state.focusRank !== j;
+      const focused = state.focusRank === j || (state.focusRank === null && j === 0);
+
+      const pts = [];
+      const upperPts = [];
+      const lowerPts = [];
+      const startX = target.isV2 ? cxPlay : xBar(6);
+      for (let m = 0; m < N_MORPH_PTS; m++) {
+        const u = m / (N_MORPH_PTS - 1);
+        const px = startX + (endX - startX) * u;
+        pts.push([px, y(ap.targets[m])]);
+        if (ap.band_low && ap.band_high) {
+          upperPts.push([px, y(ap.band_high[m])]);
+          lowerPts.push([px, y(ap.band_low[m])]);
+        }
+      }
+
+      if (target.isV2 && $("showBand").checked && focused && upperPts.length >= 2) {
+        const grad = ctx.createLinearGradient(startX, 0, endX, 0);
+        grad.addColorStop(0, col + "38");
+        grad.addColorStop(1, col + "12");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        drawSmoothCurve(ctx, upperPts);
+        for (let i = lowerPts.length - 1; i >= 0; i--) {
+          ctx.lineTo(lowerPts[i][0], lowerPts[i][1]);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      ctx.save();
+      ctx.globalAlpha = dimmed ? 0.20 : (j === 0 || focused ? 0.96 : 0.72);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = focused ? 2.8 : (j === 1 ? 1.85 : 1.5);
+      if (focused) {
+        ctx.shadowColor = col;
+        ctx.shadowBlur = 10;
+      }
+      ctx.setLineDash(j === 0 ? [] : (j === 1 ? [7, 4] : [3, 4]));
+      ctx.beginPath();
+      drawSmoothCurve(ctx, pts);
+      ctx.stroke();
+      ctx.restore();
+
+      if (!dimmed) {
+        for (const mIdx of [6, 12, 18, N_MORPH_PTS - 1]) {
+          ctx.fillStyle = "#080d16";
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(pts[mIdx][0], pts[mIdx][1], focused ? 3.2 : 2.3, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      endTags.push({ j, p, pt: pts.at(-1), rawY: pts.at(-1)[1], tagY: pts.at(-1)[1], col, dimmed });
     }
-    const endInfo = endTags.find(item => item.j === j);
-    const [ex, ey] = pts.at(-1);
-    const ty = endInfo ? endInfo.tagY : ey;
-    const tagW = mobile ? 20 : 62;
-    const tagTxt = mobile ? RANK_LETTER[j] : `${RANK_LETTER[j]} ${fmt(p.targets.at(-1), 0)}`;
-    if (Math.abs(ty - ey) > 2) line(ex + 2, ey, ex - tagW - 3, ty, col, 1, "2 2", op * 0.7);
-    rect(ex - tagW - (mobile ? 4 : 6), ty - 8.5, tagW, 17, col, 4, dimmed ? 0.25 : 0.96);
-    text(ex - (mobile ? 4 : 6) - tagW / 2, ty + 3.5, tagTxt, "#090d14", "middle", mobile ? 10 : 10.5, 700);
+
+    // End target collision-free pill tags
+    endTags.sort((a, b) => a.rawY - b.rawY);
+    for (let i = 1; i < endTags.length; i++) {
+      if (endTags[i].tagY - endTags[i - 1].tagY < 18) endTags[i].tagY = endTags[i - 1].tagY + 18;
+    }
+    for (let i = endTags.length - 1; i >= 0; i--) {
+      if (endTags[i].tagY > bottom - 10) endTags[i].tagY = bottom - 10;
+      if (i > 0 && endTags[i].tagY - endTags[i - 1].tagY < 18) endTags[i - 1].tagY = endTags[i].tagY - 18;
+      if (endTags[i].tagY < top + 10) endTags[i].tagY = top + 10;
+    }
+    ctx.font = `700 ${mobile ? 9.5 : 10.5}px ui-monospace, Menlo, monospace`;
+    ctx.textAlign = "left";
+    for (const tg of endTags) {
+      const val = tg.p.targets.filter(v => v !== null).at(-1);
+      const tx = Math.min(right - 58, tg.pt[0] + 6);
+      ctx.globalAlpha = tg.dimmed ? 0.3 : 1;
+      ctx.fillStyle = "#0b1422";
+      ctx.strokeStyle = tg.col;
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.roundRect(tx, tg.tagY - 8.5, mobile ? 48 : 54, 17, 4); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#f1f6ff";
+      ctx.fillText(`${RANK_LETTER[tg.j]} ${Math.round(val)}`, tx + 5, tg.tagY + 3.5);
+    }
+    ctx.globalAlpha = 1;
   }
 
-  // 10:05 anchor marker
-  out += `<circle cx="${x(0).toFixed(1)}" cy="${y(f.price).toFixed(1)}" r="4.6" fill="#ffffff" stroke="#1e3a5f" stroke-width="2"/>`;
-
-  // Active replay playhead & current bar axis pill
-  if (seen.length > 0 && t > 0) {
-    const cur = seen.at(-1);
-    if (t < 29) {
-      line(x(t), top, x(t), bottom, "#67e8f9", 1.35, "", 0.9);
-      rect(x(t) - 18, top - 16, 36, 15, "#102a3d", 4, 1, "#38bdf8");
-      text(x(t), top - 5.5, clock(t), "#7dd3fc", "middle", 9.5, 700);
-    }
-    if (cur) {
-      const cy = Math.max(top + 9, Math.min(bottom - 9, y(cur[3])));
-      const cCol = cur[3] >= f.price ? "#113d30" : "#441724";
-      const cBdr = cur[3] >= f.price ? "#34d399" : "#fb7185";
-      rect(axisX - 2, cy - 8, axisW - 4, 16, cCol, 4, 1, cBdr);
-      text(axisX + 3, cy + 3.5, fmt(cur[3], 1), "#ffffff", "start", mobile ? 9.5 : 10, 700);
-    }
+  // Playhead / Active Anchor Vertical Beacon
+  ctx.strokeStyle = "#93c5fd";
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.moveTo(cxPlay, top); ctx.lineTo(cxPlay, bottom); ctx.stroke();
+  ctx.setLineDash([]);
+  if (target.fr) {
+    const cy = y(anim.price);
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = DIR_COLOR[target.fr.dominant_id] || "#60a5fa";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(cxPlay, cy, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
   }
+  ctx.restore();
+
+  // Anchor/Cursor Pill & Current Price Axis Badges
+  if (target.fr) {
+    const py = Math.max(top + 9, Math.min(bottom - 9, y(anim.price)));
+    ctx.fillStyle = "#183354";
+    ctx.strokeStyle = "#60a5fa";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect(axisX - 2, py - 8.5, axisW - 4, 17, 4); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#f0f7ff";
+    ctx.font = `700 ${mobile ? 9.5 : 10}px ui-monospace, Menlo, monospace`;
+    ctx.textAlign = "left";
+    ctx.fillText(fmt(anim.price, 1), axisX + 2.5, py + 3.5);
+  }
+  // Playhead time pill
+  const hmLabel = target.isV2 ? (target.v2Day ? target.anchorBarCeil : "") : "";
+  const timeText = target.isV2
+    ? (state.v2Day && state.v2Day.frames[target.k] ? state.v2Day.frames[target.k].anchor_hm : "10:05")
+    : clockV1(target.k);
+  ctx.fillStyle = "#162d4a";
+  ctx.strokeStyle = "#60a5fa";
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(Math.max(left, Math.min(right - 42, cxPlay - 21)), top + 4, 42, 17, 4); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = "#dbeafe";
+  ctx.font = "700 10px ui-monospace, Menlo, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText(timeText, Math.max(left + 21, Math.min(right - 21, cxPlay)), top + 15.5);
 
   // Right-side 1:1 Y-aligned 0DTE GEX Panel
-  rect(gexLeft, 6, gexPanelW, 22, "#131c2b", 4);
-  text(gx, 20.5, mobile ? "0DTE GEX" : "0DTE GEX ($M)", "#cbd8eb", "middle", mobile ? 9.5 : 10.5, 600);
-  rect(gexLeft, top, gexPanelW, bottom - top, "#0c131f", 4, 0.85, "#1b283b");
-  line(gx, top + 4, gx, bottom - 4, "#2d405a", 1);
+  ctx.fillStyle = "#121b2a";
+  ctx.beginPath(); ctx.roundRect(gexLeft, 6, gexPanelW, 22, 4); ctx.fill();
+  ctx.fillStyle = "#cbd8eb";
+  ctx.font = `600 ${mobile ? 9.5 : 10.5}px ui-monospace, Menlo, monospace`;
+  ctx.textAlign = "center";
+  ctx.fillText(mobile ? "0DTE GEX" : "0DTE GEX ($M)", gx, 20.5);
 
-  const visibleNodes = f.nodes.filter(([k]) => y(k) >= top + 4 && y(k) <= bottom - 4);
-  const absTotal = f.nodes.reduce((sum, n) => sum + Math.abs(n[1]), 0) || 1;
-  const maxG = Math.max(...f.nodes.map(n => Math.abs(n[1])), 1);
-  const minGap = visibleNodes.length > 1
-    ? Math.min(14, ...visibleNodes.slice(1).map(([k], idx) => y(visibleNodes[idx][0]) - y(k)))
+  ctx.fillStyle = "rgba(12,19,31,0.88)";
+  ctx.strokeStyle = "#1b283b";
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.roundRect(gexLeft, top, gexPanelW, bottom - top, 4); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = "#2d405a";
+  ctx.beginPath(); ctx.moveTo(gx, top + 4); ctx.lineTo(gx, bottom - 4); ctx.stroke();
+
+  const allNodes = Object.entries(anim.nodesMap).map(([s, g]) => [Number(s), g]).sort((a, b) => a[0] - b[0]);
+  const visNodes = allNodes.filter(([s]) => y(s) >= top + 4 && y(s) <= bottom - 4);
+  const absTotal = allNodes.reduce((sum, n) => sum + Math.abs(n[1]), 0) || 1;
+  const maxG = Math.max(...allNodes.map(n => Math.abs(n[1])), 1);
+  const minGap = visNodes.length > 1
+    ? Math.min(14, ...visNodes.slice(1).map(([k], idx) => Math.abs(y(visNodes[idx][0]) - y(k))))
     : 12;
   const barH = Math.max(2, Math.min(9, minGap * 0.72));
 
   let lastLabelY = Infinity;
-  const sortedVis = [...visibleNodes].sort((a, b) => b[0] - a[0]);
+  const sortedVis = [...visNodes].sort((a, b) => b[0] - a[0]);
+  ctx.font = "600 9.5px ui-monospace, Menlo, monospace";
   for (const [k, g] of sortedVis) {
     const ny = y(k);
     const barW = Math.max(2, gexSpan * Math.abs(g) / maxG);
     const col = g >= 0 ? "#34d399" : "#fb7185";
-    rect(g < 0 ? gx - barW : gx, ny - barH / 2, barW, barH, col, 1.5, 0.88);
+    ctx.fillStyle = col;
+    ctx.globalAlpha = 0.88;
+    ctx.beginPath();
+    ctx.roundRect(g < 0 ? gx - barW : gx, ny - barH / 2, barW, barH, 1.5);
+    ctx.fill();
     if (!mobile && Math.abs(ny - lastLabelY) >= 13) {
-      const align = g < 0 ? "start" : "end";
-      const lx = g < 0 ? gx + 5 : gx - 5;
-      text(lx, ny + 3.2, `${Math.round(k)}`, "#9cb1cb", align, 9.5, 600);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#9cb1cb";
+      ctx.textAlign = g < 0 ? "left" : "right";
+      ctx.fillText(String(Math.round(k)), g < 0 ? gx + 5 : gx - 5, ny + 3.2);
       lastLabelY = ny;
     }
   }
-  text(gx, bottom + 17, mobile ? `可见 ${visibleNodes.length}/${f.nodes.length}` : `可见 ${visibleNodes.length}/${f.nodes.length} · 缺未知`, "#7c91ad", "middle", mobile ? 9 : 10);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = "#7c91ad";
+  ctx.font = `500 ${mobile ? 9 : 10}px ui-monospace, Menlo, monospace`;
+  ctx.textAlign = "center";
+  ctx.fillText(mobile ? `可见 ${visNodes.length}/${allNodes.length}` : `可见 ${visNodes.length}/${allNodes.length} · 缺未知`, gx, bottom + 17);
 
-  out += `<g id="cross"></g>`;
-  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
-  svg.setAttribute("height", String(h));
-  svg.innerHTML = out;
-  plot = { x, y, top, bottom, left, right, w, h, gx, gexLeft, candles, visibleNodes, absTotal };
+  // Hover crosshair on canvas (never shown while dragging)
+  if (!state.dragging && state.hover) {
+    const { px, py } = state.hover;
+    if (px >= gexLeft && visNodes.length) {
+      const best = visNodes.reduce((b, cur) => Math.abs(y(cur[0]) - py) < Math.abs(y(b[0]) - py) ? cur : b);
+      const ny = y(best[0]);
+      ctx.strokeStyle = best[1] >= 0 ? "#34d399" : "#fb7185";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(left, ny); ctx.lineTo(w - 6, ny); ctx.stroke();
+      ctx.setLineDash([]);
+    } else if (px <= right + 8 && px >= left) {
+      const bi = Math.max(0, Math.min(barCount - 1, Math.round((px - left) / barStepPx - 0.5)));
+      const hx = xBar(bi);
+      ctx.strokeStyle = "rgba(147,197,253,0.72)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 4]);
+      ctx.beginPath(); ctx.moveTo(hx, top); ctx.lineTo(hx, bottom); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  state.plotMeta = { left, right, top, bottom, w, h, gx, gexLeft, slots, barStepPx, barCount, xBar, y, visNodes, absTotal, target };
 }
 
-$("graph").onpointermove = e => {
-  if (!plot) return;
-  const { x, y, top, bottom, left, right, w, gx, gexLeft, candles, visibleNodes, absTotal } = plot;
-  const rectEl = $("graph").getBoundingClientRect();
-  const px = e.clientX - rectEl.left;
-  const py = e.clientY - rectEl.top;
-  const tip = $("tip");
-  let html = "";
-  let crossHtml = "";
-  let anchorX = px;
+/* ==================== Direct Pointer Drag Scrubbing & Tooltip ==================== */
+function setCursor(nextPos) {
+  const clamped = Math.max(0, Math.min(state.maxPos, nextPos));
+  state.scrubPos = clamped;
+  syncDomForCursor(false);
+  scheduleDraw(false);
+}
 
-  if (px >= gexLeft && visibleNodes.length) {
-    const [k, g] = visibleNodes.reduce((best, cur) => Math.abs(y(cur[0]) - py) < Math.abs(y(best[0]) - py) ? cur : best);
-    const ny = y(k);
-    const col = g >= 0 ? "#34d399" : "#fb7185";
-    crossHtml = `<line x1="${left}" y1="${ny.toFixed(1)}" x2="${(w - 6).toFixed(1)}" y2="${ny.toFixed(1)}" stroke="${col}" stroke-dasharray="3 3" stroke-opacity="0.8"/>`;
-    html = `<div class="tip-hd">0DTE GEX 节点 · ${fmt(k, 0)}</div>
-      <div class="tip-row"><span>净 GEX</span><b style="color:${col}">${dollars(g)} USD</b></div>
-      <div class="tip-row"><span>占可见总量</span><b>${pct(Math.abs(g) / absTotal)}</b></div>
-      <div class="tip-row"><span>距 10:05 锚点</span><b>${signed(k - f.price, 1)} pt</b></div>`;
-    anchorX = gx;
-  } else if (px <= right + 8) {
-    const step = Math.min(29, Math.max(-6, Math.round((px - x(0)) / (x(1) - x(0)))));
-    const bar = candles[step + 6];
-    const cx = x(step);
-    anchorX = cx;
-    crossHtml = `<line x1="${cx.toFixed(1)}" y1="${top}" x2="${cx.toFixed(1)}" y2="${bottom}" stroke="#93c5fd" stroke-dasharray="3 4" stroke-opacity="0.75"/>`;
-    html = `<div class="tip-hd">${clock(step)} ET${step <= 0 ? "（开盘）" : ""}</div>`;
-    if (bar) {
-      const chgCol = bar[3] >= bar[0] ? "#34d399" : "#fb7185";
-      html += `<div class="tip-row"><span>开 / 高</span><b>${fmt(bar[0])} / ${fmt(bar[1])}</b></div>
-        <div class="tip-row"><span>低 / 收</span><b style="color:${chgCol}">${fmt(bar[2])} / ${fmt(bar[3])}</b></div>`;
-    } else if (step > 0) {
-      html += `<div class="tip-row"><span>实际 K 线</span><b style="color:#677b96">未揭示</b></div>`;
-    }
-    if (step > 0) {
-      html += f.paths.map((p, j) => `<div class="tip-row"><span style="color:${DIR_COLOR[p.id]}">${RANK_LETTER[j]} ${DIR_NAME[p.id]}</span><b>${fmt(targetAt(p, step))}</b></div>`).join("");
-    }
-  } else {
-    $("tip").hidden = true;
-    $("cross").replaceChildren();
+const canvasEl = $("graphCanvas");
+canvasEl.addEventListener("pointerdown", e => {
+  if (!state.plotMeta || e.button > 1) return;
+  const rect = canvasEl.getBoundingClientRect();
+  const px = e.clientX - rect.left;
+  if (px > state.plotMeta.right + 12) return;
+  stopPlay();
+  state.dragging = true;
+  state.dragMoved = false;
+  state.dragStartX = px;
+  canvasEl.classList.add("dragging");
+  canvasEl.setPointerCapture(e.pointerId);
+  $("tip").hidden = true;
+});
+
+canvasEl.addEventListener("pointermove", e => {
+  if (!state.plotMeta) return;
+  const pm = state.plotMeta;
+  const rect = canvasEl.getBoundingClientRect();
+  const px = e.clientX - rect.left;
+  const py = e.clientY - rect.top;
+
+  if (state.dragging) {
+    if (Math.abs(px - state.dragStartX) > 3) state.dragMoved = true;
+    const barPos = (px - pm.left) / pm.barStepPx - 0.5;
+    setCursor(barPos - 6); // bar index 6 = 10:05 ET = slot 0
     return;
   }
 
-  $("cross").innerHTML = crossHtml;
+  state.hover = { px, py };
+  updateTooltip(px, py, pm);
+  scheduleDraw(false);
+});
+
+function endDrag(e) {
+  if (!state.dragging) return;
+  state.dragging = false;
+  canvasEl.classList.remove("dragging");
+  try { canvasEl.releasePointerCapture(e.pointerId); } catch {}
+  // Gently snap final scrubbed position to nearest integer causal anchor when released
+  const snapped = Math.round(state.scrubPos);
+  setCursor(snapped);
+}
+canvasEl.addEventListener("pointerup", endDrag);
+canvasEl.addEventListener("pointercancel", endDrag);
+canvasEl.addEventListener("pointerleave", () => {
+  if (!state.dragging) {
+    state.hover = null;
+    $("tip").hidden = true;
+    scheduleDraw(false);
+  }
+});
+
+function updateTooltip(px, py, pm) {
+  const tip = $("tip");
+  const { target, gx, gexLeft, right, left, top, bottom, w, barCount, barStepPx, visNodes, absTotal } = pm;
+  let html = "";
+  let anchorX = px;
+
+  if (px >= gexLeft && visNodes.length) {
+    const [k, g] = visNodes.reduce((b, cur) => Math.abs(pm.y(cur[0]) - py) < Math.abs(pm.y(b[0]) - py) ? cur : b);
+    const col = g >= 0 ? "#34d399" : "#fb7185";
+    const refPrice = target.fr ? target.fr.price : 0;
+    html = `<div class="tip-hd">0DTE GEX 节点 · ${fmt(k, 0)}</div>
+      <div class="tip-row"><span>净 GEX</span><b style="color:${col}">${dollars(g)} USD</b></div>
+      <div class="tip-row"><span>占可见总量</span><b>${pct(Math.abs(g) / absTotal)}</b></div>
+      <div class="tip-row"><span>距当前锚点</span><b>${signed(k - refPrice, 1)} pt</b></div>`;
+    anchorX = gx;
+  } else if (px <= right + 8 && px >= left) {
+    const bi = Math.max(0, Math.min(barCount - 1, Math.round((px - left) / barStepPx - 0.5)));
+    anchorX = pm.xBar(bi);
+    if (target.isV2) {
+      const b = target.bars[bi];
+      const hm = b ? b.end_hm : "--";
+      html = `<div class="tip-hd">${hm} ET${bi <= 6 ? "（开盘）" : ""}</div>`;
+      const isFuture = bi > target.anchorBarCeil;
+      if (b && b.ohlc && (target.showActual || !isFuture)) {
+        const [o, hi, lo, c] = b.ohlc;
+        const chgCol = c >= o ? "#34d399" : "#fb7185";
+        html += `<div class="tip-row"><span>开 / 高</span><b>${fmt(o)} / ${fmt(hi)}</b></div>
+          <div class="tip-row"><span>低 / 收</span><b style="color:${chgCol}">${fmt(lo)} / ${fmt(c)}</b></div>`;
+      } else {
+        html += `<div class="tip-row"><span>实际 K 线</span><b style="color:#677b96">未揭示</b></div>`;
+      }
+      if (target.fr && bi > 6 + target.k) {
+        const diffBars = bi - (6 + target.k);
+        const hSteps = target.fr.horizon_steps || [1, 2, 3, 6, 9, 12];
+        if (diffBars <= hSteps.at(-1)) {
+          html += target.fr.paths.map((p, j) => {
+            const val = interpTargets(p.targets, hSteps, diffBars, target.fr.price);
+            return val !== null ? `<div class="tip-row"><span style="color:${DIR_COLOR[p.id]}">${RANK_LETTER[j]} ${DIR_NAME[p.id]}</span><b>${fmt(val)}</b></div>` : "";
+          }).join("");
+        }
+      }
+    } else {
+      const bar = target.candles[bi];
+      html = `<div class="tip-hd">${clockV1(bi - 6)} ET${bi <= 6 ? "（开盘）" : ""}</div>`;
+      if (bar) {
+        const chgCol = bar[3] >= bar[0] ? "#34d399" : "#fb7185";
+        html += `<div class="tip-row"><span>开 / 高</span><b>${fmt(bar[0])} / ${fmt(bar[1])}</b></div>
+          <div class="tip-row"><span>低 / 收</span><b style="color:${chgCol}">${fmt(bar[2])} / ${fmt(bar[3])}</b></div>`;
+      }
+    }
+  } else {
+    tip.hidden = true;
+    return;
+  }
+
   tip.innerHTML = html;
   tip.hidden = false;
   const tx = anchorX > w * 0.55 ? anchorX - tip.offsetWidth - 12 : anchorX + 12;
   tip.style.left = Math.max(6, Math.min(w - tip.offsetWidth - 6, tx)) + "px";
-  tip.style.top = Math.max(top, Math.min(bottom - tip.offsetHeight, py - 28)) + "px";
-};
-
-$("graph").onpointerleave = () => {
-  $("tip").hidden = true;
-  $("cross").replaceChildren();
-};
-
-function setStep(next) {
-  if (!last) return;
-  const clamped = Math.max(0, Math.min(last, next));
-  if (clamped === t) return;
-  stop();
-  t = clamped;
-  render();
+  tip.style.top = Math.max(top, Math.min(bottom - tip.offsetHeight, py - 24)) + "px";
 }
 
-function stepBy(delta) {
-  setStep(t + delta);
+function interpTargets(targets, steps, deltaBars, basePrice) {
+  const j = steps.findIndex(s => s >= deltaBars);
+  if (j < 0 || targets[j] === null || targets[j] === undefined) return null;
+  const prevS = j ? steps[j - 1] : 0;
+  const prevV = j ? targets[j - 1] : basePrice;
+  if (prevV === null || prevV === undefined) return null;
+  return prevV + (targets[j] - prevV) * (deltaBars - prevS) / (steps[j] - prevS);
+}
+
+/* ==================== Controls, Mode Switching & Live Sync ==================== */
+async function selectModel(nextModel) {
+  stopPlay();
+  state.model = nextModel;
+  updateHeaderCounts();
+  const preferred = state.dates[state.dateIdx] || null;
+  const hasPreferredMode = currentDates().length > 0;
+  if (!hasPreferredMode) {
+    const alt = state.mode === "forward" ? "replay" : "forward";
+    state.mode = alt;
+    updateHeaderCounts();
+  }
+  const idx = populateDateSelect(preferred);
+  if (idx < 0) {
+    showEmptyMessage();
+    return;
+  }
+  await selectDateByIdx(idx);
+}
+
+async function selectMode(nextMode) {
+  stopPlay();
+  state.mode = nextMode;
+  updateHeaderCounts();
+  const preferred = state.dates[state.dateIdx] || null;
+  const idx = populateDateSelect(preferred);
+  if (idx < 0) {
+    showEmptyMessage();
+    return;
+  }
+  await selectDateByIdx(idx);
+}
+
+async function selectDateByIdx(idx, keepScrub = false) {
+  stopPlay();
+  if (!state.dates.length) {
+    showEmptyMessage();
+    return;
+  }
+  state.dateIdx = Math.max(0, Math.min(state.dates.length - 1, idx));
+  const ds = state.dates[state.dateIdx];
+  $("date").value = String(state.dateIdx);
+  $("prev").disabled = state.dateIdx === 0;
+  $("next").disabled = state.dateIdx === state.dates.length - 1;
+
+  if (state.model === "v2") {
+    const res = await fetchV2Day(state.mode, ds);
+    state.v2Meta = res.meta;
+    state.v2Day = res.day;
+    state.v2V1Day = res.v1_day;
+    if (res.meta && res.meta.live_ticker) state.liveTicker = res.meta.live_ticker;
+  } else {
+    const arr = state.mode === "forward" ? (state.v1Data.forward || []) : (state.v1Data.days || []);
+    state.v1Day = arr[state.dateIdx] || null;
+  }
+  bindCurrentDay(keepScrub);
 }
 
 function togglePlay() {
-  if (!last) return;
-  if (timer) {
-    stop();
+  if (!state.maxPos) return;
+  if (state.playTimer) {
+    stopPlay();
     return;
   }
-  if (t >= last) t = 0;
+  if (Math.round(state.scrubPos) >= state.maxPos) state.scrubPos = 0;
   $("play").textContent = "❚❚ 暂停";
-  render();
-  timer = setInterval(() => {
-    if (++t >= last) stop();
-    render();
-  }, SPEEDS[speedIdx].ms);
+  syncDomForCursor(false);
+  scheduleDraw(false);
+  state.playTimer = setInterval(() => {
+    const next = Math.round(state.scrubPos) + 1;
+    if (next >= state.maxPos) {
+      state.scrubPos = state.maxPos;
+      stopPlay();
+    } else {
+      state.scrubPos = next;
+    }
+    syncDomForCursor(false);
+    scheduleDraw(false);
+  }, SPEEDS[state.speedIdx].ms);
 }
 
+$("modV2").onclick = () => selectModel("v2");
+$("modV1").onclick = () => selectModel("v1");
+$("forward").onclick = () => selectMode("forward");
+$("replay").onclick = () => selectMode("replay");
+$("prev").onclick = () => selectDateByIdx(state.dateIdx - 1);
+$("next").onclick = () => selectDateByIdx(state.dateIdx + 1);
+$("date").onchange = e => selectDateByIdx(Number(e.target.value));
 $("play").onclick = togglePlay;
-$("prev").onclick = () => selectDay(index - 1);
-$("next").onclick = () => selectDay(index + 1);
-$("date").onchange = e => selectDay(Number(e.target.value));
-$("seek").oninput = e => { stop(); t = Number(e.target.value); render(); };
-$("show").onchange = () => { stop(); render(); };
-$("toAnchor").onclick = () => setStep(0);
-$("end").onclick = () => setStep(last);
-$("stepBack").onclick = () => stepBy(-1);
-$("stepFwd").onclick = () => stepBy(1);
+$("stepBack").onclick = () => { stopPlay(); setCursor(Math.round(state.scrubPos) - 1); };
+$("stepFwd").onclick = () => { stopPlay(); setCursor(Math.round(state.scrubPos) + 1); };
+$("toAnchor").onclick = () => { stopPlay(); setCursor(0); };
+$("end").onclick = () => { stopPlay(); setCursor(state.model === "v2" ? getLatestOkSlot(state.v2Day.frames) : state.maxPos); };
+$("seek").oninput = e => { stopPlay(); setCursor(Number(e.target.value)); };
+$("seek").onchange = e => setCursor(Math.round(Number(e.target.value)));
+$("show").onchange = () => { syncDomForCursor(true); scheduleDraw(false); };
+$("showBand").onchange = () => scheduleDraw(false);
+$("showBox").onchange = () => scheduleDraw(false);
+$("showV1Ghost").onchange = () => scheduleDraw(false);
+$("speed").textContent = SPEEDS[state.speedIdx].label;
 $("speed").onclick = () => {
-  speedIdx = (speedIdx + 1) % SPEEDS.length;
-  $("speed").textContent = SPEEDS[speedIdx].label;
-  if (timer) {
-    stop();
+  state.speedIdx = (state.speedIdx + 1) % SPEEDS.length;
+  $("speed").textContent = SPEEDS[state.speedIdx].label;
+  if (state.playTimer) {
+    stopPlay();
     togglePlay();
   }
 };
-for (const id of ["replay", "forward"]) {
-  $(id).onclick = () => selectMode(id);
-}
 
 document.addEventListener("keydown", e => {
   if ($("view").hidden || e.altKey || e.ctrlKey || e.metaKey) return;
@@ -956,41 +1928,147 @@ document.addEventListener("keydown", e => {
     if (tag === "BUTTON") return;
     e.preventDefault();
     togglePlay();
-  } else if (e.key === "ArrowLeft" && last) {
+  } else if (e.key === "ArrowLeft" && state.maxPos) {
     e.preventDefault();
-    stepBy(-1);
-  } else if (e.key === "ArrowRight" && last) {
+    stopPlay();
+    setCursor(Math.round(state.scrubPos) - 1);
+  } else if (e.key === "ArrowRight" && state.maxPos) {
     e.preventDefault();
-    stepBy(1);
-  } else if (e.key === "[" && index > 0) {
-    selectDay(index - 1);
-  } else if (e.key === "]" && index < days.length - 1) {
-    selectDay(index + 1);
+    stopPlay();
+    setCursor(Math.round(state.scrubPos) + 1);
+  } else if (e.key === "[" && state.dateIdx > 0) {
+    selectDateByIdx(state.dateIdx - 1);
+  } else if (e.key === "]" && state.dateIdx < state.dates.length - 1) {
+    selectDateByIdx(state.dateIdx + 1);
+  } else if (["1", "2", "3"].includes(e.key)) {
+    const r = Number(e.key) - 1;
+    state.focusRank = state.focusRank === r ? null : r;
+    syncDomForCursor(true);
+    scheduleDraw(false);
   }
 });
 
 window.addEventListener("resize", () => {
-  if (!$("view").hidden) render();
+  if (!$("view").hidden) scheduleDraw(true);
 });
 
-async function load() {
-  if (timer || (document.hidden && data)) return;
+function connectLiveStream() {
+  if (snapshot || typeof EventSource === "undefined") return;
   try {
-    const response = snapshot ? null : await fetch("/api/forecast", { cache: "no-store" });
-    if (response && !response.ok) throw Error("HTTP " + response.status);
-    const initial = !data;
-    data = snapshot || await response.json();
-    selectMode(initial ? (data.forward && data.forward.length ? "forward" : "replay") : mode, !initial);
+    const es = new EventSource("/api/stream");
+    state.sse = es;
+    es.addEventListener("state_patch", evt => {
+      try {
+        const patch = JSON.parse(evt.data);
+        if (patch && typeof patch.spot === "number" && state.liveTicker && state.v2Day && state.liveTicker.session_date_et === state.v2Day.date) {
+          state.liveTicker.spot = Number(patch.spot.toFixed(2));
+          if (state.liveTicker.forming_bar_5m && Array.isArray(state.liveTicker.forming_bar_5m.ohlc)) {
+            const ohlc = state.liveTicker.forming_bar_5m.ohlc;
+            ohlc[1] = Math.max(ohlc[1], state.liveTicker.spot);
+            ohlc[2] = Math.min(ohlc[2], state.liveTicker.spot);
+            ohlc[3] = state.liveTicker.spot;
+          }
+          $("sourcePill").classList.add("stream");
+          $("sourceTxt").textContent = "WS 实时叠加";
+          if (state.model === "v2" && Math.abs(state.scrubPos - getLatestOkSlot(state.v2Day.frames)) < 0.2) {
+            $("price").textContent = fmt(state.liveTicker.spot);
+            scheduleDraw(false);
+          }
+        }
+      } catch {}
+    });
+    es.onerror = () => {
+      try { es.close(); } catch {}
+      state.sse = null;
+    };
+  } catch {}
+}
+
+async function bootOrRefresh(isInitial = false) {
+  if (state.playTimer || state.dragging || (document.hidden && !isInitial)) return;
+  try {
+    if (snapshot) {
+      if (snapshot.version === "spx_forecast_v2") {
+        state.v2Meta = snapshot;
+        state.mode = (snapshot.forward_dates && snapshot.forward_dates.length) ? "forward" : "replay";
+        updateHeaderCounts();
+        const idx = populateDateSelect();
+        if (idx >= 0) await selectDateByIdx(idx);
+        else showEmptyMessage();
+      } else {
+        state.v1Data = snapshot;
+        state.mode = (snapshot.forward && snapshot.forward.length) ? "forward" : "replay";
+        updateHeaderCounts();
+        const idx = populateDateSelect();
+        if (idx >= 0) await selectDateByIdx(idx);
+        else showEmptyMessage();
+      }
+      return;
+    }
+
+    if (isInitial) {
+      const [v2Res, v1Resp] = await Promise.all([
+        fetch("/api/forecast/v2", { cache: "no-store" }),
+        fetch("/api/forecast", { cache: "no-store" }).catch(() => null),
+      ]);
+      if (!v2Res.ok) throw Error("HTTP " + v2Res.status);
+      const v2Meta = await v2Res.json();
+      state.v2Meta = v2Meta;
+      if (v2Meta.live_ticker) state.liveTicker = v2Meta.live_ticker;
+      if (v1Resp && v1Resp.ok) state.v1Data = await v1Resp.json();
+      state.mode = v2Meta.selected_mode || ((v2Meta.forward_dates || []).length ? "forward" : "replay");
+      state.v2Day = v2Meta.day || null;
+      state.v2V1Day = v2Meta.v1_day || null;
+      if (v2Meta.selected_date) {
+        state.v2Cache.set(`${state.mode}:${v2Meta.selected_date}`, { meta: v2Meta, day: state.v2Day, v1_day: state.v2V1Day });
+      }
+      updateHeaderCounts();
+      const idx = populateDateSelect(v2Meta.selected_date);
+      if (idx >= 0) bindCurrentDay(false);
+      else showEmptyMessage();
+      connectLiveStream();
+      return;
+    }
+
+    // Periodic 10s lightweight refresh for live forward / active day
+    const ds = state.dates[state.dateIdx] || null;
+    if (state.model === "v2") {
+      const wasLatest = state.v2Day ? Math.abs(state.scrubPos - getLatestOkSlot(state.v2Day.frames)) < 0.2 : true;
+      const res = await fetchV2Day(state.mode, ds, true);
+      state.v2Meta = res.meta;
+      if (res.meta && res.meta.live_ticker) state.liveTicker = res.meta.live_ticker;
+      updateHeaderCounts();
+      const idx = populateDateSelect(ds);
+      if (idx >= 0 && res.day) {
+        state.v2Day = res.day;
+        state.v2V1Day = res.v1_day;
+        bindCurrentDay(!wasLatest);
+      }
+    } else if (ds) {
+      const v1Resp = await fetch("/api/forecast", { cache: "no-store" });
+      if (v1Resp.ok) {
+        state.v1Data = await v1Resp.json();
+        updateHeaderCounts();
+        const idx = populateDateSelect(ds);
+        if (idx >= 0) {
+          const arr = state.mode === "forward" ? (state.v1Data.forward || []) : (state.v1Data.days || []);
+          state.v1Day = arr[idx] || null;
+          bindCurrentDay(true);
+        }
+      }
+    }
   } catch {
-    stop();
-    $("view").hidden = true;
-    $("message").hidden = false;
-    $("message").innerHTML = `<h3>无法读取本地预测归档</h3><p>已暂停自动刷新，请检查研究目录权限与 <code>spx_forecast_v1.json</code> / <code>index.sqlite3</code> 完整性。</p>`;
+    if (isInitial) {
+      stopPlay();
+      $("view").hidden = true;
+      $("message").hidden = false;
+      $("message").innerHTML = `<h3>无法读取本地预测归档</h3><p>已暂停自动刷新，请检查本地 Pulse 服务及研究目录权限。</p>`;
+    }
   }
 }
 
-load();
-if (!snapshot) setInterval(load, 60000);
+bootOrRefresh(true);
+if (!snapshot) setInterval(() => bootOrRefresh(false), 10000);
 </script>
 </body>
 </html>

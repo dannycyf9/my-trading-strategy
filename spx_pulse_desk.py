@@ -46,6 +46,7 @@ from discord_notifier import deliver as deliver_event
 import bar_history as bh
 import research_archive as ra
 import spx_forecast
+import spx_forecast_v2
 from flow_revisions import aggregate_key, revision_rank
 from flow_strategy import parse_occ_symbol
 from market_calendar import is_nyse_trading_day, nyse_close_hm, nyse_session_boundaries
@@ -529,6 +530,8 @@ class PulseDeskService:
         self.flow_bars_1m: list[dict[str, Any]] = []
         self.gex_live: dict[str, Any] = {}
         self.gex_etag: str | None = None
+        self._forecast_gex_ring: deque[tuple[datetime, datetime, dict[str, Any]]] = deque(maxlen=96)
+        self._forecast_v2_captured: set[tuple[str, str]] = set()
 
         self.quotes_by_symbol: dict[str, dict[str, Any]] = {}
         self._flow_heads: dict[str, tuple] = {}
@@ -1267,8 +1270,11 @@ class PulseDeskService:
                             metadata={"source": "spx_pulse_desk.poll_gex_once"},
                         )
                     if self.mode == "LIVE":
+                        now_gex = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
+                        if tk == "SPX":
+                            self._forecast_gex_ring.append((now_gex, now_gex, dict(body)))
+                            self._maybe_capture_afternoon_forecast_v2(now_gex)
                         if tk == "SPX" and self.tail_observer is not None:
-                            now_gex = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
                             try:
                                 self.tail_observer.ingest_gex_snapshot(
                                     self.gex_live,
@@ -2496,6 +2502,115 @@ class PulseDeskService:
                 "generated_at": datetime.now(timezone.utc).isoformat(),
             }
 
+    def _maybe_capture_afternoon_forecast_v2(self, now_dt: datetime) -> None:
+        """Passively archive completed afternoon V2 rolling frames from live Pulse SPX bars & GEX."""
+        if self.archive_tap is None or self.mode != "LIVE" or self.ticker != "SPX":
+            return
+        try:
+            now_et = now_dt.astimezone(ET)
+            ds = self.session_date_et
+            if now_et.date().isoformat() != ds:
+                return
+            close_dt = spx_forecast_v2.session_close_dt(ds)
+            morning_end = spx_forecast_v2.morning_archive_end_dt(ds)
+            # Determine latest completed 5m anchor strictly > morning_end and within grace window
+            anchor_min = (now_et.minute // 5) * 5
+            anchor_et = now_et.replace(minute=anchor_min, second=0, microsecond=0)
+            if not (morning_end < anchor_et < close_dt):
+                return
+            if (now_et - anchor_et) >= spx_forecast_v2.GRACE:
+                return
+            key = (ds, anchor_et.strftime("%H:%M"))
+            if key in self._forecast_v2_captured or not self._forecast_gex_ring:
+                return
+
+            with self._lock:
+                bars_1m = list(self.bars_1m)
+                ring = list(self._forecast_gex_ring)
+
+            open_dt = spx_forecast_v2.session_open_dt(ds)
+            open_sec = int(open_dt.timestamp())
+            anchor_sec = int(anchor_et.timestamp())
+            grouped: dict[int, list[dict[str, Any]]] = {}
+            for b in bars_1m:
+                t_sec = int(b["time"])
+                if open_sec <= t_sec < anchor_sec:
+                    grouped.setdefault(t_sec - (t_sec % 300), []).append(b)
+            bars_5m: list[dict[str, Any]] = []
+            for start_sec in range(open_sec, anchor_sec, 300):
+                grp = sorted(grouped.get(start_sec, []), key=lambda item: int(item["time"]))
+                if len(grp) != 5:
+                    return
+                end_et = datetime.fromtimestamp(start_sec + 300, tz=timezone.utc).astimezone(ET)
+                bars_5m.append({
+                    "ticker": "SPX",
+                    "end_at": end_et.isoformat(),
+                    "open": float(grp[0]["open"]),
+                    "high": max(float(item["high"]) for item in grp),
+                    "low": min(float(item["low"]) for item in grp),
+                    "close": float(grp[-1]["close"]),
+                })
+
+            _, cur_recv, cur_body = ring[-1]
+            old_snap = None
+            target_old = anchor_et - timedelta(minutes=30)
+            for _, _, snap_body in ring:
+                try:
+                    _, snap_dt = spx_forecast_v2.nodes_from_pulse_gex(snap_body, ds, target_old, max_age_sec=360)
+                    if snap_dt <= target_old:
+                        old_snap = snap_body
+                except Exception:
+                    continue
+
+            spx_forecast_v2.capture_frame(
+                self.archive_tap,
+                ds,
+                bars_5m,
+                old_snap,
+                cur_body,
+                anchor_et=anchor_et,
+                snapshot_received=max(anchor_et, cur_recv),
+                bars_received=max(anchor_et, cur_recv),
+                clock=self.now_fn or (lambda: datetime.now(timezone.utc)),
+                horizon_end_et=close_dt,
+                gex_source="pulse_gex_live",
+            )
+            self._forecast_v2_captured.add(key)
+        except Exception:
+            pass
+
+    def get_forecast_v2_live_ticker(self) -> dict[str, Any] | None:
+        """Read-only snapshot of live SPX spot + forming 5m candle for V2 UI display (0 REST calls)."""
+        with self._lock:
+            if self.mode != "LIVE" or self.ticker != "SPX" or self.spot is None:
+                return None
+            forming = None
+            if self.bars_1m:
+                last_t = int(self.bars_1m[-1]["time"])
+                b5_start = last_t - (last_t % 300)
+                b5_end = b5_start + 300
+                bucket_bars = [b for b in self.bars_1m if b5_start <= int(b["time"]) < b5_end]
+                if bucket_bars:
+                    end_et = datetime.fromtimestamp(b5_end, tz=timezone.utc).astimezone(ET)
+                    forming = {
+                        "start_ts": b5_start,
+                        "end_ts": b5_end,
+                        "end_hm": end_et.strftime("%H:%M"),
+                        "ohlc": [
+                            round(float(bucket_bars[0]["open"]), 2),
+                            round(max(float(b["high"]) for b in bucket_bars), 2),
+                            round(min(float(b["low"]) for b in bucket_bars), 2),
+                            round(float(bucket_bars[-1]["close"]), 2),
+                        ],
+                    }
+            return {
+                "session_date_et": self.session_date_et,
+                "spot": round(float(self.spot), 2),
+                "updated_at_utc": self.ws_status.get("last_index_at"),
+                "forming_bar_5m": forming,
+                "source": "pulse_ws_live",
+            }
+
     def subscribe_sse(self) -> queue.Queue[str]:
         q: queue.Queue[str] = queue.Queue(maxsize=32)
         with self._lock:
@@ -2573,6 +2688,25 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                     report = spx_forecast.payload(service.forecast_root)
                 except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, EOFError):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast archive unavailable"})
+                    return
+                self._send_json(HTTPStatus.OK, report)
+                return
+            if parsed.path == "/api/forecast/v2":
+                qs = parse_qs(parsed.query or "")
+                date_q = (qs.get("date") or [None])[0]
+                mode_q = (qs.get("mode") or [None])[0]
+                full_q = (qs.get("full") or ["0"])[0] in ("1", "true", "yes")
+                live_ticker = service.get_forecast_v2_live_ticker() if hasattr(service, "get_forecast_v2_live_ticker") else None
+                try:
+                    report = spx_forecast_v2.payload(
+                        service.forecast_root,
+                        mode=mode_q,
+                        date_filter=date_q,
+                        full=full_q,
+                        live_ticker=live_ticker,
+                    )
+                except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, EOFError):
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast v2 archive unavailable"})
                     return
                 self._send_json(HTTPStatus.OK, report)
                 return

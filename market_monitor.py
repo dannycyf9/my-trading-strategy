@@ -821,7 +821,8 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
     if archive_tap is not None:
         bars_recv_dt = (now_fn() if now_fn is not None else now).astimezone(timezone.utc)
         bars_recv_iso = bars_recv_dt.isoformat()
-        for bar in bars[-2:]:
+        bars_to_tap = bars if bucket_end_et.time() == time(10, 5) else bars[-2:]
+        for bar in bars_to_tap:
             archive_tap.tap_record(
                 record_key=f"spx_bars_5m_live:{session}:{bar['end_at']}",
                 dataset="spx_bars_5m_live",
@@ -842,6 +843,25 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
         except Exception as exc:
             # A research failure must never interrupt the monitor or exit handling.
             print(f"SPX forecast skipped ({type(exc).__name__})", file=sys.stderr)
+    if archive_tap is not None and now_fn is not None:
+        try:
+            from spx_forecast_v2 import ANCHOR_END_HM, ANCHOR_START_HM, capture_frame, session_close_dt
+            hm = (bucket_end_et.hour, bucket_end_et.minute)
+            if ANCHOR_START_HM <= hm <= ANCHOR_END_HM and bucket_end_et < session_close_dt(session):
+                capture_frame(
+                    archive_tap,
+                    session,
+                    bars,
+                    old,
+                    raw,
+                    anchor_et=bucket_end_et,
+                    snapshot_received=snap_recv_dt,
+                    bars_received=bars_recv_dt,
+                    clock=now_fn,
+                )
+        except Exception as exc:
+            # A research failure must never interrupt the monitor or exit handling.
+            print(f"SPX forecast v2 skipped ({type(exc).__name__})", file=sys.stderr)
     atr = median(b["high"] - b["low"] for b in bars[-min(14, len(bars)):])
     base_payload = {"bars": bars, "heatmap_30m_ago": old, "heatmap_now": raw,
                     "session_high_usd": max(b["high"] for b in bars),
