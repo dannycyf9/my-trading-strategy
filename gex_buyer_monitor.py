@@ -35,6 +35,7 @@ from market_calendar import is_nyse_trading_day, nyse_session_boundaries
 from market_monitor import DataUnavailable, assert_discover
 from nightwatch_client import NightwatchClient, NightwatchError
 import research_archive as ra
+import shared_heatmap_cache as shc
 
 ET = ZoneInfo("America/New_York")
 SNAPSHOT_DB = Path("state/gex_buyer_snapshots.sqlite3")
@@ -50,8 +51,9 @@ def completed_bucket_end(bucket_at: datetime) -> datetime:
 
 class SnapshotStore:
     def __init__(self, path: Path = SNAPSHOT_DB):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db_path = Path(path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.db_path)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS snapshots "
             "(ticker TEXT NOT NULL, bucket_at TEXT NOT NULL, session_date_et TEXT NOT NULL, "
@@ -212,11 +214,28 @@ def run_scan_cycle(
     latest_spot_times: dict[str, datetime] = {tk: v[1] for tk, v in latest_spot_recs.items()}
     ticker_errors: dict[str, str] = {}
 
+    shared_db = store.db_path.parent / "shared_heatmap_cache.sqlite3"
+    expected_bucket = shc.latest_completed_5m_bucket(now)
+
     for tk in tickers:
         try:
-            raw = client.heatmap_snapshot_for(tk)
+            raw = shc.read_completed_snapshot_for_bucket(
+                tk,
+                expected_bucket,
+                now,
+                db_path=shared_db,
+                exclude_source="gex_buyer",
+            )
+            if raw is not None:
+                try:
+                    parse_heatmap_frame(tk, raw, now, check_freshness=True)
+                except BuyerDataError:
+                    raw = None
+            if raw is None:
+                raw = client.heatmap_snapshot_for(tk)
             received_utc = datetime.now(timezone.utc).isoformat()
             frame = store.save(tk, raw, now)
+            shc.put_completed_snapshot(tk, raw, now, source="gex_buyer", db_path=shared_db)
             if archive_tap is not None:
                 bucket_iso = frame.bucket_at.astimezone(timezone.utc).isoformat()
                 archive_tap.tap_record(

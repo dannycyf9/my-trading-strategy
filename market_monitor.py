@@ -28,6 +28,7 @@ from local_paper import ShadowBook, ShadowError
 from market_calendar import is_nyse_trading_day, spx_vertical_flat_by_hm
 from nightwatch_client import NightwatchClient, NightwatchError
 import research_archive as ra
+import shared_heatmap_cache as shc
 from spx_vertical import evaluate, ts
 
 ET = ZoneInfo("America/New_York")
@@ -217,10 +218,11 @@ def snapshot_bucket(response: dict, now: datetime) -> str:
 
 class Store:
     def __init__(self, path: Path = STATE):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.ws_path = path.parent / "spx_pulse_desk.sqlite3"
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.ws_path = self.path.parent / "spx_pulse_desk.sqlite3"
         self.bar_source = "nightwatch_rest"
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(self.path)
         self.db.execute("CREATE TABLE IF NOT EXISTS snapshots "
                         "(bucket_at TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, payload TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS observations "
@@ -782,8 +784,24 @@ def run_once(client: NightwatchClient, store: Store, now: datetime,
              now_fn: Callable[[], datetime] | None = None,
              archive_tap: object | None = None) -> dict:
     session = now.astimezone(ET).date().isoformat()
-    raw = client.heatmap_snapshot("SPX")
+    shared_db = store.path.parent / "shared_heatmap_cache.sqlite3"
+    expected_bucket = shc.latest_completed_5m_bucket(now)
+    raw = shc.read_completed_snapshot_for_bucket(
+        "SPX",
+        expected_bucket,
+        now,
+        db_path=shared_db,
+        exclude_source="spx_monitor",
+    )
+    if raw is not None:
+        try:
+            snapshot_bucket(raw, now)
+        except DataUnavailable:
+            raw = None
+    if raw is None:
+        raw = client.heatmap_snapshot("SPX")
     bucket = store.save_snapshot(raw, now)
+    shc.put_completed_snapshot("SPX", raw, now, source="spx_monitor", db_path=shared_db)
     if archive_tap is not None:
         snap_recv_dt = (now_fn() if now_fn is not None else now).astimezone(timezone.utc)
         archive_tap.tap_record(

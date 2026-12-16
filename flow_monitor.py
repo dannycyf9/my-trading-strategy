@@ -27,6 +27,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import research_archive as ra
+import shared_heatmap_cache as shc
 from discord_notifier import DeliveryError, deliver
 from flow_ict import (MINUTE, PAGE_LIMIT, SIGNAL_TTL, TruncatedWindow,
                       apply_exhaustion, bucket_end, stock_window)
@@ -225,9 +226,17 @@ class HeatmapCache:
         shared_db: Path = SHARED_HEATMAP_DB,
         *,
         ttl_seconds: float = 300.0,
+        shared_cache_db: Path | None = None,
     ):
         self.shared_db = shared_db
         self.ttl_seconds = ttl_seconds
+        if shared_cache_db is not None:
+            self.shared_cache_db: Path | None = Path(shared_cache_db)
+        elif shared_db == SHARED_HEATMAP_DB:
+            self.shared_cache_db = self.shared_db.parent / "shared_heatmap_cache.sqlite3"
+        else:
+            # Explicit custom shared_db keeps isolated unit-test behavior unless shared_cache_db is provided
+            self.shared_cache_db = None
         self._mem: dict[str, tuple[datetime, dict[str, Any]]] = {}
 
     def get(
@@ -261,6 +270,28 @@ class HeatmapCache:
             shared_db=self.shared_db,
             max_age_sec=min(self.ttl_seconds + 60.0, max_lag_min * 60.0),
         )
+        if shared is None and self.shared_cache_db is not None:
+            mm_db = self.shared_cache_db.parent / "market_monitor.sqlite3"
+            latest = shc.read_latest_completed_snapshot(
+                tk,
+                session_date_et,
+                now_et,
+                max_age_sec=min(self.ttl_seconds + 60.0, max_lag_min * 60.0),
+                shared_db=self.shared_cache_db,
+                gex_db=self.shared_db,
+                mm_db=mm_db,
+            )
+            if latest is not None:
+                cand_payload = latest[0]
+                ok_shared, _why_shared, _ts_shared = validate_completed_heatmap_payload(
+                    cand_payload,
+                    expected_ticker=tk,
+                    session_date_et=session_date_et,
+                    now_et=now_et,
+                    max_lag_min=max_lag_min,
+                )
+                if ok_shared:
+                    shared = cand_payload
         if shared is not None:
             self._mem[tk] = (now_et, shared)
             return shared
@@ -278,6 +309,8 @@ class HeatmapCache:
         )
         if ok_rest and isinstance(payload, dict):
             self._mem[tk] = (now_et, payload)
+            if self.shared_cache_db is not None:
+                shc.put_completed_snapshot(tk, payload, now_et, source="flow_monitor", db_path=self.shared_cache_db)
             return payload
         return None
 

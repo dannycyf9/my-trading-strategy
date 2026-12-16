@@ -1513,10 +1513,12 @@ function getGexRailRows() {
         source: 'heatmap',
       });
     }
+    const isLocalSrc = active.source === 'local_cache' || active.source === 'local_live_cache';
+    const srcLabel = isLocalSrc ? '本地缓存' : '实时缓存';
     return {
       source: 'heatmap',
       title: `${(exps[0] || '').slice(5) || '0DTE'} ${opts.hmMetric.toUpperCase()}`,
-      footLeft: `±10档 (${rows.length}档)`,
+      footLeft: `${srcLabel} (${rows.length}档)`,
       rows,
     };
   }
@@ -1932,7 +1934,8 @@ async function loadHeatmap(metric, force = false) {
   if (loadBtn) loadBtn.disabled = true;
   if (opts.gexRailMode === 'table' && box) box.innerHTML = '<div class="c-muted" style="padding:8px;">加载热力图中...</div>';
   try {
-    const r = await fetch(`/api/heatmap?ticker=${encodeURIComponent(tk)}&metric=${encodeURIComponent(opts.hmMetric)}`);
+    const url = `/api/heatmap?ticker=${encodeURIComponent(tk)}&metric=${encodeURIComponent(opts.hmMetric)}${force ? '&force=1' : ''}`;
+    const r = await fetch(url);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const g = await r.json();
     heatmapFailedAt.delete(curKey);

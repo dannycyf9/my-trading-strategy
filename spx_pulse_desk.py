@@ -45,6 +45,7 @@ from desk_overlays import (
 from discord_notifier import deliver as deliver_event
 import bar_history as bh
 import research_archive as ra
+import shared_heatmap_cache as shc
 import spx_forecast
 import spx_forecast_v2
 from flow_revisions import aggregate_key, revision_rank
@@ -883,24 +884,131 @@ class PulseDeskService:
         *,
         ticker: str | None = None,
         metric: str = "gex",
+        force: bool = False,
     ) -> dict[str, Any]:
         tk = str(ticker or self.ticker or "SPX").strip().upper()
         m = metric if metric in ("gex", "vex") else "gex"
         now_m = time.monotonic()
-        cached = self._heatmap_cache.get((tk, m))
-        if cached and (now_m - cached[0]) < 60.0:
-            return cached[1]
-        raw = client.heatmap_live(tk, m)
+        if not force:
+            cached = self._heatmap_cache.get((tk, m))
+            if cached and (now_m - cached[0]) < 60.0:
+                return cached[1]
+
+        now_dt = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        sess = self.session_date_et or _latest_trading_date_et(now_dt)
+        is_today = sess == _latest_trading_date_et(now_dt)
+        state_dir = self.store.path.parent
+        shared_db = state_dir / "shared_heatmap_cache.sqlite3"
+        mm_db = state_dir / "market_monitor.sqlite3"
+        gex_db = state_dir / "gex_buyer_snapshots.sqlite3"
+        spot_ref = self.spot if tk == self.ticker else None
+
+        def _finish_grid(
+            data: dict[str, Any] | None,
+            *,
+            source_tag: str,
+            bucket_at: str | None = None,
+            cache_origin: str | None = None,
+        ) -> dict[str, Any]:
+            grid = format_heatmap_grid(data, spot_ref)
+            grid["source"] = source_tag
+            if bucket_at:
+                grid["bucket_at"] = bucket_at
+            if cache_origin:
+                grid["cache_origin"] = cache_origin
+            grid["safety"] = SAFETY_TEXT
+            grid["safety_code"] = OBSERVATION_SAFETY
+            self._heatmap_cache[(tk, m)] = (now_m, grid)
+            return grid
+
+        if m == "gex":
+            if not force:
+                found = shc.read_latest_completed_snapshot(
+                    tk,
+                    sess,
+                    now_dt,
+                    max_age_sec=360.0 if is_today else None,
+                    shared_db=shared_db,
+                    gex_db=gex_db,
+                    mm_db=mm_db,
+                )
+                if found is not None:
+                    snap_payload, bucket_iso, origin = found
+                    hm_data = shc.snapshot_payload_to_heatmap_data(snap_payload)
+                    if hm_data:
+                        return _finish_grid(
+                            hm_data,
+                            source_tag="local_cache",
+                            bucket_at=bucket_iso,
+                            cache_origin=origin,
+                        )
+
+            # On cache miss or explicit force refresh: prefer 1-unit /snapshot + write-through to shared DB
+            if hasattr(client, "heatmap_snapshot_for"):
+                try:
+                    snap_raw = client.heatmap_snapshot_for(tk)
+                except (NightwatchError, KeyError, TypeError, ValueError, AttributeError):
+                    snap_raw = None
+                if isinstance(client.monthly_remaining, int):
+                    with self._lock:
+                        self.quota_remaining = client.monthly_remaining
+                if isinstance(snap_raw, dict) and isinstance(snap_raw.get("data"), dict):
+                    cells = snap_raw["data"].get("cells")
+                    if isinstance(cells, list) and cells:
+                        shc.put_completed_snapshot(tk, snap_raw, now_dt, source="pulse_ui", db_path=shared_db)
+                        hm_data = shc.snapshot_payload_to_heatmap_data(snap_raw)
+                        if hm_data:
+                            b_iso = snap_raw["data"].get("bucket_at") or snap_raw["data"].get("generated_at")
+                            return _finish_grid(hm_data, source_tag="rest_snapshot_cached", bucket_at=b_iso)
+
+            if not force:
+                # Post-close or stale-snapshot fallback before paying 10-unit /live
+                found_any = shc.read_latest_completed_snapshot(
+                    tk,
+                    sess,
+                    now_dt,
+                    max_age_sec=None,
+                    shared_db=shared_db,
+                    gex_db=gex_db,
+                    mm_db=mm_db,
+                )
+                if found_any is not None:
+                    snap_payload, bucket_iso, origin = found_any
+                    hm_data = shc.snapshot_payload_to_heatmap_data(snap_payload)
+                    if hm_data:
+                        return _finish_grid(
+                            hm_data,
+                            source_tag="local_cache",
+                            bucket_at=bucket_iso,
+                            cache_origin=origin,
+                        )
+                live_cached = shc.read_live_matrix(tk, "gex", sess, now_dt, max_age_sec=300.0, db_path=shared_db)
+                if live_cached is not None:
+                    return _finish_grid(live_cached, source_tag="local_live_cache", cache_origin="shared_live_matrix")
+
+            raw = client.heatmap_live(tk, "gex")
+            data = raw.get("data") if isinstance(raw, dict) else None
+            if isinstance(client.monthly_remaining, int):
+                with self._lock:
+                    self.quota_remaining = client.monthly_remaining
+            if isinstance(data, dict):
+                shc.put_live_matrix(tk, "gex", sess, data, now_dt, db_path=shared_db)
+            return _finish_grid(data, source_tag="rest_live_cached")
+
+        # metric == "vex": check local live_matrices before 10-unit /live
+        if not force:
+            live_cached = shc.read_live_matrix(tk, "vex", sess, now_dt, max_age_sec=300.0, db_path=shared_db)
+            if live_cached is not None:
+                return _finish_grid(live_cached, source_tag="local_live_cache", cache_origin="shared_live_matrix")
+
+        raw = client.heatmap_live(tk, "vex")
         data = raw.get("data") if isinstance(raw, dict) else None
         if isinstance(client.monthly_remaining, int):
             with self._lock:
                 self.quota_remaining = client.monthly_remaining
-        spot_ref = self.spot if tk == self.ticker else None
-        grid = format_heatmap_grid(data, spot_ref)
-        grid["safety"] = SAFETY_TEXT
-        grid["safety_code"] = OBSERVATION_SAFETY
-        self._heatmap_cache[(tk, m)] = (now_m, grid)
-        return grid
+        if isinstance(data, dict):
+            shc.put_live_matrix(tk, "vex", sess, data, now_dt, db_path=shared_db)
+        return _finish_grid(data, source_tag="rest_live_cached")
 
     def get_volatility(
         self,
@@ -2723,10 +2831,11 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 qs = parse_qs(parsed.query or "")
                 tk = (qs.get("ticker") or [service.ticker])[0]
                 metric = (qs.get("metric") or ["gex"])[0]
+                force_q = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
                 try:
                     c = service.client or NightwatchClient()
                     service.client = c
-                    self._send_json(HTTPStatus.OK, service.get_heatmap(c, ticker=tk, metric=metric))
+                    self._send_json(HTTPStatus.OK, service.get_heatmap(c, ticker=tk, metric=metric, force=force_q))
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"available": False, "error": str(exc)})
                 return
