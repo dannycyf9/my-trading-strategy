@@ -135,8 +135,26 @@ class ResearchArchive:
     def _init_schema(self) -> None:
         with self._lock, self.conn:
             self.conn.execute("PRAGMA busy_timeout=15000")
-            self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
+            cur_mode = str(self.conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+            if cur_mode != "wal":
+                self.conn.execute("PRAGMA journal_mode=WAL")
+            existing_tables = {
+                str(r[0])
+                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            required_tables = {
+                "shards",
+                "records",
+                "daily_manifests",
+                "decision_audit",
+                "stream_health",
+                "archive_gaps",
+            }
+            if required_tables.issubset(existing_tables):
+                shard_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
+                if {"owner_pid", "lease_expires_at_utc", "lock_rel_path"}.issubset(shard_cols):
+                    return
             self.conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS shards (
@@ -1163,14 +1181,20 @@ def create_engine_archive_tap(
     root_dir: Path | str = DEFAULT_RESEARCH_DIR,
     enabled: bool = True,
     max_queue_size: int = 4096,
+    recover_orphans: bool = False,
 ) -> tuple[ResearchArchive | None, AsyncArchiveTap | None]:
-    """Instantiate archive & non-blocking tap for live engines (`--no-research-archive` opts out)."""
+    """Instantiate archive & non-blocking tap for live engines (`--no-research-archive` opts out).
+
+    Live engine startup skips blocking orphan recovery by default; run
+    `python3 research_archive.py --recover` for offline maintenance.
+    """
     if not enabled:
         return None, None
     arch = None
     try:
         arch = ResearchArchive(root_dir)
-        arch.recover_orphans()
+        if recover_orphans:
+            arch.recover_orphans()
         return arch, AsyncArchiveTap(arch, max_queue_size=max_queue_size)
     except Exception as exc:
         print(f"{engine_name} research archive disabled ({type(exc).__name__})", file=sys.stderr)

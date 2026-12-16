@@ -920,6 +920,34 @@ class ResearchArchiveTests(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
+    def test_create_engine_archive_tap_skips_recover_orphans_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "research"
+            arch_default = tap_default = None
+            arch_explicit = tap_explicit = None
+            try:
+                with patch.object(ra.ResearchArchive, "recover_orphans", autospec=True) as mock_rec:
+                    arch_default, tap_default = ra.create_engine_archive_tap("test_engine", root_dir=root)
+                    self.assertIsNotNone(arch_default)
+                    self.assertIsNotNone(tap_default)
+                    mock_rec.assert_not_called()
+
+                    arch_explicit, tap_explicit = ra.create_engine_archive_tap(
+                        "test_engine",
+                        root_dir=root,
+                        recover_orphans=True,
+                    )
+                    self.assertIsNotNone(arch_explicit)
+                    self.assertIsNotNone(tap_explicit)
+                    mock_rec.assert_called_once()
+            finally:
+                for t in (tap_default, tap_explicit):
+                    if t is not None:
+                        t.close(timeout=2.0)
+                for a in (arch_default, arch_explicit):
+                    if a is not None:
+                        a.close()
+
 
 if __name__ == "__main__":
     unittest.main()

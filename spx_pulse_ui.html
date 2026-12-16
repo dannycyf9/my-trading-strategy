@@ -181,12 +181,53 @@
     /* Main Workspace */
     .main { display: grid; grid-template-columns: 1fr 340px; flex: 1; min-height: 0; }
     .left-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--border); }
-    .chart-main { flex: 1; position: relative; min-height: 240px; overflow: hidden; }
+    .chart-stage { flex: 1; display: flex; min-height: 240px; min-width: 0; overflow: hidden; }
+    .chart-main { flex: 1; position: relative; min-width: 0; min-height: 0; overflow: hidden; }
     .ict-canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; pointer-events: none; z-index: 4; }
     .chart-label {
       position: absolute; left: 10px; top: 5px; z-index: 10; font-size: 11px;
       color: var(--muted); background: rgba(8, 13, 22, 0.82); padding: 2px 7px;
       border-radius: 4px; pointer-events: none;
+    }
+
+    /* Right Price-Aligned GEX/VEX Heatmap Rail */
+    .gex-rail {
+      flex: 0 0 236px; width: 236px; display: flex; flex-direction: column;
+      background: #090f1a; border-left: 1px solid var(--border); min-height: 0; position: relative;
+    }
+    .gex-rail.collapsed { display: none; }
+    .gex-rail-head {
+      height: 26px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 6px; background: var(--panel); border-bottom: 1px solid var(--border); flex-shrink: 0; gap: 4px;
+    }
+    .gex-rail-title {
+      font-size: 11px; font-weight: 700; color: #cbd5e1; white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .gex-rail-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+    .rail-btn {
+      background: var(--panel2); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 4px; padding: 1px 5px; font-size: 10px; font-weight: 600; cursor: pointer;
+    }
+    .rail-btn:hover { color: #f8fafc; border-color: #475569; }
+    .rail-btn.active { border-color: var(--blue); color: #93c5fd; background: rgba(59, 130, 246, 0.16); }
+    .rail-btn:disabled { opacity: 0.55; cursor: wait; }
+    .gex-rail-body { flex: 1; position: relative; min-height: 0; overflow: hidden; }
+    .gex-rail-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+    .gex-rail-canvas.dragging { cursor: grabbing; }
+    .gex-rail-table-wrap { position: absolute; inset: 0; overflow: auto; padding: 4px; background: #090f1a; }
+    .gex-rail-table-wrap .hm-table { font-size: 10px; }
+    .gex-rail-table-wrap .hm-table th, .gex-rail-table-wrap .hm-table td { padding: 2px 4px; }
+    .gex-rail-tip {
+      position: absolute; left: 6px; right: 6px; z-index: 20;
+      background: rgba(15, 23, 42, 0.96); border: 1px solid #334155; border-radius: 6px;
+      padding: 6px 8px; font-size: 10px; line-height: 1.45; color: #e2e8f0;
+      pointer-events: none; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.55);
+      font-variant-numeric: tabular-nums;
+    }
+    .gex-rail-foot {
+      height: 20px; padding: 0 6px; display: flex; align-items: center; justify-content: space-between;
+      font-size: 10px; color: var(--muted); background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0;
     }
 
     /* Bottom Tabbed Panel */
@@ -332,6 +373,7 @@
 
       <button class="btn active" id="btnVwap" onclick="toggleOverlay('showVwap')">☑ VWAP</button>
       <button class="btn active" id="btnMagnet" onclick="toggleOverlay('showMagnet')">☑ 磁吸/墙位</button>
+      <button class="btn active" id="btnGexRail" onclick="toggleOverlay('showGexRail')">☑ GEX侧栏</button>
       <button class="btn active" id="btnIct" onclick="toggleOverlay('showIct')">☑ ICT结构</button>
       <button class="btn active" id="btnLabels" onclick="toggleOverlay('showText')">☑ 信号标签</button>
       <button class="btn active" id="btnResMode" onclick="cycleResMode()">共振(≥2)</button>
@@ -358,16 +400,38 @@
 
   <div class="main">
     <div class="left-col">
-      <div class="chart-main" id="mainChartBox">
-        <div class="chart-label" id="mainChartLabel">SPX · 1m K线 + VWAP + GEX磁吸 + ICT结构 + ⚡点火</div>
-        <canvas class="ict-canvas" id="ictCanvas"></canvas>
+      <div class="chart-stage" id="chartStage">
+        <div class="chart-main" id="mainChartBox">
+          <div class="chart-label" id="mainChartLabel">SPX · 1m K线 + VWAP + GEX磁吸 + ICT结构 + ⚡点火</div>
+          <canvas class="ict-canvas" id="ictCanvas"></canvas>
+        </div>
+        <div class="gex-rail" id="gexRail">
+          <div class="gex-rail-head">
+            <span class="gex-rail-title" id="gexRailTitle">0DTE GEX</span>
+            <div class="gex-rail-actions">
+              <button class="rail-btn active" id="hmGexBtn" onclick="setGexRailMetric('gex')" title="查看 GEX 分布">GEX</button>
+              <button class="rail-btn" id="hmVexBtn" onclick="setGexRailMetric('vex')" title="查看 VEX 分布">VEX</button>
+              <button class="rail-btn active" id="hmRangeBtn" onclick="toggleGexFullRange()" title="切换价格轴包含全部 GEX 档位 / 仅自适应 K 线">全档</button>
+              <button class="rail-btn" id="hmViewBtn" onclick="toggleGexRailMode()" title="切换价格对齐柱状图 / 多到期矩阵">矩阵</button>
+              <button class="rail-btn" id="hmLoadBtn" onclick="loadHeatmap(opts.hmMetric, true)" title="刷新 ±10 档完整热力图（60s 后端缓存）">↻</button>
+            </div>
+          </div>
+          <div class="gex-rail-body" id="gexRailBody">
+            <canvas class="gex-rail-canvas" id="gexRailCanvas"></canvas>
+            <div class="gex-rail-tip" id="gexRailTip" hidden></div>
+            <div class="gex-rail-table-wrap" id="heatmapContainer" hidden></div>
+          </div>
+          <div class="gex-rail-foot" id="gexRailFoot">
+            <span id="gexRailFootLeft">Top5 实时</span>
+            <span id="gexRailFootRight">对齐价格轴</span>
+          </div>
+        </div>
       </div>
 
       <div class="bottom-tabs">
         <div class="tab-bar">
           <div class="tab-group">
             <button class="tab-btn active" id="tabBtnFlow" onclick="setBottomTab('flow')">资金流 1m + 累计净 C-P</button>
-            <button class="tab-btn" id="tabBtnHeatmap" onclick="setBottomTab('heatmap')">GEX 热力图</button>
             <button class="tab-btn" id="tabBtnVol" onclick="setBottomTab('vol')">波动率 & IV Rank</button>
             <button class="tab-btn" id="tabBtnMicro" onclick="setBottomTab('micro')">微结构同步条</button>
           </div>
@@ -376,16 +440,6 @@
 
         <div class="tab-pane active" id="paneFlow">
           <div id="flowChartBox" style="width:100%;height:100%;"></div>
-        </div>
-        <div class="tab-pane" id="paneHeatmap" style="padding:4px 8px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <span class="c-muted">围绕当前现货 ±10 档行权价 · 最近 6 个到期日（👑 为最大节点）</span>
-            <div>
-              <button class="btn active" id="hmGexBtn" onclick="loadHeatmap('gex')">GEX</button>
-              <button class="btn" id="hmVexBtn" onclick="loadHeatmap('vex')">VEX</button>
-            </div>
-          </div>
-          <div id="heatmapContainer" class="c-muted">点击载入 GEX 热力图...</div>
         </div>
         <div class="tab-pane" id="paneVol">
           <div id="volContainer" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);">点击载入波动率与 IV Rank...</div>
@@ -456,10 +510,13 @@ const opts = {
   showText: true,
   showVwap: true,
   showMagnet: true,
+  showGexRail: true,
   showIct: true,
   soundEnabled: true,
   bottomTab: 'flow',
   hmMetric: 'gex',
+  gexRailMode: 'bars',
+  gexFullRange: true,
 };
 
 let lastState = null;
@@ -474,6 +531,16 @@ let calOpen = false;
 let calDataDates = new Set();
 let calEarliest1dDate = '';
 let calLatestDate = '';
+const heatmapCache = new Map();
+const heatmapLoading = new Set();
+const heatmapFailedAt = new Map();
+let heatmapData = null;
+let heatmapDataKey = '';
+let gexRailItems = [];
+let gexRailHoverStrike = null;
+let customPriceRange = null;
+let gexRailDrag = null;
+let chartPanDrag = null;
 
 let mainChart, candleSeries, vwapLine, vwapUpLine, vwapDnLine, vwapUp2Line, vwapDn2Line;
 let flowChart, flowCallSeries, flowPutSeries, flowCumSeries;
@@ -510,6 +577,214 @@ function playBeep(kind) {
   } catch (_) {}
 }
 
+function buildCandleAutoscale(original) {
+  if (customPriceRange && customPriceRange.maxValue > customPriceRange.minValue) {
+    return {
+      priceRange: { minValue: customPriceRange.minValue, maxValue: customPriceRange.maxValue },
+      margins: { above: 0, below: 0 },
+    };
+  }
+  const res = original();
+  if (!res || !res.priceRange || opts.tf === '1d') return res;
+  if (opts.showGexRail && opts.gexFullRange) {
+    let minV = res.priceRange.minValue;
+    let maxV = res.priceRange.maxValue;
+    const info = getGexRailRows();
+    for (const r of info.rows) {
+      if (typeof r.strike === 'number' && isFinite(r.strike)) {
+        if (r.strike < minV) minV = r.strike;
+        if (r.strike > maxV) maxV = r.strike;
+      }
+    }
+    const gs = (lastState && lastState.gex_live && lastState.gex_live.summary) || {};
+    for (const px of [gs.king_strike_usd, gs.call_wall_strike_usd, gs.put_wall_strike_usd, gs.gamma_flip_usd]) {
+      const v = Number(px);
+      if (typeof px === 'number' && isFinite(v)) {
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+    const pad = Math.max(2, (maxV - minV) * 0.04);
+    return {
+      priceRange: { minValue: minV - pad, maxValue: maxV + pad },
+      margins: { above: 0, below: 0 },
+    };
+  }
+  return res;
+}
+
+function buildAuxAutoscale(original) {
+  return customPriceRange ? null : original();
+}
+
+function refreshPriceScale(immediate = false) {
+  if (mainChart) {
+    try {
+      mainChart.priceScale('right').applyOptions({
+        autoScale: true,
+        scaleMargins: customPriceRange ? { top: 0, bottom: 0 } : { top: 0.08, bottom: 0.08 },
+      });
+    } catch (_) {}
+  }
+  if (candleSeries) {
+    candleSeries.applyOptions({ autoscaleInfoProvider: buildCandleAutoscale });
+  }
+  const footRightEl = document.getElementById('gexRailFootRight');
+  if (footRightEl && opts.tf !== '1d') {
+    footRightEl.textContent = customPriceRange ? '手动范围 · 双击重置' : '滚轮缩放 · 拖动平移';
+  }
+  if (immediate) {
+    drawIctCanvas();
+    drawGexRail();
+  }
+  scheduleOverlayDraw();
+}
+
+function toggleGexFullRange() {
+  customPriceRange = null;
+  opts.gexFullRange = !opts.gexFullRange;
+  const btn = document.getElementById('hmRangeBtn');
+  if (btn) btn.classList.toggle('active', opts.gexFullRange);
+  refreshPriceScale();
+}
+
+function getCurrentVisiblePriceSpan() {
+  const mainBox = document.getElementById('mainChartBox');
+  if (!mainChart || !candleSeries || !mainBox) return null;
+  const ts = mainChart.timeScale();
+  const timeScaleH = (typeof ts.height === 'function' ? ts.height() : 26) || 26;
+  const plotH = Math.max(40, mainBox.clientHeight - timeScaleH);
+  const topPrice = candleSeries.coordinateToPrice(0);
+  const botPrice = candleSeries.coordinateToPrice(plotH);
+  if (typeof topPrice !== 'number' || typeof botPrice !== 'number' || !isFinite(topPrice) || !isFinite(botPrice) || topPrice <= botPrice) {
+    return null;
+  }
+  return { topPrice, botPrice, plotH };
+}
+
+function handleGexRailWheel(ev) {
+  if (opts.tf === '1d' || opts.gexRailMode !== 'bars') return;
+  const mainBox = document.getElementById('mainChartBox');
+  const spanInfo = getCurrentVisiblePriceSpan();
+  if (!mainBox || !spanInfo) return;
+  ev.preventDefault();
+  const { topPrice, botPrice, plotH } = spanInfo;
+  const mainRect = mainBox.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (ev.clientY - mainRect.top) / plotH));
+  const anchorPx = topPrice - ratio * (topPrice - botPrice);
+  const curSpan = topPrice - botPrice;
+  const factor = ev.deltaY > 0 ? 1.16 : (1 / 1.16);
+  const minSpan = Math.max(1, anchorPx * 0.0005);
+  const maxSpan = Math.max(50, anchorPx * 0.35);
+  const newSpan = Math.max(minSpan, Math.min(maxSpan, curSpan * factor));
+  customPriceRange = {
+    minValue: anchorPx - (1 - ratio) * newSpan,
+    maxValue: anchorPx + ratio * newSpan,
+  };
+  clearGexRailHover();
+  refreshPriceScale(true);
+}
+
+function handleGexRailPointerDown(ev) {
+  if (ev.button !== 0 || opts.tf === '1d' || opts.gexRailMode !== 'bars') return;
+  const spanInfo = getCurrentVisiblePriceSpan();
+  if (!spanInfo) return;
+  const canvas = document.getElementById('gexRailCanvas');
+  gexRailDrag = {
+    pointerId: ev.pointerId,
+    startY: ev.clientY,
+    startTop: spanInfo.topPrice,
+    startBot: spanInfo.botPrice,
+    plotH: spanInfo.plotH,
+  };
+  if (canvas) {
+    canvas.classList.add('dragging');
+    try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+  }
+  clearGexRailHover();
+}
+
+function handleGexRailPointerMove(ev) {
+  if (!gexRailDrag) return;
+  const dy = ev.clientY - gexRailDrag.startY;
+  const span = gexRailDrag.startTop - gexRailDrag.startBot;
+  const deltaPrice = (dy / Math.max(40, gexRailDrag.plotH)) * span;
+  customPriceRange = {
+    minValue: gexRailDrag.startBot + deltaPrice,
+    maxValue: gexRailDrag.startTop + deltaPrice,
+  };
+  refreshPriceScale(true);
+}
+
+function handleGexRailPointerUp(ev) {
+  if (!gexRailDrag) return;
+  const canvas = document.getElementById('gexRailCanvas');
+  if (canvas) {
+    canvas.classList.remove('dragging');
+    try { canvas.releasePointerCapture(ev.pointerId); } catch (_) {}
+  }
+  gexRailDrag = null;
+}
+
+function resetGexRailPriceRange() {
+  if (opts.tf === '1d') return;
+  customPriceRange = null;
+  refreshPriceScale();
+}
+
+function getMainPlotBounds() {
+  const mainBox = document.getElementById('mainChartBox');
+  if (!mainBox || !mainChart) return null;
+  const ts = mainChart.timeScale();
+  const rightScaleW = (typeof mainChart.priceScale('right')?.width === 'function' ? mainChart.priceScale('right').width() : 68) || 68;
+  const timeScaleH = (typeof ts.height === 'function' ? ts.height() : 26) || 26;
+  const plotW = Math.max(0, mainBox.clientWidth - rightScaleW);
+  const plotH = Math.max(0, mainBox.clientHeight - timeScaleH);
+  return { mainBox, mainRect: mainBox.getBoundingClientRect(), plotW, plotH };
+}
+
+function handleChartPanDown(ev) {
+  if (ev.button !== 0 || opts.tf === '1d') return;
+  const bounds = getMainPlotBounds();
+  if (!bounds) return;
+  const lx = ev.clientX - bounds.mainRect.left;
+  const ly = ev.clientY - bounds.mainRect.top;
+  if (lx < 0 || lx >= bounds.plotW || ly < 0 || ly >= bounds.plotH) return;
+  const spanInfo = getCurrentVisiblePriceSpan();
+  if (!spanInfo) return;
+  chartPanDrag = {
+    pointerId: ev.pointerId,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    startTop: spanInfo.topPrice,
+    startBot: spanInfo.botPrice,
+    plotH: spanInfo.plotH,
+    verticalEngaged: false,
+  };
+}
+
+function handleChartPanMove(ev) {
+  if (!chartPanDrag || ev.pointerId !== chartPanDrag.pointerId) return;
+  const dy = ev.clientY - chartPanDrag.startY;
+  if (!chartPanDrag.verticalEngaged) {
+    if (Math.abs(dy) < 3) return;
+    chartPanDrag.verticalEngaged = true;
+  }
+  const span = chartPanDrag.startTop - chartPanDrag.startBot;
+  const deltaPrice = (dy / Math.max(40, chartPanDrag.plotH)) * span;
+  customPriceRange = {
+    minValue: chartPanDrag.startBot + deltaPrice,
+    maxValue: chartPanDrag.startTop + deltaPrice,
+  };
+  refreshPriceScale(true);
+}
+
+function handleChartPanUp(ev) {
+  if (!chartPanDrag || ev.pointerId !== chartPanDrag.pointerId) return;
+  chartPanDrag = null;
+  scheduleOverlayDraw();
+}
+
 function initCharts() {
   if (!window.LightweightCharts) return;
   const commonOpts = {
@@ -521,6 +796,7 @@ function initCharts() {
     },
     localization: { timeFormatter: (t) => formatChartTime(t, true) },
     rightPriceScale: { borderColor: '#1d2a42', minimumWidth: 68 },
+    handleScale: { axisPressedMouseMove: { time: true, price: true }, mouseWheel: true, pinch: true },
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
   };
 
@@ -529,12 +805,13 @@ function initCharts() {
   candleSeries = mainChart.addCandlestickSeries({
     upColor: '#10b981', downColor: '#ef4444', borderVisible: false,
     wickUpColor: '#10b981', wickDownColor: '#ef4444',
+    autoscaleInfoProvider: buildCandleAutoscale,
   });
-  vwapLine = mainChart.addLineSeries({ color: '#22d3ee', lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
-  vwapUpLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
-  vwapDnLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false });
-  vwapUp2Line = mainChart.addLineSeries({ color: 'rgba(129,140,248,0.40)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
-  vwapDn2Line = mainChart.addLineSeries({ color: 'rgba(129,140,248,0.40)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false });
+  vwapLine = mainChart.addLineSeries({ color: '#22d3ee', lineWidth: 2, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: buildAuxAutoscale });
+  vwapUpLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: buildAuxAutoscale });
+  vwapDnLine = mainChart.addLineSeries({ color: 'rgba(34,211,238,0.45)', lineWidth: 1, lineStyle: 2, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: buildAuxAutoscale });
+  vwapUp2Line = mainChart.addLineSeries({ color: 'rgba(129,140,248,0.40)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: buildAuxAutoscale });
+  vwapDn2Line = mainChart.addLineSeries({ color: 'rgba(129,140,248,0.40)', lineWidth: 1, lineStyle: 3, priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: buildAuxAutoscale });
 
   const flowBox = document.getElementById('flowChartBox');
   flowChart = LightweightCharts.createChart(flowBox, {
@@ -568,12 +845,44 @@ function initCharts() {
   syncLogical(mainChart, [flowChart, miniChart]);
   syncLogical(flowChart, [mainChart, miniChart]);
 
-  new ResizeObserver(() => {
+  const ro = new ResizeObserver(() => {
     if (mainChart) mainChart.resize(mainBox.clientWidth, mainBox.clientHeight);
     if (flowChart && opts.bottomTab === 'flow') flowChart.resize(flowBox.clientWidth, flowBox.clientHeight);
     if (miniChart && opts.bottomTab === 'micro') miniChart.resize(miniBox.clientWidth, miniBox.clientHeight);
     scheduleOverlayDraw();
-  }).observe(document.querySelector('.left-col'));
+  });
+  ro.observe(document.querySelector('.left-col'));
+  ro.observe(mainBox);
+
+  // Free 2D chart pan (time + price preserving exact vertical span) & GEX rail resync
+  mainBox.addEventListener('pointerdown', handleChartPanDown);
+  window.addEventListener('pointermove', handleChartPanMove);
+  window.addEventListener('pointerup', handleChartPanUp);
+  window.addEventListener('pointercancel', handleChartPanUp);
+  mainBox.addEventListener('pointermove', (e) => { if (e.buttons > 0) scheduleOverlayDraw(); });
+  mainBox.addEventListener('pointerup', () => scheduleOverlayDraw());
+  mainBox.addEventListener('wheel', () => scheduleOverlayDraw(), { passive: true });
+  mainBox.addEventListener('dblclick', (e) => {
+    const bounds = getMainPlotBounds();
+    const onPriceAxis = bounds ? (e.clientX - bounds.mainRect.left) >= bounds.plotW : false;
+    if (customPriceRange || onPriceAxis) {
+      resetGexRailPriceRange();
+    } else {
+      scheduleOverlayDraw();
+    }
+  });
+
+  const railCanvas = document.getElementById('gexRailCanvas');
+  if (railCanvas) {
+    railCanvas.addEventListener('wheel', handleGexRailWheel, { passive: false });
+    railCanvas.addEventListener('pointerdown', handleGexRailPointerDown);
+    railCanvas.addEventListener('pointermove', handleGexRailPointerMove);
+    railCanvas.addEventListener('pointerup', handleGexRailPointerUp);
+    railCanvas.addEventListener('pointercancel', handleGexRailPointerUp);
+    railCanvas.addEventListener('dblclick', resetGexRailPriceRange);
+    railCanvas.addEventListener('mousemove', handleGexRailMouseMove);
+    railCanvas.addEventListener('mouseleave', clearGexRailHover);
+  }
 }
 
 let overlayRaf = 0;
@@ -583,6 +892,7 @@ function scheduleOverlayDraw() {
     overlayRaf = requestAnimationFrame(() => {
       overlayRaf = 0;
       drawIctCanvas();
+      drawGexRail();
     });
   });
 }
@@ -880,9 +1190,10 @@ function applyDefaultViewport(n) {
 
 function resetViewport() {
   if (!lastState) return;
+  customPriceRange = null;
   const candles = getActiveCandles(lastState);
   applyDefaultViewport(candles.length);
-  scheduleOverlayDraw();
+  refreshPriceScale();
 }
 
 function getActiveCandles(state) {
@@ -914,13 +1225,21 @@ function renderState(state) {
   const ctxKey = `${state.mode}|${state.ticker}|${state.session_date_et}`;
   if (lastContextKey !== null && ctxKey !== lastContextKey) {
     needsViewportReset = true;
-    document.getElementById('heatmapContainer').dataset.loaded = '';
+    customPriceRange = null;
+    heatmapCache.clear();
+    heatmapFailedAt.clear();
+    heatmapData = null;
+    heatmapDataKey = '';
+    gexRailItems = [];
+    clearGexRailHover();
+    const hmBox = document.getElementById('heatmapContainer');
+    if (hmBox) hmBox.dataset.loaded = '';
     document.getElementById('volContainer').dataset.loaded = '';
-    if (opts.bottomTab === 'heatmap') loadHeatmap(opts.hmMetric);
     if (opts.bottomTab === 'vol') loadVolatility();
   }
   lastContextKey = ctxKey;
   lastState = state;
+  ensureHeatmapLoaded(opts.hmMetric);
 
   const tk = state.ticker || 'SPX';
   renderWatchlist(state);
@@ -1114,10 +1433,12 @@ function jumpToTime(sec) {
 function setTimeframe(tf) {
   opts.tf = tf;
   needsViewportReset = true;
+  customPriceRange = null;
   ['1m', '5m', '15m', '1d'].forEach((k) => document.getElementById('tf' + k).classList.toggle('active', tf === k));
   const tk = (lastState && lastState.ticker) || 'SPX';
   document.getElementById('mainChartLabel').textContent = `${tk} · ${tf.toUpperCase()} K线 + VWAP + GEX磁吸 + ICT结构 + ⚡点火`;
   if (lastState) renderState(lastState);
+  refreshPriceScale();
 }
 
 function cycleResMode() {
@@ -1135,6 +1456,7 @@ function toggleOverlay(key) {
   const mapBtn = {
     showVwap: ['btnVwap', 'VWAP'],
     showMagnet: ['btnMagnet', '磁吸/墙位'],
+    showGexRail: ['btnGexRail', 'GEX侧栏'],
     showIct: ['btnIct', 'ICT结构'],
     showText: ['btnLabels', '信号标签'],
   };
@@ -1145,53 +1467,492 @@ function toggleOverlay(key) {
     el.classList.toggle('active', opts[key]);
   }
   document.getElementById('btnSound').classList.toggle('active', opts.soundEnabled);
+  if (key === 'showGexRail') {
+    const rail = document.getElementById('gexRail');
+    const mainBox = document.getElementById('mainChartBox');
+    customPriceRange = null;
+    if (rail) rail.classList.toggle('collapsed', !opts.showGexRail);
+    if (!opts.showGexRail) clearGexRailHover();
+    else ensureHeatmapLoaded(opts.hmMetric);
+    if (mainChart && mainBox) mainChart.resize(mainBox.clientWidth, mainBox.clientHeight);
+    refreshPriceScale();
+    return;
+  }
   if (lastState) renderState(lastState);
 }
 
 function setBottomTab(tab) {
   opts.bottomTab = tab;
-  const tabs = [['flow', 'tabBtnFlow', 'paneFlow'], ['heatmap', 'tabBtnHeatmap', 'paneHeatmap'], ['vol', 'tabBtnVol', 'paneVol'], ['micro', 'tabBtnMicro', 'paneMicro']];
+  const tabs = [['flow', 'tabBtnFlow', 'paneFlow'], ['vol', 'tabBtnVol', 'paneVol'], ['micro', 'tabBtnMicro', 'paneMicro']];
   for (const [k, btnId, paneId] of tabs) {
     document.getElementById(btnId).classList.toggle('active', tab === k);
     document.getElementById(paneId).classList.toggle('active', tab === k);
   }
-  if (tab === 'heatmap' && !document.getElementById('heatmapContainer').dataset.loaded) loadHeatmap(opts.hmMetric);
   if (tab === 'vol' && !document.getElementById('volContainer').dataset.loaded) loadVolatility();
   setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
 }
 
-async function loadHeatmap(metric) {
-  opts.hmMetric = metric;
-  document.getElementById('hmGexBtn').classList.toggle('active', metric === 'gex');
-  document.getElementById('hmVexBtn').classList.toggle('active', metric === 'vex');
-  const box = document.getElementById('heatmapContainer');
-  box.textContent = '加载热力图中...';
+function getGexRailRows() {
   const tk = (lastState && lastState.ticker) || 'SPX';
+  const curKey = `${tk}|${opts.hmMetric}`;
+  const active = heatmapCache.get(curKey) || (heatmapDataKey === curKey ? heatmapData : null);
+  if (active && active.available && Array.isArray(active.rows) && active.rows.length) {
+    const exps = Array.isArray(active.expirations) ? active.expirations : [];
+    const rows = [];
+    for (const r of active.rows) {
+      const cells = Array.isArray(r.cells) ? r.cells : [];
+      let chosen = cells.find((c) => c && c.net_usd != null && isFinite(Number(c.net_usd)));
+      if (!chosen) continue;
+      rows.push({
+        strike: Number(r.strike),
+        val: Number(chosen.net_usd),
+        isKing: cells.some((c) => c && c.is_king),
+        nodeType: cells.some((c) => c && c.is_king) ? 'king' : '',
+        cells,
+        expirations: exps,
+        source: 'heatmap',
+      });
+    }
+    return {
+      source: 'heatmap',
+      title: `${(exps[0] || '').slice(5) || '0DTE'} ${opts.hmMetric.toUpperCase()}`,
+      footLeft: `±10档 (${rows.length}档)`,
+      rows,
+    };
+  }
+  if (opts.hmMetric === 'gex') {
+    const strikes = ((lastState && lastState.gex_live && lastState.gex_live.strikes) || [])
+      .filter((s) => s && s.strike_usd != null && s.net_gex_usd != null && isFinite(Number(s.net_gex_usd)))
+      .map((s) => ({
+        strike: Number(s.strike_usd),
+        val: Number(s.net_gex_usd),
+        isKing: s.node_type === 'king',
+        nodeType: s.node_type || '',
+        rank: s.rank,
+        source: 'gex_live',
+      }));
+    return {
+      source: 'gex_live',
+      title: '0DTE GEX',
+      footLeft: strikes.length ? `Top${strikes.length} 实时 · 点 ±10档` : '等待 GEX...',
+      rows: strikes,
+    };
+  }
+  return {
+    source: 'unloaded_vex',
+    title: '0DTE VEX',
+    footLeft: '点 ±10档 加载 VEX',
+    rows: [],
+  };
+}
+
+function drawGexRail() {
+  const rail = document.getElementById('gexRail');
+  const body = document.getElementById('gexRailBody');
+  const canvas = document.getElementById('gexRailCanvas');
+  const mainBox = document.getElementById('mainChartBox');
+  if (!rail || !body || !canvas || !mainBox || !opts.showGexRail || opts.gexRailMode !== 'bars') return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const w = body.clientWidth;
+  const h = body.clientHeight;
+  if (w <= 20 || h <= 20) return;
+  const targetW = Math.round(w * dpr);
+  const targetH = Math.round(h * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH || canvas.style.width !== `${w}px`) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const info = getGexRailRows();
+  const titleEl = document.getElementById('gexRailTitle');
+  const footLeftEl = document.getElementById('gexRailFootLeft');
+  const footRightEl = document.getElementById('gexRailFootRight');
+  if (titleEl) titleEl.textContent = info.title;
+  if (footLeftEl) footLeftEl.textContent = info.footLeft;
+
+  const drawEmptyMsg = (msg) => {
+    gexRailItems = [];
+    ctx.fillStyle = '#64748b';
+    ctx.font = '11px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(msg, w / 2, h / 2);
+  };
+
+  if (opts.tf === '1d') {
+    if (footRightEl) footRightEl.textContent = '1D无价格轴对齐';
+    drawEmptyMsg('日线请切 1m/5m/15m 或点「矩阵」');
+    return;
+  }
+  if (!lastState || !mainChart || !candleSeries) {
+    drawEmptyMsg('等待图表就绪...');
+    return;
+  }
+  if (footRightEl) {
+    footRightEl.textContent = customPriceRange ? '手动范围 · 双击重置' : '滚轮缩放 · 拖动平移';
+  }
+
+  if (info.source === 'unloaded_vex') {
+    drawEmptyMsg('点击 ±10档 加载 VEX');
+    return;
+  }
+  if (!info.rows.length) {
+    drawEmptyMsg('暂无 GEX 档位数据');
+    return;
+  }
+
+  const mainRect = mainBox.getBoundingClientRect();
+  const bodyRect = body.getBoundingClientRect();
+  const yOffset = bodyRect.top - mainRect.top;
+  const ts = mainChart.timeScale();
+  const timeScaleH = (typeof ts.height === 'function' ? ts.height() : 26) || 26;
+  const plotBottom = Math.min(h, (mainBox.clientHeight - timeScaleH) - yOffset);
+  if (plotBottom <= 20) {
+    gexRailItems = [];
+    return;
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, w, plotBottom);
+  ctx.clip();
+
+  const barLeft = 8;
+  const barRight = Math.max(86, w - 102);
+  const zeroX = barLeft + (barRight - barLeft) * 0.5;
+  const halfTrack = Math.max(24, (barRight - barLeft) * 0.5 - 3);
+
+  // Center zero axis
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(zeroX, 0);
+  ctx.lineTo(zeroX, plotBottom);
+  ctx.stroke();
+
+  // Helper to map strike price -> rail canvas Y
+  const toY = (p) => {
+    if (typeof p !== 'number' || !isFinite(p)) return null;
+    const rawY = candleSeries.priceToCoordinate(p);
+    return rawY === null ? null : rawY - yOffset;
+  };
+
+  // Subtle horizontal reference hairlines matching main chart price lines
+  const gs = (lastState.gex_live && lastState.gex_live.summary) || {};
+  const refs = [
+    { px: lastState.spot, col: 'rgba(34, 211, 238, 0.72)', dash: [3, 3], tag: 'Spot' },
+    { px: gs.gamma_flip_usd, col: 'rgba(245, 158, 11, 0.5)', dash: [2, 3], tag: 'Flip' },
+    { px: gs.call_wall_strike_usd, col: 'rgba(239, 68, 68, 0.45)', dash: [2, 3], tag: 'CW' },
+    { px: gs.put_wall_strike_usd, col: 'rgba(16, 185, 129, 0.45)', dash: [2, 3], tag: 'PW' },
+  ];
+  ctx.font = '9px -apple-system, BlinkMacSystemFont, monospace';
+  ctx.textBaseline = 'bottom';
+  ctx.textAlign = 'left';
+  for (const ref of refs) {
+    const ry = toY(Number(ref.px));
+    if (ry === null || ry < 4 || ry > plotBottom - 4) continue;
+    ctx.save();
+    ctx.strokeStyle = ref.col;
+    ctx.lineWidth = 1;
+    ctx.setLineDash(ref.dash);
+    ctx.beginPath();
+    ctx.moveTo(0, ry);
+    ctx.lineTo(barRight, ry);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = ref.col;
+    ctx.fillText(ref.tag, 2, ry - 1);
+    ctx.restore();
+  }
+
+  const mapped = [];
+  let aboveCount = 0;
+  let belowCount = 0;
+  for (const row of info.rows) {
+    const y = toY(row.strike);
+    if (y === null) continue;
+    if (y < 4) { aboveCount++; continue; }
+    if (y > plotBottom - 4) { belowCount++; continue; }
+    mapped.push({ ...row, y });
+  }
+  mapped.sort((a, b) => a.y - b.y);
+
+  let minGap = 18;
+  for (let i = 1; i < mapped.length; i++) {
+    const g = mapped[i].y - mapped[i - 1].y;
+    if (g > 1 && g < minGap) minGap = g;
+  }
+  const barH = Math.max(4, Math.min(13, Math.floor(minGap * 0.72)));
+  const maxAbs = Math.max(...info.rows.map((r) => Math.abs(r.val)), 1);
+
+  const rendered = [];
+  for (const item of mapped) {
+    const ratio = Math.min(1, Math.abs(item.val) / maxAbs);
+    const len = Math.max(4, Math.round(ratio * halfTrack));
+    const isPos = item.val >= 0;
+    const isHovered = gexRailHoverStrike !== null && Number(gexRailHoverStrike) === Number(item.strike);
+    const bx = isPos ? zeroX : zeroX - len;
+    const by = Math.round(item.y - barH / 2);
+
+    if (isHovered) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.14)';
+      ctx.fillRect(0, item.y - Math.max(7, barH / 2 + 2), w, Math.max(14, barH + 4));
+    }
+    ctx.fillStyle = isPos ? (isHovered ? 'rgba(16, 185, 129, 0.94)' : 'rgba(16, 185, 129, 0.76)')
+                          : (isHovered ? 'rgba(239, 68, 68, 0.94)' : 'rgba(239, 68, 68, 0.76)');
+    ctx.fillRect(bx, by, len, barH);
+    ctx.strokeStyle = item.isKing ? '#facc15' : (isPos ? '#34d399' : '#f87171');
+    ctx.lineWidth = item.isKing || isHovered ? 1.4 : 0.75;
+    ctx.strokeRect(bx, by, len, barH);
+
+    rendered.push({ ...item, barH });
+  }
+  gexRailItems = rendered;
+
+  // Non-overlapping labels on right column (hover -> king -> magnitude desc)
+  const labelPriority = [...rendered].sort((a, b) => {
+    const aHov = (gexRailHoverStrike !== null && Number(gexRailHoverStrike) === Number(a.strike)) ? 1 : 0;
+    const bHov = (gexRailHoverStrike !== null && Number(gexRailHoverStrike) === Number(b.strike)) ? 1 : 0;
+    if (aHov !== bHov) return bHov - aHov;
+    if (a.isKing !== b.isKing) return (b.isKing ? 1 : 0) - (a.isKing ? 1 : 0);
+    return Math.abs(b.val) - Math.abs(a.val);
+  });
+  const usedYs = [];
+  ctx.font = '10px -apple-system, BlinkMacSystemFont, "SF Pro Text", monospace';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  for (const item of labelPriority) {
+    if (item.y < 8 || item.y > plotBottom - 8) continue;
+    if (usedYs.some((py) => Math.abs(py - item.y) < 13)) continue;
+    usedYs.push(item.y);
+    const strikeStr = Number.isInteger(item.strike) ? String(item.strike) : item.strike.toFixed(1);
+    const prefix = item.isKing ? '👑' : '';
+    const isHovered = gexRailHoverStrike !== null && Number(gexRailHoverStrike) === Number(item.strike);
+    ctx.fillStyle = item.isKing ? '#fde047' : (isHovered ? '#ffffff' : '#cbd5e1');
+    ctx.fillText(`${prefix}${strikeStr}`, barRight + 5, item.y);
+    ctx.fillStyle = item.val >= 0 ? '#34d399' : '#f87171';
+    ctx.textAlign = 'right';
+    ctx.fillText(fmtUsd(item.val), w - 5, item.y);
+    ctx.textAlign = 'left';
+  }
+
+  // Offscreen range indicators
+  ctx.font = '9px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.textAlign = 'center';
+  if (aboveCount > 0) {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.fillRect(w / 2 - 28, 2, 56, 13);
+    ctx.fillStyle = '#93c5fd';
+    ctx.fillText(`▲ 还有 ${aboveCount} 档`, w / 2, 8.5);
+  }
+  if (belowCount > 0) {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    ctx.fillRect(w / 2 - 28, plotBottom - 15, 56, 13);
+    ctx.fillStyle = '#93c5fd';
+    ctx.fillText(`▼ 还有 ${belowCount} 档`, w / 2, plotBottom - 8.5);
+  }
+  ctx.restore();
+}
+
+function handleGexRailMouseMove(ev) {
+  if (gexRailDrag) return;
+  const canvas = document.getElementById('gexRailCanvas');
+  const tip = document.getElementById('gexRailTip');
+  const body = document.getElementById('gexRailBody');
+  if (!canvas || !tip || !body || !gexRailItems.length || opts.gexRailMode !== 'bars') {
+    clearGexRailHover();
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const mouseY = ev.clientY - rect.top;
+  let best = null;
+  let bestDist = Infinity;
+  for (const item of gexRailItems) {
+    const d = Math.abs(mouseY - item.y);
+    const tol = Math.max(8, (item.barH || 8) * 0.85);
+    if (d <= tol && d < bestDist) {
+      bestDist = d;
+      best = item;
+    }
+  }
+  if (!best) {
+    if (gexRailHoverStrike !== null) {
+      gexRailHoverStrike = null;
+      drawGexRail();
+    }
+    tip.hidden = true;
+    return;
+  }
+  if (gexRailHoverStrike !== best.strike) {
+    gexRailHoverStrike = best.strike;
+    drawGexRail();
+  }
+  const metricLabel = opts.hmMetric.toUpperCase();
+  const spot = lastState && lastState.spot ? Number(lastState.spot) : null;
+  const distStr = spot ? `${(((best.strike - spot) / spot) * 100 >= 0 ? '+' : '')}${(((best.strike - spot) / spot) * 100).toFixed(2)}%` : '--';
+  const nodeBadge = best.isKing ? ' <span style="color:#facc15;">👑 King</span>' : (best.nodeType ? ` [${best.nodeType}]` : '');
+  let html = `<div style="font-weight:700;margin-bottom:2px;">Strike ${best.strike}${nodeBadge} <span class="c-muted">(${distStr})</span></div>`;
+  html += `<div>当期 ${metricLabel}: <span class="${best.val >= 0 ? 'c-bull' : 'c-bear'}">${fmtUsd(best.val)}</span></div>`;
+  if (Array.isArray(best.cells) && Array.isArray(best.expirations) && best.cells.length > 1) {
+    const extras = [];
+    for (let i = 1; i < Math.min(4, best.cells.length); i++) {
+      const c = best.cells[i];
+      if (c && c.net_usd != null) extras.push(`${String(best.expirations[i] || '').slice(5)} ${fmtUsd(c.net_usd)}`);
+    }
+    if (extras.length) html += `<div class="c-muted" style="margin-top:2px;">${extras.join(' · ')}</div>`;
+  }
+  tip.innerHTML = html;
+  tip.hidden = false;
+  const bodyH = body.clientHeight;
+  const tipH = tip.offsetHeight || 54;
+  const topPos = (best.y + tipH + 14 < bodyH) ? Math.max(4, best.y + 10) : Math.max(4, best.y - tipH - 10);
+  tip.style.top = `${Math.round(topPos)}px`;
+}
+
+function clearGexRailHover() {
+  const tip = document.getElementById('gexRailTip');
+  if (tip) tip.hidden = true;
+  if (gexRailHoverStrike !== null) {
+    gexRailHoverStrike = null;
+    drawGexRail();
+  }
+}
+
+function setGexRailMetric(metric) {
+  opts.hmMetric = metric === 'vex' ? 'vex' : 'gex';
+  document.getElementById('hmGexBtn').classList.toggle('active', opts.hmMetric === 'gex');
+  document.getElementById('hmVexBtn').classList.toggle('active', opts.hmMetric === 'vex');
+  clearGexRailHover();
+  const tk = (lastState && lastState.ticker) || 'SPX';
+  const curKey = `${tk}|${opts.hmMetric}`;
+  if (heatmapCache.has(curKey)) {
+    const cached = heatmapCache.get(curKey);
+    heatmapData = cached;
+    heatmapDataKey = curKey;
+    renderHeatmapTable(cached);
+    drawGexRail();
+    return;
+  }
+  if (opts.hmMetric === 'vex' || opts.gexRailMode === 'table') {
+    loadHeatmap(opts.hmMetric, false);
+  } else {
+    drawGexRail();
+  }
+}
+
+function toggleGexRailMode() {
+  opts.gexRailMode = opts.gexRailMode === 'bars' ? 'table' : 'bars';
+  const isTable = opts.gexRailMode === 'table';
+  const btn = document.getElementById('hmViewBtn');
+  const canvas = document.getElementById('gexRailCanvas');
+  const box = document.getElementById('heatmapContainer');
+  clearGexRailHover();
+  if (btn) {
+    btn.textContent = isTable ? '对齐' : '矩阵';
+    btn.classList.toggle('active', isTable);
+  }
+  if (canvas) canvas.hidden = isTable;
+  if (box) box.hidden = !isTable;
+  if (isTable) {
+    const tk = (lastState && lastState.ticker) || 'SPX';
+    const curKey = `${tk}|${opts.hmMetric}`;
+    if (heatmapCache.has(curKey)) {
+      renderHeatmapTable(heatmapCache.get(curKey));
+    } else {
+      loadHeatmap(opts.hmMetric, false);
+    }
+  } else {
+    drawGexRail();
+  }
+}
+
+function renderHeatmapTable(g) {
+  const box = document.getElementById('heatmapContainer');
+  if (!box) return;
+  if (!g || !g.available) {
+    box.innerHTML = `<div class="c-muted" style="padding:8px;">${(g && g.error) || '当前标的暂无热力图数据'}</div>`;
+    return;
+  }
+  const spot = g.spot_usd || 0;
+  let closestStrike = null, bestDist = Infinity;
+  for (const row of g.rows) {
+    const d = Math.abs(row.strike - spot);
+    if (d < bestDist) { bestDist = d; closestStrike = row.strike; }
+  }
+  let html = `<table class="hm-table"><thead><tr><th>Strike</th>${g.expirations.map((e) => `<th>${e.slice(5)}</th>`).join('')}</tr></thead><tbody>`;
+  for (const row of g.rows) {
+    html += `<tr class="${row.strike === closestStrike ? 'hm-spot-row' : ''}"><th>${row.strike}${row.strike === closestStrike ? ' ◀' : ''}</th>`;
+    for (const c of row.cells) {
+      if (c.net_usd === null) { html += '<td style="color:#334155;">--</td>'; continue; }
+      const alpha = 0.08 + 0.52 * c.intensity;
+      const bg = c.net_usd >= 0 ? `rgba(16,185,129,${alpha})` : `rgba(239,68,68,${alpha})`;
+      html += `<td style="background:${bg};color:#f8fafc;">${c.is_king ? '👑' : ''}${fmtUsd(c.net_usd)}</td>`;
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table>';
+  box.innerHTML = html;
+}
+
+function ensureHeatmapLoaded(metric) {
+  if (!opts.showGexRail) return;
+  const tk = (lastState && lastState.ticker) || 'SPX';
+  const m = metric === 'vex' ? 'vex' : 'gex';
+  const key = `${tk}|${m}`;
+  if (heatmapCache.has(key) || heatmapLoading.has(key)) return;
+  const failedAt = heatmapFailedAt.get(key);
+  if (failedAt && (Date.now() - failedAt) < 30000) return;
+  loadHeatmap(m, false);
+}
+
+async function loadHeatmap(metric, force = false) {
+  opts.hmMetric = metric === 'vex' ? 'vex' : 'gex';
+  document.getElementById('hmGexBtn').classList.toggle('active', opts.hmMetric === 'gex');
+  document.getElementById('hmVexBtn').classList.toggle('active', opts.hmMetric === 'vex');
+  const tk = (lastState && lastState.ticker) || 'SPX';
+  const curKey = `${tk}|${opts.hmMetric}`;
+  if (!force && heatmapCache.has(curKey)) {
+    const cached = heatmapCache.get(curKey);
+    heatmapData = cached;
+    heatmapDataKey = curKey;
+    renderHeatmapTable(cached);
+    drawGexRail();
+    return;
+  }
+  if (!force && heatmapLoading.has(curKey)) return;
+  heatmapLoading.add(curKey);
+  const loadBtn = document.getElementById('hmLoadBtn');
+  const box = document.getElementById('heatmapContainer');
+  if (loadBtn) loadBtn.disabled = true;
+  if (opts.gexRailMode === 'table' && box) box.innerHTML = '<div class="c-muted" style="padding:8px;">加载热力图中...</div>';
   try {
-    const r = await fetch(`/api/heatmap?ticker=${encodeURIComponent(tk)}&metric=${encodeURIComponent(metric)}`);
+    const r = await fetch(`/api/heatmap?ticker=${encodeURIComponent(tk)}&metric=${encodeURIComponent(opts.hmMetric)}`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const g = await r.json();
-    box.dataset.loaded = '1';
-    if (!g.available) { box.textContent = g.error || '当前标的暂无热力图数据'; return; }
-    const spot = g.spot_usd || 0;
-    let closestStrike = null, bestDist = Infinity;
-    for (const row of g.rows) {
-      const d = Math.abs(row.strike - spot);
-      if (d < bestDist) { bestDist = d; closestStrike = row.strike; }
+    heatmapFailedAt.delete(curKey);
+    heatmapCache.set(curKey, g);
+    const activeKey = `${(lastState && lastState.ticker) || 'SPX'}|${opts.hmMetric}`;
+    if (curKey === activeKey) {
+      heatmapData = g;
+      heatmapDataKey = curKey;
+      if (box) box.dataset.loaded = '1';
+      renderHeatmapTable(g);
+      refreshPriceScale();
     }
-    let html = `<table class="hm-table"><thead><tr><th>Strike</th>${g.expirations.map((e) => `<th>${e.slice(5)}</th>`).join('')}</tr></thead><tbody>`;
-    for (const row of g.rows) {
-      html += `<tr class="${row.strike === closestStrike ? 'hm-spot-row' : ''}"><th>${row.strike}${row.strike === closestStrike ? ' ◀' : ''}</th>`;
-      for (const c of row.cells) {
-        if (c.net_usd === null) { html += '<td style="color:#334155;">--</td>'; continue; }
-        const alpha = 0.08 + 0.52 * c.intensity;
-        const bg = c.net_usd >= 0 ? `rgba(16,185,129,${alpha})` : `rgba(239,68,68,${alpha})`;
-        html += `<td style="background:${bg};color:#f8fafc;">${c.is_king ? '👑 ' : ''}${fmtUsd(c.net_usd)}</td>`;
-      }
-      html += '</tr>';
-    }
-    html += '</tbody></table>';
-    box.innerHTML = html;
-  } catch (e) { box.textContent = '热力图加载失败: ' + e; }
+  } catch (e) {
+    heatmapFailedAt.set(curKey, Date.now());
+    if (opts.gexRailMode === 'table' && box) box.innerHTML = `<div class="c-muted" style="padding:8px;">热力图加载失败: ${e}</div>`;
+    drawGexRail();
+  } finally {
+    heatmapLoading.delete(curKey);
+    if (loadBtn) loadBtn.disabled = false;
+  }
 }
 
 async function loadVolatility() {
