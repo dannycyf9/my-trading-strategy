@@ -1,7 +1,7 @@
 """Pure deterministic Stage-A computation engine for SPX tail observation.
 
 Zero I/O, zero network, zero wall-clock calls. All time comparisons operate on
-explicit UTC timestamps and caller-provided `issued_at_utc` cutoffs.
+explicit UTC timestamps and caller-provided `issued_at` cutoffs.
 
 Observational prototype only: does NOT score CALL/PUT votes, produce trading
 signals, simulate option P&L, or infer official exchange MOC imbalance.
@@ -16,13 +16,34 @@ import math
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from flow_revisions import aggregate_key, revision_rank
+from flow_revisions import revision_rank
 from flow_strategy import parse_occ_symbol
 import market_calendar as mcal
 
+ET = ZoneInfo("America/New_York")
+UTC = timezone.utc
+
+VERSION = "spx_tail_observer_a1"
+ISSUE_GRACE_SEC = 3.0
+MAX_DELAY_SEC = 2.0
+MAX_QUOTE_AGE_SEC = 2.0
+MAX_LEG_SYNC_SEC = 2.0
+MAX_ATM_DISTANCE_PTS = 5.0
+QUOTE_RECOVERY_WINDOW_SEC = 60.0
+
+PREVIEW_CHECKPOINTS = ("CP_51", "CP_55", "CP_61")
+ALL_CHECKPOINTS = ("CP_50", "CP_51", "CP_52", "CP_55", "CP_56", "CP_57", "CP_59", "CP_61")
+
+STAGE_A_DISCLAIMER = "Stage A 仅作研究采样与质量观测，不生成方向预测、期权收益或交易信号。"
+
+
+def flow_aggregate_key(row: dict[str, Any]) -> str:
+    """Resolve canonical Flow aggregate key including `trade_id` alias."""
+    return str(row.get("aggregate_id") or row.get("id") or row.get("trade_id") or "").strip()
+
 
 def flow_revision_rank(row: dict[str, Any]) -> tuple[int, int, int]:
-    """Normalize Flow WS/REST revision & withdrawal fields before calling `revision_rank`."""
+    """Normalize Flow WS/REST revision & withdrawal fields before delegating to `revision_rank`."""
     seq = row.get("revision_seq")
     if seq is None:
         seq = row.get("revisionSeq")
@@ -50,21 +71,6 @@ def flow_revision_rank(row: dict[str, Any]) -> tuple[int, int, int]:
         "kind": "bust" if busted else row.get("kind"),
     }
     return revision_rank(norm)
-
-ET = ZoneInfo("America/New_York")
-UTC = timezone.utc
-
-VERSION = "spx_tail_observer_a1"
-ISSUE_GRACE_SEC = 3.0
-MAX_DELAY_SEC = 2.0
-MAX_QUOTE_AGE_SEC = 2.0
-MAX_LEG_SYNC_SEC = 2.0
-MAX_ATM_DISTANCE_PTS = 5.0
-
-PREVIEW_CHECKPOINTS = ("CP_51", "CP_55", "CP_61")
-ALL_CHECKPOINTS = ("CP_50", "CP_51", "CP_52", "CP_55", "CP_56", "CP_57", "CP_59", "CP_61")
-
-STAGE_A_DISCLAIMER = "Stage A 仅作研究采样与质量观测，不生成方向预测、期权收益或交易信号。"
 
 
 def parse_ts_utc(raw: Any) -> datetime | None:
@@ -99,6 +105,15 @@ def finite_float(raw: Any, *, positive: bool = False, nonneg: bool = False) -> f
     if nonneg and val < 0.0:
         return None
     return val
+
+
+def safe_epoch(raw: Any, default: int = 0) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
 
 
 def session_checkpoints(session_date_et: str) -> dict[str, Any]:
@@ -156,6 +171,20 @@ def session_checkpoints(session_date_et: str) -> dict[str, Any]:
     }
 
 
+def _gap_overlaps_half_open(
+    ws: datetime | None,
+    we: datetime | None,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> bool:
+    """Return True if interval `[ws, we)` or zero-length point `ws == we` intersects `[start_utc, end_utc)`."""
+    if ws is None or we is None:
+        return True
+    if we <= ws:
+        return start_utc <= ws < end_utc
+    return ws < end_utc and we > start_utc
+
+
 def _count_sign_flips(prices: list[float], open_px: float) -> int | None:
     """Count non-zero sign changes of (price - open_px) along source sequence, ignoring equal prices."""
     if not prices:
@@ -180,16 +209,14 @@ def evaluate_minute_window(
     end_utc: datetime,
     issued_at: datetime,
     gaps: list[dict[str, Any]] | None = None,
+    strict_avail_lt: datetime | None = None,
 ) -> dict[str, Any]:
     """Evaluate one half-open `[start_utc, end_utc)` native SPX tick window strictly at `issued_at`.
 
-    Maintains strict 3-layer separation:
-    - `observed`: sample OHLC, distinct source seconds, max gap, max delay, flips
-    - `verified_minute`: True only with 60 distinct source seconds, max_delay <= 2000ms,
-      single contiguous epoch, and zero overlapping index/control gaps
-    - `quality_class`: `VERIFIED_MINUTE` | `OBSERVED_ONLY` | `UNAVAILABLE` (never `NEUTRAL`)
+    When `strict_avail_lt` is set (e.g., `CP_50` pre-15:50 judgment), rows with
+    `available_at_utc >= strict_avail_lt` are excluded even if `issued_at` is inside `[T, T+3s)`.
     """
-    eligible: list[tuple[datetime, int, float, int, datetime]] = []
+    eligible: list[tuple[datetime, int, float, int, datetime, datetime]] = []
     for row in ticks:
         ev_dt = parse_ts_utc(row.get("event_at_utc"))
         rx_dt = parse_ts_utc(row.get("received_at_utc"))
@@ -199,33 +226,52 @@ def evaluate_minute_window(
             continue
         if not (ev_dt <= rx_dt <= av_dt <= issued_at):
             continue
+        if strict_avail_lt is not None and av_dt >= strict_avail_lt:
+            continue
         sv_raw = row.get("supplier_visible_at_utc")
         if sv_raw is not None:
             sv_dt = parse_ts_utc(sv_raw)
             if sv_dt is None or sv_dt > issued_at:
                 continue
         if start_utc <= ev_dt < end_utc:
-            ep = int(row.get("connection_epoch") or 0)
-            seq = int(row.get("ingest_seq") or 0)
-            eligible.append((ev_dt, seq, px, ep, rx_dt))
+            ep = safe_epoch(row.get("connection_epoch"), 0)
+            seq = safe_epoch(row.get("ingest_seq"), 0)
+            eligible.append((ev_dt, seq, px, ep, rx_dt, av_dt))
 
     eligible.sort(key=lambda item: (item[0], item[1]))
 
+    gap_cutoff = strict_avail_lt if strict_avail_lt is not None and strict_avail_lt < issued_at else issued_at
     overlapping_gaps: list[str] = []
     for g in (gaps or []):
         dom = str(g.get("domain") or "").lower()
         if dom not in ("index", "control", "all"):
             continue
         g_av = parse_ts_utc(g.get("available_at_utc") or g.get("window_end_utc") or g.get("window_start_utc"))
-        if g_av is not None and g_av > issued_at:
+        if g_av is not None and (g_av > gap_cutoff):
+            continue
+        if bool(g.get("source_ts_unknown")):
+            # Missing source timestamps: check conservative [rx - 60s, rx] intersection
+            ws = parse_ts_utc(g.get("window_start_utc"))
+            we = parse_ts_utc(g.get("window_end_utc"))
+            if _gap_overlaps_half_open(ws, we, start_utc, end_utc):
+                overlapping_gaps.append(str(g.get("gap_kind") or "UNKNOWN_SOURCE_TS_GAP"))
             continue
         ws = parse_ts_utc(g.get("window_start_utc"))
         we = parse_ts_utc(g.get("window_end_utc"))
-        if ws is None or we is None:
-            overlapping_gaps.append(str(g.get("gap_kind") or "UNKNOWN_GAP"))
-            continue
-        if ws < end_utc and we > start_utc:
+        if _gap_overlaps_half_open(ws, we, start_utc, end_utc):
             overlapping_gaps.append(str(g.get("gap_kind") or "INDEX_GAP"))
+
+    selected_tick_evidence = [
+        {
+            "ingest_seq": item[1],
+            "event_at_utc": item[0].isoformat(),
+            "received_at_utc": item[4].isoformat(),
+            "available_at_utc": item[5].isoformat(),
+            "price": round(item[2], 4),
+            "connection_epoch": item[3],
+        }
+        for item in eligible
+    ]
 
     if not eligible:
         reasons = list(dict.fromkeys([*overlapping_gaps, "NO_TICKS_IN_WINDOW"]))
@@ -256,25 +302,25 @@ def evaluate_minute_window(
             "quality_class": "UNAVAILABLE",
             "unavailable_reasons": reasons,
             "epochs": [],
+            "_selected_ticks": selected_tick_evidence,
         }
 
-    prices = [x[2] for x in eligible]
-    source_dts = [x[0] for x in eligible]
-    rx_dts = [x[4] for x in eligible]
-    epochs = sorted({x[3] for x in eligible})
-    distinct_secs = len({int(dt.timestamp()) for dt in source_dts})
+    source_dts = [item[0] for item in eligible]
+    prices = [item[2] for item in eligible]
+    epochs = sorted({item[3] for item in eligible})
+    rx_dts = [item[4] for item in eligible]
 
-    gap_edges = [(source_dts[0] - start_utc).total_seconds()]
-    for idx in range(1, len(source_dts)):
-        gap_edges.append((source_dts[idx] - source_dts[idx - 1]).total_seconds())
-    gap_edges.append((end_utc - source_dts[-1]).total_seconds())
-    max_gap_sec = round(max(0.0, max(gap_edges)), 3)
-    max_delay_ms = round(max((r - s).total_seconds() * 1000.0 for s, r in zip(source_dts, rx_dts)), 2)
+    distinct_secs = len({int(math.floor(dt.timestamp())) for dt in source_dts})
+    delays_ms = [(rx - ev).total_seconds() * 1000.0 for ev, _, _, _, rx, _ in eligible]
+    max_delay_ms = round(max(delays_ms), 2) if delays_ms else None
+
+    gap_edges = [start_utc, *source_dts, end_utc]
+    max_gap_sec = round(max((b - a).total_seconds() for a, b in zip(gap_edges, gap_edges[1:])), 3)
 
     s_open = prices[0]
+    s_close = prices[-1]
     s_high = max(prices)
     s_low = min(prices)
-    s_close = prices[-1]
     delta_pts = round(s_close - s_open, 4)
     range_pts = round(s_high - s_low, 4)
     body_ratio = (abs(delta_pts) / range_pts) if range_pts > 0.0 else 0.0
@@ -285,13 +331,14 @@ def evaluate_minute_window(
     reasons = list(dict.fromkeys(overlapping_gaps))
     if distinct_secs < 60:
         reasons.append(f"SECONDS_{distinct_secs}_OF_60")
-    if max_delay_ms > MAX_DELAY_SEC * 1000.0:
+    if max_delay_ms is not None and max_delay_ms > MAX_DELAY_SEC * 1000.0:
         reasons.append(f"DELAY_{int(round(max_delay_ms))}MS_GT_2000MS")
     if len(epochs) > 1:
         reasons.append("MULTI_CONNECTION_EPOCH")
 
     verified = (
         distinct_secs == 60
+        and max_delay_ms is not None
         and max_delay_ms <= MAX_DELAY_SEC * 1000.0
         and len(epochs) == 1
         and not overlapping_gaps
@@ -325,7 +372,30 @@ def evaluate_minute_window(
         "quality_class": quality_class,
         "unavailable_reasons": reasons,
         "epochs": epochs,
+        "_selected_ticks": selected_tick_evidence,
     }
+
+
+def _quote_modes_valid(q: dict[str, Any]) -> tuple[bool, str | None]:
+    """Validate every preserved mode attribute (`quote_mode`, outer/inner mode & quote_mode)."""
+    raw_fields = (
+        ("quote_mode", q.get("quote_mode")),
+        ("outer_mode", q.get("outer_mode")),
+        ("outer_quote_mode", q.get("outer_quote_mode")),
+        ("inner_mode", q.get("inner_mode")),
+        ("inner_quote_mode", q.get("inner_quote_mode")),
+    )
+    seen: list[tuple[str, str]] = []
+    for name, val in raw_fields:
+        if val in (None, ""):
+            continue
+        s = str(val).strip().lower()
+        if s != "live":
+            return False, f"NON_LIVE_{name.upper()}_{s}"
+        seen.append((name, s))
+    if not seen:
+        return False, "MISSING_LIVE_MODE"
+    return True, None
 
 
 def evaluate_straddle_space(
@@ -336,19 +406,19 @@ def evaluate_straddle_space(
     spot: float | None,
     spot_ts: datetime | None,
     active_epoch: int | None,
+    confirmed_contracts: set[str] | frozenset[str] | None = None,
     quote_domain_degraded: bool = False,
     quote_gap_reasons: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Evaluate near-ATM SPXW reference contracts and synchronized straddle width W = C_mid + P_mid.
+    """Evaluate nearest-ATM SPXW reference contracts and synchronized straddle width `W = C_mid + P_mid`.
 
-    Fails closed when:
-    - quote domain is degraded (queue drop / lag / write error)
-    - reference SPX spot is missing or outside [0, 2s] age at `issued_at`
-    - any leg's LATEST state is invalid (never falls back to older valid quote!)
-    - mode != 'live', unconfirmed, cross-epoch, spread > max(0.30, 0.20*bid),
-      age > 2s, leg desync > 2s, or |K - spot| > 5.0 pts
+    Implements SA1-01 & SA1-02 fixes:
+    - Rejects unconfirmed or post-unsubscription quotes (must satisfy active `confirmed_contracts`).
+    - Validates all preserved outer/inner mode fields against `'live'` with zero conflicts.
+    - Selects nearest strike K* FIRST across candidate SPXW same-day strikes (`tie -> lower K`),
+      and fails closed if K* is missing/invalid rather than skipping to a neighboring strike.
     """
-    base_out = {
+    base_out: dict[str, Any] = {
         "status": "UNAVAILABLE",
         "reason": None,
         "spot_usd": round(spot, 4) if spot is not None else None,
@@ -357,6 +427,7 @@ def evaluate_straddle_space(
         "near_put": None,
         "otm_calls": [],
         "otm_puts": [],
+        "otm_visibility_note": "可见合约（未证明相邻档完整）",
         "space": None,
         "valid_contracts_count": 0,
     }
@@ -373,17 +444,15 @@ def evaluate_straddle_space(
         base_out["reason"] = f"REF_SPX_SPOT_AGE_{round(spot_age, 3)}S_OUT_OF_RANGE"
         return base_out
 
-    valid_by_key: dict[tuple[float, str], dict[str, Any]] = {}
-    rejected_latest_reasons: list[str] = []
+    norm_confirmed = {str(s).strip().upper() for s in confirmed_contracts} if confirmed_contracts is not None else None
 
-    # Step 1: Resolve latest event strictly <= issued_at per symbol so a newer invalid state masks any stale quote!
     latest_by_sym: dict[str, dict[str, Any]] = {}
     for sym, row in quote_states.items():
         if isinstance(row, list):
             cands = [r for r in row if (parse_ts_utc(r.get("available_at_utc")) or issued_at + timedelta(seconds=1)) <= issued_at]
             if not cands:
                 continue
-            cands.sort(key=lambda r: (parse_ts_utc(r.get("available_at_utc")).isoformat(), int(r.get("ingest_seq") or 0)))
+            cands.sort(key=lambda r: (parse_ts_utc(r.get("available_at_utc")).isoformat(), safe_epoch(r.get("ingest_seq"), 0)))
             latest = cands[-1]
         elif isinstance(row, dict):
             av_dt = parse_ts_utc(row.get("available_at_utc"))
@@ -394,34 +463,56 @@ def evaluate_straddle_space(
             continue
         latest_by_sym[str(sym).strip().upper()] = latest
 
+    valid_by_key: dict[tuple[float, str], dict[str, Any]] = {}
+    rejected_reasons_by_sym: dict[str, str] = {}
+    candidate_strikes: set[float] = set()
+
+    if norm_confirmed is not None:
+        for cs in norm_confirmed:
+            try:
+                occ_tk, exp, _, strike = parse_occ_symbol(cs)
+                if occ_tk == "SPXW" and exp == session_date_et:
+                    candidate_strikes.add(strike)
+            except ValueError:
+                pass
+
     for sym, q in latest_by_sym.items():
-        if str(q.get("status") or "").upper() != "VALID":
-            rejected_latest_reasons.append(f"{sym}:{q.get('reject_reason') or q.get('status') or 'INVALID'}")
-            continue
         try:
             occ_tk, exp, right, strike = parse_occ_symbol(sym)
         except ValueError:
-            rejected_latest_reasons.append(f"{sym}:BAD_OCC")
+            rejected_reasons_by_sym[sym] = "BAD_OCC"
             continue
         if occ_tk != "SPXW" or exp != session_date_et:
-            rejected_latest_reasons.append(f"{sym}:WRONG_UNDERLYING_OR_EXPIRY")
+            rejected_reasons_by_sym[sym] = "WRONG_UNDERLYING_OR_EXPIRY"
             continue
-        if str(q.get("quote_mode") or "").lower() != "live":
-            rejected_latest_reasons.append(f"{sym}:NON_LIVE_MODE")
+        if q.get("tombstone"):
+            # Symbol was explicitly unsubscribed or cleared by stream break
+            rejected_reasons_by_sym[sym] = str(q.get("reject_reason") or "UNSUBSCRIBED")
+            continue
+        candidate_strikes.add(strike)
+
+        if str(q.get("status") or "").upper() != "VALID":
+            rejected_reasons_by_sym[sym] = str(q.get("reject_reason") or q.get("status") or "INVALID")
             continue
         if not bool(q.get("confirmed")):
-            rejected_latest_reasons.append(f"{sym}:UNCONFIRMED")
+            rejected_reasons_by_sym[sym] = "UNCONFIRMED"
             continue
-        ep_raw = q.get("connection_epoch")
-        q_ep = -1 if ep_raw is None else int(ep_raw)
+        if norm_confirmed is not None and sym not in norm_confirmed:
+            rejected_reasons_by_sym[sym] = "NOT_IN_CONFIRMED_SUBS"
+            continue
+        modes_ok, mode_err = _quote_modes_valid(q)
+        if not modes_ok:
+            rejected_reasons_by_sym[sym] = mode_err or "BAD_MODE"
+            continue
+        q_ep = safe_epoch(q.get("connection_epoch"), -1)
         if active_epoch is not None and q_ep != int(active_epoch):
-            rejected_latest_reasons.append(f"{sym}:STALE_EPOCH")
+            rejected_reasons_by_sym[sym] = "STALE_EPOCH"
             continue
         sv_raw = q.get("supplier_visible_at_utc")
         if sv_raw is not None:
             sv_dt = parse_ts_utc(sv_raw)
             if sv_dt is None or sv_dt > issued_at:
-                rejected_latest_reasons.append(f"{sym}:FUTURE_SUPPLIER_VISIBLE")
+                rejected_reasons_by_sym[sym] = "FUTURE_SUPPLIER_VISIBLE"
                 continue
 
         ev_dt = parse_ts_utc(q.get("event_at_utc"))
@@ -430,25 +521,26 @@ def evaluate_straddle_space(
         bid = finite_float(q.get("bid"), positive=True)
         ask = finite_float(q.get("ask"), positive=True)
         if ev_dt is None or rx_dt is None or av_dt is None or bid is None or ask is None:
-            rejected_latest_reasons.append(f"{sym}:INCOMPLETE_FIELDS")
+            rejected_reasons_by_sym[sym] = "INCOMPLETE_FIELDS"
             continue
         if not (ev_dt <= rx_dt <= av_dt <= issued_at):
-            rejected_latest_reasons.append(f"{sym}:BAD_CLOCK_ORDER")
+            rejected_reasons_by_sym[sym] = "BAD_CLOCK_ORDER"
             continue
         if ask < bid:
-            rejected_latest_reasons.append(f"{sym}:CROSSED_BOOK")
+            rejected_reasons_by_sym[sym] = "CROSSED_BOOK"
             continue
         spread = ask - bid
         if spread > max(0.30, 0.20 * bid):
-            rejected_latest_reasons.append(f"{sym}:WIDE_SPREAD")
+            rejected_reasons_by_sym[sym] = "WIDE_SPREAD"
             continue
         age_sec = (issued_at - ev_dt).total_seconds()
         if not (0.0 <= age_sec <= MAX_QUOTE_AGE_SEC):
-            rejected_latest_reasons.append(f"{sym}:STALE_AGE_{round(age_sec, 2)}S")
+            rejected_reasons_by_sym[sym] = f"STALE_AGE_{round(age_sec, 2)}S"
             continue
 
         valid_by_key[(strike, right)] = {
             "symbol": sym,
+            "ingest_seq": safe_epoch(q.get("ingest_seq"), 0),
             "strike": strike,
             "right": right,
             "bid": round(bid, 4),
@@ -458,6 +550,7 @@ def evaluate_straddle_space(
             "quoted_at_utc": ev_dt.isoformat(),
             "received_at_utc": rx_dt.isoformat(),
             "age_ms": round(age_sec * 1000.0, 2),
+            "connection_epoch": q_ep,
             "ev_dt": ev_dt,
         }
 
@@ -473,66 +566,250 @@ def evaluate_straddle_space(
     if puts:
         base_out["near_put"] = _strip_dt(puts[0])
 
-    # Strictly observable real OTM 1st / 2nd strikes (no inferred spacing)
+    # Strictly observable visible OTM contracts (not claiming adjacent strikes are complete)
     otm_c = sorted([v for (_, r), v in valid_by_key.items() if r == "C" and v["strike"] > spot], key=lambda x: x["strike"])
     otm_p = sorted([v for (_, r), v in valid_by_key.items() if r == "P" and v["strike"] < spot], key=lambda x: -x["strike"])
     base_out["otm_calls"] = [_strip_dt(x) for x in otm_c[:2]]
     base_out["otm_puts"] = [_strip_dt(x) for x in otm_p[:2]]
 
-    # Find synchronized ATM pair K with tie favoring lower strike and |K - spot| <= 5.0
-    all_strikes = sorted({k for k, _ in valid_by_key}, key=lambda k: (abs(k - spot), k))
-    saw_pair = False
-    desync_reason = None
-    far_reason = None
-    chosen_space = None
+    if not candidate_strikes:
+        base_out["reason"] = "NO_LIVE_SPXW_QUOTES"
+        return base_out
 
-    for k in all_strikes:
-        c_leg = valid_by_key.get((k, "C"))
-        p_leg = valid_by_key.get((k, "P"))
-        if c_leg is None or p_leg is None:
-            continue
-        saw_pair = True
-        dist = abs(k - spot)
-        if dist > MAX_ATM_DISTANCE_PTS:
-            far_reason = far_reason or f"NEAREST_PAIR_{k:g}_DISTANCE_{round(dist, 2)}_GT_{MAX_ATM_DISTANCE_PTS:g}"
-            continue
-        leg_diff = abs((c_leg["ev_dt"] - p_leg["ev_dt"]).total_seconds())
-        if leg_diff > MAX_LEG_SYNC_SEC:
-            desync_reason = desync_reason or f"PAIR_{k:g}_DESYNC_{round(leg_diff, 3)}S_GT_2S"
-            continue
-        w = round(c_leg["mid"] + p_leg["mid"], 4)
-        chosen_space = {
-            "strike": k,
-            "distance_pts": round(dist, 4),
-            "call_symbol": c_leg["symbol"],
-            "put_symbol": p_leg["symbol"],
-            "call_mid": c_leg["mid"],
-            "put_mid": p_leg["mid"],
-            "call_quoted_at_utc": c_leg["quoted_at_utc"],
-            "put_quoted_at_utc": p_leg["quoted_at_utc"],
-            "leg_diff_ms": round(leg_diff * 1000.0, 2),
-            "straddle_width_w": w,
-            "upper_bound": round(k + w, 2),
-            "lower_bound": round(k - w, 2),
-            "scale_note": "同步 ATM 跨式权利金尺度（非方向概率）",
-        }
-        break
+    # SA1-02: Identify nearest candidate strike K* FIRST (tie favoring lower strike), never skip missing legs!
+    k_star = sorted(candidate_strikes, key=lambda k: (abs(k - spot), k))[0]
+    dist_star = abs(k_star - spot)
+    if dist_star > MAX_ATM_DISTANCE_PTS:
+        base_out["reason"] = f"NEAREST_STRIKE_{k_star:g}_DISTANCE_{round(dist_star, 2)}_GT_{MAX_ATM_DISTANCE_PTS:g}"
+        return base_out
 
-    if chosen_space is not None:
-        base_out["status"] = "OK"
-        base_out["space"] = chosen_space
-    else:
-        if far_reason:
-            base_out["reason"] = far_reason
-        elif desync_reason:
-            base_out["reason"] = desync_reason
-        elif not saw_pair and valid_by_key:
-            base_out["reason"] = "MISSING_PAIR_LEG"
-        elif rejected_latest_reasons:
-            base_out["reason"] = f"NO_VALID_ATM_PAIR ({rejected_latest_reasons[0]})"
-        else:
-            base_out["reason"] = "NO_LIVE_SPXW_QUOTES"
+    c_leg = valid_by_key.get((k_star, "C"))
+    p_leg = valid_by_key.get((k_star, "P"))
+    if c_leg is None or p_leg is None:
+        exp_c = f"SPXW{session_date_et.replace('-', '')[2:]}C{int(round(k_star * 1000)):08d}"
+        exp_p = f"SPXW{session_date_et.replace('-', '')[2:]}P{int(round(k_star * 1000)):08d}"
+        missing_parts = []
+        if c_leg is None:
+            missing_parts.append(f"C:{rejected_reasons_by_sym.get(exp_c, 'MISSING')}")
+        if p_leg is None:
+            missing_parts.append(f"P:{rejected_reasons_by_sym.get(exp_p, 'MISSING')}")
+        base_out["reason"] = f"NEAREST_STRIKE_{k_star:g}_UNAVAILABLE ({', '.join(missing_parts)})"
+        return base_out
+
+    leg_diff = abs((c_leg["ev_dt"] - p_leg["ev_dt"]).total_seconds())
+    if leg_diff > MAX_LEG_SYNC_SEC:
+        base_out["reason"] = f"PAIR_{k_star:g}_DESYNC_{round(leg_diff, 3)}S_GT_2S"
+        return base_out
+
+    w = round(c_leg["mid"] + p_leg["mid"], 4)
+    base_out["status"] = "OK"
+    base_out["space"] = {
+        "strike": k_star,
+        "distance_pts": round(dist_star, 4),
+        "call_symbol": c_leg["symbol"],
+        "put_symbol": p_leg["symbol"],
+        "call_ingest_seq": c_leg["ingest_seq"],
+        "put_ingest_seq": p_leg["ingest_seq"],
+        "call_mid": c_leg["mid"],
+        "put_mid": p_leg["mid"],
+        "call_quoted_at_utc": c_leg["quoted_at_utc"],
+        "put_quoted_at_utc": p_leg["quoted_at_utc"],
+        "leg_diff_ms": round(leg_diff * 1000.0, 2),
+        "straddle_width_w": w,
+        "upper_bound": round(k_star + w, 2),
+        "lower_bound": round(k_star - w, 2),
+        "scale_note": "同步 ATM 跨式权利金尺度（非方向概率）",
+    }
     return base_out
+
+
+class FlowStateReducer:
+    """Shared deterministic Flow causal reducer used identically by live runtime and offline replay."""
+
+    def __init__(
+        self,
+        *,
+        session_date_et: str,
+        warmup_dt: datetime,
+        close_dt: datetime,
+        max_keys: int = 100000,
+    ) -> None:
+        self.session_date_et = session_date_et
+        self.warmup_dt = warmup_dt
+        self.close_dt = close_dt
+        self.max_keys = max(1, int(max_keys))
+
+        self.heads: dict[str, tuple[tuple[int, int, int], dict[str, Any] | None]] = {}
+        self.known_contracts_by_key: dict[str, str] = {}
+        self.visible_events_count = 0
+        self.rejected_count = 0
+        self.unattributable_cancels = 0
+        self.capacity_exceeded = False
+        self.call_premium_usd = 0.0
+        self.put_premium_usd = 0.0
+        self.active_orders_count = 0
+
+    def _apply_order_delta(self, old_order: dict[str, Any] | None, new_order: dict[str, Any] | None) -> None:
+        if old_order is not None:
+            self.active_orders_count -= 1
+            if old_order["right"] == "C":
+                self.call_premium_usd -= float(old_order["premium_usd"])
+            else:
+                self.put_premium_usd -= float(old_order["premium_usd"])
+        if new_order is not None:
+            self.active_orders_count += 1
+            if new_order["right"] == "C":
+                self.call_premium_usd += float(new_order["premium_usd"])
+            else:
+                self.put_premium_usd += float(new_order["premium_usd"])
+
+    def ingest(self, ev: dict[str, Any], *, cutoff_utc: datetime | None = None) -> None:
+        av_dt = parse_ts_utc(ev.get("available_at_utc"))
+        if av_dt is None:
+            return
+        if cutoff_utc is not None and av_dt > cutoff_utc:
+            return
+        sv_raw = ev.get("supplier_visible_at_utc")
+        if sv_raw is not None:
+            sv_dt = parse_ts_utc(sv_raw)
+            if sv_dt is None or (cutoff_utc is not None and sv_dt > cutoff_utc):
+                return
+
+        self.visible_events_count += 1
+        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+        key = str(ev.get("aggregate_key") or "").strip() or flow_aggregate_key(payload)
+        rank = flow_revision_rank(payload)
+
+        raw_sym = (
+            str(
+                payload.get("contract_symbol")
+                or payload.get("option_symbol")
+                or ev.get("contract_symbol")
+                or ""
+            )
+            .strip()
+            .upper()
+            .split(":")[-1]
+        )
+        if not raw_sym and key and key in self.known_contracts_by_key:
+            raw_sym = self.known_contracts_by_key[key]
+
+        if rank[2]:  # bust / cancel event
+            if not key or not raw_sym:
+                if key and key in self.heads:
+                    prior_rank, prior_order = self.heads[key]
+                    if rank >= prior_rank or prior_order is not None:
+                        self.heads[key] = (rank, None)
+                        self._apply_order_delta(prior_order, None)
+                else:
+                    self.unattributable_cancels += 1
+                return
+            try:
+                occ_tk, exp, _, _ = parse_occ_symbol(raw_sym)
+            except ValueError:
+                self.unattributable_cancels += 1
+                return
+            if occ_tk != "SPXW" or exp != self.session_date_et:
+                self.rejected_count += 1
+                return
+            if key not in self.heads and len(self.heads) >= self.max_keys:
+                self.capacity_exceeded = True
+                return
+            self.known_contracts_by_key[key] = raw_sym
+            prior = self.heads.get(key)
+            if prior is None:
+                self.heads[key] = (rank, None)
+            elif rank >= prior[0]:
+                self.heads[key] = (rank, None)
+                self._apply_order_delta(prior[1], None)
+            return
+
+        if not key:
+            self.rejected_count += 1
+            return
+        if payload.get("kind") not in (None, "order"):
+            self.rejected_count += 1
+            return
+        if not raw_sym:
+            self.rejected_count += 1
+            return
+        try:
+            occ_tk, exp, right, strike = parse_occ_symbol(raw_sym)
+        except ValueError:
+            self.rejected_count += 1
+            return
+        if occ_tk != "SPXW" or exp != self.session_date_et:
+            self.rejected_count += 1
+            return
+        occ_dt = parse_ts_utc(payload.get("occurred_at") or payload.get("occurredAt") or payload.get("timestamp") or ev.get("event_at_utc"))
+        if occ_dt is None:
+            self.rejected_count += 1
+            return
+        if cutoff_utc is not None and occ_dt > cutoff_utc:
+            self.rejected_count += 1
+            return
+        if occ_dt.astimezone(ET).date().isoformat() != self.session_date_et:
+            self.rejected_count += 1
+            return
+        if not (self.warmup_dt <= occ_dt < self.close_dt):
+            self.rejected_count += 1
+            return
+        prem = finite_float(payload.get("premium_usd"), positive=True)
+        cts = finite_float(payload.get("contracts") if payload.get("contracts") is not None else payload.get("size"), positive=True)
+        if prem is None or cts is None:
+            self.rejected_count += 1
+            return
+
+        prior = self.heads.get(key)
+        if prior is None and len(self.heads) >= self.max_keys:
+            self.capacity_exceeded = True
+            return
+        self.known_contracts_by_key[key] = raw_sym
+        if prior is not None and (rank < prior[0] or (rank == prior[0] and prior[0][2])):
+            return
+        new_order = {
+            "aggregate_key": key,
+            "contract_symbol": raw_sym,
+            "right": right,
+            "strike": strike,
+            "occurred_at_utc": occ_dt.isoformat(),
+            "premium_usd": prem,
+            "contracts": cts,
+            "side": str(payload.get("side") or "").strip().upper(),
+            "has_sweep": bool(payload.get("has_sweep")),
+        }
+        old_order = prior[1] if prior is not None else None
+        self.heads[key] = (rank, new_order)
+        self._apply_order_delta(old_order, new_order)
+
+    def snapshot(
+        self,
+        *,
+        flow_domain_degraded: bool = False,
+        flow_gap_reasons: list[str] | tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        reasons = list(dict.fromkeys(str(r) for r in flow_gap_reasons))
+        degraded = bool(flow_domain_degraded)
+        if self.unattributable_cancels > 0:
+            degraded = True
+            if "UNATTRIBUTABLE_CANCEL" not in reasons:
+                reasons.append("UNATTRIBUTABLE_CANCEL")
+        if self.capacity_exceeded:
+            degraded = True
+            if "FLOW_STATE_CAPACITY_EXCEEDED" not in reasons:
+                reasons.append("FLOW_STATE_CAPACITY_EXCEEDED")
+        return {
+            "status": "DEGRADED" if degraded else "OK",
+            "degraded": degraded,
+            "degraded_reasons": reasons,
+            "visible_events_count": self.visible_events_count,
+            "active_orders_count": self.active_orders_count,
+            "call_premium_usd": round(self.call_premium_usd, 2),
+            "put_premium_usd": round(self.put_premium_usd, 2),
+            "rejected_count": self.rejected_count,
+            "unattributable_cancels": self.unattributable_cancels,
+            "capacity_exceeded": self.capacity_exceeded,
+        }
 
 
 def reconstruct_flow_as_of(
@@ -543,17 +820,17 @@ def reconstruct_flow_as_of(
     flow_domain_degraded: bool = False,
     flow_gap_reasons: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Causally reconstruct SPXW same-day PM-expiring Flow health strictly as of `cutoff_utc`.
+    """Causally reconstruct SPXW tail-window PM-expiring Flow health strictly as of `cutoff_utc`."""
+    sched = session_checkpoints(session_date_et)
+    if sched["is_trading_day"]:
+        warmup_dt = sched["warmup_dt"]
+        close_dt = sched["close_dt"]
+    else:
+        d_obj = date.fromisoformat(session_date_et)
+        warmup_dt = datetime.combine(d_obj, dtime(9, 30), tzinfo=ET).astimezone(UTC)
+        close_dt = datetime.combine(d_obj, dtime(16, 0), tzinfo=ET).astimezone(UTC)
 
-    Fixes T0-04: ignores outer index ticker `'SPX'`, inspects OCC contract ticker + expiration +
-    explicit `occurred_at` + `available_at <= cutoff_utc`, rebuilds by `(aggregate_key, revision_rank)`,
-    and degrades if any cancellation lacks an attributable contract.
-    """
-    reasons = list(dict.fromkeys(str(r) for r in flow_gap_reasons))
-    degraded = bool(flow_domain_degraded)
-
-    # Sort deterministically by (available_at_utc, ingest_seq)
-    visible: list[dict[str, Any]] = []
+    visible = []
     for ev in flow_events:
         av_dt = parse_ts_utc(ev.get("available_at_utc"))
         if av_dt is None or av_dt > cutoff_utc:
@@ -564,112 +841,12 @@ def reconstruct_flow_as_of(
             if sv_dt is None or sv_dt > cutoff_utc:
                 continue
         visible.append(ev)
+    visible.sort(key=lambda e: (str(e.get("available_at_utc") or ""), safe_epoch(e.get("ingest_seq"), 0)))
 
-    visible.sort(key=lambda e: (str(e.get("available_at_utc") or ""), int(e.get("ingest_seq") or 0)))
-
-    heads: dict[str, tuple[tuple[int, int, int], dict[str, Any] | None]] = {}
-    known_contracts_by_key: dict[str, str] = {}
-    rejected_count = 0
-    unattributable_cancels = 0
-
+    reducer = FlowStateReducer(session_date_et=session_date_et, warmup_dt=warmup_dt, close_dt=close_dt)
     for ev in visible:
-        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
-        key = str(ev.get("aggregate_key") or "").strip() or aggregate_key(payload)
-        if not key:
-            rejected_count += 1
-            continue
-        rank = flow_revision_rank(payload)
-
-        raw_sym = str(payload.get("contract_symbol") or payload.get("option_symbol") or ev.get("contract_symbol") or "").strip().upper().split(":")[-1]
-        if not raw_sym and key in known_contracts_by_key:
-            raw_sym = known_contracts_by_key[key]
-
-        if rank[2]:  # bust / cancel event
-            if not raw_sym:
-                # Could be an SPXW order whose contract is missing on cancel message!
-                if key in heads:
-                    heads[key] = (rank, None)
-                else:
-                    unattributable_cancels += 1
-                    degraded = True
-                    if "UNATTRIBUTABLE_CANCEL" not in reasons:
-                        reasons.append("UNATTRIBUTABLE_CANCEL")
-                continue
-            try:
-                occ_tk, exp, _, _ = parse_occ_symbol(raw_sym)
-            except ValueError:
-                unattributable_cancels += 1
-                degraded = True
-                if "UNATTRIBUTABLE_CANCEL" not in reasons:
-                    reasons.append("UNATTRIBUTABLE_CANCEL")
-                continue
-            if occ_tk != "SPXW" or exp != session_date_et:
-                rejected_count += 1
-                continue
-            known_contracts_by_key[key] = raw_sym
-            prior = heads.get(key)
-            if prior is None or rank >= prior[0]:
-                heads[key] = (rank, None)
-            continue
-
-        # Non-cancel Flow order: MUST carry valid SPXW same-day OCC, explicit occurred_at, and kind in (None, 'order')
-        if payload.get("kind") not in (None, "order"):
-            rejected_count += 1
-            continue
-        if not raw_sym:
-            rejected_count += 1
-            continue
-        try:
-            occ_tk, exp, right, strike = parse_occ_symbol(raw_sym)
-        except ValueError:
-            rejected_count += 1
-            continue
-        if occ_tk != "SPXW" or exp != session_date_et:
-            rejected_count += 1
-            continue
-        occ_dt = parse_ts_utc(payload.get("occurred_at") or payload.get("occurredAt") or payload.get("timestamp"))
-        if occ_dt is None or occ_dt > cutoff_utc:
-            rejected_count += 1
-            continue
-        prem = finite_float(payload.get("premium_usd"), positive=True)
-        cts = finite_float(payload.get("contracts") if payload.get("contracts") is not None else payload.get("size"), positive=True)
-        if prem is None or cts is None:
-            rejected_count += 1
-            continue
-
-        known_contracts_by_key[key] = raw_sym
-        prior = heads.get(key)
-        if prior is not None and (rank < prior[0] or (rank == prior[0] and prior[0][2])):
-            continue
-        heads[key] = (
-            rank,
-            {
-                "aggregate_key": key,
-                "contract_symbol": raw_sym,
-                "right": right,
-                "strike": strike,
-                "occurred_at_utc": occ_dt.isoformat(),
-                "premium_usd": prem,
-                "contracts": cts,
-                "side": str(payload.get("side") or "").strip().upper(),
-                "has_sweep": bool(payload.get("has_sweep")),
-            },
-        )
-
-    active_orders = [v[1] for v in heads.values() if v[1] is not None]
-    call_prem = round(sum(o["premium_usd"] for o in active_orders if o["right"] == "C"), 2)
-    put_prem = round(sum(o["premium_usd"] for o in active_orders if o["right"] == "P"), 2)
-    return {
-        "status": "DEGRADED" if degraded else "OK",
-        "degraded": degraded,
-        "degraded_reasons": reasons,
-        "visible_events_count": len(visible),
-        "active_orders_count": len(active_orders),
-        "call_premium_usd": call_prem,
-        "put_premium_usd": put_prem,
-        "rejected_count": rejected_count,
-        "unattributable_cancels": unattributable_cancels,
-    }
+        reducer.ingest(ev, cutoff_utc=cutoff_utc)
+    return reducer.snapshot(flow_domain_degraded=flow_domain_degraded, flow_gap_reasons=flow_gap_reasons)
 
 
 def _find_first_tick_in_window(
@@ -678,10 +855,11 @@ def _find_first_tick_in_window(
     win_start_utc: datetime,
     win_end_utc: datetime,
     issued_at: datetime,
+    active_epoch: int | None = None,
     max_delay_sec: float = MAX_DELAY_SEC,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Return the first qualified native SPX tick with event_at and available_at in [win_start, win_end)."""
-    cands: list[tuple[datetime, datetime, int, float, int]] = []
+    """Return the first qualified native SPX tick with event_at and received_at in [win_start, win_end)."""
+    cands: list[tuple[datetime, datetime, int, float, int, datetime]] = []
     for row in ticks:
         ev_dt = parse_ts_utc(row.get("event_at_utc"))
         rx_dt = parse_ts_utc(row.get("received_at_utc"))
@@ -691,6 +869,9 @@ def _find_first_tick_in_window(
             continue
         if not (ev_dt <= rx_dt <= av_dt <= issued_at):
             continue
+        ep = safe_epoch(row.get("connection_epoch"), 0)
+        if active_epoch is not None and ep != int(active_epoch):
+            continue
         sv_raw = row.get("supplier_visible_at_utc")
         if sv_raw is not None:
             sv_dt = parse_ts_utc(sv_raw)
@@ -699,18 +880,25 @@ def _find_first_tick_in_window(
         if win_start_utc <= ev_dt < win_end_utc and win_start_utc <= rx_dt < win_end_utc and av_dt < win_end_utc:
             delay = (rx_dt - ev_dt).total_seconds()
             if 0.0 <= delay <= max_delay_sec:
-                cands.append((av_dt, ev_dt, int(row.get("ingest_seq") or 0), px, int(row.get("connection_epoch") or 0)))
+                cands.append((av_dt, ev_dt, safe_epoch(row.get("ingest_seq"), 0), px, ep, rx_dt))
     if not cands:
         return None, "NO_QUALIFIED_FIRST_TICK_IN_3S_WINDOW"
     cands.sort(key=lambda x: (x[0], x[2]))
-    av_dt, ev_dt, seq, px, ep = cands[0]
+    av_dt, ev_dt, seq, px, ep, rx_dt = cands[0]
+    src_to_rx_ms = round((rx_dt - ev_dt).total_seconds() * 1000.0, 2)
+    rx_to_avail_ms = round((av_dt - rx_dt).total_seconds() * 1000.0, 2)
+    src_to_avail_ms = round((av_dt - ev_dt).total_seconds() * 1000.0, 2)
     return {
         "price": round(px, 4),
         "event_at_utc": ev_dt.isoformat(),
+        "received_at_utc": rx_dt.isoformat(),
         "available_at_utc": av_dt.isoformat(),
         "ingest_seq": seq,
         "connection_epoch": ep,
-        "delay_ms": round((av_dt - ev_dt).total_seconds() * 1000.0, 2),
+        "src_to_rx_ms": src_to_rx_ms,
+        "rx_to_avail_ms": rx_to_avail_ms,
+        "src_to_avail_ms": src_to_avail_ms,
+        "delay_ms": src_to_rx_ms,
     }, None
 
 
@@ -737,7 +925,7 @@ def _find_last_spot_before(
             if sv_dt is None or sv_dt > issued_at:
                 continue
         if ev_dt < cutoff_utc and (cutoff_utc - ev_dt).total_seconds() <= max_age_sec:
-            cands.append((ev_dt, int(row.get("ingest_seq") or 0), px))
+            cands.append((ev_dt, safe_epoch(row.get("ingest_seq"), 0), px))
     if not cands:
         return None, None, "NO_QUALIFIED_SPX_WITHIN_2S"
     cands.sort(key=lambda x: (x[0], x[1]))
@@ -750,24 +938,70 @@ def compute_input_digest(canonical_obj: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _quote_gap_active(
+    quote_gaps: list[dict[str, Any]],
+    quote_states: dict[str, dict[str, Any]],
+    issued_at: datetime,
+    active_epoch: int | None,
+) -> tuple[bool, list[str]]:
+    """Window-scoped quote recovery (SA1-06): only degrade if recent gap lacks post-gap valid live quote."""
+    if not quote_gaps:
+        return False, []
+    recent_cutoff = issued_at - timedelta(seconds=QUOTE_RECOVERY_WINDOW_SEC)
+    latest_gap_end: datetime | None = None
+    reasons: list[str] = []
+    for g in quote_gaps:
+        ws = parse_ts_utc(g.get("window_start_utc"))
+        we = parse_ts_utc(g.get("window_end_utc"))
+        if _gap_overlaps_half_open(ws, we, recent_cutoff, issued_at + timedelta(microseconds=1)):
+            reasons.append(str(g.get("gap_kind") or "QUOTE_GAP"))
+            end_ref = we or ws
+            if end_ref is not None and (latest_gap_end is None or end_ref > latest_gap_end):
+                latest_gap_end = end_ref
+    if not reasons:
+        return False, []
+    # Allow explicit recovery only when fresh valid same-epoch quote arrived after latest gap end
+    if latest_gap_end is not None:
+        for q in quote_states.values():
+            if isinstance(q, list):
+                continue
+            if str(q.get("status") or "").upper() == "VALID" and bool(q.get("confirmed")):
+                q_ep = safe_epoch(q.get("connection_epoch"), -1)
+                if active_epoch is None or q_ep == int(active_epoch):
+                    av_dt = parse_ts_utc(q.get("available_at_utc"))
+                    if av_dt is not None and latest_gap_end < av_dt <= issued_at:
+                        return False, []
+    return True, list(dict.fromkeys(reasons))
+
+
 def evaluate_checkpoint(
     *,
     session_date_et: str,
     checkpoint_id: str,
-    mode: str,  # "live" | "replay"
+    mode: str,
     issued_at: datetime,
     index_ticks: list[dict[str, Any]],
     quote_states: dict[str, Any],
-    flow_events: list[dict[str, Any]],
+    flow_events: list[dict[str, Any]] | None = None,
+    flow_health_override: dict[str, Any] | None = None,
     gaps: list[dict[str, Any]] | None = None,
     domain_watermarks: dict[str, int] | None = None,
+    consumed_audit: dict[str, Any] | None = None,
     active_epoch: int | None = None,
+    active_flow_epoch: int | None = None,
+    confirmed_contracts: set[str] | frozenset[str] | None = None,
     missed: bool = False,
+    worker_healthy: bool = True,
+    storage_degraded: bool = False,
+    persisted_at_utc: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate one Stage-A checkpoint snapshot strictly at `issued_at`.
 
-    Produces deterministic canonical inputs, separated minute tiers, synchronized
-    SPXW straddle space, Flow health diagnostics, and `input_digest_sha256`.
+    Enforces:
+    - Hard `[T, T+3s)` issuance gate (`>= T+3s` forces `MISSED`, `< T` forces `UNAVAILABLE`).
+    - Separated `data_cutoff_utc`, `frozen_at_utc`, `persisted_at_utc`.
+    - `CP_50` pre-15:50 judgment strictly uses `available_at < T`.
+    - Canonical SHA-256 `input_digest_sha256` built over exact persisted input tuples.
     """
     sched = session_checkpoints(session_date_et)
     if not sched["is_trading_day"]:
@@ -778,10 +1012,19 @@ def evaluate_checkpoint(
     close_dt = sched["close_dt"]
     warmup_dt = sched["warmup_dt"]
 
+    effective_missed = bool(missed)
+    outside_reason: str | None = None
+    if not effective_missed:
+        if issued_at >= win_end_dt:
+            effective_missed = True
+            outside_reason = "OUTSIDE_ISSUE_WINDOW_GE_T_PLUS_3S"
+        elif issued_at < sched_dt:
+            outside_reason = "BEFORE_SCHEDULED_WINDOW"
+
     all_gaps = list(gaps or [])
     visible_gaps = []
     index_degraded_reasons: list[str] = []
-    quote_gap_reasons: list[str] = []
+    quote_gap_objs: list[dict[str, Any]] = []
     flow_gap_reasons: list[str] = []
     for g in all_gaps:
         g_av = parse_ts_utc(g.get("available_at_utc") or g.get("window_end_utc") or g.get("window_start_utc"))
@@ -790,17 +1033,22 @@ def evaluate_checkpoint(
         visible_gaps.append(g)
         dom = str(g.get("domain") or "").lower()
         gk = str(g.get("gap_kind") or "GAP")
+        ws = parse_ts_utc(g.get("window_start_utc"))
+        we = parse_ts_utc(g.get("window_end_utc"))
         if dom in ("index", "control", "all"):
             index_degraded_reasons.append(gk)
         if dom in ("option_quote", "quote", "control", "all"):
-            quote_gap_reasons.append(gk)
+            quote_gap_objs.append(g)
         if dom in ("flow", "control", "all"):
-            flow_gap_reasons.append(gk)
+            # Morning pre-warmup flow gaps don't invalidate [C-30m, C) tail flow unless overlapping tail window
+            if _gap_overlaps_half_open(ws, we, warmup_dt, issued_at + timedelta(microseconds=1)):
+                flow_gap_reasons.append(gk)
 
-    # Separate minute windows cleanly (T-60s, T) strictly before T
+    # Separate minute windows strictly before T (for CP_50, available_at < T prevents late 15:49:59 leak!)
     minutes: dict[str, dict[str, Any]] = {}
+    strict_lt = sched_dt if checkpoint_id == "CP_50" else None
     if checkpoint_id == "CP_50":
-        minutes["m49"] = evaluate_minute_window(index_ticks, start_utc=sched_dt - timedelta(minutes=1), end_utc=sched_dt, issued_at=issued_at, gaps=visible_gaps)
+        minutes["m49"] = evaluate_minute_window(index_ticks, start_utc=sched_dt - timedelta(minutes=1), end_utc=sched_dt, issued_at=issued_at, gaps=visible_gaps, strict_avail_lt=strict_lt)
     elif checkpoint_id == "CP_51":
         minutes["m50"] = evaluate_minute_window(index_ticks, start_utc=sched_dt - timedelta(minutes=1), end_utc=sched_dt, issued_at=issued_at, gaps=visible_gaps)
     elif checkpoint_id == "CP_52":
@@ -816,7 +1064,14 @@ def evaluate_checkpoint(
     elif checkpoint_id == "CP_61":
         minutes["m59"] = evaluate_minute_window(index_ticks, start_utc=close_dt - timedelta(minutes=1), end_utc=close_dt, issued_at=issued_at, gaps=visible_gaps)
 
-    # Warmup sufficiency check: prior minutes in [C-30m, T)
+    selected_tick_evidence: list[dict[str, Any]] = []
+    clean_minutes: dict[str, dict[str, Any]] = {}
+    for mk, mv in minutes.items():
+        mv_copy = dict(mv)
+        selected_tick_evidence.extend(mv_copy.pop("_selected_ticks", []))
+        clean_minutes[mk] = mv_copy
+    minutes = clean_minutes
+
     has_warmup = any(
         (parse_ts_utc(r.get("event_at_utc")) or issued_at) <= warmup_dt + timedelta(minutes=5)
         and (parse_ts_utc(r.get("available_at_utc")) or issued_at + timedelta(seconds=1)) <= issued_at
@@ -827,13 +1082,32 @@ def evaluate_checkpoint(
     ref_spot: float | None = None
     ref_spot_dt: datetime | None = None
     spot_err: str | None = None
+    data_cutoff_dt = sched_dt if checkpoint_id == "CP_50" else issued_at
 
-    if missed:
+    if effective_missed:
         status = "MISSED"
         verdict = "MISSED"
-        reasons = ["PROCESS_MISSED_ISSUE_WINDOW"]
+        reasons = [outside_reason or "PROCESS_MISSED_ISSUE_WINDOW"]
+    elif outside_reason == "BEFORE_SCHEDULED_WINDOW":
+        status = "UNAVAILABLE"
+        verdict = "UNAVAILABLE"
+        reasons = ["BEFORE_SCHEDULED_WINDOW"]
+    elif not worker_healthy or storage_degraded:
+        status = "UNAVAILABLE"
+        verdict = "UNAVAILABLE"
+        reasons = []
+        if not worker_healthy:
+            reasons.append("WORKER_UNHEALTHY")
+        if storage_degraded:
+            reasons.append("STORAGE_LIMIT_EXCEEDED")
     elif checkpoint_id == "CP_55":
-        ft, ft_err = _find_first_tick_in_window(index_ticks, win_start_utc=sched_dt, win_end_utc=win_end_dt, issued_at=issued_at)
+        ft, ft_err = _find_first_tick_in_window(
+            index_ticks,
+            win_start_utc=sched_dt,
+            win_end_utc=win_end_dt,
+            issued_at=issued_at,
+            active_epoch=active_epoch,
+        )
         extra_obs["first_tick_55"] = ft
         if ft is not None:
             ref_spot = float(ft["price"])
@@ -850,29 +1124,62 @@ def evaluate_checkpoint(
             verdict = "STAGE_A_OBSERVE_ONLY"
             reasons = list(m54["unavailable_reasons"])
     elif checkpoint_id == "CP_61":
-        # Close reconciliation: require last valid SPX within 2s before C, labeled "最后可见 SPX" (never official settle)
+        m59 = minutes["m59"]
+        tail_gap_blocked = (m59["quality_class"] == "UNAVAILABLE") or len(m59.get("epochs") or []) > 1
         last_px, last_dt, last_err = _find_last_spot_before(index_ticks, cutoff_utc=close_dt, issued_at=issued_at)
-        extra_obs["last_visible_spx"] = {
-            "price": last_px,
-            "event_at_utc": last_dt.isoformat() if last_dt is not None else None,
-            "label": "最后可见 SPX" if last_px is not None else "PENDING",
-            "reason": last_err,
-        }
-        ref_spot, ref_spot_dt, spot_err = last_px, last_dt, last_err
         if last_px is None:
-            status = "PENDING"
+            extra_obs["last_visible_spx"] = {
+                "price": None,
+                "raw_price": None,
+                "event_at_utc": None,
+                "verified": False,
+                "label": "PENDING",
+                "reason": last_err,
+            }
+            ref_spot, ref_spot_dt, spot_err = None, None, last_err
+            status = "UNAVAILABLE" if m59["quality_class"] == "UNAVAILABLE" else "PENDING"
             verdict = "UNAVAILABLE"
-            reasons = [last_err or "NO_CLOSE_SPX"]
+            reasons = list(dict.fromkeys([last_err or "NO_CLOSE_SPX", *m59["unavailable_reasons"]]))
+        elif tail_gap_blocked:
+            extra_obs["last_visible_spx"] = {
+                "price": None,
+                "raw_price": last_px,
+                "event_at_utc": last_dt.isoformat() if last_dt is not None else None,
+                "verified": False,
+                "label": "UNVERIFIED_RAW_TAIL_SPX",
+                "reason": "TAIL_WINDOW_GAP_OR_EPOCH_BREAK",
+            }
+            ref_spot, ref_spot_dt, spot_err = None, None, "UNVERIFIED_TAIL_SPOT"
+            status = "UNAVAILABLE"
+            verdict = "UNAVAILABLE"
+            reasons = list(dict.fromkeys([*m59["unavailable_reasons"], "UNVERIFIED_TAIL_WINDOW_GAP"]))
         else:
-            status = "STAGE_A_OBSERVED"
+            extra_obs["last_visible_spx"] = {
+                "price": last_px,
+                "raw_price": last_px,
+                "event_at_utc": last_dt.isoformat() if last_dt is not None else None,
+                "verified": True,
+                "label": "最后可见 SPX",
+                "reason": None,
+            }
+            ref_spot, ref_spot_dt, spot_err = last_px, last_dt, None
+            status = "STAGE_A_OBSERVED" if m59["verified_minute"] else "OBSERVED_PARTIAL"
             verdict = "STAGE_A_OBSERVE_ONLY"
-            reasons = list(minutes["m59"]["unavailable_reasons"])
+            reasons = list(m59["unavailable_reasons"])
     else:
         if checkpoint_id == "CP_50":
-            # Observe first tick after 15:50 separately without writing it back into pre-15:50 judgment!
-            ft50, _ = _find_first_tick_in_window(index_ticks, win_start_utc=sched_dt, win_end_utc=win_end_dt, issued_at=issued_at)
+            ft50, _ = _find_first_tick_in_window(
+                index_ticks,
+                win_start_utc=sched_dt,
+                win_end_utc=win_end_dt,
+                issued_at=issued_at,
+                active_epoch=active_epoch,
+            )
             extra_obs["first_tick_50_separate"] = ft50
-        ref_spot, ref_spot_dt, spot_err = _find_last_spot_before(index_ticks, cutoff_utc=issued_at, issued_at=issued_at)
+            # CP_50 reference spot also stays strictly < sched_dt so post-15:50 ticks never leak into pre-15:50 ref
+            ref_spot, ref_spot_dt, spot_err = _find_last_spot_before(index_ticks, cutoff_utc=sched_dt, issued_at=issued_at)
+        else:
+            ref_spot, ref_spot_dt, spot_err = _find_last_spot_before(index_ticks, cutoff_utc=issued_at, issued_at=issued_at)
         primary_m = next(iter(minutes.values()))
         if not has_warmup and primary_m["observed"]["tick_count"] == 0:
             status = "WARMING_UP"
@@ -887,10 +1194,10 @@ def evaluate_checkpoint(
             verdict = "STAGE_A_OBSERVE_ONLY"
             reasons = list(primary_m["unavailable_reasons"])
 
-    if not missed and checkpoint_id != "CP_61" and spot_err and spot_err not in reasons:
-        # Missing ref spot only blocks options/spot reference, report explicitly
+    if not effective_missed and checkpoint_id != "CP_61" and spot_err and spot_err not in reasons:
         reasons.append(spot_err)
 
+    q_degraded, q_gap_reasons = _quote_gap_active(quote_gap_objs, quote_states, issued_at, active_epoch)
     straddle_space = evaluate_straddle_space(
         quote_states,
         session_date_et=session_date_et,
@@ -898,29 +1205,73 @@ def evaluate_checkpoint(
         spot=ref_spot,
         spot_ts=ref_spot_dt,
         active_epoch=active_epoch,
-        quote_domain_degraded=bool(quote_gap_reasons),
-        quote_gap_reasons=quote_gap_reasons,
+        confirmed_contracts=confirmed_contracts,
+        quote_domain_degraded=q_degraded,
+        quote_gap_reasons=q_gap_reasons,
     )
-    flow_health = reconstruct_flow_as_of(
-        flow_events,
-        session_date_et=session_date_et,
-        cutoff_utc=issued_at,
-        flow_domain_degraded=bool(flow_gap_reasons),
-        flow_gap_reasons=flow_gap_reasons,
-    )
+
+    if flow_health_override is not None:
+        flow_health = dict(flow_health_override)
+        if flow_gap_reasons:
+            flow_health["degraded"] = True
+            flow_health["status"] = "DEGRADED"
+            flow_health["degraded_reasons"] = list(dict.fromkeys([*(flow_health.get("degraded_reasons") or []), *flow_gap_reasons]))
+    else:
+        flow_health = reconstruct_flow_as_of(
+            list(flow_events or []),
+            session_date_et=session_date_et,
+            cutoff_utc=issued_at,
+            flow_domain_degraded=bool(flow_gap_reasons),
+            flow_gap_reasons=flow_gap_reasons,
+        )
+
+    # Canonical input evidence for deterministic replay verification (SA0-05)
+    selected_quote_evidence = []
+    for sym_k in sorted(quote_states.keys()):
+        qv = quote_states[sym_k]
+        if isinstance(qv, dict):
+            av_q = parse_ts_utc(qv.get("available_at_utc"))
+            if av_q is not None and av_q <= issued_at:
+                selected_quote_evidence.append(
+                    {
+                        "symbol": sym_k,
+                        "ingest_seq": safe_epoch(qv.get("ingest_seq"), 0),
+                        "status": str(qv.get("status") or ""),
+                        "bid": qv.get("bid"),
+                        "ask": qv.get("ask"),
+                        "quote_mode": qv.get("quote_mode"),
+                        "outer_mode": qv.get("outer_mode"),
+                        "inner_mode": qv.get("inner_mode"),
+                        "confirmed": bool(qv.get("confirmed")),
+                        "connection_epoch": safe_epoch(qv.get("connection_epoch"), -1),
+                        "event_at_utc": qv.get("event_at_utc"),
+                        "available_at_utc": qv.get("available_at_utc"),
+                    }
+                )
+
+    visible_gap_ids = sorted(str(g.get("gap_id") or f"{g.get('domain')}:{g.get('gap_kind')}:{g.get('window_start_utc')}") for g in visible_gaps)
+    wm = dict(domain_watermarks or {})
 
     canonical_inputs = {
         "session_date_et": session_date_et,
         "version": VERSION,
         "checkpoint_id": checkpoint_id,
         "scheduled_utc": cp_meta["scheduled_utc"],
-        "input_cutoff_utc": issued_at.isoformat(),
-        "missed": bool(missed),
+        "data_cutoff_utc": data_cutoff_dt.isoformat(),
+        "frozen_at_utc": issued_at.isoformat(),
+        "missed": effective_missed,
+        "status": status,
+        "active_market_epoch": active_epoch,
+        "active_flow_epoch": active_flow_epoch,
+        "confirmed_contracts": sorted(confirmed_contracts) if confirmed_contracts is not None else None,
+        "persisted_watermarks": wm,
+        "selected_ticks": selected_tick_evidence,
+        "selected_quotes": selected_quote_evidence,
+        "visible_gap_ids": visible_gap_ids,
         "minutes": minutes,
         "extra_obs": extra_obs,
         "straddle_space": straddle_space,
         "flow_health": flow_health,
-        "domain_watermarks": dict(domain_watermarks or {}),
     }
     digest = compute_input_digest(canonical_inputs)
 
@@ -932,7 +1283,10 @@ def evaluate_checkpoint(
         "checkpoint_id": checkpoint_id,
         "label_et": cp_meta["label_et"],
         "scheduled_at_utc": cp_meta["scheduled_utc"],
+        "data_cutoff_utc": data_cutoff_dt.isoformat(),
+        "frozen_at_utc": issued_at.isoformat(),
         "issued_at_utc": issued_at.isoformat(),
+        "persisted_at_utc": persisted_at_utc,
         "input_cutoff_utc": issued_at.isoformat(),
         "scheduled_to_issued_ms": round((issued_at - sched_dt).total_seconds() * 1000.0, 2),
         "status": status,
@@ -943,7 +1297,9 @@ def evaluate_checkpoint(
         "straddle_space": straddle_space,
         "flow_health": flow_health,
         "gex_health": {"status": "UNVERIFIED_NOT_IN_STAGE_A", "note": "5m Heatmap/GEX 于 B/C 阶段按完成桶独立接入"},
-        "domain_watermarks": dict(domain_watermarks or {}),
+        "domain_watermarks": wm,
+        "persisted_watermarks": wm,
+        "consumed_audit": dict(consumed_audit or {}),
         "input_digest_sha256": digest,
         "disclaimer": STAGE_A_DISCLAIMER,
     }

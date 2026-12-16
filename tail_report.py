@@ -39,10 +39,17 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
     label_et = snap["label_et"]
     status = snap["status"]
     cid = snap["checkpoint_id"]
+    origin = snap.get("replay_origin")
+    origin_tag = " · [RECONSTRUCTED_NO_LIVE_SNAPSHOT]" if origin == "RECONSTRUCTED_NO_LIVE_SNAPSHOT" else ""
     lines = [
-        f"### SPX 尾盘观察｜{label_et}｜{status}",
+        f"### SPX 尾盘观察｜{label_et}｜{status}{origin_tag}",
         f"- 日期与档型：`{sess}` · `mode={snap['mode']}` · `checkpoint={cid}` · `version={snap['version']}`",
-        f"- 时钟审计：计划 `{_fmt_et(snap['scheduled_at_utc'])}` → 签发 `{_fmt_et(snap['issued_at_utc'])}`（偏移 `{snap.get('scheduled_to_issued_ms')} ms`）",
+        (
+            f"- 时钟审计：计划 `{_fmt_et(snap.get('scheduled_at_utc'))}` · "
+            f"数据截点 `{_fmt_et(snap.get('data_cutoff_utc') or snap.get('input_cutoff_utc'))}` · "
+            f"冻结 `{_fmt_et(snap.get('frozen_at_utc') or snap.get('issued_at_utc'))}` · "
+            f"持久化 `{_fmt_et(snap.get('persisted_at_utc'))}`（偏移 `{snap.get('scheduled_to_issued_ms')} ms`）"
+        ),
     ]
     if snap.get("unavailable_reasons"):
         lines.append(f"- 质量/缺口说明：`{', '.join(snap['unavailable_reasons'])}`")
@@ -55,7 +62,7 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
                 f"样本 O/H/L/C `{_fmt_num(obs['sample_open'])} / {_fmt_num(obs['sample_high'])} / {_fmt_num(obs['sample_low'])} / {_fmt_num(obs['sample_close'])}`，"
                 f"Δ `{_fmt_num(obs['delta_pts'], 2, signed=True)}`，振幅 `{_fmt_num(obs['range_pts'])}`，"
                 f"实体 `{_fmt_num(obs['body_pct'])}%`（`{obs['body_pct_int']}%`），翻面 `{obs['flips']}`；"
-                f"源秒 `{obs['distinct_source_seconds']}/60`（{obs['tick_count']} 点），最大间隙 `{obs['max_gap_sec']}s`，最大延迟 `{obs['max_delay_ms']} ms`"
+                f"源秒 `{obs['distinct_source_seconds']}/60`（{obs['tick_count']} 点），最大间隙 `{obs['max_gap_sec']}s`，最大接收延迟 `{obs['max_delay_ms']} ms`"
             )
         else:
             lines.append(
@@ -67,13 +74,21 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
     if "first_tick_55" in extra:
         ft = extra["first_tick_55"]
         if ft:
-            lines.append(f"- 55 分首笔观测：`{_fmt_num(ft['price'])}` @ `{_fmt_et(ft['event_at_utc'])}`（延迟 `{ft['delay_ms']} ms`，非官方开盘价）")
+            lines.append(
+                f"- 55 分首笔观测：`{_fmt_num(ft['price'])}` @ `{_fmt_et(ft['event_at_utc'])}`"
+                f"（接收延迟 `{ft.get('src_to_rx_ms', ft.get('delay_ms'))} ms` · 可用延迟 `{ft.get('rx_to_avail_ms', 'N/A')} ms`，非官方开盘价）"
+            )
         else:
             lines.append("- 55 分首笔观测：缺失（[T, T+3s) 内无合格原生 SPX 点）")
     if "last_visible_spx" in extra:
         lv = extra["last_visible_spx"]
-        if lv and lv.get("price") is not None:
+        if lv and lv.get("verified") and lv.get("price") is not None:
             lines.append(f"- {lv['label']}：`{_fmt_num(lv['price'])}` @ `{_fmt_et(lv['event_at_utc'])}`")
+        elif lv and lv.get("raw_price") is not None:
+            lines.append(
+                f"- 收盘原始尾值（未验证）：`{_fmt_num(lv['raw_price'])}` @ `{_fmt_et(lv.get('event_at_utc'))}`"
+                f"（`{lv.get('label', 'UNVERIFIED_RAW_TAIL_SPX')}`：`{lv.get('reason')}`）"
+            )
         else:
             lines.append(f"- 收盘尾值：`PENDING`（`{(lv or {}).get('reason') or 'NO_VALID_TAIL_SPX'}`）")
 
@@ -81,7 +96,7 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
     sp = sp_blk.get("space")
     if sp_blk.get("status") == "OK" and sp is not None:
         lines.append(
-            f"- 同步跨式空间（SPXW `{sp['strike']:g}`，距现货 `{sp['distance_pts']}` pt，两腿差 `{sp['leg_diff_ms']} ms`）："
+            f"- 同步跨式空间（最近 SPXW `{sp['strike']:g}`，距现货 `{sp['distance_pts']}` pt，两腿差 `{sp['leg_diff_ms']} ms`）："
             f"`W = {sp['straddle_width_w']:.2f}`（Call mid `{sp['call_mid']:.2f}` + Put mid `{sp['put_mid']:.2f}`）→ "
             f"参考带 **`{sp['lower_bound']:.2f} .. {sp['upper_bound']:.2f}`**（{sp['scale_note']}）"
         )
@@ -89,7 +104,13 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
             f"  - 报价时间戳：`{sp['call_symbol']}` `{_fmt_et(sp['call_quoted_at_utc'])}` · `{sp['put_symbol']}` `{_fmt_et(sp['put_quoted_at_utc'])}`"
         )
     else:
-        lines.append(f"- 同步跨式空间：`空缺`（`{sp_blk.get('reason') or 'UNAVAILABLE'}`｜近价参照 Call={bool(sp_blk.get('near_call'))}, Put={bool(sp_blk.get('near_put'))}）")
+        otm_c = len(sp_blk.get("otm_calls") or [])
+        otm_p = len(sp_blk.get("otm_puts") or [])
+        lines.append(
+            f"- 同步跨式空间：`空缺`（`{sp_blk.get('reason') or 'UNAVAILABLE'}`｜"
+            f"最近见 Call={bool(sp_blk.get('near_call'))}, Put={bool(sp_blk.get('near_put'))}｜"
+            f"{sp_blk.get('otm_visibility_note', '可见合约（未证明相邻档完整）')} C={otm_c}/P={otm_p}）"
+        )
 
     fl = snap.get("flow_health") or {}
     lines.append(
@@ -100,7 +121,7 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
     )
     lines.append(
         f"- 摘要与声明：digest `{str(snap.get('input_digest_sha256') or '')[:12]}` · "
-        f"水线 `{json.dumps(snap.get('domain_watermarks') or {}, sort_keys=True)}` · {snap.get('disclaimer')}"
+        f"持久化水线 `{json.dumps(snap.get('persisted_watermarks') or snap.get('domain_watermarks') or {}, sort_keys=True)}` · {snap.get('disclaimer')}"
     )
     return "\n".join(lines)
 
@@ -114,21 +135,37 @@ def render_quality_report(
     gaps: list[dict[str, Any]],
     checkpoints: list[dict[str, Any]],
     runtime_stats: dict[str, Any],
+    accounting_status: str = "VERIFIED",
+    live_match_summary: dict[str, Any] | None = None,
 ) -> str:
     """Render full Stage-A sampling quality, accounting conservation, latency, and gap report."""
     lines = [
         f"# SPX 尾盘观察 Stage A 质量与回放报告（{session_date_et} · `{mode}`）",
         "",
         f"- 版本：`{VERSION}`",
-        f"- 峰值内存 RSS：`{runtime_stats.get('peak_rss_mb', 'N/A')} MB`｜库体积：`{runtime_stats.get('db_size_bytes', 'N/A')} bytes`",
+        f"- 峰值内存 RSS：`{runtime_stats.get('peak_rss_mb', 'N/A')} MB`｜库体积（含 WAL）：`{runtime_stats.get('db_size_bytes', 'N/A')} bytes`",
+        f"- 计数证据状态：`{accounting_status}`",
+    ]
+    if live_match_summary:
+        lines.append(
+            f"- 实盘冻结一致性：应有 `{live_match_summary.get('expected_checkpoints', 0)}` 个 · "
+            f"已冻结 `{live_match_summary.get('live_frozen_count', 0)}` · "
+            f"匹配 `{live_match_summary.get('matched_count', 0)}` · "
+            f"缺失 `{live_match_summary.get('missing_live_count', 0)}` · "
+            f"全量通过 `{bool(live_match_summary.get('all_expected_matched'))}`"
+        )
+    lines.extend([
         "",
         "## 1. 分域计数守恒核对（`received = rejected + coalesced + dropped + pending + persisted`）",
         "",
         "| 域 | received | rejected | coalesced | dropped | pending | persisted | 守恒校验 |",
         "|---|---:|---:|---:|---:|---:|---:|---|",
-    ]
+    ])
     for dom in ("index", "option_quote", "flow", "control"):
         row = accounting.get(dom) or {}
+        if accounting_status != "VERIFIED" or str(row.get("status") or "") == "UNKNOWN":
+            lines.append(f"| `{dom}` | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN |")
+            continue
         rec = int(row.get("received", 0))
         rej = int(row.get("rejected", 0))
         coa = int(row.get("coalesced", 0))
@@ -142,20 +179,24 @@ def render_quality_report(
         "",
         "## 2. 分域与检查点时延分布（ms）",
         "",
-        "| 指标 | count | p50 | p95 | max |",
-        "|---|---:|---:|---:|---:|",
+        "| 指标 | 总样本 | p50 | p95 | max | 覆盖时段 / 运行批次 |",
+        "|---|---:|---:|---:|---:|---|",
     ])
     for metric_name, stat in sorted(latencies.items()):
+        w_s = f"{_fmt_et(stat.get('window_start_utc'))}..{_fmt_et(stat.get('window_end_utc'))}"
+        runs = ",".join(stat.get("run_ids") or ([stat["run_id"]] if stat.get("run_id") else []))
+        trunc = "（直方图全量聚合）" if stat.get("truncated") else ""
         lines.append(
-            f"| `{metric_name}` | {stat.get('count', 0)} | {stat.get('p50', 'N/A')} | {stat.get('p95', 'N/A')} | {stat.get('max', 'N/A')} |"
+            f"| `{metric_name}` | {stat.get('total_count', stat.get('count', 0))} | {stat.get('p50', 'N/A')} | "
+            f"{stat.get('p95', 'N/A')} | {stat.get('max', 'N/A')} | `{w_s}` {runs}{trunc} |"
         )
 
     lines.extend([
         "",
         "## 3. 检查点质量覆盖汇总",
         "",
-        "| 检查点 | 时间(ET) | 状态 | 分钟分级 | 跨式空间 | Flow 状态 | digest |",
-        "|---|---|---|---|---|---|---|",
+        "| 检查点 | 时间(ET) | 来源 | 状态 | 分钟分级 | 跨式空间 | Flow 状态 | digest |",
+        "|---|---|---|---|---|---|---|---|",
     ])
     for cp in checkpoints:
         m_items = list((cp.get("minutes") or {}).values())
@@ -163,15 +204,17 @@ def render_quality_report(
         sp_st = (cp.get("straddle_space") or {}).get("status", "N/A")
         fl_st = (cp.get("flow_health") or {}).get("status", "N/A")
         dig = str(cp.get("input_digest_sha256") or "")[:10]
-        lines.append(f"| `{cp['checkpoint_id']}` | {cp['label_et']} | `{cp['status']}` | `{m_cls}` | `{sp_st}` | `{fl_st}` | `{dig}` |")
+        orig = "LIVE" if cp.get("replay_origin") == "MATCHED_LIVE_SNAPSHOT" else ("RECONSTRUCTED" if cp.get("replay_origin") else cp.get("mode", "N/A"))
+        lines.append(f"| `{cp['checkpoint_id']}` | {cp['label_et']} | `{orig}` | `{cp['status']}` | `{m_cls}` | `{sp_st}` | `{fl_st}` | `{dig}` |")
 
     lines.extend(["", "## 4. 独立故障与缺口记录", ""])
     if not gaps:
         lines.append("- 本次无记录到的队列丢弃、断连或写盘降级缺口。")
     else:
         for g in gaps[:50]:
+            src_u = " [源时间未知]" if g.get("source_ts_unknown") else ""
             lines.append(
-                f"- `[{g.get('domain')}]` `{g.get('gap_kind')}` ({g.get('window_start_utc')} .. {g.get('window_end_utc')}): {g.get('notes')}"
+                f"- `[{g.get('domain')}]` `{g.get('gap_kind')}`{src_u} (lost={g.get('lost_count', 0)}, {g.get('window_start_utc')} .. {g.get('window_end_utc')}): {g.get('notes')}"
             )
 
     lines.extend(["", "## 5. 默认三张本地预览卡（15:51 / 15:55 / 16:01 或半日市等价点）", ""])
