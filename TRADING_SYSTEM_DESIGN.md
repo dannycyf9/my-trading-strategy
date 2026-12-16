@@ -285,3 +285,10 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 - **C 阶段冻结独立票表与无回退 Discord 投递（`tail_discord.py` / `discord_notifier.py` / `spx_pulse_desk.py`）**：
   1. **被动 GEX 旁路与冻结票表 (`tail_votes_c1`)**：`spx_pulse_desk.py` 仅在 `SPX` 已有周期收到新鲜 `dealer_gex_live` 数据时无阻塞送入 `ingest_gex_snapshot`（HTTP 304 与缺 `generated_at_utc` 均拒）；`CP_50` 严格校验 `available_at < T`；独立票 `structure_vote`（±30）、`flow_vote`（±25，须 `$50k` 且占比 ≥60%）、`gex_key_level_vote`（±20）与 `negative_gamma_amplifier`（±10，**仅在基础方向非零时强化，绝不单独发起方向**）缺关键组件保留 `None`（`UNAVAILABLE_INCOMPLETE_VOTES`），净差门槛 `21`。
   2. **严格无回退「尾盘bot」路由与事务 Outbox**：`discord_notifier.py` 注册 `tail -> ("DISCORD_TAIL_WEBHOOK_URL",)` 单元素元组（绝不回退 `DISCORD_SPX_WEBHOOK_URL`）与 `tail_card` / `tail_reversal` / `tail_report` 类型；实盘冻结 `CP_51 / CP_55 / CP_61`（与可选 `--tail-discord-reversals` / 收盘总结 `--auto-exit-close`）在同一 SQLite 事务写入 `tail_outbox`，由独立后台线程 `TailDiscordDispatcher` 遵循过窗过期丢弃（`EXPIRED_SKIPPED`）、`HTTP 429 Retry-After` 退避及超时置 `UNCERTAIN`（防跨网盲目重发）；回放/评估路径零发送。
+
+### 2026-12-16 · ADR-022 · SPX 尾盘接收完整性与波动筛选观察卡
+
+- **采样**。同一次接收的完整 WS 文本按序交付，保留该批接收时间，及时回复 Ping，繁忙连接也发心跳。按请求号与合约集合累计分批确认，撤订或重订使旧确认失效。尾盘队列按控制及冻结边界、连接代次、合约合并等候中的最新状态，无效更新覆盖旧有效值。真实丢弃仍记录缺口。尾盘库默认容量保护阈值从 256 MiB 提至 4 GiB，沿用 14 日清理窗口，超限按原有降级路径处理，保留期内不拆删行情与检查点。已有稀疏数据不插值、不补造秒线。
+- **仅展示候选**。只读冻结快照，沿用 ADR-020/021 的完整分钟、独立票表与已确认实时报价，不改变原有基准、四策略参数、资金或推送节奏。仅检查收盘前 9 分钟和 5 分钟。要求完整分钟（60 个不同源秒、单代次、无缺口、延迟最多 2 秒）、基准有方向、独立评分同向且分差至少 21，期权成交或 GEX 关键位至少一项同向。首个检查点若与上一分钟基准冲突则放弃。后一个还要求前段有效、突破极值及首笔延续成立。收盘后不推荐合约。
+- **预先固定的波动筛选**。平值跨式须同步合格，方向向上取最近可见合格虚值 Call，向下取 Put，仅限当日 SPXW，不假定相邻档完整，不越级追更远档。设方向符号为 d（多 +1，空 −1），现货 S、行权价 K、卖价 A。未计费到期回本点为 K + d×A。仅当 |K−S| + A ≤ 刚结束的完整分钟高低差且 d×(S−分钟开收均值) > 0 时展示。权利金按卖价乘 [Cboe SPXW 合约乘数 100](https://www.cboe.com/tradable-products/sp-500/spx-options/spx-specifications/) 估算，可能全部损失。收回实体中点则放弃。所用 SPX、平值两腿和候选报价最早源时刻加 2 秒为截止，实际发送前含 429 重试过时改发观望，保留原去重键。仅提供快照，不持续监控其后价格或自动撤回消息。
+- **验证边界**。振幅用于比较回本距离，不估计胜率。此规则未经样本外盈利验证，不能把方向吻合当作期权收益。后续须按原始可见性、成交成本、完整报价路径与反事实对照走评估门。无新增 REST、订阅、实盘或模拟成交。

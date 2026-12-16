@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from collections.abc import Callable
 import getpass
 import json
 import os
@@ -405,10 +406,21 @@ def deliver_strict(
     db_path: str = "state/discord_events.sqlite3",
     opener=_open_no_redirect,
     channel: str = "report",
+    now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, object]:
     """Strictly route to dedicated channel webhook and return structured delivery status + message_id."""
     payload = build_payload(event)
     validate_embed_budget(payload)
+    expired_payload = None
+    if channel == "tail" and "candidate_valid_until_utc" in event:
+        try:
+            deadline = datetime.fromisoformat(event["candidate_valid_until_utc"])
+            if deadline.tzinfo is None:
+                raise ValueError
+            expired_payload = build_payload({**event, **event["expired_view"]})
+            validate_embed_budget(expired_payload)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DeliveryError("Invalid tail candidate expiry or fallback") from exc
     url = _strict_webhook_url(channel)
     key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
     path = Path(db_path)
@@ -447,6 +459,9 @@ def deliver_strict(
             )
         conn.commit()
 
+        # Waiting on SQLite or the secret store can outlive a short-lived quote.
+        if expired_payload is not None and (now_fn() if now_fn else datetime.now(timezone.utc)) > deadline:
+            payload = expired_payload
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             url + "?wait=true",

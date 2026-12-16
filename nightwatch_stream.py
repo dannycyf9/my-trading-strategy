@@ -9,6 +9,7 @@ and deterministic `SPXW` 0DTE OCC symbol construction.
 
 from __future__ import annotations
 
+from collections import deque
 import base64
 import json
 import math
@@ -367,11 +368,18 @@ class SimpleWebSocketClient:
         self._sock: ssl.SSLSocket | socket.socket | None = None
         self._send_lock = threading.Lock()
         self._buf = bytearray()
+        self._ready: deque[tuple[int, bytes, datetime]] = deque()
+        self.message_received_at: datetime | None = None
+        self.text_decoded = self.text_delivered = self.batched_extra = 0
         self._dec_state: dict[str, Any] = {}
         self.negotiated_protocol: str | None = None
         self.deflate_enabled = False
 
     def connect(self) -> None:
+        self.text_decoded = self.text_delivered = self.batched_extra = 0
+        self._ready.clear()
+        self._dec_state.clear()
+        self.message_received_at = None
         u = urlparse(self.url)
         host = u.hostname or ""
         port = u.port or (443 if u.scheme == "wss" else 80)
@@ -446,27 +454,36 @@ class SimpleWebSocketClient:
             raise ConnectionError("WebSocket is not connected")
         sock.settimeout(timeout)
         while True:
-            msgs = decode_ws_stream_buffer(self._buf, self._dec_state)
-            for op, pl in msgs:
+            if not self._ready:
+                received = datetime.now(timezone.utc)
+                for op, payload in decode_ws_stream_buffer(self._buf, self._dec_state):
+                    if op == 0x9:
+                        self.send_pong(payload)
+                    elif op in (0x1, 0x8):
+                        if op == 0x1 and payload:
+                            self.text_decoded += 1
+                            if self._ready:
+                                self.batched_extra += 1
+                        self._ready.append((op, payload, received))
+                        if op == 0x8:
+                            break
+            if self._ready:
+                op, payload, self.message_received_at = self._ready.popleft()
                 if op == 0x8:
+                    code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else 1005
                     try:
-                        self._send_raw(0x8, b"")
+                        self._send_raw(0x8, payload[:2] if len(payload) >= 2 else b"")
                     except OSError:
                         pass
-                    raise WebSocketClosed("server sent close frame")
-                if op == 0x9:
-                    self.send_pong(pl)
+                    raise WebSocketClosed(f"server sent close frame (code={code})")
+                txt = payload.decode("utf-8", errors="replace")
+                if not txt:
                     continue
-                if op == 0xA:
-                    continue
-                if op == 0x1:
-                    txt = pl.decode("utf-8", errors="replace")
-                    if not txt:
-                        continue
-                    try:
-                        return json.loads(txt)
-                    except ValueError:
-                        return txt
+                self.text_delivered += 1
+                try:
+                    return json.loads(txt)
+                except ValueError:
+                    return txt
             chunk = sock.recv(16384)
             if not chunk:
                 raise WebSocketClosed("socket EOF")
@@ -585,6 +602,16 @@ class NightwatchStreamManager:
                 except Exception:
                     ws.close()
                     raise
+                # A re-centre can supersede a partially acknowledged request.
+                changed = set(chunk)
+                for previous, (action, waiting) in list(self._pending.items()):
+                    remaining = [sym for sym in waiting if sym not in changed]
+                    if remaining:
+                        self._pending[previous] = (action, remaining)
+                    else:
+                        del self._pending[previous]
+                self._confirmed.difference_update(changed)
+                self._confirmed_snapshot = frozenset(self._confirmed)
                 self._pending[rid] = (op, chunk)
                 self._record_ws_control(op, {"id": rid, "contracts": chunk})
         self._subscribed_contracts = target
@@ -862,22 +889,33 @@ class NightwatchStreamManager:
                     })
 
                 last_ping = time.monotonic()
+                next_stats = last_ping
+                peak_dispatch_ms = 0.0
                 while not self._stop.is_set():
                     if time.time() >= self._token_exp_ts - 45.0:
                         break  # preemptively rotate token cleanly
                     if kind == "market" and time.monotonic() >= refresh_at:
                         self.refresh_position_contracts()
                         refresh_at = time.monotonic() + 5
+                    if time.monotonic() - last_ping >= 20.0:
+                        ws.send_ping()
+                        last_ping = time.monotonic()
                     try:
                         msg = ws.recv_message(timeout=5.0 if kind == "market" else 20.0)
                     except (TimeoutError, socket.timeout):
-                        if (time.monotonic() - last_ping) >= 20.0:
-                            ws.send_ping()
-                            last_ping = time.monotonic()
                         continue
                     if not isinstance(msg, dict):
                         continue
-                    self._dispatch_message(kind, msg)
+                    started = time.monotonic()
+                    self._dispatch_message(kind, msg, received_at=ws.message_received_at)
+                    elapsed = time.monotonic() - started
+                    peak_dispatch_ms = max(peak_dispatch_ms, elapsed * 1000)
+                    if started >= next_stats:
+                        self._set_status(**{f"{kind}_receive": {
+                            "text_decoded": ws.text_decoded, "text_delivered": ws.text_delivered,
+                            "batched_extra": ws.batched_extra, "peak_dispatch_ms": round(peak_dispatch_ms, 2),
+                        }})
+                        next_stats = started + 1
             except Exception as exc:
                 self._disconnect_started_utc.setdefault(kind, datetime.now(timezone.utc).isoformat())
                 self._set_status(**{f"{kind}_ws": "RECONNECTING", "last_error": str(exc)[:160]})
@@ -941,9 +979,22 @@ class NightwatchStreamManager:
         if mtype in ("hello", "subscribed", "unsubscribed", "pong"):
             if kind == "market" and mtype in ("subscribed", "unsubscribed"):
                 with self._sub_lock:
-                    pending = self._pending.pop(str(msg.get("id")), None)
+                    rid = str(msg.get("id"))
+                    pending = self._pending.get(rid)
                     if pending and mtype == pending[0] + "d":
-                        accepted = set(pending[1]).intersection(msg.get("contracts", pending[1]) or [])
+                        # Nightwatch may acknowledge one contract per message under
+                        # the same request ID. Only retire the acknowledged subset.
+                        ack = msg.get("contracts", pending[1])
+                        if isinstance(ack, str):
+                            ack = [ack]
+                        accepted = set(pending[1]).intersection(ack if isinstance(ack, list) else ())
+                        if not accepted:
+                            return
+                        remaining = [s for s in pending[1] if s not in accepted]
+                        if remaining:
+                            self._pending[rid] = (pending[0], remaining)
+                        else:
+                            del self._pending[rid]
                         if mtype == "subscribed":
                             self._confirmed.update(accepted.intersection(self._subscribed_contracts))
                         else:

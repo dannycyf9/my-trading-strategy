@@ -12,7 +12,7 @@ Stage A deliverable (hardened for R1 code-review findings SA0-01..SA2-02):
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import heapq
@@ -534,22 +534,47 @@ class TailObserverStore:
             total += shm.stat().st_size
         return total
 
-    def prune_old_days(self, *, keep_days: int = 14, max_db_mb: float = 256.0, ref_day_et: str) -> None:
+    def prune_old_days(self, *, keep_days: int = 14, ref_day_et: str) -> None:
         if keep_days > 0:
             cutoff_day = (date.fromisoformat(ref_day_et) - timedelta(days=keep_days)).isoformat()
             with self.conn:
                 for tbl in ("control_events", "index_ticks", "quote_snapshots", "flow_events", "domain_gaps", "domain_counters", "checkpoint_snapshots", "observer_runs", "gex_snapshots", "reversal_events", "tail_outbox"):
                     self.conn.execute(f"DELETE FROM {tbl} WHERE session_date_et < ?", (cutoff_day,))
-        if max_db_mb > 0 and self.db_and_wal_bytes() > max_db_mb * 1024 * 1024:
-            old_days = [r[0] for r in self.conn.execute("SELECT DISTINCT session_date_et FROM index_ticks WHERE session_date_et < ? ORDER BY session_date_et ASC LIMIT 2", (ref_day_et,)).fetchall()]
-            if old_days:
-                with self.conn:
-                    for od in old_days:
-                        for tbl in ("index_ticks", "quote_snapshots", "flow_events"):
-                            self.conn.execute(f"DELETE FROM {tbl} WHERE session_date_et = ?", (od,))
+        # Deleting only prices from recent days leaves unreplayable checkpoints.
+        # The writer enforces the size limit without destroying retained evidence.
 
     def close(self) -> None:
         self.conn.close()
+
+
+class _PendingQuotes:
+    """Bounded latest-state mailbox. Replacements move to the new sequence position."""
+
+    def __init__(self, capacity: int) -> None:
+        self.maxsize = max(1, capacity)
+        self._lock = threading.Lock()
+        self._rows = OrderedDict()
+
+    def offer(self, generation: int, seq: int, event: dict[str, Any]) -> bool:
+        symbol = str(event.get("symbol") or "").strip().upper()
+        key = (generation, str(event.get("epoch")), symbol or seq)
+        with self._lock:
+            replaced = key in self._rows
+            if not replaced and len(self._rows) >= self.maxsize:
+                raise queue.Full
+            self._rows[key] = (seq, event)
+            self._rows.move_to_end(key)
+            return replaced
+
+    def get_nowait(self):
+        with self._lock:
+            if not self._rows:
+                raise queue.Empty
+            return self._rows.popitem(last=False)[1]
+
+    def empty(self) -> bool:
+        with self._lock:
+            return not self._rows
 
 
 class TailObserverRuntime:
@@ -567,7 +592,7 @@ class TailObserverRuntime:
         batch_size: int = 200,
         flush_interval_sec: float = 0.25,
         retention_days: int = 14,
-        max_db_mb: float = 256.0,
+        max_db_mb: float = 4096.0,
         now_fn: Callable[[], datetime] | None = None,
         enable_scheduler: bool = True,
         restrict_to_tail_window: bool = True,
@@ -597,7 +622,8 @@ class TailObserverRuntime:
         self.max_db_mb = float(max_db_mb)
 
         self.index_control_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(index_queue_size)))
-        self.quote_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(quote_queue_size)))
+        self.quote_q = _PendingQuotes(quote_queue_size)
+        self._quote_generation = 0
         self.flow_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(flow_queue_size)))
         self._gex_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=128)
         self._cmd_q: queue.Queue[tuple[str, dict[str, Any], threading.Event, dict[str, Any]]] = queue.Queue()
@@ -898,7 +924,7 @@ class TailObserverRuntime:
                     self._av_tracker.reset_window()
                     self._rev_events.extend(hydrated_revs)
         try:
-            self.store.prune_old_days(keep_days=self.retention_days, max_db_mb=self.max_db_mb, ref_day_et=sess)
+            self.store.prune_old_days(keep_days=self.retention_days, ref_day_et=sess)
         except sqlite3.Error:
             pass
 
@@ -1061,7 +1087,15 @@ class TailObserverRuntime:
             with self._cnt_lock:
                 self._counters[target_dom]["received"] += 1
                 try:
-                    q.put_nowait((seq, {**ev, "_rx_utc": rx_utc, "_target_dom": target_dom}))
+                    row = {**ev, "_rx_utc": rx_utc, "_target_dom": target_dom}
+                    if target_dom == "option_quote":
+                        if self.quote_q.offer(self._quote_generation, seq, row):
+                            self._counters[target_dom]["coalesced"] += 1
+                            return
+                    else:
+                        if target_dom == "control":
+                            self._quote_generation += 1
+                        q.put_nowait((seq, row))
                 except queue.Full:
                     dropped = True
                 else:
@@ -2487,6 +2521,10 @@ class TailObserverRuntime:
     def _run_cmd(self, cmd_name: str, params: dict[str, Any], *, timeout_sec: float = 2.0) -> Any:
         done_ev = threading.Event()
         box: dict[str, Any] = {}
+        if "max_seq" not in params:
+            with self._seq_lock:
+                self._quote_generation += 1
+                params["max_seq"] = self._seq
         self._cmd_q.put((cmd_name, params, done_ev, box))
         self._wake_worker.set()
         if not done_ev.wait(timeout=timeout_sec):
@@ -2522,6 +2560,7 @@ class TailObserverRuntime:
         with self._state_lock:
             snap_sess = self.session_date_et
         with self._seq_lock:
+            self._quote_generation += 1  # Later updates may not replace pre-freeze evidence.
             max_seq = self._seq
         try:
             return self._run_cmd(
