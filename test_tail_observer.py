@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -20,10 +22,12 @@ from tail_observer import (
     LatencyTracker,
     TailObserverRuntime,
     TailObserverStore,
+    _iter_table_keyset,
     diagnose_legacy_archive,
     merge_latency_summaries,
     replay_session,
 )
+from tail_report import render_quality_report
 
 ET = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -1305,6 +1309,423 @@ class TailObserverTests(unittest.TestCase):
         rep = replay_session(sess, db_path=dbp, out_dir=None)
         self.assertTrue(rep["live_match"]["CP_51"]["digest_match"])
         self.assertEqual(rep["accounting_status"], "VERIFIED")
+
+    def test_sb0_01_cutoff_bounded_drain_timeout_cancel_and_window_overrun(self):
+        sess = "2026-12-15"
+        sched = te.session_checkpoints(sess)
+        t_50 = sched["checkpoints"]["CP_50"]["scheduled_dt"]
+        t_50_win_end = sched["checkpoints"]["CP_50"]["window_end_dt"]
+        clock = [t_50 - timedelta(seconds=10)]
+        dbp = self.root / "sb0_01.sqlite3"
+
+        obs = TailObserverRuntime(
+            db_path=dbp, session_date_et=sess, enable_scheduler=False,
+            now_fn=lambda: clock[0], batch_size=2, flush_interval_sec=0.05, out_dir=None,
+        )
+        # Send valid tick within 2s before CP_50
+        t49 = t_50 - timedelta(seconds=1)
+        obs.ingest_raw_event({
+            "domain": "index", "channel": "index-price", "ticker": "SPX",
+            "raw_price": 6920.0, "raw_ts": t49.isoformat(), "epoch": 0, "received_at": t49,
+        })
+        obs.flush()
+
+        # Pre-queue a post-cutoff tick (rx > t_50) BEFORE freeze, then freeze at t_50
+        t_post = t_50 + timedelta(milliseconds=200)
+        obs.ingest_raw_event({
+            "domain": "index", "channel": "index-price", "ticker": "SPX",
+            "raw_price": 6999.0, "raw_ts": t_post.isoformat(), "epoch": 0, "received_at": t_post,
+        })
+        clock[0] = t_50
+        snap50 = obs.issue_checkpoint_now("CP_50", issued_at=t_50)
+        self.assertIsNotNone(snap50)
+        self.assertEqual(snap50["minutes"]["m49"]["observed"]["sample_close"], 6920.0)
+        self.assertEqual(snap50["straddle_space"]["spot_usd"], 6920.0)
+        # Deferred post-cutoff event must still drain and persist afterward!
+        clock[0] = t_post + timedelta(milliseconds=10)
+        obs.flush()
+        self.assertEqual(obs.accounting_snapshot()["index"]["persisted"], 2)
+
+        # Window overrun check: enforce_window=True converts delayed freeze past win_end into MISSED once
+        clock[0] = sched["checkpoints"]["CP_51"]["window_end_dt"] + timedelta(seconds=1)
+        snap51 = obs.issue_checkpoint_now("CP_51", issued_at=sched["checkpoints"]["CP_51"]["scheduled_dt"], enforce_window=True)
+        self.assertEqual(snap51["status"], "MISSED")
+        self.assertIsNone(obs.issue_checkpoint_now("CP_51", issued_at=clock[0], missed=True))
+
+        # Timed-out / cancelled ISSUE_CP MUST NEVER persist a late non-MISSED snapshot after timeout
+        done_ev = threading.Event()
+        cancel_ev = threading.Event()
+        box: dict[str, object] = {}
+        t_52 = sched["checkpoints"]["CP_52"]["scheduled_dt"]
+        obs._cmd_q.put((
+            "ISSUE_CP",
+            {
+                "checkpoint_id": "CP_52", "session_date_et": sess, "issued_at": t_52,
+                "missed": False, "max_seq": obs._seq, "cancel_ev": cancel_ev, "enforce_window": True,
+            },
+            done_ev, box,
+        ))
+        cancel_ev.set()
+        obs._wake_worker.set()
+        self.assertTrue(done_ev.wait(timeout=2.0))
+        self.assertIsNone(box.get("result"))
+        obs.close()
+
+        with closing(TailObserverStore(dbp, read_only=True)) as st:
+            cp52_rows = st.conn.execute(
+                "SELECT * FROM checkpoint_snapshots WHERE session_date_et=? AND checkpoint_id='CP_52'",
+                (sess,),
+            ).fetchall()
+            self.assertEqual(len(cp52_rows), 0)
+
+        rep = replay_session(sess, db_path=dbp, out_dir=None)
+        self.assertTrue(rep["live_match"]["CP_50"]["digest_match"])
+        self.assertTrue(rep["live_match"]["CP_51"]["digest_match"])
+
+    def test_sb0_02_cp50_strict_pre_t_spot_flow_supplier_visible_and_probe_b(self):
+        sess = "2026-12-15"
+        sched = te.session_checkpoints(sess)
+        t_50 = sched["checkpoints"]["CP_50"]["scheduled_dt"]
+
+        def run_probe_b(tick_t200_price: float, name: str):
+            clock = [t_50 - timedelta(seconds=15)]
+            dbp = self.root / f"sb0_02_{name}.sqlite3"
+            obs = TailObserverRuntime(
+                db_path=dbp, session_date_et=sess, enable_scheduler=False,
+                now_fn=lambda: clock[0], out_dir=None,
+            )
+            t49 = t_50 - timedelta(seconds=1)
+            clock[0] = t49 + timedelta(milliseconds=10)
+            obs.ingest_raw_event({
+                "domain": "index", "channel": "index-price", "ticker": "SPX",
+                "raw_price": 6920.0, "raw_ts": t49.isoformat(), "epoch": 0, "received_at": t49,
+                "supplier_visible_at": (t49 + timedelta(milliseconds=5)).isoformat(),
+            })
+            # Tick with supplier_visible_at == t_50 MUST also be excluded by strict < T!
+            obs.ingest_raw_event({
+                "domain": "index", "channel": "index-price", "ticker": "SPX",
+                "raw_price": 6945.0, "raw_ts": (t_50 - timedelta(milliseconds=500)).isoformat(), "epoch": 0,
+                "received_at": t49 + timedelta(milliseconds=520),
+                "supplier_visible_at": t_50.isoformat(),
+            })
+            obs.flush()
+            # Quotes valid at issuance T+300ms (around 6920 AND around 6930)
+            t_obs = t_50 + timedelta(milliseconds=250)
+            clock[0] = t_obs
+            for sym, b, a in (
+                ("SPXW261215C06920000", 5.0, 5.2), ("SPXW261215P06920000", 4.8, 5.0),
+                ("SPXW261215C06930000", 2.0, 2.2), ("SPXW261215P06930000", 8.0, 8.2),
+            ):
+                obs.ingest_raw_event({
+                    "domain": "option_quote", "symbol": sym, "bid": b, "ask": a,
+                    "raw_ts": t_obs.isoformat(), "outer_mode": "live", "confirmed": True,
+                    "epoch": 0, "received_at": t_obs,
+                })
+            # Tick occurring at 15:49:59 but available_at == T+200ms AND Probe A $200 Put at T+200ms
+            t_post = t_50 + timedelta(milliseconds=200)
+            clock[0] = t_post
+            obs.ingest_raw_event({
+                "domain": "index", "channel": "index-price", "ticker": "SPX",
+                "raw_price": tick_t200_price, "raw_ts": (t_50 - timedelta(seconds=1)).isoformat(),
+                "epoch": 0, "received_at": t_post,
+            })
+            obs.ingest_raw_event({
+                "domain": "flow", "aggregate_id": "probe-a-put", "revision_seq": 1,
+                "contract_symbol": "SPXW261215P06920000", "occurred_at": (t_50 - timedelta(seconds=1)).isoformat(),
+                "premium_usd": 200.0, "contracts": 2, "epoch": 0, "received_at": t_post,
+            })
+            clock[0] = t_50 + timedelta(milliseconds=300)
+            obs.flush()
+            snap50 = obs.issue_checkpoint_now("CP_50", issued_at=clock[0])
+            obs.close()
+            rep = replay_session(sess, db_path=dbp, out_dir=None)
+            return snap50, rep
+
+        s1, r1 = run_probe_b(6920.0, "a")
+        s2, r2 = run_probe_b(6930.0, "b")
+
+        # Probe A: Flow must remain $0 (T+200ms Put excluded from CP_50)
+        self.assertEqual(s1["flow_health"]["active_orders_count"], 0)
+        self.assertEqual(s1["flow_health"]["put_premium_usd"], 0.0)
+        # Probe B: Disturbing T+200ms spot from 6920 -> 6930 must NOT shift strike from 6920 or change CP_50 digest,
+        # while keeping valid issuance-time quotes at T+250ms visible with explicit observation_at_utc!
+        self.assertEqual(s1["straddle_space"]["status"], "OK", msg=str(s1["straddle_space"]))
+        self.assertEqual(s1["straddle_space"]["space"]["strike"], 6920.0)
+        self.assertEqual(s2["straddle_space"]["space"]["strike"], 6920.0)
+        self.assertEqual(s1["straddle_space"]["spot_cutoff_utc"], t_50.isoformat())
+        self.assertEqual(s1["straddle_space"]["observation_at_utc"], (t_50 + timedelta(milliseconds=300)).isoformat())
+        self.assertEqual(s1["input_digest_sha256"], s2["input_digest_sha256"])
+        self.assertTrue(r1["live_match"]["CP_50"]["digest_match"])
+        self.assertTrue(r2["live_match"]["CP_50"]["digest_match"])
+
+    def test_sb0_03_same_batch_control_epochs_both_orders_ack_and_rollback(self):
+        sess = "2026-12-15"
+        t0 = _dt_et(2026, 12, 15, 15, 50, 5)
+        clock = [t0]
+
+        # Order 1: connected(market, 1) -> immediate index(1) -> connected(flow, 1) WITHOUT flush()!
+        db1 = self.root / "sb0_03_ord1.sqlite3"
+        obs1 = TailObserverRuntime(db_path=db1, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        obs1.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "market", "epoch": 1, "received_at": t0})
+        obs1.ingest_raw_event({"domain": "index", "channel": "index-price", "ticker": "SPX", "raw_price": 6921.0, "raw_ts": t0.isoformat(), "epoch": 1, "received_at": t0})
+        obs1.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "flow", "epoch": 1, "received_at": t0})
+        # Pre-ack quote rejected (persisted with status=REJECTED), then sub_ack + post-ack quotes accepted in SAME batch!
+        obs1.ingest_raw_event({"domain": "option_quote", "symbol": "SPXW261215C06925000", "bid": 3.0, "ask": 3.2, "raw_ts": t0.isoformat(), "outer_mode": "live", "confirmed": True, "epoch": 1, "received_at": t0})
+        obs1.ingest_raw_event({"domain": "control", "event_kind": "sub_ack", "epoch": 1, "confirmed": ["SPXW261215C06920000", "SPXW261215P06920000"], "received_at": t0})
+        obs1.ingest_raw_event({"domain": "option_quote", "symbol": "SPXW261215C06920000", "bid": 4.1, "ask": 4.3, "raw_ts": t0.isoformat(), "outer_mode": "live", "confirmed": True, "epoch": 1, "received_at": t0})
+        obs1.ingest_raw_event({"domain": "option_quote", "symbol": "SPXW261215P06920000", "bid": 4.1, "ask": 4.3, "raw_ts": t0.isoformat(), "outer_mode": "live", "confirmed": True, "epoch": 1, "received_at": t0})
+        obs1.ingest_raw_event({"domain": "flow", "aggregate_id": "fl-1", "revision_seq": 1, "contract_symbol": "SPXW261215C06920000", "occurred_at": t0.isoformat(), "premium_usd": 3000.0, "contracts": 5, "epoch": 1, "received_at": t0})
+        # Disconnecting flow must NOT clobber market epoch!
+        obs1.ingest_raw_event({"domain": "control", "event_kind": "disconnected", "stream_kind": "flow", "epoch": 2, "received_at": t0})
+        obs1.ingest_raw_event({"domain": "index", "channel": "index-price", "ticker": "SPX", "raw_price": 6922.0, "raw_ts": t0.isoformat(), "epoch": 1, "received_at": t0})
+        obs1.flush()
+
+        acc1 = obs1.accounting_snapshot()
+        self.assertEqual(acc1["index"]["persisted"], 2)
+        self.assertEqual(acc1["index"]["rejected"], 0)
+        self.assertEqual(acc1["option_quote"]["persisted"], 3)
+        self.assertEqual(obs1._ws_market_epoch, 1)
+        self.assertEqual(obs1._ws_flow_epoch, 2)
+        q_statuses = {r["symbol"]: (r["status"], r["reject_reason"]) for r in obs1.store.conn.execute("SELECT symbol, status, reject_reason FROM quote_snapshots").fetchall()}
+        self.assertEqual(q_statuses["SPXW261215C06925000"], ("REJECTED", "UNCONFIRMED_CONTRACT"))
+        self.assertEqual(q_statuses["SPXW261215C06920000"], ("VALID", ""))
+        self.assertEqual(q_statuses["SPXW261215P06920000"], ("VALID", ""))
+        obs1.close()
+
+        # Order 2: connected(flow, 1) -> connected(market, 1) in reverse order must also yield (1, 1)
+        db2 = self.root / "sb0_03_ord2.sqlite3"
+        obs2 = TailObserverRuntime(db_path=db2, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        obs2.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "flow", "epoch": 1, "received_at": t0})
+        obs2.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "market", "epoch": 1, "received_at": t0})
+        obs2.flush()
+        self.assertEqual((obs2._ws_market_epoch, obs2._ws_flow_epoch), (1, 1))
+        obs2.close()
+
+        # Control commit failure must roll back dependent same-batch ticks!
+        db3 = self.root / "sb0_03_rollback.sqlite3"
+        obs3 = TailObserverRuntime(db_path=db3, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        with obs3.store.conn:
+            obs3.store.conn.execute(
+                "CREATE TRIGGER fail_ctrl_insert BEFORE INSERT ON control_events BEGIN SELECT RAISE(ABORT, 'simulated control failure'); END;"
+            )
+        obs3.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "market", "epoch": 5, "received_at": t0})
+        obs3.ingest_raw_event({"domain": "index", "channel": "index-price", "ticker": "SPX", "raw_price": 6921.0, "raw_ts": t0.isoformat(), "epoch": 5, "received_at": t0})
+        obs3.flush()
+        acc3 = obs3.accounting_snapshot()
+        self.assertEqual(acc3["control"]["persisted"], 0)
+        self.assertEqual(acc3["index"]["persisted"], 0)
+        self.assertEqual(acc3["index"]["dropped"], 1)
+        obs3.close()
+
+    def test_sb0_04_same_day_clean_and_crash_restart_hydration_and_cancel_parity(self):
+        sess = "2026-12-15"
+        sched = te.session_checkpoints(sess)
+        t_warm = sched["warmup_dt"] + timedelta(minutes=2)
+        clock = [t_warm]
+        dbp = self.root / "sb0_04_restart.sqlite3"
+
+        # Run 1: Warmup $10,000 Call order, clean close
+        r1 = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        r1.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "flow", "epoch": 1, "received_at": t_warm})
+        r1.ingest_raw_event({"domain": "flow", "aggregate_id": "agg-r1", "revision_seq": 1, "contract_symbol": "SPXW261215C06920000", "occurred_at": t_warm.isoformat(), "premium_usd": 10000.0, "contracts": 10, "epoch": 1, "received_at": t_warm})
+        r1.flush()
+        r1.close()
+
+        # Run 2: Same-day clean restart -> must hydrate agg-r1 AND allow Run 2 cancel & new order!
+        t_r2 = sched["checkpoints"]["CP_50"]["scheduled_dt"] + timedelta(seconds=10)
+        clock[0] = t_r2
+        r2 = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        r2.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "flow", "epoch": 1, "received_at": t_r2})
+        r2.ingest_raw_event({"domain": "control", "event_kind": "connected", "stream_kind": "market", "epoch": 1, "received_at": t_r2})
+        r2.ingest_raw_event({"domain": "flow", "aggregate_id": "agg-r2", "revision_seq": 1, "contract_symbol": "SPXW261215C06925000", "occurred_at": t_r2.isoformat(), "premium_usd": 5000.0, "contracts": 5, "epoch": 1, "received_at": t_r2})
+        # Cancel Run 1's order after restart
+        r2.ingest_raw_event({"domain": "flow", "aggregate_id": "agg-r1", "revision_seq": 2, "is_cancelled": True, "contract_symbol": "SPXW261215C06920000", "occurred_at": (t_r2 + timedelta(seconds=1)).isoformat(), "epoch": 1, "received_at": t_r2 + timedelta(seconds=1)})
+        r2.ingest_raw_event({"domain": "index", "channel": "index-price", "ticker": "SPX", "raw_price": 6920.0, "raw_ts": t_r2.isoformat(), "epoch": 1, "received_at": t_r2})
+        clock[0] = sched["checkpoints"]["CP_51"]["scheduled_dt"] + timedelta(milliseconds=200)
+        snap51 = r2.issue_checkpoint_now("CP_51", issued_at=clock[0])
+        r2.close()
+
+        self.assertEqual(snap51["flow_health"]["active_orders_count"], 1)
+        self.assertEqual(snap51["flow_health"]["call_premium_usd"], 5000.0)
+        rep = replay_session(sess, db_path=dbp, out_dir=None)
+        self.assertTrue(rep["live_match"]["CP_51"]["digest_match"])
+        self.assertEqual(rep["accounting_status"], "VERIFIED")
+        self.assertTrue(any(g["gap_kind"] == "PROCESS_RESTART" for g in rep["report"]["gaps"]))
+
+        # Run 3: Crash simulation (unclosed Run 3 -> Run 4 must emit PROCESS_CRASH_RESTART & replay accounting=UNKNOWN)
+        t_r3 = sched["checkpoints"]["CP_52"]["scheduled_dt"]
+        clock[0] = t_r3
+        r3 = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        # Drop worker/store without calling close()!
+        r3._stop.set()
+        r3._wake_worker.set()
+        r3._worker_thread.join(timeout=2.0)
+        r3.store.close()
+
+        clock[0] = t_r3 + timedelta(seconds=5)
+        r4 = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        self.assertIn("CP_51", r4._issued_checkpoints)
+        snap52 = r4.issue_checkpoint_now("CP_52", issued_at=clock[0])
+        r4.close()
+        rep2 = replay_session(sess, db_path=dbp, out_dir=None)
+        self.assertTrue(any(g["gap_kind"] == "PROCESS_CRASH_RESTART" for g in rep2["report"]["gaps"]))
+        self.assertEqual(rep2["accounting_status"], "UNKNOWN")
+        self.assertTrue(rep2["live_match"]["CP_52"]["digest_match"])
+
+    def test_sb0_05_append_only_domain_gaps_post_freeze_drop_immutability(self):
+        sess = "2026-12-15"
+        sched = te.session_checkpoints(sess)
+        t51 = sched["checkpoints"]["CP_51"]["scheduled_dt"]
+        clock = [t51]
+        dbp = self.root / "sb0_05.sqlite3"
+        obs = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        t_tick = t51 - timedelta(seconds=10)
+        clock[0] = t_tick
+        obs.ingest_raw_event({"domain": "index", "channel": "index-price", "ticker": "SPX", "raw_price": 6920.0, "raw_ts": t_tick.isoformat(), "epoch": 0, "received_at": t_tick})
+        clock[0] = t51
+
+        # Drop #1 at T (source T-1s) -> flush & freeze CP_51
+        obs._record_drop("index", 1, t51, {"domain": "index", "raw_ts": (t51 - timedelta(seconds=1)).isoformat()})
+        obs.flush()
+        snap51_live = obs.issue_checkpoint_now("CP_51", issued_at=t51)
+        self.assertEqual(snap51_live["status"], "UNAVAILABLE")
+
+        # Drop #2 at T+1s in SAME source minute -> MUST create new segment `:s2` without altering `:s1`!
+        clock[0] = t51 + timedelta(seconds=1)
+        obs._record_drop("index", 2, clock[0], {"domain": "index", "raw_ts": (t51 - timedelta(milliseconds=500)).isoformat()})
+        obs.close()
+
+        with closing(TailObserverStore(dbp, read_only=True)) as st:
+            rows = st.conn.execute("SELECT gap_id, lost_count, available_at_utc FROM domain_gaps ORDER BY gap_id ASC").fetchall()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["lost_count"], 1)
+            self.assertEqual(rows[1]["lost_count"], 1)
+            self.assertEqual(rows[0]["available_at_utc"], t51.isoformat())
+
+        rep = replay_session(sess, db_path=dbp, out_dir=None)
+        self.assertTrue(rep["live_match"]["CP_51"]["digest_match"])
+        cp51_rep = next(c for c in rep["report"]["checkpoints"] if c["checkpoint_id"] == "CP_51")
+        self.assertEqual(cp51_rep["status"], "UNAVAILABLE")
+
+    def test_sb1_01_per_selected_leg_quote_gap_recovery(self):
+        sess = "2026-12-15"
+        t51 = _dt_et(2026, 12, 15, 15, 51, 0)
+        t_old = t51 - timedelta(milliseconds=1500)
+        t_gap_end = t51 - timedelta(milliseconds=900)
+        t_new = t51 - timedelta(milliseconds=300)
+        ticks = [{"event_at_utc": t_new.isoformat(), "received_at_utc": t_new.isoformat(), "available_at_utc": t_new.isoformat(), "price": 6920.0, "connection_epoch": 0}]
+        gaps = [{"domain": "option_quote", "gap_kind": "QUEUE_DROP", "window_start_utc": (t_gap_end - timedelta(seconds=5)).isoformat(), "window_end_utc": t_gap_end.isoformat(), "available_at_utc": t_gap_end.isoformat()}]
+
+        # Unrelated 6975C and ATM 6920C refreshed, but ATM 6920P is STILL from before gap -> MUST stay UNAVAILABLE!
+        quotes = {
+            "SPXW261215C06975000": {"status": "VALID", "confirmed": True, "tombstone": False, "bid": 0.5, "ask": 0.6, "quote_mode": "live", "connection_epoch": 0, "event_at_utc": t_new.isoformat(), "received_at_utc": t_new.isoformat(), "available_at_utc": t_new.isoformat()},
+            "SPXW261215C06920000": {"status": "VALID", "confirmed": True, "tombstone": False, "bid": 5.0, "ask": 5.2, "quote_mode": "live", "connection_epoch": 0, "event_at_utc": t_new.isoformat(), "received_at_utc": t_new.isoformat(), "available_at_utc": t_new.isoformat()},
+            "SPXW261215P06920000": {"status": "VALID", "confirmed": True, "tombstone": False, "bid": 4.8, "ask": 5.0, "quote_mode": "live", "connection_epoch": 0, "event_at_utc": t_old.isoformat(), "received_at_utc": t_old.isoformat(), "available_at_utc": t_old.isoformat()},
+        }
+        sp_bad = te.evaluate_straddle_space(quotes, session_date_et=sess, issued_at=t51, spot=6920.0, spot_ts=t_new, active_epoch=0, recent_quote_gaps=gaps)
+        self.assertEqual(sp_bad["status"], "UNAVAILABLE")
+        self.assertIn("ATM_PUT", sp_bad["reason"])
+
+        # Refreshing 6920P after gap restores OK!
+        quotes["SPXW261215P06920000"]["available_at_utc"] = t_new.isoformat()
+        quotes["SPXW261215P06920000"]["event_at_utc"] = t_new.isoformat()
+        quotes["SPXW261215P06920000"]["received_at_utc"] = t_new.isoformat()
+        sp_ok = te.evaluate_straddle_space(quotes, session_date_et=sess, issued_at=t51, spot=6920.0, spot_ts=t_new, active_epoch=0, recent_quote_gaps=gaps)
+        self.assertEqual(sp_ok["status"], "OK")
+
+    def test_sb1_02_honest_replay_origin_per_domain_accounting_and_missed_count(self):
+        sess = "2026-12-15"
+        sched = te.session_checkpoints(sess)
+        t50 = sched["checkpoints"]["CP_50"]["scheduled_dt"]
+        clock = [t50]
+        dbp = self.root / "sb1_02.sqlite3"
+        obs = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        obs.issue_checkpoint_now("CP_50", issued_at=t50, missed=True)
+        obs.issue_checkpoint_now("CP_51", issued_at=sched["checkpoints"]["CP_51"]["scheduled_dt"], missed=False)
+        obs.close()
+
+        # Tamper CP_51 live digest and break `index` counter conservation in DB!
+        with closing(TailObserverStore(dbp)) as st:
+            with st.conn:
+                st.conn.execute("UPDATE checkpoint_snapshots SET input_digest_sha256='0000deadbeef' WHERE checkpoint_id='CP_51'")
+                st.conn.execute("UPDATE domain_counters SET received=99 WHERE domain='index'")
+
+        rep = replay_session(sess, db_path=dbp, out_dir=None)
+        rep_cps = rep["report"]["checkpoints"]
+        cp50 = next(c for c in rep_cps if c["checkpoint_id"] == "CP_50")
+        cp51 = next(c for c in rep_cps if c["checkpoint_id"] == "CP_51")
+        self.assertEqual(cp50["replay_origin"], "LIVE_DIGEST_MATCHED")
+        self.assertEqual(cp51["replay_origin"], "LIVE_DIGEST_MISMATCH")
+        self.assertEqual(rep["live_match_summary"]["missed_count"], 1)
+        self.assertEqual(rep["live_match_summary"]["mismatched_count"], 1)
+        self.assertEqual(rep["accounting_status"], "MISMATCH")
+        self.assertEqual(rep["accounting"]["index"]["status"], "MISMATCH")
+        self.assertEqual(rep["accounting"]["control"]["status"], "VERIFIED")
+        md = render_quality_report(
+            sess, mode="replay", accounting=rep["accounting"], accounting_status=rep["accounting_status"],
+            live_match_summary=rep["live_match_summary"], latencies=rep["report"]["latencies"],
+            gaps=rep["report"]["gaps"], checkpoints=rep_cps, runtime_stats={"peak_rss_mb": 10.0, "db_size_bytes": 1024},
+        )
+        self.assertIn("LIVE_MISMATCH", md)
+        self.assertIn("错窗 `1`", md)
+        self.assertIn("| `index` | 99 |", md)
+        self.assertIn("MISMATCH", md)
+
+    def test_sb1_03_scoped_spxw_skip_scan_and_high_volume_null_counts(self):
+        sess = "2026-12-15"
+        rdir = self.root / "research_sb103"
+        t_in = _dt_et(2026, 12, 15, 15, 50).isoformat()
+        with closing(ResearchArchive(rdir)) as arch:
+            with arch.conn:
+                # Non-SPXW noise tickers that unscoped skip-scan previously hit first!
+                for tk in ("AAPL", "GOOGL", "NVDA", "SPXW261215C06920000", "SPXW261216C06920000"):
+                    arch.conn.execute(
+                        "INSERT INTO archive_gaps (gap_id, session_date_et, dataset, ticker, gap_kind, window_start_utc, window_end_utc, status, notes, created_at_utc, updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (f"g-{tk}", sess, "ws_option_quote", tk, "QUEUE_DROP", t_in, t_in, "OPEN", "lost_count=7", t_in, t_in),
+                    )
+                # >10000 rows on flow_ws_revision to verify UNKNOWN_HIGH_VOLUME yields None rather than 10001
+                rows = [
+                    (f"hf-{i}", sess, "flow_ws_revision", "SPX", "QUEUE_DROP", t_in, t_in, "OPEN", "lost_count=5", t_in, t_in)
+                    for i in range(10005)
+                ]
+                arch.conn.executemany(
+                    "INSERT INTO archive_gaps (gap_id, session_date_et, dataset, ticker, gap_kind, window_start_utc, window_end_utc, status, notes, created_at_utc, updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+        diag = diagnose_legacy_archive(sess, research_dir=rdir, desk_db=self.root / "missing.sqlite3")
+        self.assertEqual(diag["archive_gaps"]["ws_option_quote"]["contracts_queried"], 1)
+        self.assertEqual(diag["archive_gaps"]["ws_option_quote"]["ticker_scope"], "SPXW261215*")
+        self.assertEqual(diag["archive_gaps"]["ws_option_quote"]["reported_lost_count"], 7)
+        self.assertEqual(diag["archive_gaps"]["flow_ws_revision"]["tail_window_status"], "UNKNOWN_HIGH_VOLUME")
+        self.assertIsNone(diag["archive_gaps"]["flow_ws_revision"]["gap_rows_count"])
+        self.assertIsNone(diag["archive_gaps"]["flow_ws_revision"]["reported_lost_count"])
+        self.assertEqual(diag["archive_gaps"]["flow_ws_revision"]["day_gap_rows_lower_bound"], 10001)
+
+    def test_sb2_01_and_sb2_02_streaming_cursor_and_post_commit_persist_latency(self):
+        sess = "2026-12-15"
+        t0 = _dt_et(2026, 12, 15, 15, 50, 0)
+        clock = [t0]
+        dbp = self.root / "sb2_01_02.sqlite3"
+        obs = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
+        for i in range(5):
+            ti = t0 + timedelta(seconds=i)
+            clock[0] = ti
+            obs.ingest_raw_event({"domain": "index", "channel": "index-price", "ticker": "SPX", "raw_price": 6920.0 + i, "raw_ts": ti.isoformat(), "epoch": 0, "received_at": ti})
+        clock[0] = _dt_et(2026, 12, 15, 15, 51, 0)
+        snap51 = obs.issue_checkpoint_now("CP_51", issued_at=clock[0])
+        lat = obs._latency_tracker.summarize()
+        obs.close()
+
+        # Verify single cursor streams cleanly across tiny chunk_size=2 boundaries in exact order
+        with closing(TailObserverStore(dbp, read_only=True)) as st:
+            streamed = list(_iter_table_keyset(st.conn, "index_ticks", sess, chunk_size=2))
+        self.assertEqual([r["price"] for r in streamed], [6920.0, 6921.0, 6922.0, 6923.0, 6924.0])
+        # Post-commit freeze_to_persist_ms MUST be measured & recorded (>0ms monotonic)
+        self.assertIn("freeze_to_persist_ms", lat)
+        self.assertGreater(lat["freeze_to_persist_ms"]["max"], 0.0)
+        rep = replay_session(sess, db_path=dbp, out_dir=None)
+        self.assertTrue(rep["live_match"]["CP_51"]["digest_match"])
+        self.assertEqual(snap51["input_digest_sha256"], next(c for c in rep["report"]["checkpoints"] if c["checkpoint_id"] == "CP_51")["input_digest_sha256"])
 
 
 if __name__ == "__main__":

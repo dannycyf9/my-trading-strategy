@@ -40,7 +40,11 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
     status = snap["status"]
     cid = snap["checkpoint_id"]
     origin = snap.get("replay_origin")
-    origin_tag = " · [RECONSTRUCTED_NO_LIVE_SNAPSHOT]" if origin == "RECONSTRUCTED_NO_LIVE_SNAPSHOT" else ""
+    origin_tag = (
+        f" · [{origin}]"
+        if origin in ("RECONSTRUCTED_NO_LIVE_SNAPSHOT", "LIVE_DIGEST_MISMATCH")
+        else ""
+    )
     lines = [
         f"### SPX 尾盘观察｜{label_et}｜{status}{origin_tag}",
         f"- 日期与档型：`{sess}` · `mode={snap['mode']}` · `checkpoint={cid}` · `version={snap['version']}`",
@@ -151,6 +155,8 @@ def render_quality_report(
             f"- 实盘冻结一致性：应有 `{live_match_summary.get('expected_checkpoints', 0)}` 个 · "
             f"已冻结 `{live_match_summary.get('live_frozen_count', 0)}` · "
             f"匹配 `{live_match_summary.get('matched_count', 0)}` · "
+            f"失配 `{live_match_summary.get('mismatched_count', 0)}` · "
+            f"错窗 `{live_match_summary.get('missed_count', 0)}` · "
             f"缺失 `{live_match_summary.get('missing_live_count', 0)}` · "
             f"全量通过 `{bool(live_match_summary.get('all_expected_matched'))}`"
         )
@@ -163,7 +169,8 @@ def render_quality_report(
     ])
     for dom in ("index", "option_quote", "flow", "control"):
         row = accounting.get(dom) or {}
-        if accounting_status != "VERIFIED" or str(row.get("status") or "") == "UNKNOWN":
+        row_status = str(row.get("status") or accounting_status)
+        if row_status == "UNKNOWN":
             lines.append(f"| `{dom}` | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN |")
             continue
         rec = int(row.get("received", 0))
@@ -172,7 +179,7 @@ def render_quality_report(
         drp = int(row.get("dropped", 0))
         pnd = int(row.get("pending", 0))
         prs = int(row.get("persisted", 0))
-        ok = rec == (rej + coa + drp + pnd + prs)
+        ok = (row_status == "VERIFIED") and (pnd == 0) and (rec == (rej + coa + drp + pnd + prs))
         lines.append(f"| `{dom}` | {rec} | {rej} | {coa} | {drp} | {pnd} | {prs} | {'PASS' if ok else 'MISMATCH'} |")
 
     lines.extend([
@@ -204,7 +211,15 @@ def render_quality_report(
         sp_st = (cp.get("straddle_space") or {}).get("status", "N/A")
         fl_st = (cp.get("flow_health") or {}).get("status", "N/A")
         dig = str(cp.get("input_digest_sha256") or "")[:10]
-        orig = "LIVE" if cp.get("replay_origin") == "MATCHED_LIVE_SNAPSHOT" else ("RECONSTRUCTED" if cp.get("replay_origin") else cp.get("mode", "N/A"))
+        origin_raw = cp.get("replay_origin")
+        if origin_raw in ("LIVE_DIGEST_MATCHED", "MATCHED_LIVE_SNAPSHOT"):
+            orig = "LIVE_MATCH"
+        elif origin_raw == "LIVE_DIGEST_MISMATCH":
+            orig = "LIVE_MISMATCH"
+        elif origin_raw == "RECONSTRUCTED_NO_LIVE_SNAPSHOT":
+            orig = "RECONSTRUCTED"
+        else:
+            orig = cp.get("mode", "N/A")
         lines.append(f"| `{cp['checkpoint_id']}` | {cp['label_et']} | `{orig}` | `{cp['status']}` | `{m_cls}` | `{sp_st}` | `{fl_st}` | `{dig}` |")
 
     lines.extend(["", "## 4. 独立故障与缺口记录", ""])

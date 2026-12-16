@@ -566,6 +566,10 @@ class TailObserverRuntime:
         # Coalesced unpersisted drop/write-failure gaps awaiting SQLite retry on next flush
         self._unpersisted_gaps_lock = threading.Lock()
         self._unpersisted_gaps: dict[str, dict[str, Any]] = {}
+        self._pending_drop_gaps: dict[tuple[str, str], dict[str, Any]] = {}
+        self._drop_seg_seq = 0
+        self._db_err_seg_seq = 0
+        self._batch_ctx_timeline: list[tuple[int, dict[str, Any]]] = []
         self._flush_count = 0
         self._last_counter_persist = 0.0
 
@@ -618,25 +622,152 @@ class TailObserverRuntime:
 
         self.run_id = f"tail-{sess}-{uuid.uuid4().hex[:8]}"
         self._latency_tracker = LatencyTracker(run_id=self.run_id)
+        cp50_cutoff_dt = sched["checkpoints"]["CP_50"]["scheduled_dt"] if sched["is_trading_day"] else None
+        now_utc = self.now_fn().astimezone(UTC)
+
         with self._state_lock:
-            self._flow_reducer = FlowStateReducer(session_date_et=sess, warmup_dt=warmup_dt, close_dt=close_dt)
+            self._flow_reducer = FlowStateReducer(
+                session_date_et=sess,
+                warmup_dt=warmup_dt,
+                close_dt=close_dt,
+                cp50_cutoff_utc=cp50_cutoff_dt,
+            )
             self._issued_checkpoints.clear()
             self._index_ticks.clear()
             self._quote_history.clear()
             self._gaps_by_id.clear()
             self._storage_degraded = False
+            self._ws_market_epoch = 0
+            self._ws_flow_epoch = 0
+            self._confirmed_contracts.clear()
+            self._seen_sub_ack = False
+            self._conf_timeline.clear()
             if not initial:
                 self._persisted_watermarks = {d: 0 for d in DOMAINS}
                 self._consumed_watermarks = {d: 0 for d in DOMAINS}
                 with self._cnt_lock:
                     for d in DOMAINS:
                         self._counters[d] = {"received": 0, "rejected": 0, "coalesced": 0, "dropped": 0, "persisted": 0, "queued": 0, "buffered": 0}
-        now_utc = self.now_fn().astimezone(UTC)
+
+        prior_runs: list[sqlite3.Row] = []
+        if initial:
+            prior_runs = self.store.conn.execute(
+                "SELECT run_id, started_at_utc, closed_at_utc FROM observer_runs WHERE session_date_et=? ORDER BY started_at_utc ASC, rowid ASC",
+                (sess,),
+            ).fetchall()
+
         with self.store.conn:
             self.store.conn.execute(
                 "INSERT INTO observer_runs (run_id, session_date_et, version, mode, started_at_utc) VALUES (?, ?, ?, ?, ?)",
                 (self.run_id, sess, VERSION, "live", now_utc.isoformat()),
             )
+
+        if initial and prior_runs:
+            # SB0-04: Rehydrate committed same-day state from SQLite and record immutable restart control & gap events
+            crash_restart = any(not r["closed_at_utc"] for r in prior_runs)
+            gap_kind = "PROCESS_CRASH_RESTART" if crash_restart else "PROCESS_RESTART"
+
+            hydrated_ticks: list[dict[str, Any]] = []
+            for idx_r in _iter_table_keyset(self.store.conn, "index_ticks", sess):
+                hydrated_ticks.append(idx_r)
+            if len(hydrated_ticks) > 30000:
+                hydrated_ticks = hydrated_ticks[-25000:]
+
+            hydrated_gaps = [
+                dict(r)
+                for r in self.store.conn.execute(
+                    "SELECT * FROM domain_gaps WHERE session_date_et=? ORDER BY available_at_utc ASC, gap_id ASC",
+                    (sess,),
+                ).fetchall()
+            ]
+            hydrated_cps = {
+                str(r[0])
+                for r in self.store.conn.execute(
+                    "SELECT checkpoint_id FROM checkpoint_snapshots WHERE session_date_et=? AND version=? AND mode='live' AND event_type='checkpoint_preview'",
+                    (sess, VERSION),
+                ).fetchall()
+            }
+            wm_ctrl = int(self.store.conn.execute("SELECT COALESCE(MAX(ingest_seq), 0) FROM control_events WHERE session_date_et=?", (sess,)).fetchone()[0] or 0)
+            wm_idx = int(self.store.conn.execute("SELECT COALESCE(MAX(ingest_seq), 0) FROM index_ticks WHERE session_date_et=?", (sess,)).fetchone()[0] or 0)
+            wm_qt = int(self.store.conn.execute("SELECT COALESCE(MAX(ingest_seq), 0) FROM quote_snapshots WHERE session_date_et=?", (sess,)).fetchone()[0] or 0)
+            wm_fl = int(self.store.conn.execute("SELECT COALESCE(MAX(ingest_seq), 0) FROM flow_events WHERE session_date_et=?", (sess,)).fetchone()[0] or 0)
+
+            with self._state_lock:
+                self._index_ticks = hydrated_ticks
+                for fl_r in _iter_table_keyset(self.store.conn, "flow_events", sess):
+                    if fl_r.get("payload_json"):
+                        fl_r["payload"] = json.loads(fl_r["payload_json"])
+                    if fl_r.get("rev_rank_json"):
+                        fl_r["rev_rank"] = json.loads(fl_r["rev_rank_json"])
+                    self._flow_reducer.ingest(fl_r)
+                for g in hydrated_gaps:
+                    if len(self._gaps_by_id) >= 1000:
+                        self._gaps_by_id.pop(next(iter(self._gaps_by_id)), None)
+                    self._gaps_by_id[str(g["gap_id"])] = g
+                self._issued_checkpoints.update(hydrated_cps)
+                self._persisted_watermarks = {"control": wm_ctrl, "index": wm_idx, "option_quote": wm_qt, "flow": wm_fl}
+                self._consumed_watermarks = dict(self._persisted_watermarks)
+
+            # Determine gap start from latest committed timestamp <= now_utc
+            ts_candidates: list[datetime] = []
+            for pr in prior_runs:
+                for col in ("closed_at_utc", "started_at_utc"):
+                    dt = parse_ts_utc(pr[col])
+                    if dt is not None and dt <= now_utc:
+                        ts_candidates.append(dt)
+            for tbl in ("control_events", "index_ticks", "quote_snapshots", "flow_events"):
+                max_av = self.store.conn.execute(f"SELECT MAX(available_at_utc) FROM {tbl} WHERE session_date_et=?", (sess,)).fetchone()[0]
+                dt = parse_ts_utc(max_av)
+                if dt is not None and dt <= now_utc:
+                    ts_candidates.append(dt)
+            w_start_dt = max(ts_candidates) if ts_candidates else now_utc
+
+            restart_seq = self._next_seq()
+            with self._cnt_lock:
+                self._counters["control"]["received"] += 1
+            restart_payload = {
+                "domain": "control",
+                "event_kind": "process_restart",
+                "stream_kind": "process",
+                "prior_run_count": len(prior_runs),
+                "crash_restart": crash_restart,
+            }
+            try:
+                with self.store.conn:
+                    self.store.conn.execute(
+                        "INSERT INTO control_events (ingest_seq, run_id, session_date_et, event_kind, stream_kind, active_ticker, market_epoch, flow_epoch, payload_json, event_at_utc, received_at_utc, available_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            restart_seq, self.run_id, sess, "process_restart", "process",
+                            self.active_ticker, 0, 0, json.dumps(restart_payload),
+                            now_utc.isoformat(), now_utc.isoformat(), now_utc.isoformat(),
+                        ),
+                    )
+                with self._state_lock:
+                    self._persisted_watermarks["control"] = max(self._persisted_watermarks["control"], restart_seq)
+                    self._consumed_watermarks["control"] = max(self._consumed_watermarks["control"], restart_seq)
+                with self._cnt_lock:
+                    self._counters["control"]["persisted"] += 1
+            except sqlite3.Error:
+                with self._cnt_lock:
+                    self._counters["control"]["dropped"] += 1
+
+            restart_gap = {
+                "gap_id": f"restart:{self.run_id}",
+                "run_id": self.run_id,
+                "session_date_et": sess,
+                "domain": "all",
+                "gap_kind": gap_kind,
+                "window_start_utc": w_start_dt.isoformat(),
+                "window_end_utc": now_utc.isoformat(),
+                "available_at_utc": now_utc.isoformat(),
+                "lost_count": 0,
+                "source_ts_unknown": 1 if crash_restart else 0,
+                "notes": f"same-day process restart after {len(prior_runs)} prior run(s); crash_restart={crash_restart}",
+            }
+            if not self._persist_gaps_list([restart_gap]):
+                self._add_coalesced_gap(restart_gap, target_unpersisted=True)
+            else:
+                self._add_coalesced_gap(restart_gap, target_unpersisted=False)
             existing = self.store.conn.execute(
                 "SELECT checkpoint_id FROM checkpoint_snapshots WHERE session_date_et=? AND version=? AND mode='live' AND event_type='checkpoint_preview'",
                 (sess, VERSION),
@@ -700,21 +831,70 @@ class TailObserverRuntime:
             src_unknown = 1
             anchor = rx_dt
         min_bucket = anchor.strftime("%Y%m%d%H%M")
-        gap_id = f"drop:{self.run_id}:{domain}:{min_bucket}"
-        gap = {
-            "gap_id": gap_id,
-            "run_id": self.run_id,
-            "session_date_et": self.session_date_et,
-            "domain": domain,
-            "gap_kind": "QUEUE_DROP",
-            "window_start_utc": w_start.isoformat(),
-            "window_end_utc": w_end.isoformat(),
-            "available_at_utc": rx_dt.isoformat(),
-            "lost_count": 1,
-            "source_ts_unknown": src_unknown,
-            "notes": f"{domain} queue full in minute {min_bucket} (last_seq={seq})",
-        }
-        self._add_coalesced_gap(gap, target_unpersisted=True)
+        w_start_s = w_start.isoformat()
+        w_end_s = w_end.isoformat()
+        avail_s = rx_dt.isoformat()
+        notes_s = f"{domain} queue full in minute {min_bucket} (last_seq={seq})"
+
+        # Coalesce ONLY inside uncommitted `_pending_drop_gaps`; once promoted for flush each segment is immutable (SB0-05)
+        with self._unpersisted_gaps_lock:
+            pending_key = (domain, min_bucket)
+            cur = self._pending_drop_gaps.get(pending_key)
+            if cur is None:
+                self._drop_seg_seq += 1
+                gid = f"drop:{self.run_id}:{domain}:{min_bucket}:s{self._drop_seg_seq}"
+                gap_mem = {
+                    "gap_id": gid,
+                    "run_id": self.run_id,
+                    "session_date_et": self.session_date_et,
+                    "domain": domain,
+                    "gap_kind": "QUEUE_DROP",
+                    "window_start_utc": w_start_s,
+                    "window_end_utc": w_end_s,
+                    "available_at_utc": avail_s,
+                    "lost_count": 1,
+                    "source_ts_unknown": src_unknown,
+                    "notes": notes_s,
+                }
+                self._pending_drop_gaps[pending_key] = gap_mem
+            else:
+                gid = str(cur["gap_id"])
+                cur["window_start_utc"] = min(str(cur["window_start_utc"]), w_start_s)
+                cur["window_end_utc"] = max(str(cur["window_end_utc"]), w_end_s)
+                cur["available_at_utc"] = max(str(cur["available_at_utc"]), avail_s)
+                cur["lost_count"] = int(cur.get("lost_count") or 0) + 1
+                cur["source_ts_unknown"] = max(int(cur.get("source_ts_unknown") or 0), src_unknown)
+                cur["notes"] = notes_s
+                gap_mem = dict(cur)
+
+        with self._state_lock:
+            if gid not in self._gaps_by_id and len(self._gaps_by_id) >= 1000:
+                self._gaps_by_id.pop(next(iter(self._gaps_by_id)), None)
+            self._gaps_by_id[gid] = dict(gap_mem)
+
+    def _base_committed_ctx(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "mode": self.context_mode,
+                "active_ticker": self.active_ticker,
+                "mkt_ep": self._ws_market_epoch,
+                "flow_ep": self._ws_flow_epoch,
+                "session_date_et": self.session_date_et,
+                "sched": self._sched,
+                "confirmed_contracts": set(self._confirmed_contracts),
+                "seen_sub_ack": self._seen_sub_ack,
+            }
+
+    def _ctx_at_seq(self, seq: int) -> tuple[dict[str, Any], int | None]:
+        best_seq: int | None = None
+        best_ctx: dict[str, Any] | None = None
+        for c_seq, c_state in self._batch_ctx_timeline:
+            if c_seq <= seq and (best_seq is None or c_seq > best_seq):
+                best_seq = c_seq
+                best_ctx = c_state
+        if best_ctx is not None:
+            return best_ctx, best_seq
+        return self._base_committed_ctx(), None
 
     def ingest_raw_event(self, ev: dict[str, Any]) -> None:
         """Fast non-blocking WS tap entry point. Must NEVER lock on SQLite or raise."""
@@ -795,148 +975,167 @@ class TailObserverRuntime:
 
         if dom == "control":
             kind = str(ev.get("event_kind") or "control")
-            sess = str(ev.get("session_date_et") or self.session_date_et)
-            atk = str(ev.get("active_ticker") or self.active_ticker).upper()
+            prev_ctx, _ = self._ctx_at_seq(seq)
+            cur_sess = str(prev_ctx["session_date_et"])
+            cur_mode = str(prev_ctx["mode"])
+            cur_tk = str(prev_ctx["active_ticker"])
+            cur_sched = prev_ctx["sched"]
+            next_mkt_ep = int(prev_ctx["mkt_ep"])
+            next_flow_ep = int(prev_ctx["flow_ep"])
+            prev_conf = set(prev_ctx["confirmed_contracts"])
+            prev_seen_ack = bool(prev_ctx["seen_sub_ack"])
 
-            # Compute deterministic epoch/state deltas accurately
-            with self._state_lock:
-                next_mkt_ep = self._ws_market_epoch
-                next_flow_ep = self._ws_flow_epoch
-                cur_sess = self.session_date_et
-                cur_mode = self.context_mode
-                cur_tk = self.active_ticker
-                confirmed_delta: set[str] | None = None
-                unsub_tombstones: list[str] = []
-                gap_obj: dict[str, Any] | None = None
-                rollover_sess: str | None = None
+            sess = str(ev.get("session_date_et") or cur_sess)
+            atk = str(ev.get("active_ticker") or cur_tk).upper()
+            confirmed_delta: set[str] | None = None
+            unsub_tombstones: list[str] = []
+            gap_obj: dict[str, Any] | None = None
+            rollover_sess: str | None = None
+            new_conf_state = set(prev_conf)
+            new_seen_ack = prev_seen_ack
 
-                if kind == "connected":
-                    sk = str(ev.get("stream_kind") or "market")
-                    if sk == "market":
-                        next_mkt_ep = safe_epoch(ev.get("epoch"), next_mkt_ep + 1)
-                        confirmed_delta = set()
-                        unsub_tombstones = list(self._quote_history.keys())
-                    else:
-                        next_flow_ep = safe_epoch(ev.get("epoch"), next_flow_ep + 1)
-                elif kind == "disconnected":
-                    sk = str(ev.get("stream_kind") or "market")
-                    if sk == "market":
-                        next_mkt_ep = safe_epoch(ev.get("epoch"), next_mkt_ep + 1)
-                        confirmed_delta = set()
-                        unsub_tombstones = list(self._quote_history.keys())
-                        gap_obj = {
-                            "gap_id": f"break:{self.run_id}:market:{seq}",
-                            "run_id": self.run_id,
-                            "session_date_et": cur_sess,
-                            "domain": "all",
-                            "gap_kind": "WS_DISCONNECT_MARKET",
-                            "window_start_utc": rx_dt.isoformat(),
-                            "window_end_utc": avail_dt.isoformat(),
-                            "available_at_utc": avail_dt.isoformat(),
-                            "lost_count": 0,
-                            "source_ts_unknown": 0,
-                            "notes": "market WS disconnected",
-                        }
-                    else:
-                        next_flow_ep = safe_epoch(ev.get("epoch"), next_flow_ep + 1)
-                        gap_obj = {
-                            "gap_id": f"break:{self.run_id}:flow:{seq}",
-                            "run_id": self.run_id,
-                            "session_date_et": cur_sess,
-                            "domain": "flow",
-                            "gap_kind": "WS_DISCONNECT_FLOW",
-                            "window_start_utc": rx_dt.isoformat(),
-                            "window_end_utc": avail_dt.isoformat(),
-                            "available_at_utc": avail_dt.isoformat(),
-                            "lost_count": 0,
-                            "source_ts_unknown": 0,
-                            "notes": "flow WS disconnected",
-                        }
-                elif kind == "ticker_switch":
-                    next_mkt_ep = safe_epoch(ev.get("market_epoch"), next_mkt_ep + 1)
-                    next_flow_ep = safe_epoch(ev.get("flow_epoch"), next_flow_ep + 1)
+            if kind == "connected":
+                sk = str(ev.get("stream_kind") or "market").lower()
+                if sk == "market":
+                    next_mkt_ep = safe_epoch(ev.get("epoch"), next_mkt_ep + 1)
                     confirmed_delta = set()
-                    unsub_tombstones = list(self._quote_history.keys())
+                    new_conf_state = set()
+                    new_seen_ack = True
+                else:
+                    next_flow_ep = safe_epoch(ev.get("epoch"), next_flow_ep + 1)
+            elif kind == "disconnected":
+                sk = str(ev.get("stream_kind") or "market").lower()
+                if sk == "market":
+                    next_mkt_ep = safe_epoch(ev.get("epoch"), next_mkt_ep + 1)
+                    confirmed_delta = set()
+                    new_conf_state = set()
+                    new_seen_ack = True
                     gap_obj = {
-                        "gap_id": f"break:{self.run_id}:switch:{seq}",
+                        "gap_id": f"break:{self.run_id}:market:{seq}",
                         "run_id": self.run_id,
                         "session_date_et": cur_sess,
                         "domain": "all",
-                        "gap_kind": "TICKER_SWITCH",
+                        "gap_kind": "WS_DISCONNECT_MARKET",
                         "window_start_utc": rx_dt.isoformat(),
                         "window_end_utc": avail_dt.isoformat(),
                         "available_at_utc": avail_dt.isoformat(),
                         "lost_count": 0,
                         "source_ts_unknown": 0,
-                        "notes": f"ticker switch {cur_tk}->{atk}",
+                        "notes": "market WS disconnected",
                     }
-                elif kind == "context_change":
-                    new_mode = str(ev.get("mode") or cur_mode).upper()
-                    # SA1-03: Never touch _ws_market_epoch / _ws_flow_epoch on DEMO/HISTORICAL pause or LIVE resume!
-                    # Never overwrite live sampling session_date_et while paused in DEMO/HISTORICAL!
-                    if new_mode != "LIVE":
-                        if new_mode != cur_mode:
-                            cur_mode = new_mode
-                            unsub_tombstones = list(self._quote_history.keys())
-                            gap_obj = {
-                                "gap_id": f"ctx:{self.run_id}:pause:{seq}",
-                                "run_id": self.run_id,
-                                "session_date_et": cur_sess,
-                                "domain": "option_quote",
-                                "gap_kind": f"CONTEXT_PAUSED_{new_mode}",
-                                "window_start_utc": rx_dt.isoformat(),
-                                "window_end_utc": avail_dt.isoformat(),
-                                "available_at_utc": avail_dt.isoformat(),
-                                "lost_count": 0,
-                                "source_ts_unknown": 0,
-                                "notes": f"context paused to {new_mode}; live session {cur_sess} & WS epoch {next_mkt_ep} preserved",
-                            }
-                    else:
-                        if sess != cur_sess and mcal.is_nyse_trading_day(date.fromisoformat(sess)):
-                            rollover_sess = sess
-                        if new_mode != cur_mode or atk != cur_tk:
-                            cur_mode = "LIVE"
-                            unsub_tombstones = list(self._quote_history.keys())
-                            gap_obj = {
-                                "gap_id": f"ctx:{self.run_id}:resume:{seq}",
-                                "run_id": self.run_id,
-                                "session_date_et": rollover_sess or cur_sess,
-                                "domain": "option_quote",
-                                "gap_kind": "CONTEXT_RESUMED_LIVE",
-                                "window_start_utc": rx_dt.isoformat(),
-                                "window_end_utc": avail_dt.isoformat(),
-                                "available_at_utc": avail_dt.isoformat(),
-                                "lost_count": 0,
-                                "source_ts_unknown": 0,
-                                "notes": f"resumed LIVE on {atk} with preserved WS epoch {next_mkt_ep}",
-                            }
-                elif kind == "sub_ack":
-                    ep = safe_epoch(ev.get("epoch"), next_mkt_ep)
-                    if ep == next_mkt_ep:
-                        new_conf = {str(s).strip().upper() for s in (ev.get("confirmed") or []) if str(s).strip()}
-                        removed = set(self._confirmed_contracts) - new_conf
-                        # SA1-01: unsubscribed or re-added symbols invalidate prior stale quotes via tombstone!
-                        confirmed_delta = new_conf
-                        unsub_tombstones = sorted(removed | (new_conf - set(self._confirmed_contracts)))
+                else:
+                    next_flow_ep = safe_epoch(ev.get("epoch"), next_flow_ep + 1)
+                    gap_obj = {
+                        "gap_id": f"break:{self.run_id}:flow:{seq}",
+                        "run_id": self.run_id,
+                        "session_date_et": cur_sess,
+                        "domain": "flow",
+                        "gap_kind": "WS_DISCONNECT_FLOW",
+                        "window_start_utc": rx_dt.isoformat(),
+                        "window_end_utc": avail_dt.isoformat(),
+                        "available_at_utc": avail_dt.isoformat(),
+                        "lost_count": 0,
+                        "source_ts_unknown": 0,
+                        "notes": "flow WS disconnected",
+                    }
+            elif kind == "ticker_switch":
+                next_mkt_ep = safe_epoch(ev.get("market_epoch"), next_mkt_ep + 1)
+                next_flow_ep = safe_epoch(ev.get("flow_epoch"), next_flow_ep + 1)
+                confirmed_delta = set()
+                new_conf_state = set()
+                new_seen_ack = True
+                gap_obj = {
+                    "gap_id": f"break:{self.run_id}:switch:{seq}",
+                    "run_id": self.run_id,
+                    "session_date_et": cur_sess,
+                    "domain": "all",
+                    "gap_kind": "TICKER_SWITCH",
+                    "window_start_utc": rx_dt.isoformat(),
+                    "window_end_utc": avail_dt.isoformat(),
+                    "available_at_utc": avail_dt.isoformat(),
+                    "lost_count": 0,
+                    "source_ts_unknown": 0,
+                    "notes": f"ticker switch {cur_tk}->{atk}",
+                }
+            elif kind == "context_change":
+                new_mode = str(ev.get("mode") or cur_mode).upper()
+                # SA1-03: Never touch _ws_market_epoch / _ws_flow_epoch on DEMO/HISTORICAL pause or LIVE resume!
+                if new_mode != "LIVE":
+                    if new_mode != cur_mode:
+                        cur_mode = new_mode
+                        gap_obj = {
+                            "gap_id": f"ctx:{self.run_id}:pause:{seq}",
+                            "run_id": self.run_id,
+                            "session_date_et": cur_sess,
+                            "domain": "option_quote",
+                            "gap_kind": f"CONTEXT_PAUSED_{new_mode}",
+                            "window_start_utc": rx_dt.isoformat(),
+                            "window_end_utc": avail_dt.isoformat(),
+                            "available_at_utc": avail_dt.isoformat(),
+                            "lost_count": 0,
+                            "source_ts_unknown": 0,
+                            "notes": f"context paused to {new_mode}; live session {cur_sess} & WS epoch {next_mkt_ep} preserved",
+                        }
+                else:
+                    if sess != cur_sess and mcal.is_nyse_trading_day(date.fromisoformat(sess)):
+                        rollover_sess = sess
+                        cur_sched = session_checkpoints(rollover_sess)
+                    if new_mode != cur_mode or atk != cur_tk:
+                        cur_mode = "LIVE"
+                        gap_obj = {
+                            "gap_id": f"ctx:{self.run_id}:resume:{seq}",
+                            "run_id": self.run_id,
+                            "session_date_et": rollover_sess or cur_sess,
+                            "domain": "option_quote",
+                            "gap_kind": "CONTEXT_RESUMED_LIVE",
+                            "window_start_utc": rx_dt.isoformat(),
+                            "window_end_utc": avail_dt.isoformat(),
+                            "available_at_utc": avail_dt.isoformat(),
+                            "lost_count": 0,
+                            "source_ts_unknown": 0,
+                            "notes": f"resumed LIVE on {atk} with preserved WS epoch {next_mkt_ep}",
+                        }
+            elif kind == "sub_ack":
+                ep = safe_epoch(ev.get("epoch"), next_mkt_ep)
+                if ep == next_mkt_ep:
+                    new_conf = {str(s).strip().upper() for s in (ev.get("confirmed") or []) if str(s).strip()}
+                    removed = prev_conf - new_conf
+                    # SA1-01: unsubscribed or re-added symbols invalidate prior stale quotes via tombstone!
+                    confirmed_delta = new_conf
+                    new_conf_state = set(new_conf)
+                    new_seen_ack = True
+                    unsub_tombstones = sorted(removed | (new_conf - prev_conf))
+
+            eff_sess = rollover_sess or cur_sess
+            eff_tk = atk if (kind == "ticker_switch" or cur_mode == "LIVE") else cur_tk
+            new_ctx = {
+                "mode": cur_mode,
+                "active_ticker": eff_tk,
+                "mkt_ep": next_mkt_ep,
+                "flow_ep": next_flow_ep,
+                "session_date_et": eff_sess,
+                "sched": cur_sched,
+                "confirmed_contracts": new_conf_state,
+                "seen_sub_ack": new_seen_ack,
+            }
+            self._batch_ctx_timeline.append((seq, new_ctx))
+            self._batch_ctx_timeline.sort(key=lambda pair: pair[0])
 
             payload_obj = {k: v for k, v in ev.items() if k not in ("_rx_utc", "_target_dom", "received_at")}
             db_row = (
-                seq, self.run_id, rollover_sess or cur_sess, kind,
-                str(ev.get("stream_kind") or ""), atk if cur_mode == "LIVE" or kind == "ticker_switch" else self.active_ticker,
+                seq, self.run_id, eff_sess, kind,
+                str(ev.get("stream_kind") or ""), eff_tk,
                 next_mkt_ep, next_flow_ep,
                 json.dumps(payload_obj, default=str),
                 rx_dt.isoformat(), rx_dt.isoformat(), avail_dt.isoformat(),
             )
-            if confirmed_delta is not None:
-                with self._state_lock:
-                    self._conf_timeline.append((seq, set(confirmed_delta)))
 
             staged_ctrl.append({
                 "seq": seq,
                 "kind": kind,
                 "db_row": db_row,
                 "new_mode": cur_mode,
-                "new_ticker": atk if (kind == "ticker_switch" or cur_mode == "LIVE") else self.active_ticker,
+                "new_ticker": eff_tk,
                 "next_mkt_ep": next_mkt_ep,
                 "next_flow_ep": next_flow_ep,
                 "confirmed_delta": confirmed_delta,
@@ -966,9 +1165,9 @@ class TailObserverRuntime:
                 return
             mode_bad = (out_m in ("snapshot", "unknown")) or (in_m in ("snapshot", "unknown")) or (out_m and in_m and out_m != in_m)
             ep = safe_epoch(ev.get("epoch"), 0)
-            with self._state_lock:
-                ctx_ok = (self.context_mode == "LIVE" and self.active_ticker == "SPX" and ep == self._ws_market_epoch)
-                cur_sess = self.session_date_et
+            ctx, dep_ctrl_seq = self._ctx_at_seq(seq)
+            ctx_ok = (ctx["mode"] == "LIVE" and ctx["active_ticker"] == "SPX" and ep == ctx["mkt_ep"])
+            cur_sess = str(ctx["session_date_et"])
             if (not ctx_ok) or ch != "index-price" or ev_dt is None or px is None or ev_dt > rx_dt or mode_bad or ev_dt.astimezone(ET).date().isoformat() != cur_sess:
                 with self._cnt_lock:
                     self._counters["index"]["rejected"] += 1
@@ -995,6 +1194,7 @@ class TailObserverRuntime:
             }
             staged_idx.append({
                 "seq": seq,
+                "dep_ctrl_seq": dep_ctrl_seq,
                 "tick": tick_row,
                 "db_row": (
                     seq, self.run_id, cur_sess, "SPX", px, "nightwatch_ws.index_price",
@@ -1027,20 +1227,12 @@ class TailObserverRuntime:
             bsz, bsz_ok = _safe_sqlite_int(ev.get("bid_size"))
             asz, asz_ok = _safe_sqlite_int(ev.get("ask_size"))
             ep = safe_epoch(ev.get("epoch"), 0)
-            # SA1-01: Must be confirmed both at receipt (`ev["confirmed"]`) and under confirmed set at `seq`!
-            with self._state_lock:
-                ctx_ok = (self.context_mode == "LIVE" and self.active_ticker == "SPX" and ep == self._ws_market_epoch)
-                cur_sess = self.session_date_et
-                seen_ack = self._seen_sub_ack
-                conf_at_seq = None
-                for a_seq, a_set in self._conf_timeline:
-                    if a_seq <= seq:
-                        conf_at_seq = a_set
-                if conf_at_seq is not None:
-                    seen_ack = True
-                    in_confirmed_set = sym in conf_at_seq
-                else:
-                    in_confirmed_set = sym in self._confirmed_contracts
+            # SA1-01 & SB0-03: Must be confirmed both at receipt (`ev["confirmed"]`) and under speculative/committed context at `seq`!
+            ctx, dep_ctrl_seq = self._ctx_at_seq(seq)
+            ctx_ok = (ctx["mode"] == "LIVE" and ctx["active_ticker"] == "SPX" and ep == ctx["mkt_ep"])
+            cur_sess = str(ctx["session_date_et"])
+            seen_ack = bool(ctx["seen_sub_ack"])
+            in_confirmed_set = sym in ctx["confirmed_contracts"]
             confirmed_at_rx = bool(ev.get("confirmed")) and (in_confirmed_set if seen_ack else True)
 
             try:
@@ -1107,6 +1299,7 @@ class TailObserverRuntime:
             if occ_ok and sym:
                 item = {
                     "seq": seq,
+                    "dep_ctrl_seq": dep_ctrl_seq,
                     "sym": sym,
                     "q_state": q_state,
                     "db_row": (
@@ -1137,10 +1330,11 @@ class TailObserverRuntime:
                     self._counters["flow"]["dropped"] += 1
                 return
             ep = safe_epoch(ev.get("epoch"), 0)
-            with self._state_lock:
-                ctx_ok = (self.context_mode == "LIVE" and self.active_ticker == "SPX" and ep == self._ws_flow_epoch)
-                cur_sess = self.session_date_et
-                gs, ge = (self._sched["warmup_dt"], self._sched["close_dt"]) if self._sched["is_trading_day"] else (avail_dt, avail_dt)
+            ctx, dep_ctrl_seq = self._ctx_at_seq(seq)
+            ctx_ok = (ctx["mode"] == "LIVE" and ctx["active_ticker"] == "SPX" and ep == ctx["flow_ep"])
+            cur_sess = str(ctx["session_date_et"])
+            ctx_sched = ctx["sched"]
+            gs, ge = (ctx_sched["warmup_dt"], ctx_sched["close_dt"]) if ctx_sched["is_trading_day"] else (avail_dt, avail_dt)
             if not ctx_ok:
                 with self._cnt_lock:
                     self._counters["flow"]["rejected"] += 1
@@ -1227,6 +1421,7 @@ class TailObserverRuntime:
             }
             staged_flow.append({
                 "seq": seq,
+                "dep_ctrl_seq": dep_ctrl_seq,
                 "row_obj": row_obj,
                 "db_row": (
                     seq, self.run_id, cur_sess, key, raw_sym, json.dumps(list(rank)),
@@ -1253,18 +1448,11 @@ class TailObserverRuntime:
             with self.store.conn:
                 self.store.conn.executemany(
                     """
-                    INSERT INTO domain_gaps (
+                    INSERT OR IGNORE INTO domain_gaps (
                         gap_id, run_id, session_date_et, domain, gap_kind,
                         window_start_utc, window_end_utc, available_at_utc,
                         lost_count, source_ts_unknown, notes
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(gap_id) DO UPDATE SET
-                        window_start_utc = MIN(domain_gaps.window_start_utc, excluded.window_start_utc),
-                        window_end_utc = MAX(domain_gaps.window_end_utc, excluded.window_end_utc),
-                        available_at_utc = MAX(domain_gaps.available_at_utc, excluded.available_at_utc),
-                        lost_count = domain_gaps.lost_count + excluded.lost_count,
-                        source_ts_unknown = MAX(domain_gaps.source_ts_unknown, excluded.source_ts_unknown),
-                        notes = excluded.notes
                     """,
                     rows,
                 )
@@ -1286,8 +1474,11 @@ class TailObserverRuntime:
                 times.append(str(it["db_row"][9]))
         w_start = min(times) if times else now_utc.isoformat()
         w_end = max(times) if times else now_utc.isoformat()
+        with self._unpersisted_gaps_lock:
+            self._db_err_seg_seq += 1
+            seg = self._db_err_seg_seq
         gap = {
-            "gap_id": f"db_err:{self.run_id}:{domain}:{now_utc.strftime('%Y%m%d%H%M')}",
+            "gap_id": f"db_err:{self.run_id}:{domain}:{now_utc.strftime('%Y%m%d%H%M')}:s{seg}",
             "run_id": self.run_id,
             "session_date_et": self.session_date_et,
             "domain": domain,
@@ -1337,8 +1528,12 @@ class TailObserverRuntime:
         staged_quotes: dict[str, list[dict[str, Any]]],
         staged_flow: list[dict[str, Any]],
     ) -> None:
-        # Step 1: Always retry unpersisted gaps first (SA0-06)
+        # Step 1: Promote coalesced drop groups to immutable segments and retry unpersisted gaps (SA0-06 & SB0-05)
         with self._unpersisted_gaps_lock:
+            if self._pending_drop_gaps:
+                for pg in self._pending_drop_gaps.values():
+                    self._unpersisted_gaps[str(pg["gap_id"])] = pg
+                self._pending_drop_gaps.clear()
             pending_gaps = list(self._unpersisted_gaps.values())
         if pending_gaps:
             if self._persist_gaps_list(pending_gaps):
@@ -1401,6 +1596,39 @@ class TailObserverRuntime:
                 with self._cnt_lock:
                     self._counters["control"]["dropped"] += len(staged_ctrl)
                     self._counters["control"]["buffered"] -= len(staged_ctrl)
+                failed_ctrl_seq = min(it["seq"] for it in staged_ctrl)
+                # SB0-03: Purge staged downstream domain rows that relied on uncommitted control transitions
+                dep_idx = [it for it in staged_idx if it.get("dep_ctrl_seq") is not None and it["dep_ctrl_seq"] >= failed_ctrl_seq]
+                if dep_idx:
+                    staged_idx[:] = [it for it in staged_idx if not (it.get("dep_ctrl_seq") is not None and it["dep_ctrl_seq"] >= failed_ctrl_seq)]
+                    self._record_db_write_failure("index", dep_idx, f"rolled back after control commit failure: {exc}")
+                    with self._cnt_lock:
+                        self._counters["index"]["dropped"] += len(dep_idx)
+                        self._counters["index"]["buffered"] -= len(dep_idx)
+                dep_q: list[dict[str, Any]] = []
+                for sym_k in list(staged_quotes.keys()):
+                    kept_q: list[dict[str, Any]] = []
+                    for it in staged_quotes[sym_k]:
+                        if it.get("dep_ctrl_seq") is not None and it["dep_ctrl_seq"] >= failed_ctrl_seq:
+                            dep_q.append(it)
+                        else:
+                            kept_q.append(it)
+                    if kept_q:
+                        staged_quotes[sym_k] = kept_q
+                    else:
+                        staged_quotes.pop(sym_k, None)
+                if dep_q:
+                    self._record_db_write_failure("option_quote", dep_q, f"rolled back after control commit failure: {exc}")
+                    with self._cnt_lock:
+                        self._counters["option_quote"]["dropped"] += len(dep_q)
+                        self._counters["option_quote"]["buffered"] -= len(dep_q)
+                dep_fl = [it for it in staged_flow if it.get("dep_ctrl_seq") is not None and it["dep_ctrl_seq"] >= failed_ctrl_seq]
+                if dep_fl:
+                    staged_flow[:] = [it for it in staged_flow if not (it.get("dep_ctrl_seq") is not None and it["dep_ctrl_seq"] >= failed_ctrl_seq)]
+                    self._record_db_write_failure("flow", dep_fl, f"rolled back after control commit failure: {exc}")
+                    with self._cnt_lock:
+                        self._counters["flow"]["dropped"] += len(dep_fl)
+                        self._counters["flow"]["buffered"] -= len(dep_fl)
 
         # Domain 2: index (isolated commit before apply!)
         if staged_idx:
@@ -1552,18 +1780,38 @@ class TailObserverRuntime:
         staged_idx.clear()
         staged_quotes.clear()
         staged_flow.clear()
+        self._batch_ctx_timeline.clear()
 
     def _issue_checkpoint_on_worker(self, params: dict[str, Any]) -> dict[str, Any] | None:
         """Execute checkpoint freeze & SQLite persistence strictly inside the single writer thread."""
         checkpoint_id = str(params["checkpoint_id"])
         issued_at = params["issued_at"].astimezone(UTC)
         missed = bool(params.get("missed"))
+        enforce_window = bool(params.get("enforce_window"))
+        cancel_ev = params.get("cancel_ev")
+        if cancel_ev is not None and cancel_ev.is_set():
+            return None
 
         with self._state_lock:
             if checkpoint_id in self._issued_checkpoints:
                 return None
             sess = self.session_date_et
-            ticks = list(self._index_ticks)
+            exp_sess = params.get("session_date_et")
+            if exp_sess is not None and str(exp_sess) != sess:
+                return None
+            sched = self._sched
+            if enforce_window and not missed and sched["is_trading_day"] and checkpoint_id in sched["checkpoints"]:
+                actual_now = self.now_fn().astimezone(UTC)
+                win_end_dt = sched["checkpoints"][checkpoint_id]["window_end_dt"]
+                if actual_now >= win_end_dt:
+                    missed = True
+                    issued_at = actual_now
+                elif actual_now > issued_at:
+                    issued_at = actual_now
+            ticks = [
+                t for t in self._index_ticks
+                if (av_t := parse_ts_utc(t.get("available_at_utc"))) is None or av_t <= issued_at
+            ]
             quotes = {}
             for sym, dq in self._quote_history.items():
                 # Pick latest committed snapshot with available_at <= issued_at (prevents future quote clobbering!)
@@ -1581,21 +1829,33 @@ class TailObserverRuntime:
             flow_ep = self._ws_flow_epoch
             confirmed = frozenset(self._confirmed_contracts) if self._seen_sub_ack else None
             flow_gap_reasons: list[str] = []
-            sched = self._sched
             warmup_dt = sched["warmup_dt"] if sched["is_trading_day"] else issued_at
+            is_cp50 = (checkpoint_id == "CP_50" and sched["is_trading_day"] and "CP_50" in sched["checkpoints"])
+            cp50_sched_dt = sched["checkpoints"]["CP_50"]["scheduled_dt"] if is_cp50 else None
             for g in gaps:
                 dom = str(g.get("domain") or "").lower()
                 if dom in ("flow", "control", "all"):
                     ws = parse_ts_utc(g.get("window_start_utc"))
                     we = parse_ts_utc(g.get("window_end_utc"))
                     g_av = parse_ts_utc(g.get("available_at_utc") or g.get("window_end_utc") or g.get("window_start_utc"))
-                    if (g_av is None or g_av <= issued_at) and (ws is None or we is None or (we > warmup_dt and ws <= issued_at)):
-                        flow_gap_reasons.append(str(g.get("gap_kind") or "GAP"))
-            flow_snap = self._flow_reducer.snapshot(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
+                    if is_cp50 and cp50_sched_dt is not None:
+                        if (g_av is None or g_av < cp50_sched_dt) and (ws is None or we is None or (we > warmup_dt and ws < cp50_sched_dt)):
+                            flow_gap_reasons.append(str(g.get("gap_kind") or "GAP"))
+                    else:
+                        if (g_av is None or g_av <= issued_at) and (ws is None or we is None or (we > warmup_dt and ws <= issued_at)):
+                            flow_gap_reasons.append(str(g.get("gap_kind") or "GAP"))
+            if is_cp50:
+                flow_snap = self._flow_reducer.snapshot_pre_50(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
+            else:
+                flow_snap = self._flow_reducer.snapshot(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
             healthy = self._worker_healthy
             stor_deg = self._storage_degraded
 
-        persist_dt = self.now_fn().astimezone(UTC)
+        if cancel_ev is not None and cancel_ev.is_set():
+            return None
+
+        freeze_mono = time.monotonic()
+        pre_persist_dt = self.now_fn().astimezone(UTC)
         snap = evaluate_checkpoint(
             session_date_et=sess,
             checkpoint_id=checkpoint_id,
@@ -1613,12 +1873,10 @@ class TailObserverRuntime:
             missed=missed,
             worker_healthy=healthy,
             storage_degraded=stor_deg,
-            persisted_at_utc=persist_dt.isoformat(),
+            persisted_at_utc=pre_persist_dt.isoformat(),
         )
-        with self._cnt_lock:
-            self._latency_tracker.record("sched_to_freeze_ms", float(snap["scheduled_to_issued_ms"]), at_utc=issued_at)
-            self._latency_tracker.record("freeze_to_persist_ms", max(0.0, (persist_dt - issued_at).total_seconds() * 1000.0), at_utc=persist_dt)
-        self._persist_counters_now()
+        if cancel_ev is not None and cancel_ev.is_set():
+            return None
         try:
             with self.store.conn:
                 cur = self.store.conn.execute(
@@ -1637,9 +1895,28 @@ class TailObserverRuntime:
                         json.dumps(snap, ensure_ascii=False, allow_nan=False),
                     ),
                 )
+            inserted = (cur.rowcount == 1)
+            freeze_to_persist_ms = max(0.0, (time.monotonic() - freeze_mono) * 1000.0)
+            persist_dt = self.now_fn().astimezone(UTC)
+            if persist_dt > pre_persist_dt:
+                snap["persisted_at_utc"] = persist_dt.isoformat()
+                if inserted:
+                    try:
+                        with self.store.conn:
+                            self.store.conn.execute(
+                                "UPDATE checkpoint_snapshots SET persisted_at_utc=?, payload_json=? WHERE run_id=? AND session_date_et=? AND version=? AND mode='live' AND event_type='checkpoint_preview' AND checkpoint_id=?",
+                                (snap["persisted_at_utc"], json.dumps(snap, ensure_ascii=False, allow_nan=False), self.run_id, sess, VERSION, checkpoint_id),
+                            )
+                    except sqlite3.Error:
+                        pass
+            with self._cnt_lock:
+                self._latency_tracker.record("sched_to_freeze_ms", float(snap["scheduled_to_issued_ms"]), at_utc=issued_at)
+                if inserted:
+                    self._latency_tracker.record("freeze_to_persist_ms", freeze_to_persist_ms, at_utc=persist_dt)
+            self._persist_counters_now()
             with self._state_lock:
                 self._issued_checkpoints.add(checkpoint_id)
-            return snap if cur.rowcount == 1 else None
+            return snap if inserted else None
         except sqlite3.Error as exc:
             now_iso = self.now_fn().astimezone(UTC).isoformat()
             gap = {
@@ -1667,16 +1944,49 @@ class TailObserverRuntime:
         staged_idx: list[dict[str, Any]],
         staged_quotes: dict[str, list[dict[str, Any]]],
         staged_flow: list[dict[str, Any]],
+        *,
+        def_lists: dict[str, list[tuple[int, dict[str, Any]]]] | None = None,
+        max_seq: int | None = None,
+        max_rx_utc: datetime | None = None,
     ) -> bool:
         did_work = False
         # Strict priority: index/control first so quote bursts never delay index ticks
-        for q in (self.index_control_q, self.flow_q, self.quote_q):
+        q_specs = (
+            ("idx_ctrl", self.index_control_q),
+            ("flow", self.flow_q),
+            ("quote", self.quote_q),
+        )
+        for qk, q in q_specs:
             pulled = 0
+            if def_lists is not None and def_lists.get(qk):
+                kept_def: list[tuple[int, dict[str, Any]]] = []
+                for d_seq, d_ev in def_lists[qk]:
+                    in_bound = (max_seq is None or d_seq <= max_seq) and (max_rx_utc is None or d_ev["_rx_utc"] <= max_rx_utc)
+                    if in_bound and pulled < self.batch_size:
+                        with self._cnt_lock:
+                            self._counters[d_ev["_target_dom"]]["queued"] -= 1
+                        self._stage_event(d_seq, d_ev, staged_ctrl, staged_idx, staged_quotes, staged_flow)
+                        did_work = True
+                        pulled += 1
+                    else:
+                        kept_def.append((d_seq, d_ev))
+                def_lists[qk] = kept_def
+
             while pulled < self.batch_size:
                 try:
                     seq, ev = q.get_nowait()
                 except queue.Empty:
                     break
+                if (max_seq is not None and seq > max_seq) or (max_rx_utc is not None and ev["_rx_utc"] > max_rx_utc):
+                    if def_lists is not None:
+                        def_lists[qk].append((seq, ev))
+                    else:
+                        with self._cnt_lock:
+                            self._counters[ev["_target_dom"]]["queued"] -= 1
+                        self._stage_event(seq, ev, staged_ctrl, staged_idx, staged_quotes, staged_flow)
+                        did_work = True
+                    pulled += 1
+                    continue
                 with self._cnt_lock:
                     self._counters[ev["_target_dom"]]["queued"] -= 1
                 self._stage_event(seq, ev, staged_ctrl, staged_idx, staged_quotes, staged_flow)
@@ -1689,6 +1999,7 @@ class TailObserverRuntime:
         staged_idx: list[dict[str, Any]] = []
         staged_quotes: dict[str, list[dict[str, Any]]] = {}
         staged_flow: list[dict[str, Any]] = []
+        def_lists: dict[str, list[tuple[int, dict[str, Any]]]] = {"idx_ctrl": [], "flow": [], "quote": []}
         last_flush = time.monotonic()
 
         while (
@@ -1696,31 +2007,51 @@ class TailObserverRuntime:
             or not self.index_control_q.empty()
             or not self.quote_q.empty()
             or not self.flow_q.empty()
+            or any(def_lists.values())
             or not self._cmd_q.empty()
         ):
             try:
-                did_work = self._drain_queues_step(staged_ctrl, staged_idx, staged_quotes, staged_flow)
-                total_buf = len(staged_ctrl) + len(staged_idx) + len(staged_quotes) + len(staged_flow)
                 has_cmd = not self._cmd_q.empty()
+                did_work = False
+                if not has_cmd:
+                    did_work = self._drain_queues_step(
+                        staged_ctrl, staged_idx, staged_quotes, staged_flow,
+                        def_lists=def_lists,
+                    )
+                    has_cmd = not self._cmd_q.empty()
 
+                total_buf = len(staged_ctrl) + len(staged_idx) + len(staged_quotes) + len(staged_flow)
                 if (
                     total_buf >= self.batch_size
-                    or (total_buf > 0 and ((time.monotonic() - last_flush) >= self.flush_interval_sec or has_cmd or self._stop.is_set()))
+                    or (total_buf > 0 and ((time.monotonic() - last_flush) >= self.flush_interval_sec or self._stop.is_set()))
                     or self._unpersisted_gaps
-                ):
+                    or self._pending_drop_gaps
+                ) and not has_cmd:
                     self._flush_batches(staged_ctrl, staged_idx, staged_quotes, staged_flow)
                     last_flush = time.monotonic()
 
-                # Execute synchronous commands inline on sole SQLite writer thread
+                # Execute synchronous commands inline on sole SQLite writer thread with strict causal cutoff
                 while True:
                     try:
                         cmd_name, params, done_ev, box = self._cmd_q.get_nowait()
                     except queue.Empty:
                         break
                     try:
-                        # Drain any remaining items strictly up to command call before running command
-                        while self._drain_queues_step(staged_ctrl, staged_idx, staged_quotes, staged_flow):
-                            pass
+                        cancel_ev = params.get("cancel_ev")
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            box["result"] = None
+                            continue
+                        cmd_max_seq = params.get("max_seq")
+                        cmd_max_rx = params["issued_at"].astimezone(UTC) if cmd_name == "ISSUE_CP" and "issued_at" in params else None
+                        while self._drain_queues_step(
+                            staged_ctrl, staged_idx, staged_quotes, staged_flow,
+                            def_lists=def_lists, max_seq=cmd_max_seq, max_rx_utc=cmd_max_rx,
+                        ):
+                            if cancel_ev is not None and cancel_ev.is_set():
+                                break
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            box["result"] = None
+                            continue
                         self._flush_batches(staged_ctrl, staged_idx, staged_quotes, staged_flow)
                         last_flush = time.monotonic()
                         if cmd_name == "ISSUE_CP":
@@ -1759,7 +2090,10 @@ class TailObserverRuntime:
                 }
                 self._add_coalesced_gap(gap, target_unpersisted=True)
 
-        if staged_ctrl or staged_idx or staged_quotes or staged_flow or self._unpersisted_gaps:
+        while any(def_lists.values()) or not self.index_control_q.empty() or not self.flow_q.empty() or not self.quote_q.empty():
+            if not self._drain_queues_step(staged_ctrl, staged_idx, staged_quotes, staged_flow, def_lists=def_lists):
+                break
+        if staged_ctrl or staged_idx or staged_quotes or staged_flow or self._unpersisted_gaps or self._pending_drop_gaps:
             self._flush_batches(staged_ctrl, staged_idx, staged_quotes, staged_flow)
 
     def _run_cmd(self, cmd_name: str, params: dict[str, Any], *, timeout_sec: float = 2.0) -> Any:
@@ -1768,6 +2102,9 @@ class TailObserverRuntime:
         self._cmd_q.put((cmd_name, params, done_ev, box))
         self._wake_worker.set()
         if not done_ev.wait(timeout=timeout_sec):
+            cancel_ev = params.get("cancel_ev")
+            if cancel_ev is not None:
+                cancel_ev.set()
             raise TimeoutError(f"Worker command {cmd_name} timed out after {timeout_sec}s")
         if "error" in box:
             raise box["error"]
@@ -1782,17 +2119,38 @@ class TailObserverRuntime:
             if now_utc >= meta["window_end_dt"] and cid not in self._issued_checkpoints:
                 self.issue_checkpoint_now(cid, issued_at=now_utc, missed=True)
 
-    def issue_checkpoint_now(self, checkpoint_id: str, *, issued_at: datetime, missed: bool = False, timeout_sec: float = 2.0) -> dict[str, Any] | None:
+    def issue_checkpoint_now(
+        self,
+        checkpoint_id: str,
+        *,
+        issued_at: datetime,
+        missed: bool = False,
+        timeout_sec: float = 2.0,
+        enforce_window: bool = False,
+    ) -> dict[str, Any] | None:
         if not self._worker_thread.is_alive():
             return None
+        cancel_ev = threading.Event()
+        with self._state_lock:
+            snap_sess = self.session_date_et
+        with self._seq_lock:
+            max_seq = self._seq
         try:
             return self._run_cmd(
                 "ISSUE_CP",
-                {"checkpoint_id": checkpoint_id, "issued_at": issued_at, "missed": missed},
+                {
+                    "checkpoint_id": checkpoint_id,
+                    "session_date_et": snap_sess,
+                    "issued_at": issued_at,
+                    "missed": missed,
+                    "max_seq": max_seq,
+                    "cancel_ev": cancel_ev,
+                    "enforce_window": enforce_window,
+                },
                 timeout_sec=timeout_sec,
             )
         except TimeoutError:
-            # Timeout waiting for DB/worker likely pushed past [T, T+3s); caller/scheduler marks missed if window elapsed
+            cancel_ev.set()
             return None
 
     def _scheduler_loop(self) -> None:
@@ -1839,12 +2197,12 @@ class TailObserverRuntime:
                             for r in self._index_ticks
                         )
                     if has_ft or cur_now >= deadline_55:
-                        rem_s = max(0.1, (win_end_dt - cur_now).total_seconds())
+                        rem_s = max(0.05, (win_end_dt - cur_now).total_seconds())
                         issue_t = self.now_fn().astimezone(UTC)
                         if issue_t >= win_end_dt:
                             self.issue_checkpoint_now(cid, issued_at=issue_t, missed=True)
                         else:
-                            res = self.issue_checkpoint_now(cid, issued_at=issue_t, missed=False, timeout_sec=rem_s)
+                            res = self.issue_checkpoint_now(cid, issued_at=issue_t, missed=False, timeout_sec=rem_s, enforce_window=True)
                             if res is None and self.now_fn().astimezone(UTC) >= win_end_dt:
                                 self.issue_checkpoint_now(cid, issued_at=self.now_fn().astimezone(UTC), missed=True)
                         break
@@ -1854,8 +2212,8 @@ class TailObserverRuntime:
                 if issue_t >= win_end_dt:
                     self.issue_checkpoint_now(cid, issued_at=issue_t, missed=True)
                 else:
-                    rem_s = max(0.1, (win_end_dt - issue_t).total_seconds())
-                    res = self.issue_checkpoint_now(cid, issued_at=issue_t, missed=False, timeout_sec=rem_s)
+                    rem_s = max(0.05, (win_end_dt - issue_t).total_seconds())
+                    res = self.issue_checkpoint_now(cid, issued_at=issue_t, missed=False, timeout_sec=rem_s, enforce_window=True)
                     if res is None and self.now_fn().astimezone(UTC) >= win_end_dt:
                         self.issue_checkpoint_now(cid, issued_at=self.now_fn().astimezone(UTC), missed=True)
 
@@ -1942,25 +2300,21 @@ def _iter_table_keyset(
     *,
     chunk_size: int = 2000,
 ) -> Iterator[dict[str, Any]]:
-    """Stream rows strictly in `(available_at_utc, ingest_seq)` order using bounded keyset pagination."""
-    last_av = ""
-    last_seq = -1
+    """Stream rows strictly in `(available_at_utc, ingest_seq)` order over one ordered snapshot cursor."""
     sql = (
         f"SELECT * FROM {table} WHERE session_date_et=? "
-        f"AND (available_at_utc > ? OR (available_at_utc = ? AND ingest_seq > ?)) "
-        f"ORDER BY available_at_utc ASC, ingest_seq ASC LIMIT ?"
+        f"ORDER BY available_at_utc ASC, ingest_seq ASC"
     )
-    while True:
-        rows = conn.execute(sql, (session_date_et, last_av, last_av, last_seq, chunk_size)).fetchall()
-        if not rows:
-            break
-        for r in rows:
-            d = dict(r)
-            last_av = str(d["available_at_utc"])
-            last_seq = int(d["ingest_seq"])
-            yield d
-        if len(rows) < chunk_size:
-            break
+    cur = conn.execute(sql, (session_date_et,))
+    try:
+        while True:
+            rows = cur.fetchmany(chunk_size)
+            if not rows:
+                break
+            for r in rows:
+                yield dict(r)
+    finally:
+        cur.close()
 
 
 def _merged_timeline_stream(conn: sqlite3.Connection, session_date_et: str) -> Iterator[tuple[str, int, str, dict[str, Any]]]:
@@ -2041,10 +2395,12 @@ def replay_session(
 
         replay_ticks: list[dict[str, Any]] = []
         replay_quotes: dict[str, dict[str, Any]] = {}
+        cp50_cutoff_dt = sched["checkpoints"]["CP_50"]["scheduled_dt"]
         flow_reducer = FlowStateReducer(
             session_date_et=session_date_et,
             warmup_dt=sched["warmup_dt"],
             close_dt=sched["close_dt"],
+            cp50_cutoff_utc=cp50_cutoff_dt,
         )
         watermarks = {d: 0 for d in DOMAINS}
         active_ep = 0
@@ -2083,13 +2439,23 @@ def replay_session(
                     watermarks[dom] = max(watermarks[dom], seq)
                     if dom == "control":
                         ek = str(r.get("event_kind") or "")
-                        if ek in ("connected", "disconnected", "ticker_switch", "context_change"):
+                        if ek == "process_restart":
+                            # SB0-04: New process starts fresh WS connections while retaining hydrated flow/index state
+                            active_ep = 0
+                            active_flow_ep = 0
+                            replay_quotes.clear()
+                            confirmed_contracts = None
+                            seen_sub_ack = False
+                        elif ek in ("connected", "disconnected", "ticker_switch", "context_change"):
                             active_ep = safe_epoch(r.get("market_epoch"), active_ep)
                             active_flow_ep = safe_epoch(r.get("flow_epoch"), active_flow_ep)
                             if ek in ("disconnected", "ticker_switch"):
                                 confirmed_contracts = set()
                                 seen_sub_ack = True
                                 replay_quotes.clear()
+                            elif ek == "connected" and str(r.get("stream_kind") or "market").lower() == "market":
+                                confirmed_contracts = set()
+                                seen_sub_ack = True
                             elif ek == "context_change":
                                 replay_quotes.clear()
                         elif ek == "sub_ack":
@@ -2113,6 +2479,7 @@ def replay_session(
 
             vis_gaps = []
             flow_gap_reasons: list[str] = []
+            is_cp50 = (cid == "CP_50")
             for g in gap_rows:
                 g_av = parse_ts_utc(g.get("available_at_utc"))
                 if g_av is not None and g_av <= cutoff_dt:
@@ -2121,10 +2488,17 @@ def replay_session(
                     if dom in ("flow", "control", "all"):
                         ws = parse_ts_utc(g.get("window_start_utc"))
                         we = parse_ts_utc(g.get("window_end_utc"))
-                        if ws is None or we is None or (we > sched["warmup_dt"] and ws <= cutoff_dt):
-                            flow_gap_reasons.append(str(g.get("gap_kind") or "GAP"))
+                        if is_cp50:
+                            if g_av < cp50_cutoff_dt and (ws is None or we is None or (we > sched["warmup_dt"] and ws < cp50_cutoff_dt)):
+                                flow_gap_reasons.append(str(g.get("gap_kind") or "GAP"))
+                        else:
+                            if ws is None or we is None or (we > sched["warmup_dt"] and ws <= cutoff_dt):
+                                flow_gap_reasons.append(str(g.get("gap_kind") or "GAP"))
 
-            flow_snap = flow_reducer.snapshot(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
+            if is_cp50:
+                flow_snap = flow_reducer.snapshot_pre_50(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
+            else:
+                flow_snap = flow_reducer.snapshot(flow_domain_degraded=bool(flow_gap_reasons), flow_gap_reasons=flow_gap_reasons)
             snap = evaluate_checkpoint(
                 session_date_et=session_date_et,
                 checkpoint_id=cid,
@@ -2143,32 +2517,29 @@ def replay_session(
                 storage_degraded=storage_degraded_flag,
                 persisted_at_utc=persisted_at_s or None,
             )
-            snap["replay_origin"] = "MATCHED_LIVE_SNAPSHOT" if live_row is not None else "RECONSTRUCTED_NO_LIVE_SNAPSHOT"
-            snaps_by_cid[cid] = snap
-
             if live_row is not None:
+                digest_match = snap["input_digest_sha256"] == live_row["input_digest_sha256"]
+                snap["replay_origin"] = "LIVE_DIGEST_MATCHED" if digest_match else "LIVE_DIGEST_MISMATCH"
                 live_match_details[cid] = {
-                    "digest_match": snap["input_digest_sha256"] == live_row["input_digest_sha256"],
+                    "digest_match": digest_match,
                     "live_digest": live_row["input_digest_sha256"],
                     "replay_digest": snap["input_digest_sha256"],
                 }
+            else:
+                snap["replay_origin"] = "RECONSTRUCTED_NO_LIVE_SNAPSHOT"
+            snaps_by_cid[cid] = snap
 
         replay_snaps = [snaps_by_cid[cid] for cid in ALL_CHECKPOINTS]
 
-    # Honest accounting status (SA0-06): never fabricate received=persisted if runs unclosed or counters missing!
-    unclosed_runs = [r["run_id"] for r in run_rows if not r.get("closed_at_utc")]
-    agg_acc: dict[str, dict[str, Any]] = {
-        d: {"received": 0, "rejected": 0, "coalesced": 0, "dropped": 0, "pending": 0, "persisted": 0, "status": "VERIFIED"}
-        for d in DOMAINS
-    }
+    # Per-run, per-domain honest conservation & completeness audit (SA0-06 & SB1-02)
+    unclosed_runs = [str(r["run_id"]) for r in run_rows if not r.get("closed_at_utc")]
+    ctr_by_run: dict[str, dict[str, dict[str, Any]]] = {}
     raw_lat_summaries: list[dict[str, Any]] = []
     seen_run_lat: set[str] = set()
     for row in ctr_rows:
-        d = str(row["domain"])
-        if d in agg_acc:
-            for k in ("received", "rejected", "coalesced", "dropped", "pending", "persisted"):
-                agg_acc[d][k] += int(row[k])
         rid = str(row["run_id"])
+        d = str(row["domain"])
+        ctr_by_run.setdefault(rid, {})[d] = row
         if rid not in seen_run_lat:
             seen_run_lat.add(rid)
             try:
@@ -2178,26 +2549,67 @@ def replay_session(
             except ValueError:
                 pass
 
-    lat_summary = merge_latency_summaries(raw_lat_summaries)
-    if not ctr_rows or unclosed_runs:
-        accounting_status = "UNKNOWN"
+    agg_acc: dict[str, dict[str, Any]] = {
+        d: {"received": 0, "rejected": 0, "coalesced": 0, "dropped": 0, "pending": 0, "persisted": 0, "status": "VERIFIED"}
+        for d in DOMAINS
+    }
+    if not run_rows or not ctr_rows:
         for d in DOMAINS:
             agg_acc[d]["status"] = "UNKNOWN"
     else:
+        for d in DOMAINS:
+            dom_unknown = False
+            dom_mismatch = False
+            for r in run_rows:
+                rid = str(r["run_id"])
+                if not r.get("closed_at_utc"):
+                    dom_unknown = True
+                    continue
+                crow = ctr_by_run.get(rid, {}).get(d)
+                if crow is None:
+                    dom_unknown = True
+                    continue
+                rec = int(crow["received"])
+                rej = int(crow["rejected"])
+                coa = int(crow["coalesced"])
+                drp = int(crow["dropped"])
+                pnd = int(crow["pending"])
+                prs = int(crow["persisted"])
+                agg_acc[d]["received"] += rec
+                agg_acc[d]["rejected"] += rej
+                agg_acc[d]["coalesced"] += coa
+                agg_acc[d]["dropped"] += drp
+                agg_acc[d]["pending"] += pnd
+                agg_acc[d]["persisted"] += prs
+                if pnd != 0 or rec != (rej + coa + drp + pnd + prs):
+                    dom_mismatch = True
+            if dom_mismatch:
+                agg_acc[d]["status"] = "MISMATCH"
+            elif dom_unknown or unclosed_runs:
+                agg_acc[d]["status"] = "UNKNOWN"
+
+    lat_summary = merge_latency_summaries(raw_lat_summaries)
+    if any(agg_acc[d]["status"] == "MISMATCH" for d in DOMAINS):
+        accounting_status = "MISMATCH"
+    elif any(agg_acc[d]["status"] == "UNKNOWN" for d in DOMAINS):
+        accounting_status = "UNKNOWN"
+    else:
         accounting_status = "VERIFIED"
 
-    # Explicit live_match completeness check (SA0-06)
+    # Explicit live_match completeness check (SA0-06 & SB1-02)
     expected_cnt = len(ALL_CHECKPOINTS)
     live_frozen_cnt = len(live_match_details)
     matched_cnt = sum(1 for v in live_match_details.values() if v["digest_match"])
     mismatched_cnt = sum(1 for v in live_match_details.values() if not v["digest_match"])
     missing_live_cnt = expected_cnt - live_frozen_cnt
+    missed_cnt = sum(1 for r in live_cp_rows.values() if str(r.get("status") or "") == "MISSED")
     live_match_summary = {
         "expected_checkpoints": expected_cnt,
         "live_frozen_count": live_frozen_cnt,
         "matched_count": matched_cnt,
         "mismatched_count": mismatched_cnt,
         "missing_live_count": missing_live_cnt,
+        "missed_count": missed_cnt,
         "all_expected_matched": (live_frozen_cnt == expected_cnt and matched_cnt == expected_cnt),
     }
 
@@ -2302,9 +2714,12 @@ def _query_dataset_prefix(
                 pass
     gap_out = {
         "verification": "UNVERIFIED",
-        "gap_rows_count": len(sample_g_rows) if not gaps_day_high_volume else gap_probe_cnt,
+        "tail_window_status": "UNKNOWN_HIGH_VOLUME" if gaps_day_high_volume else "EXACT_WINDOW_COUNT",
+        "gap_rows_count": None if gaps_day_high_volume else len(sample_g_rows),
         "day_gaps_exceed_10000": gaps_day_high_volume,
-        "reported_lost_count": lost_sum,
+        "day_gap_rows_lower_bound": gap_probe_cnt if gaps_day_high_volume else len(sample_g_rows),
+        "reported_lost_count": None if gaps_day_high_volume else lost_sum,
+        "day_sample_lost_count": lost_sum if gaps_day_high_volume else None,
         "reported_lost_is_sample_only": gaps_day_high_volume,
         "gap_kinds": sorted({str(gr["gap_kind"]) for gr in sample_g_rows}),
     }
@@ -2428,22 +2843,25 @@ def diagnose_legacy_archive(
                 gaps_by_ds[ds] = g_out
                 records_by_ds[ds] = r_out
 
-            # SA1-05: ws_option_quote stores individual OCC contract symbols as `ticker`, NOT 'SPX'
-            # Use recursive skip-scan over covering indexes so 280k+ gap rows jump in O(k log N) instead of linear scan!
+            # SA1-05 & SB1-03: ws_option_quote stores individual OCC contract symbols as `ticker`.
+            # Bound recursive skip-scan strictly to same-day `SPXW{YYMMDD}*` prefix so O(k log N) never scans other symbols!
+            day_yymmdd = date.fromisoformat(session_date_et).strftime("%y%m%d")
+            pfx_lo = f"SPXW{day_yymmdd}"
+            pfx_hi = f"{pfx_lo}\uffff"
             cap = max(1, int(max_option_contracts))
             sh_tickers = [
                 str(r[0])
                 for r in conn.execute(
                     """
                     WITH RECURSIVE skip(tk, depth) AS (
-                        SELECT (SELECT MIN(ticker) FROM shards WHERE dataset='ws_option_quote' AND session_date_et=?), 1
+                        SELECT (SELECT MIN(ticker) FROM shards WHERE dataset='ws_option_quote' AND session_date_et=? AND ticker >= ? AND ticker < ?), 1
                         UNION ALL
-                        SELECT (SELECT MIN(ticker) FROM shards WHERE dataset='ws_option_quote' AND session_date_et=? AND ticker > skip.tk), depth + 1
+                        SELECT (SELECT MIN(ticker) FROM shards WHERE dataset='ws_option_quote' AND session_date_et=? AND ticker > skip.tk AND ticker >= ? AND ticker < ?), depth + 1
                         FROM skip WHERE skip.tk IS NOT NULL AND depth <= ?
                     )
                     SELECT tk FROM skip WHERE tk IS NOT NULL LIMIT ?
                     """,
-                    (session_date_et, session_date_et, cap + 1, cap + 1),
+                    (session_date_et, pfx_lo, pfx_hi, session_date_et, pfx_lo, pfx_hi, cap + 1, cap + 1),
                 ).fetchall()
             ]
             gap_tickers = [
@@ -2451,14 +2869,14 @@ def diagnose_legacy_archive(
                 for r in conn.execute(
                     """
                     WITH RECURSIVE skip(tk, depth) AS (
-                        SELECT (SELECT MIN(ticker) FROM archive_gaps WHERE session_date_et=? AND dataset='ws_option_quote'), 1
+                        SELECT (SELECT MIN(ticker) FROM archive_gaps WHERE session_date_et=? AND dataset='ws_option_quote' AND ticker >= ? AND ticker < ?), 1
                         UNION ALL
-                        SELECT (SELECT MIN(ticker) FROM archive_gaps WHERE session_date_et=? AND dataset='ws_option_quote' AND ticker > skip.tk), depth + 1
+                        SELECT (SELECT MIN(ticker) FROM archive_gaps WHERE session_date_et=? AND dataset='ws_option_quote' AND ticker > skip.tk AND ticker >= ? AND ticker < ?), depth + 1
                         FROM skip WHERE skip.tk IS NOT NULL AND depth <= ?
                     )
                     SELECT tk FROM skip WHERE tk IS NOT NULL LIMIT ?
                     """,
-                    (session_date_et, session_date_et, cap + 1, cap + 1),
+                    (session_date_et, pfx_lo, pfx_hi, session_date_et, pfx_lo, pfx_hi, cap + 1, cap + 1),
                 ).fetchall()
             ]
             occ_tickers = sorted(set(sh_tickers) | set(gap_tickers))
@@ -2467,6 +2885,7 @@ def diagnose_legacy_archive(
 
             opt_gap_cnt = 0
             opt_lost_sum = 0
+            opt_gap_unknown = False
             opt_gap_kinds: set[str] = set()
             opt_comp_sh = 0
             opt_incomp_sh = 0
@@ -2485,8 +2904,11 @@ def diagnose_legacy_archive(
                     query_plans=query_plans,
                     plan_key=f"ws_option_quote[{idx_tk}]" if idx_tk < 3 else "ws_option_quote",
                 )
-                opt_gap_cnt += int(g_out["gap_rows_count"])
-                opt_lost_sum += int(g_out["reported_lost_count"])
+                if g_out["gap_rows_count"] is None or g_out["reported_lost_count"] is None:
+                    opt_gap_unknown = True
+                else:
+                    opt_gap_cnt += int(g_out["gap_rows_count"])
+                    opt_lost_sum += int(g_out["reported_lost_count"])
                 opt_gap_kinds.update(g_out["gap_kinds"])
                 opt_high_vol = opt_high_vol or bool(g_out["day_gaps_exceed_10000"]) or bool(r_out["day_shards_exceed_2000"])
                 opt_comp_sh += int(r_out["completed_shards_in_tail_window"] or 0)
@@ -2497,24 +2919,27 @@ def diagnose_legacy_archive(
 
             gaps_by_ds["ws_option_quote"] = {
                 "verification": "UNVERIFIED",
-                "coverage": "PARTIAL_CONTRACT_SAMPLE" if partial_occ else ("EXACT_OCC_PREFIXES" if occ_sample else "NONE_FOUND_IN_INDEX"),
+                "tail_window_status": "UNKNOWN_PARTIAL_OR_HIGH_VOLUME" if (partial_occ or opt_gap_unknown) else ("EXACT_WINDOW_COUNT" if occ_sample else "NONE_FOUND_IN_INDEX"),
+                "coverage": "PARTIAL_CONTRACT_SAMPLE" if partial_occ else ("EXACT_SAME_DAY_SPXW_PREFIXES" if occ_sample else "NONE_FOUND_IN_INDEX"),
+                "ticker_scope": f"{pfx_lo}*",
                 "contracts_queried": len(occ_sample),
                 "contracts_truncated_at": cap if partial_occ else None,
-                "gap_rows_count": opt_gap_cnt,
-                "reported_lost_count": opt_lost_sum,
+                "gap_rows_count": None if (partial_occ or opt_gap_unknown) else opt_gap_cnt,
+                "reported_lost_count": None if (partial_occ or opt_gap_unknown) else opt_lost_sum,
                 "gap_kinds": sorted(opt_gap_kinds),
             }
             records_by_ds["ws_option_quote"] = {
                 "verification": "UNVERIFIED",
-                "coverage": "PARTIAL_CONTRACT_SAMPLE" if partial_occ else ("EXACT_OCC_PREFIXES" if occ_sample else "NONE_FOUND_IN_INDEX"),
+                "coverage": "PARTIAL_CONTRACT_SAMPLE" if partial_occ else ("EXACT_SAME_DAY_SPXW_PREFIXES" if occ_sample else "NONE_FOUND_IN_INDEX"),
+                "ticker_scope": f"{pfx_lo}*",
                 "contracts_queried": len(occ_sample),
                 "completed_shards_in_tail_window": opt_comp_sh,
                 "incomplete_shards_in_tail_window": opt_incomp_sh,
                 "completed_shard_records_total": opt_comp_rows,
-                "indexed_rows_in_tail_window": opt_indexed_rows if occ_sample else 0,
+                "indexed_rows_in_tail_window": None if (partial_occ or opt_high_vol) else (opt_indexed_rows if occ_sample else 0),
                 "indexed_rows_is_partial": bool(partial_occ or opt_high_vol),
                 "indexed_rows_source": "per_occ_covering_index_idx_records_filter" if occ_sample else "none",
-                "note": "legacy ws_option_quote keyed by OCC symbol; queried per-contract index prefixes",
+                "note": "legacy ws_option_quote scoped strictly to SPXW{YYMMDD}* same-day prefixes",
             }
         finally:
             conn.close()
