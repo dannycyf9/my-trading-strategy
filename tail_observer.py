@@ -538,8 +538,9 @@ class TailObserverRuntime:
 
         self._seq_lock = threading.Lock()
         self._seq = self.store.next_seq_base()
+        self._pending_session = None
 
-        self._cnt_lock = threading.Lock()
+        self._cnt_lock = threading.RLock()
         self._counters: dict[str, dict[str, int]] = {
             d: {"received": 0, "rejected": 0, "coalesced": 0, "dropped": 0, "persisted": 0, "queued": 0, "buffered": 0}
             for d in DOMAINS
@@ -637,17 +638,17 @@ class TailObserverRuntime:
             self._quote_history.clear()
             self._gaps_by_id.clear()
             self._storage_degraded = False
-            self._ws_market_epoch = 0
-            self._ws_flow_epoch = 0
+            # A date change alone does not reconnect either socket. Reset
+            # subscriptions, keeping each epoch until its own control event.
+            if initial:
+                self._ws_market_epoch = 0
+                self._ws_flow_epoch = 0
             self._confirmed_contracts.clear()
             self._seen_sub_ack = False
             self._conf_timeline.clear()
             if not initial:
                 self._persisted_watermarks = {d: 0 for d in DOMAINS}
                 self._consumed_watermarks = {d: 0 for d in DOMAINS}
-                with self._cnt_lock:
-                    for d in DOMAINS:
-                        self._counters[d] = {"received": 0, "rejected": 0, "coalesced": 0, "dropped": 0, "persisted": 0, "queued": 0, "buffered": 0}
 
         prior_runs: list[sqlite3.Row] = []
         if initial:
@@ -924,25 +925,34 @@ class TailObserverRuntime:
             rx_dt = self.now_fn()
         rx_utc = rx_dt.astimezone(UTC)
 
-        # SA1-06: Skip high-volume payloads outside tail window [C-35m, C+5m] BEFORE enqueuing; control is always kept!
-        if self.restrict_to_tail_window and target_dom != "control":
-            with self._state_lock:
-                gs, ge = self._tail_gate_start, self._tail_gate_end
-            if not (gs <= rx_utc <= ge):
-                with self._cnt_lock:
-                    self._outside_window_skipped[target_dom] = self._outside_window_skipped.get(target_dom, 0) + 1
-                return
-
-        seq = self._next_seq()
-        with self._cnt_lock:
-            self._counters[target_dom]["received"] += 1
-        try:
-            q.put_nowait((seq, {**ev, "_rx_utc": rx_utc, "_target_dom": target_dom}))
+        # Publish a sequence and its queue entry together. No database or state
+        # lock under this lock. Independent queues retain their own loss budgets.
+        with self._seq_lock:
+            if self.restrict_to_tail_window and target_dom != "control":
+                if not (self._tail_gate_start <= rx_utc <= self._tail_gate_end):
+                    # The day-switch command may itself still be in the writer queue.
+                    if not self._pending_session or rx_utc.astimezone(ET).date().isoformat() != self._pending_session:
+                        with self._cnt_lock:
+                            self._outside_window_skipped[target_dom] += 1
+                        return
+            self._seq += 1
+            seq = self._seq
             with self._cnt_lock:
-                self._counters[target_dom]["queued"] += 1
-            self._wake_worker.set()
-        except queue.Full:
+                self._counters[target_dom]["received"] += 1
+                try:
+                    q.put_nowait((seq, {**ev, "_rx_utc": rx_utc, "_target_dom": target_dom}))
+                except queue.Full:
+                    dropped = True
+                else:
+                    dropped = False
+                    self._counters[target_dom]["queued"] += 1
+                    if target_dom == "control" and ev.get("event_kind") == "context_change" and ev.get("mode") == "LIVE":
+                        sess = ev.get("session_date_et")
+                        if sess and sess != self.session_date_et:
+                            self._pending_session = sess
+        if dropped:
             self._record_drop(target_dom, seq, rx_utc, ev)
+        self._wake_worker.set()
 
     def on_context_change(self, *, mode: str, ticker: str, session_date_et: str) -> None:
         self.ingest_raw_event({
@@ -953,6 +963,26 @@ class TailObserverRuntime:
             "session_date_et": str(session_date_et),
             "received_at": self.now_fn(),
         })
+
+    def _roll_session(self, sess: str, now: datetime) -> None:
+        """Called after flushing the old prefix, before staging the switch itself."""
+        with self._cnt_lock:
+            old = self.accounting_snapshot()
+            for dom, counts in self._counters.items():
+                # Only the switch has already been dequeued. Everything behind it
+                # belongs to the next run and cannot be counted as pending yesterday.
+                queued = counts["queued"]
+                carry = queued + int(dom == "control")
+                old[dom]["received"] -= carry
+                old[dom]["pending"] -= queued
+                self._counters[dom] = dict.fromkeys(counts, 0)
+                self._counters[dom].update(received=carry, queued=queued)
+        self._persist_counters_now(old)
+        with self.store.conn:
+            self.store.conn.execute("UPDATE observer_runs SET closed_at_utc=? WHERE run_id=?",
+                                    (now.isoformat(), self.run_id))
+        self._init_run_for_session(sess)
+        self._flush_count = 0
 
     def _stage_event(
         self,
@@ -970,8 +1000,43 @@ class TailObserverRuntime:
         if avail_dt < rx_dt:
             avail_dt = rx_dt
 
+        if dom == "control" and ev.get("event_kind") == "context_change" and ev.get("mode") == "LIVE":
+            sess = str(ev.get("session_date_et") or self.session_date_et)
+            if sess != self.session_date_et:
+                try:
+                    valid = (sess > self.session_date_et and sess == rx_dt.astimezone(ET).date().isoformat()
+                             and mcal.is_nyse_trading_day(date.fromisoformat(sess)))
+                except ValueError:
+                    valid = False
+                if not valid:
+                    with self._seq_lock:
+                        if self._pending_session == sess:
+                            self._pending_session = None
+                    with self._cnt_lock:
+                        self._counters[dom]["rejected"] += 1
+                    return
+                self._flush_batches(staged_ctrl, staged_idx, staged_quotes, staged_flow)
+                self._roll_session(sess, avail_dt)
+                with self._seq_lock:
+                    if self._pending_session == sess:
+                        self._pending_session = None
+                avail_dt = max(avail_dt, self.now_fn().astimezone(UTC))
+
         with self._state_lock:
             self._consumed_watermarks[dom] = max(self._consumed_watermarks[dom], seq)
+        if dom != "control" and self.restrict_to_tail_window and not self._tail_gate_start <= rx_dt <= self._tail_gate_end:
+            with self._cnt_lock:
+                self._counters[dom]["rejected"] += 1
+            return
+
+        if dom in ("index", "flow"):
+            # These channels can omit mode, but an explicit non-live flag must never
+            # become live evidence, including revisions and cancellations.
+            flags = ("outer_mode", "outer_quote_mode", "inner_mode", "inner_quote_mode", "mode", "quote_mode")
+            if any(str(ev[k]).strip().lower() != "live" for k in flags if ev.get(k) not in (None, "")):
+                with self._cnt_lock:
+                    self._counters[dom]["rejected"] += 1
+                return
 
         if dom == "control":
             kind = str(ev.get("event_kind") or "control")
@@ -985,17 +1050,15 @@ class TailObserverRuntime:
             prev_conf = set(prev_ctx["confirmed_contracts"])
             prev_seen_ack = bool(prev_ctx["seen_sub_ack"])
 
-            sess = str(ev.get("session_date_et") or cur_sess)
             atk = str(ev.get("active_ticker") or cur_tk).upper()
             confirmed_delta: set[str] | None = None
             unsub_tombstones: list[str] = []
             gap_obj: dict[str, Any] | None = None
-            rollover_sess: str | None = None
+            sk = str(ev.get("stream_kind") or "market").lower()
             new_conf_state = set(prev_conf)
             new_seen_ack = prev_seen_ack
 
             if kind == "connected":
-                sk = str(ev.get("stream_kind") or "market").lower()
                 if sk == "market":
                     next_mkt_ep = safe_epoch(ev.get("epoch"), next_mkt_ep + 1)
                     confirmed_delta = set()
@@ -1004,7 +1067,6 @@ class TailObserverRuntime:
                 else:
                     next_flow_ep = safe_epoch(ev.get("epoch"), next_flow_ep + 1)
             elif kind == "disconnected":
-                sk = str(ev.get("stream_kind") or "market").lower()
                 if sk == "market":
                     next_mkt_ep = safe_epoch(ev.get("epoch"), next_mkt_ep + 1)
                     confirmed_delta = set()
@@ -1014,7 +1076,7 @@ class TailObserverRuntime:
                         "gap_id": f"break:{self.run_id}:market:{seq}",
                         "run_id": self.run_id,
                         "session_date_et": cur_sess,
-                        "domain": "all",
+                        "domain": "market",
                         "gap_kind": "WS_DISCONNECT_MARKET",
                         "window_start_utc": rx_dt.isoformat(),
                         "window_end_utc": avail_dt.isoformat(),
@@ -1067,7 +1129,7 @@ class TailObserverRuntime:
                             "gap_id": f"ctx:{self.run_id}:pause:{seq}",
                             "run_id": self.run_id,
                             "session_date_et": cur_sess,
-                            "domain": "option_quote",
+                            "domain": "all",
                             "gap_kind": f"CONTEXT_PAUSED_{new_mode}",
                             "window_start_utc": rx_dt.isoformat(),
                             "window_end_utc": avail_dt.isoformat(),
@@ -1077,16 +1139,13 @@ class TailObserverRuntime:
                             "notes": f"context paused to {new_mode}; live session {cur_sess} & WS epoch {next_mkt_ep} preserved",
                         }
                 else:
-                    if sess != cur_sess and mcal.is_nyse_trading_day(date.fromisoformat(sess)):
-                        rollover_sess = sess
-                        cur_sched = session_checkpoints(rollover_sess)
                     if new_mode != cur_mode or atk != cur_tk:
                         cur_mode = "LIVE"
                         gap_obj = {
                             "gap_id": f"ctx:{self.run_id}:resume:{seq}",
                             "run_id": self.run_id,
-                            "session_date_et": rollover_sess or cur_sess,
-                            "domain": "option_quote",
+                            "session_date_et": cur_sess,
+                            "domain": "all",
                             "gap_kind": "CONTEXT_RESUMED_LIVE",
                             "window_start_utc": rx_dt.isoformat(),
                             "window_end_utc": avail_dt.isoformat(),
@@ -1106,14 +1165,13 @@ class TailObserverRuntime:
                     new_seen_ack = True
                     unsub_tombstones = sorted(removed | (new_conf - prev_conf))
 
-            eff_sess = rollover_sess or cur_sess
-            eff_tk = atk if (kind == "ticker_switch" or cur_mode == "LIVE") else cur_tk
+            eff_tk = atk if kind == "ticker_switch" or (kind == "context_change" and cur_mode == "LIVE") else cur_tk
             new_ctx = {
                 "mode": cur_mode,
                 "active_ticker": eff_tk,
                 "mkt_ep": next_mkt_ep,
                 "flow_ep": next_flow_ep,
-                "session_date_et": eff_sess,
+                "session_date_et": cur_sess,
                 "sched": cur_sched,
                 "confirmed_contracts": new_conf_state,
                 "seen_sub_ack": new_seen_ack,
@@ -1123,7 +1181,7 @@ class TailObserverRuntime:
 
             payload_obj = {k: v for k, v in ev.items() if k not in ("_rx_utc", "_target_dom", "received_at")}
             db_row = (
-                seq, self.run_id, eff_sess, kind,
+                seq, self.run_id, cur_sess, kind,
                 str(ev.get("stream_kind") or ""), eff_tk,
                 next_mkt_ep, next_flow_ep,
                 json.dumps(payload_obj, default=str),
@@ -1139,10 +1197,11 @@ class TailObserverRuntime:
                 "next_mkt_ep": next_mkt_ep,
                 "next_flow_ep": next_flow_ep,
                 "confirmed_delta": confirmed_delta,
-                "clear_quotes": kind in ("disconnected", "ticker_switch", "context_change"),
+                "clear_quotes": kind in ("ticker_switch", "context_change") or (
+                    kind in ("connected", "disconnected") and sk == "market"
+                ),
                 "removed_quotes": list(unsub_tombstones) if kind == "sub_ack" else [],
                 "gap": gap_obj,
-                "rollover_sess": rollover_sess,
             })
             with self._cnt_lock:
                 self._counters["control"]["buffered"] += 1
@@ -1163,12 +1222,11 @@ class TailObserverRuntime:
                 with self._cnt_lock:
                     self._counters["index"]["rejected"] += 1
                 return
-            mode_bad = (out_m in ("snapshot", "unknown")) or (in_m in ("snapshot", "unknown")) or (out_m and in_m and out_m != in_m)
             ep = safe_epoch(ev.get("epoch"), 0)
             ctx, dep_ctrl_seq = self._ctx_at_seq(seq)
             ctx_ok = (ctx["mode"] == "LIVE" and ctx["active_ticker"] == "SPX" and ep == ctx["mkt_ep"])
             cur_sess = str(ctx["session_date_et"])
-            if (not ctx_ok) or ch != "index-price" or ev_dt is None or px is None or ev_dt > rx_dt or mode_bad or ev_dt.astimezone(ET).date().isoformat() != cur_sess:
+            if (not ctx_ok) or ch != "index-price" or ev_dt is None or px is None or ev_dt > rx_dt or ev_dt.astimezone(ET).date().isoformat() != cur_sess:
                 with self._cnt_lock:
                     self._counters["index"]["rejected"] += 1
                 return
@@ -1351,6 +1409,11 @@ class TailObserverRuntime:
                     self._counters["flow"]["rejected"] += 1
                 return
 
+            if is_cancel and any(ev.get(k) is not None for k in ("occurred_at", "occurredAt", "timestamp")):
+                if occ_dt is None or occ_dt > rx_dt:
+                    with self._cnt_lock:
+                        self._counters["flow"]["rejected"] += 1
+                    return
             if not is_cancel:
                 if not key or not raw_sym or occ_dt is None or occ_dt > rx_dt:
                     with self._cnt_lock:
@@ -1496,8 +1559,9 @@ class TailObserverRuntime:
         else:
             self._add_coalesced_gap(gap, target_unpersisted=False)
 
-    def _persist_counters_now(self) -> None:
-        acc = self.accounting_snapshot()
+    def _persist_counters_now(self, acc: dict[str, dict[str, int]] | None = None) -> None:
+        if acc is None:
+            acc = self.accounting_snapshot()
         with self._cnt_lock:
             lat = self._latency_tracker.summarize()
         now_iso = self.now_fn().astimezone(UTC).isoformat()
@@ -1710,18 +1774,6 @@ class TailObserverRuntime:
             ordered.sort(key=lambda pair: pair[0])
             for _, kind_tag, it in ordered:
                 if kind_tag == "ctrl":
-                    if it["rollover_sess"]:
-                        now_iso = self.now_fn().astimezone(UTC).isoformat()
-                        self._persist_counters_now()
-                        try:
-                            with self.store.conn:
-                                self.store.conn.execute(
-                                    "UPDATE observer_runs SET closed_at_utc=? WHERE run_id=?",
-                                    (now_iso, self.run_id),
-                                )
-                        except sqlite3.Error:
-                            pass
-                        self._init_run_for_session(it["rollover_sess"], initial=False)
                     with self._state_lock:
                         self.context_mode = it["new_mode"]
                         self.active_ticker = it["new_ticker"]
@@ -1787,11 +1839,19 @@ class TailObserverRuntime:
         checkpoint_id = str(params["checkpoint_id"])
         issued_at = params["issued_at"].astimezone(UTC)
         missed = bool(params.get("missed"))
-        enforce_window = bool(params.get("enforce_window"))
         cancel_ev = params.get("cancel_ev")
         if cancel_ev is not None and cancel_ev.is_set():
             return None
 
+        # The memory cache is bounded. Older committed gaps remain evidence even
+        # during an extended outage. Never hold the callback lock for SQLite I/O.
+        archived_gaps = {}
+        if len(self._gaps_by_id) >= 1000:
+            archived_gaps = {
+                row["gap_id"]: dict(row) for row in self.store.conn.execute(
+                    "SELECT * FROM domain_gaps WHERE session_date_et=?", (self.session_date_et,)
+                )
+            }
         with self._state_lock:
             if checkpoint_id in self._issued_checkpoints:
                 return None
@@ -1800,13 +1860,16 @@ class TailObserverRuntime:
             if exp_sess is not None and str(exp_sess) != sess:
                 return None
             sched = self._sched
-            if enforce_window and not missed and sched["is_trading_day"] and checkpoint_id in sched["checkpoints"]:
+            if not missed and sched["is_trading_day"] and checkpoint_id in sched["checkpoints"]:
                 actual_now = self.now_fn().astimezone(UTC)
-                win_end_dt = sched["checkpoints"][checkpoint_id]["window_end_dt"]
+                meta = sched["checkpoints"][checkpoint_id]
+                win_end_dt = meta["window_end_dt"]
+                if actual_now < meta["scheduled_dt"]:
+                    return None  # An early call must not occupy the unique checkpoint.
                 if actual_now >= win_end_dt:
                     missed = True
                     issued_at = actual_now
-                elif actual_now > issued_at:
+                else:
                     issued_at = actual_now
             ticks = [
                 t for t in self._index_ticks
@@ -1822,7 +1885,8 @@ class TailObserverRuntime:
                         chosen = q
                 if chosen is not None:
                     quotes[sym] = chosen
-            gaps = list(self._gaps_by_id.values())
+            archived_gaps.update(self._gaps_by_id)
+            gaps = sorted(archived_gaps.values(), key=lambda g: (g["available_at_utc"], g["gap_id"]))
             watermarks = dict(self._persisted_watermarks)
             consumed = dict(self._consumed_watermarks)
             ep = self._ws_market_epoch
@@ -1877,6 +1941,9 @@ class TailObserverRuntime:
         )
         if cancel_ev is not None and cancel_ev.is_set():
             return None
+        # Bind a freeze to the gap segments actually visible, including ties
+        # and later reports of older source times. Replay still reads the rows.
+        snap["gap_ids_at_freeze"] = [g["gap_id"] for g in gaps]
         try:
             with self.store.conn:
                 cur = self.store.conn.execute(
@@ -1945,54 +2012,42 @@ class TailObserverRuntime:
         staged_quotes: dict[str, list[dict[str, Any]]],
         staged_flow: list[dict[str, Any]],
         *,
-        def_lists: dict[str, list[tuple[int, dict[str, Any]]]] | None = None,
+        def_lists: dict[str, list[tuple[int, dict[str, Any]]]],
         max_seq: int | None = None,
         max_rx_utc: datetime | None = None,
     ) -> bool:
-        did_work = False
-        # Strict priority: index/control first so quote bursts never delay index ticks
-        q_specs = (
-            ("idx_ctrl", self.index_control_q),
-            ("flow", self.flow_q),
-            ("quote", self.quote_q),
-        )
-        for qk, q in q_specs:
-            pulled = 0
-            if def_lists is not None and def_lists.get(qk):
-                kept_def: list[tuple[int, dict[str, Any]]] = []
-                for d_seq, d_ev in def_lists[qk]:
-                    in_bound = (max_seq is None or d_seq <= max_seq) and (max_rx_utc is None or d_ev["_rx_utc"] <= max_rx_utc)
-                    if in_bound and pulled < self.batch_size:
-                        with self._cnt_lock:
-                            self._counters[d_ev["_target_dom"]]["queued"] -= 1
-                        self._stage_event(d_seq, d_ev, staged_ctrl, staged_idx, staged_quotes, staged_flow)
-                        did_work = True
-                        pulled += 1
-                    else:
-                        kept_def.append((d_seq, d_ev))
-                def_lists[qk] = kept_def
+        # Never apply an ACK or rollover ahead of earlier data from another
+        # queue. Keep at most one head per queue across bounded drain steps.
+        queues = {"idx_ctrl": self.index_control_q, "flow": self.flow_q, "quote": self.quote_q}
+        with self._seq_lock:
+            boundary = self._seq if max_seq is None else max_seq
+        heads = []
 
-            while pulled < self.batch_size:
+        def pull(key: str) -> None:
+            if not def_lists[key]:
                 try:
-                    seq, ev = q.get_nowait()
+                    def_lists[key].append(queues[key].get_nowait())
                 except queue.Empty:
-                    break
-                if (max_seq is not None and seq > max_seq) or (max_rx_utc is not None and ev["_rx_utc"] > max_rx_utc):
-                    if def_lists is not None:
-                        def_lists[qk].append((seq, ev))
-                    else:
-                        with self._cnt_lock:
-                            self._counters[ev["_target_dom"]]["queued"] -= 1
-                        self._stage_event(seq, ev, staged_ctrl, staged_idx, staged_quotes, staged_flow)
-                        did_work = True
-                    pulled += 1
-                    continue
-                with self._cnt_lock:
-                    self._counters[ev["_target_dom"]]["queued"] -= 1
-                self._stage_event(seq, ev, staged_ctrl, staged_idx, staged_quotes, staged_flow)
-                did_work = True
-                pulled += 1
-        return did_work
+                    return
+            seq, _ = def_lists[key][0]
+            if seq <= boundary:
+                heapq.heappush(heads, (seq, key))
+
+        for key in queues:
+            pull(key)
+        count = 0
+        while heads and count < self.batch_size:
+            seq, key = heapq.heappop(heads)
+            _, ev = def_lists[key][0]
+            if max_rx_utc is not None and ev["_rx_utc"] > max_rx_utc:
+                break
+            def_lists[key].pop()
+            with self._cnt_lock:
+                self._counters[ev["_target_dom"]]["queued"] -= 1
+            self._stage_event(seq, ev, staged_ctrl, staged_idx, staged_quotes, staged_flow)
+            count += 1
+            pull(key)
+        return count > 0
 
     def _worker_loop(self) -> None:
         staged_ctrl: list[dict[str, Any]] = []
@@ -2041,7 +2096,8 @@ class TailObserverRuntime:
                         if cancel_ev is not None and cancel_ev.is_set():
                             box["result"] = None
                             continue
-                        cmd_max_seq = params.get("max_seq")
+                        with self._seq_lock:
+                            cmd_max_seq = params.get("max_seq", self._seq)
                         cmd_max_rx = params["issued_at"].astimezone(UTC) if cmd_name == "ISSUE_CP" and "issued_at" in params else None
                         while self._drain_queues_step(
                             staged_ctrl, staged_idx, staged_quotes, staged_flow,
@@ -2126,7 +2182,7 @@ class TailObserverRuntime:
         issued_at: datetime,
         missed: bool = False,
         timeout_sec: float = 2.0,
-        enforce_window: bool = False,
+        enforce_window: bool = True,  # Compatibility only. The live writer always checks its clock.
     ) -> dict[str, Any] | None:
         if not self._worker_thread.is_alive():
             return None
@@ -2145,7 +2201,6 @@ class TailObserverRuntime:
                     "missed": missed,
                     "max_seq": max_seq,
                     "cancel_ev": cancel_ev,
-                    "enforce_window": enforce_window,
                 },
                 timeout_sec=timeout_sec,
             )
@@ -2317,27 +2372,36 @@ def _iter_table_keyset(
         cur.close()
 
 
-def _merged_timeline_stream(conn: sqlite3.Connection, session_date_et: str) -> Iterator[tuple[str, int, str, dict[str, Any]]]:
-    """K-way merge of control, index, quote, and flow keyset iterators in `(available_at_utc, ingest_seq)` order."""
-    streams = (
-        ("control", _iter_table_keyset(conn, "control_events", session_date_et)),
-        ("index", _iter_table_keyset(conn, "index_ticks", session_date_et)),
-        ("option_quote", _iter_table_keyset(conn, "quote_snapshots", session_date_et)),
-        ("flow", _iter_table_keyset(conn, "flow_events", session_date_et)),
-    )
-    heap: list[tuple[str, int, str, dict[str, Any], Iterator[dict[str, Any]]]] = []
-    for dom, it in streams:
-        nxt = next(it, None)
-        if nxt is not None:
-            heapq.heappush(heap, (str(nxt["available_at_utc"]), int(nxt["ingest_seq"]), dom, nxt, it))
-    while heap:
-        av_s, seq, dom, row, it = heapq.heappop(heap)
-        if dom == "flow" and row.get("payload_json"):
-            row["payload"] = json.loads(row["payload_json"])
-        yield av_s, seq, dom, row
-        nxt = next(it, None)
-        if nxt is not None:
-            heapq.heappush(heap, (str(nxt["available_at_utc"]), int(nxt["ingest_seq"]), dom, nxt, it))
+EVENT_TABLES = {
+    "control": "control_events", "index": "index_ticks",
+    "option_quote": "quote_snapshots", "flow": "flow_events",
+}
+
+
+class _ReplayTimeline:
+    """Single pass. A later commit can share the exact clock value of a frozen input."""
+
+    def __init__(self, conn: sqlite3.Connection, session_date_et: str) -> None:
+        self.streams = {
+            dom: _iter_table_keyset(conn, table, session_date_et)
+            for dom, table in EVENT_TABLES.items()
+        }
+        self.heads = {dom: next(it, None) for dom, it in self.streams.items()}
+
+    def _domain_rows(self, dom: str, cutoff: datetime, limit: int | None):
+        while (row := self.heads[dom]) is not None:
+            av_s = str(row["available_at_utc"])
+            seq = int(row["ingest_seq"])
+            av_dt = parse_ts_utc(av_s)
+            if (av_dt is not None and av_dt > cutoff) or (limit is not None and seq > limit):
+                return  # Leave this head in place for the next checkpoint.
+            self.heads[dom] = next(self.streams[dom], None)
+            if dom == "flow" and row.get("payload_json"):
+                row["payload"] = json.loads(row["payload_json"])
+            yield av_s, seq, dom, row
+
+    def through(self, cutoff: datetime, limits: dict[str, int]):
+        return heapq.merge(*(self._domain_rows(d, cutoff, limits.get(d)) for d in self.streams))
 
 
 def replay_session(
@@ -2358,6 +2422,9 @@ def replay_session(
     live_match_details: dict[str, Any] = {}
 
     with closing(TailObserverStore(db_p, read_only=True)) as store:
+        # One WAL snapshot across counters, checkpoints and the event cursors.
+        store.conn.execute("BEGIN")
+        db_bytes = store.db_and_wal_bytes()
         gap_rows = [
             dict(r) for r in store.conn.execute(
                 "SELECT * FROM domain_gaps WHERE session_date_et=? ORDER BY available_at_utc ASC, gap_id ASC",
@@ -2373,7 +2440,7 @@ def replay_session(
         live_cp_rows = {
             str(r["checkpoint_id"]): dict(r)
             for r in store.conn.execute(
-                "SELECT * FROM checkpoint_snapshots WHERE session_date_et=? AND version=? AND mode='live' AND event_type='checkpoint_preview'",
+                "SELECT rowid AS frozen_order, * FROM checkpoint_snapshots WHERE session_date_et=? AND version=? AND mode='live' AND event_type='checkpoint_preview'",
                 (session_date_et, VERSION),
             ).fetchall()
         }
@@ -2389,6 +2456,7 @@ def replay_session(
             ALL_CHECKPOINTS,
             key=lambda cid: (
                 (parse_ts_utc(live_cp_rows[cid]["input_cutoff_utc"]) if cid in live_cp_rows else (sched["checkpoints"][cid]["scheduled_dt"] + timedelta(seconds=1.0))).isoformat(),
+                live_cp_rows[cid]["frozen_order"] if cid in live_cp_rows else math.inf,
                 cid,
             ),
         )
@@ -2408,13 +2476,13 @@ def replay_session(
         confirmed_contracts: set[str] | None = None
         seen_sub_ack = False
 
-        timeline_iter = _merged_timeline_stream(store.conn, session_date_et)
-        buffered_ev = next(timeline_iter, None)
+        timeline = _ReplayTimeline(store.conn, session_date_et)
         snaps_by_cid: dict[str, dict[str, Any]] = {}
 
         for cid in cp_order:
             cp_meta = sched["checkpoints"][cid]
             live_row = live_cp_rows.get(cid)
+            live_payload = {}
             if live_row is not None:
                 live_payload = json.loads(live_row["payload_json"]) if live_row.get("payload_json") else {}
                 cutoff_dt = parse_ts_utc(live_row["input_cutoff_utc"]) or cp_meta["window_end_dt"]
@@ -2430,12 +2498,9 @@ def replay_session(
                 worker_healthy = True
                 storage_degraded_flag = False
 
-            while buffered_ev is not None:
-                av_s, seq, dom, r = buffered_ev
-                av_dt = parse_ts_utc(av_s)
-                if av_dt is not None and av_dt > cutoff_dt:
-                    break
-                if av_dt is not None:
+            limits = live_payload.get("persisted_watermarks") or {}
+            for av_s, seq, dom, r in timeline.through(cutoff_dt, limits):
+                if parse_ts_utc(av_s) is not None:
                     watermarks[dom] = max(watermarks[dom], seq)
                     if dom == "control":
                         ek = str(r.get("event_kind") or "")
@@ -2449,19 +2514,19 @@ def replay_session(
                         elif ek in ("connected", "disconnected", "ticker_switch", "context_change"):
                             active_ep = safe_epoch(r.get("market_epoch"), active_ep)
                             active_flow_ep = safe_epoch(r.get("flow_epoch"), active_flow_ep)
-                            if ek in ("disconnected", "ticker_switch"):
+                            if ek == "ticker_switch" or (
+                                ek in ("connected", "disconnected") and str(r.get("stream_kind") or "market").lower() == "market"
+                            ):
                                 confirmed_contracts = set()
                                 seen_sub_ack = True
                                 replay_quotes.clear()
-                            elif ek == "connected" and str(r.get("stream_kind") or "market").lower() == "market":
-                                confirmed_contracts = set()
-                                seen_sub_ack = True
                             elif ek == "context_change":
                                 replay_quotes.clear()
                         elif ek == "sub_ack":
-                            ep = safe_epoch(r.get("market_epoch"), active_ep)
+                            payload_d = json.loads(r["payload_json"]) if r.get("payload_json") else {}
+                            # market_epoch in the row is the resulting context, not the ACK's origin.
+                            ep = safe_epoch(payload_d.get("epoch"), safe_epoch(r.get("market_epoch"), active_ep))
                             if ep == active_ep:
-                                payload_d = json.loads(r["payload_json"]) if r.get("payload_json") else {}
                                 new_conf = {str(s).strip().upper() for s in (payload_d.get("confirmed") or []) if str(s).strip()}
                                 old_conf = confirmed_contracts or set()
                                 for removed_sym in (old_conf - new_conf) | (new_conf - old_conf):
@@ -2475,12 +2540,14 @@ def replay_session(
                         replay_quotes[sym] = r
                     elif dom == "flow":
                         flow_reducer.ingest(r, cutoff_utc=cutoff_dt)
-                buffered_ev = next(timeline_iter, None)
 
+            frozen_gaps = set(live_payload["gap_ids_at_freeze"]) if "gap_ids_at_freeze" in live_payload else None
             vis_gaps = []
             flow_gap_reasons: list[str] = []
             is_cp50 = (cid == "CP_50")
             for g in gap_rows:
+                if frozen_gaps is not None and g["gap_id"] not in frozen_gaps:
+                    continue
                 g_av = parse_ts_utc(g.get("available_at_utc"))
                 if g_av is not None and g_av <= cutoff_dt:
                     vis_gaps.append(g)
@@ -2530,6 +2597,14 @@ def replay_session(
             snaps_by_cid[cid] = snap
 
         replay_snaps = [snaps_by_cid[cid] for cid in ALL_CHECKPOINTS]
+        persisted_counts = {
+            (dom, row["run_id"]): int(row["n"])
+            for dom, table in EVENT_TABLES.items()
+            for row in store.conn.execute(
+                f"SELECT run_id, COUNT(*) AS n FROM {table} WHERE session_date_et=? GROUP BY run_id",
+                (session_date_et,),
+            )
+        }
 
     # Per-run, per-domain honest conservation & completeness audit (SA0-06 & SB1-02)
     unclosed_runs = [str(r["run_id"]) for r in run_rows if not r.get("closed_at_utc")]
@@ -2581,7 +2656,7 @@ def replay_session(
                 agg_acc[d]["dropped"] += drp
                 agg_acc[d]["pending"] += pnd
                 agg_acc[d]["persisted"] += prs
-                if pnd != 0 or rec != (rej + coa + drp + pnd + prs):
+                if pnd != 0 or rec != (rej + coa + drp + pnd + prs) or prs != persisted_counts.get((d, rid), 0):
                     dom_mismatch = True
             if dom_mismatch:
                 agg_acc[d]["status"] = "MISMATCH"
@@ -2614,7 +2689,7 @@ def replay_session(
     }
 
     peak_rss = max((float(r.get("peak_rss_mb") or 0.0) for r in run_rows), default=0.0)
-    runtime_stats = {"peak_rss_mb": peak_rss, "db_size_bytes": db_p.stat().st_size}
+    runtime_stats = {"peak_rss_mb": peak_rss, "db_size_bytes": db_bytes}
     report_md = render_quality_report(
         session_date_et,
         mode="replay",

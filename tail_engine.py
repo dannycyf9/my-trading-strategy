@@ -96,7 +96,7 @@ def finite_float(raw: Any, *, positive: bool = False, nonneg: bool = False) -> f
         return None
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(val):
         return None
@@ -112,7 +112,7 @@ def safe_epoch(raw: Any, default: int = 0) -> int:
         return default
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -244,10 +244,10 @@ def evaluate_minute_window(
     overlapping_gaps: list[str] = []
     for g in (gaps or []):
         dom = str(g.get("domain") or "").lower()
-        if dom not in ("index", "control", "all"):
+        if dom not in ("index", "market", "control", "all"):
             continue
         g_av = parse_ts_utc(g.get("available_at_utc") or g.get("window_end_utc") or g.get("window_start_utc"))
-        if g_av is not None and (g_av > gap_cutoff):
+        if g_av is not None and (g_av > gap_cutoff or (strict_avail_lt is not None and g_av >= strict_avail_lt)):
             continue
         if bool(g.get("source_ts_unknown")):
             # Missing source timestamps: check conservative [rx - 60s, rx] intersection
@@ -312,7 +312,7 @@ def evaluate_minute_window(
 
     distinct_secs = len({int(math.floor(dt.timestamp())) for dt in source_dts})
     delays_ms = [(rx - ev).total_seconds() * 1000.0 for ev, _, _, _, rx, _ in eligible]
-    max_delay_ms = round(max(delays_ms), 2) if delays_ms else None
+    max_delay_ms = max(delays_ms) if delays_ms else None
 
     gap_edges = [start_utc, *source_dts, end_utc]
     max_gap_sec = round(max((b - a).total_seconds() for a, b in zip(gap_edges, gap_edges[1:])), 3)
@@ -544,6 +544,18 @@ def evaluate_straddle_space(
             rejected_reasons_by_sym[sym] = f"STALE_AGE_{round(age_sec, 2)}S"
             continue
 
+        # Consumer backlog can make a pre-gap packet available after the gap.
+        # A genuine refresh needs a new source quote, including the OTM display.
+        blocking_gap = next((
+            g for g in (recent_quote_gaps or [])
+            if str(g.get("symbol") or "").strip().upper() in ("", sym)
+            and ev_dt <= (parse_ts_utc(g.get("window_end_utc")) or parse_ts_utc(g.get("window_start_utc")) or issued_at)
+        ), None)
+        if blocking_gap is not None:
+            leg = "CALL" if right == "C" else "PUT"
+            rejected_reasons_by_sym[sym] = f"ATM_{leg}_UNRECOVERED_AFTER_{blocking_gap.get('gap_kind') or 'QUOTE_GAP'}"
+            continue
+
         valid_by_key[(strike, right)] = {
             "symbol": sym,
             "ingest_seq": safe_epoch(q.get("ingest_seq"), 0),
@@ -608,23 +620,6 @@ def evaluate_straddle_space(
     if leg_diff > MAX_LEG_SYNC_SEC:
         base_out["reason"] = f"PAIR_{k_star:g}_DESYNC_{round(leg_diff, 3)}S_GT_2S"
         return base_out
-
-    # SB1-01: Unrelated contracts (e.g. 6975C) cannot clear a quote gap on the chosen ATM pair!
-    # Require BOTH chosen legs (C and P at K*) to have valid quotes strictly AFTER the latest affecting gap end.
-    for g in (recent_quote_gaps or []):
-        g_sym = str(g.get("symbol") or "").strip().upper()
-        gap_end = parse_ts_utc(g.get("window_end_utc")) or parse_ts_utc(g.get("window_start_utc"))
-        affects_c = (not g_sym) or (g_sym == c_leg["symbol"])
-        affects_p = (not g_sym) or (g_sym == p_leg["symbol"])
-        if gap_end is None:
-            base_out["reason"] = f"ATM_PAIR_UNRECOVERED_AFTER_{g.get('gap_kind') or 'QUOTE_GAP'}"
-            return base_out
-        if affects_c and c_leg["av_dt"] <= gap_end:
-            base_out["reason"] = f"ATM_CALL_{c_leg['symbol']}_UNRECOVERED_AFTER_{g.get('gap_kind') or 'QUOTE_GAP'}"
-            return base_out
-        if affects_p and p_leg["av_dt"] <= gap_end:
-            base_out["reason"] = f"ATM_PUT_{p_leg['symbol']}_UNRECOVERED_AFTER_{g.get('gap_kind') or 'QUOTE_GAP'}"
-            return base_out
 
     w = round(c_leg["mid"] + p_leg["mid"], 4)
     base_out["status"] = "OK"
@@ -736,6 +731,12 @@ class FlowStateReducer:
             raw_sym = self.known_contracts_by_key[key]
 
         if rank[2]:  # bust / cancel event
+            cancel_ts = payload.get("occurred_at") or payload.get("occurredAt") or payload.get("timestamp") or ev.get("event_at_utc")
+            if cancel_ts is not None:
+                cancel_dt = parse_ts_utc(cancel_ts)
+                if cancel_dt is None or cancel_dt > (parse_ts_utc(ev.get("received_at_utc")) or av_dt):
+                    self.rejected_count += 1
+                    return
             if not key or not raw_sym:
                 if key and key in self.heads:
                     prior_rank, prior_order = self.heads[key]
@@ -1078,9 +1079,9 @@ def evaluate_checkpoint(
         gk = str(g.get("gap_kind") or "GAP")
         ws = parse_ts_utc(g.get("window_start_utc"))
         we = parse_ts_utc(g.get("window_end_utc"))
-        if dom in ("index", "control", "all"):
+        if dom in ("index", "market", "control", "all"):
             index_degraded_reasons.append(gk)
-        if dom in ("option_quote", "quote", "control", "all"):
+        if dom in ("option_quote", "quote", "market", "control", "all"):
             quote_gap_objs.append(g)
         if dom in ("flow", "control", "all"):
             flow_cut = sched_dt if is_cp50 else issued_at

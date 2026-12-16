@@ -808,7 +808,13 @@ class TailObserverTests(unittest.TestCase):
 
     def test_pulse_desk_tail_observe_default_off_and_no_stream_guard(self):
         svc = desk.PulseDeskService(db_path=self.root / "pulse_default.sqlite3", now_fn=lambda: _dt_et(2026, 12, 15, 15, 50, 0))
+        self.addCleanup(svc.store.close)
         self.assertIsNone(svc.tail_observer)
+        # Constructor defaults bind at import, so patching DEFAULT_DB_PATH alone
+        # could still open the user's Pulse database during this CLI guard test.
+        service_type = desk.PulseDeskService
+        self.enterContext(patch.object(desk, "PulseDeskService", side_effect=lambda **kw:
+                                      service_type(db_path=self.root / "pulse_cli.sqlite3", **kw)))
 
         # CLI main() with --no-stream (and even --tail-observe) MUST leave tail_observer unstarted,
         # and default invocation MUST have --tail-observe OFF.
@@ -1641,7 +1647,8 @@ class TailObserverTests(unittest.TestCase):
         dbp = self.root / "sb1_02.sqlite3"
         obs = TailObserverRuntime(db_path=dbp, session_date_et=sess, enable_scheduler=False, now_fn=lambda: clock[0], out_dir=None)
         obs.issue_checkpoint_now("CP_50", issued_at=t50, missed=True)
-        obs.issue_checkpoint_now("CP_51", issued_at=sched["checkpoints"]["CP_51"]["scheduled_dt"], missed=False)
+        clock[0] = sched["checkpoints"]["CP_51"]["scheduled_dt"]
+        self.assertIsNotNone(obs.issue_checkpoint_now("CP_51", issued_at=clock[0], missed=False))
         obs.close()
 
         # Tamper CP_51 live digest and break `index` counter conservation in DB!
@@ -1726,6 +1733,222 @@ class TailObserverTests(unittest.TestCase):
         rep = replay_session(sess, db_path=dbp, out_dir=None)
         self.assertTrue(rep["live_match"]["CP_51"]["digest_match"])
         self.assertEqual(snap51["input_digest_sha256"], next(c for c in rep["report"]["checkpoints"] if c["checkpoint_id"] == "CP_51")["input_digest_sha256"])
+
+
+class TailFreezeRegressionTests(unittest.TestCase):
+    sess = "2026-12-15"
+    t = _dt_et(2026, 12, 15, 15, 51)
+    call = "SPXW261215C06920000"
+    put = "SPXW261215P06920000"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "tail.sqlite3"
+        self.now = self.t - timedelta(seconds=1)
+        self.obs = TailObserverRuntime(
+            db_path=self.db, session_date_et=self.sess, enable_scheduler=False,
+            now_fn=lambda: self.now, batch_size=2, out_dir=None,
+        )
+        self.addCleanup(self.obs.close)
+
+    def send(self, domain, **fields):
+        self.obs.ingest_raw_event(dict(domain=domain, received_at=self.now, **fields))
+
+    def tick(self, epoch=0, **fields):
+        self.send("index", ticker="SPX", channel="index-price", raw_price=6920,
+                  raw_ts=self.now.isoformat(), epoch=epoch, **fields)
+
+    def flow(self, key="a", **fields):
+        self.send("flow", aggregate_id=key, contract_symbol=self.put, contracts=1,
+                  occurred_at=self.now.isoformat(), premium_usd=200, epoch=0, **fields)
+
+    def freeze(self, cid="CP_51"):
+        self.now = te.session_checkpoints(self.obs.session_date_et)["checkpoints"][cid]["scheduled_dt"]
+        snap = self.obs.issue_checkpoint_now(cid, issued_at=self.now)
+        self.assertIsNotNone(snap)
+        return snap
+
+    def replay(self, day=None):
+        return replay_session(day or self.sess, db_path=self.db, out_dir=None)
+
+    def test_clock_rejects_early_and_backdated_direct_freeze(self):
+        self.assertIsNone(self.obs.issue_checkpoint_now("CP_51", issued_at=self.t))
+        self.now = self.t + timedelta(seconds=3)
+        late = self.obs.issue_checkpoint_now("CP_51", issued_at=self.t, enforce_window=False)
+        self.assertEqual(late["status"], "MISSED")
+        self.assertTrue(self.replay()["live_match"]["CP_51"]["digest_match"])
+
+    def test_real_timeout_with_blocked_writer_cannot_backfill(self):
+        entered, release = threading.Event(), threading.Event()
+        stage = self.obs._stage_event
+
+        def blocked(*args):
+            entered.set()
+            release.wait(3)
+            stage(*args)
+
+        with patch.object(self.obs, "_stage_event", side_effect=blocked):
+            try:
+                self.tick()
+                self.assertTrue(entered.wait(2))
+                self.now = self.t
+                self.assertIsNone(self.obs.issue_checkpoint_now("CP_51", issued_at=self.t, timeout_sec=0.02))
+                self.now += timedelta(seconds=4)
+                self.flow()
+            finally:
+                release.set()
+            self.obs.flush()
+        self.assertNotIn("CP_51", self.replay()["live_match"])
+        self.assertEqual(self.obs.issue_checkpoint_now("CP_51", issued_at=self.now, missed=True)["status"], "MISSED")
+        self.assertTrue(self.replay()["live_match"]["CP_51"]["digest_match"])
+
+    def test_nonlive_flags_including_nested_ws_modes_and_future_cancel(self):
+        mgr = NightwatchStreamManager(
+            api_key="dummy", session_date_et=self.sess, initial_spot=6920,
+            on_index_price=lambda *a: None, on_option_quote=lambda *a: None,
+            on_flow_trade=lambda *a: None, on_status=lambda *a: None,
+            on_tail_event=self.obs.ingest_raw_event,
+        )
+        self.flow()
+        self.tick(outer_mode="delayed")
+        self.flow("b", inner_mode="historical")
+        mgr._dispatch_message("market", {"channel": "index-price", "mode": "live",
+            "data": [{"quote_mode": "demo", "ticker": "SPX", "price": 6999, "as_of": self.now.isoformat()}]},
+            received_at=self.now)
+        mgr._dispatch_message("flow", {"channel": "flow", "quote_mode": "snapshot",
+            "data": [{"aggregate_id": "a", "is_busted": True, "revision": 2}]}, received_at=self.now)
+        self.send("flow", aggregate_id="a", is_busted=True, revision=3, epoch=0,
+                  occurred_at=(self.t + timedelta(seconds=4)).isoformat())
+        snap = self.freeze()
+        self.assertEqual(snap["minutes"]["m50"]["observed"]["tick_count"], 0)
+        self.assertEqual(snap["flow_health"]["put_premium_usd"], 200)
+        self.assertEqual(self.obs.accounting_snapshot()["index"]["rejected"], 2)
+        self.assertEqual(self.obs.accounting_snapshot()["flow"]["rejected"], 3)
+        self.assertTrue(self.replay()["live_match"]["CP_51"]["digest_match"])
+
+    def test_flow_disconnect_preserves_market_ack_and_prices(self):
+        self.send("control", event_kind="sub_ack", confirmed=[self.call, self.put], epoch=0)
+        self.tick()
+        for sym in (self.call, self.put):
+            self.send("option_quote", symbol=sym, bid=2, ask=2.1, confirmed=True, outer_mode="live",
+                      raw_ts=self.now.isoformat(), epoch=0)
+        self.send("control", event_kind="disconnected", stream_kind="flow", epoch=1)
+        snap = self.freeze()
+        self.assertEqual(snap["flow_health"]["status"], "DEGRADED")
+        self.assertEqual(snap["straddle_space"]["status"], "OK")
+        self.assertTrue(self.replay()["live_match"]["CP_51"]["digest_match"])
+
+    def test_stale_ack_cannot_be_replayed_as_current_epoch(self):
+        self.send("control", event_kind="connected", stream_kind="market", epoch=1)
+        self.send("control", event_kind="sub_ack", epoch=0, confirmed=[self.put])
+        self.tick(1)
+        self.freeze()
+        self.assertTrue(self.replay()["live_match"]["CP_51"]["digest_match"])
+
+    def test_post_freeze_same_clock_events_deferred_to_next_checkpoint(self):
+        self.tick()
+        self.freeze()
+        self.flow()
+        self.send("control", event_kind="disconnected", stream_kind="flow", epoch=1)
+        self.obs.flush()
+        self.freeze("CP_52")
+        rep = self.replay()
+        by_id = {c["checkpoint_id"]: c for c in rep["report"]["checkpoints"]}
+        for cid, count in (("CP_51", 0), ("CP_52", 1)):
+            self.assertTrue(rep["live_match"][cid]["digest_match"])
+            self.assertEqual(by_id[cid]["flow_health"]["active_orders_count"], count)
+
+    def test_rollover_assigns_switch_and_immediate_tick_to_new_run(self):
+        self.send("control", event_kind="connected", stream_kind="market", epoch=2)
+        self.tick(2)
+        self.obs.flush()
+        tomorrow = "2026-12-16"
+        self.now += timedelta(days=1)
+        self.obs.on_context_change(mode="LIVE", ticker="SPX", session_date_et=tomorrow)
+        self.tick(2)
+        self.obs.flush()
+        self.assertEqual(self.obs.session_date_et, tomorrow)
+        self.assertEqual(self.freeze()["minutes"]["m50"]["observed"]["tick_count"], 1)
+        self.obs.close()
+        for day in (self.sess, tomorrow):
+            rep = self.replay(day)
+            self.assertEqual(rep["accounting_status"], "VERIFIED")
+            self.assertEqual(rep["accounting"]["control"]["persisted"], 1)
+            self.assertEqual(rep["accounting"]["index"]["persisted"], 1)
+        self.assertTrue(rep["live_match"]["CP_51"]["digest_match"])
+
+    def test_missing_physical_row_fails_even_when_counters_balance(self):
+        self.tick()
+        self.freeze()
+        self.obs.close()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DELETE FROM index_ticks")
+        rep = self.replay()
+        self.assertEqual(rep["accounting_status"], "MISMATCH")
+        self.assertFalse(rep["live_match"]["CP_51"]["digest_match"])
+
+    def test_quote_waiting_in_queue_does_not_repair_later_gap(self):
+        gap = self.now + timedelta(milliseconds=300)
+        q = dict(status="VALID", confirmed=True, bid=1, ask=1.1, quote_mode="live", connection_epoch=0,
+                 event_at_utc=self.now.isoformat(), received_at_utc=self.now.isoformat(), available_at_utc=self.t.isoformat())
+        space = te.evaluate_straddle_space(
+            {self.call:q, self.put:q}, session_date_et=self.sess, issued_at=self.t, spot=6920,
+            spot_ts=self.now, active_epoch=0, recent_quote_gaps=[{"window_end_utc": gap.isoformat()}],
+        )
+        self.assertEqual(space["status"], "UNAVAILABLE")
+        self.assertEqual(space["valid_contracts_count"], 0)
+
+    def test_complete_day_eight_frozen_digests_and_one_clock_tie(self):
+        schedule = te.session_checkpoints(self.sess)
+        for cid in te.ALL_CHECKPOINTS:
+            deadline = schedule["checkpoints"][cid]["scheduled_dt"]
+            end = min(deadline, schedule["close_dt"])
+            self.now = end - timedelta(seconds=1)
+            self.tick()
+            self.flow(cid)
+            self.obs.flush()
+            self.now = deadline
+            if cid == "CP_55":
+                self.tick()
+            self.freeze(cid)
+            if cid == "CP_52":
+                self.flow("after52")
+                self.obs.flush()
+        self.obs.close()
+        report = self.replay()
+        self.assertTrue(report["live_match_all"], report["live_match"])
+        self.assertEqual(report["live_match_summary"]["matched_count"], 8)
+        self.assertEqual(report["live_match_summary"]["missed_count"], 0)
+        self.assertEqual(report["accounting_status"], "VERIFIED")
+
+    def test_gap_cache_eviction_cannot_erase_first_loss(self):
+        self.tick()
+        self.obs.flush()
+        ts = self.now.isoformat()
+        gaps = [dict(gap_id=f"g-{i}", run_id=self.obs.run_id, session_date_et=self.sess,
+                     domain="index" if i == 0 else "flow", gap_kind="QUEUE_DROP",
+                     window_start_utc=ts, window_end_utc=ts, available_at_utc=ts, lost_count=1)
+                for i in range(1001)]
+        self.assertTrue(self.obs._persist_gaps_list(gaps))
+        for g in gaps:
+            self.obs._add_coalesced_gap(g, target_unpersisted=False)
+        self.assertEqual(self.freeze()["status"], "UNAVAILABLE")
+        self.assertTrue(self.replay()["live_match"]["CP_51"]["digest_match"])
+
+    def test_exact_gap_cutoff_and_unrounded_latency(self):
+        t50 = self.t - timedelta(minutes=1)
+        ticks = _make_full_minute_ticks(self.sess, 15, 49)
+        gap = dict(domain="index", gap_kind="QUEUE_DROP", window_start_utc=(t50 - timedelta(seconds=1)).isoformat(),
+                   window_end_utc=t50.isoformat(), available_at_utc=t50.isoformat())
+
+        def observed():
+            return te.evaluate_minute_window(ticks, start_utc=t50 - timedelta(minutes=1), end_utc=t50,
+                                             issued_at=t50, gaps=[gap], strict_avail_lt=t50)
+        self.assertTrue(observed()["verified_minute"])
+        rx = t50 - timedelta(seconds=58) + timedelta(microseconds=1)
+        ticks[0].update(received_at_utc=rx.isoformat(), available_at_utc=rx.isoformat())
+        self.assertFalse(observed()["verified_minute"])
 
 
 if __name__ == "__main__":
