@@ -535,6 +535,7 @@ class PulseDeskService:
         self.gex_etag: str | None = None
         self._forecast_gex_ring: deque[tuple[datetime, datetime, dict[str, Any]]] = deque(maxlen=96)
         self._forecast_v2_captured: set[tuple[str, str]] = set()
+        self._archived_morning_5m_cache: dict[str, dict[int, dict[str, Any]]] = {}
 
         self.quotes_by_symbol: dict[str, dict[str, Any]] = {}
         self._flow_heads: dict[str, tuple] = {}
@@ -614,6 +615,128 @@ class PulseDeskService:
             return False
 
     # ---------- Backfill & Context Switching ----------
+
+    def _load_latest_archived_gex_live(self, session_date_et: str, ticker: str) -> dict[str, Any] | None:
+        if ticker != "SPX":
+            return None
+        idx_path = self.forecast_root / "index.sqlite3"
+        if not idx_path.exists():
+            return None
+        try:
+            arch = ra.ResearchArchive(self.forecast_root, read_only=True)
+            try:
+                rows = arch.read_latest_records(
+                    dataset="pulse_gex_live",
+                    ticker="SPX",
+                    session_date_et=session_date_et,
+                    latest_only=False,
+                )
+            finally:
+                arch.close()
+        except Exception:
+            return None
+        best_data: dict[str, Any] | None = None
+        best_ts: datetime | None = None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            if not isinstance(data, dict) or not data.get("strikes"):
+                continue
+            raw_ts = data.get("snapshot_at") or data.get("generated_at") or row.get("event_at_utc")
+            dt = _parse_ts(raw_ts)
+            if best_data is None or (dt is not None and (best_ts is None or dt >= best_ts)):
+                best_data = data
+                best_ts = dt
+        return best_data
+
+    def hydrate_local_session(
+        self,
+        session_date_et: str | None = None,
+        ticker: str | None = None,
+    ) -> dict[str, Any]:
+        """Zero-API offline hydration from local SQLite + read-only research archive (for --no-stream)."""
+        tk = str(ticker or self.ticker or "SPX").strip().upper()
+        sess = session_date_et or self.session_date_et or _latest_trading_date_et()
+        latest_sess = _latest_trading_date_et()
+        now = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        info: dict[str, Any] = {
+            "ticker": tk,
+            "session_date_et": sess,
+            "bars_loaded": 0,
+            "bars_1d_loaded": 0,
+            "gex_loaded": False,
+        }
+
+        with self._lock:
+            self.ticker = tk
+            self.session_date_et = sess
+            self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
+
+        cached = self.store.load_bars_1m(sess, ticker=tk)
+        bars = bh.clean_minutes(cached, sess, now)
+        if sess < latest_sess:
+            try:
+                _, bars = bh.repair(self.store.path.parent, tk, sess, cached, now)
+            except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, AttributeError) as exc:
+                info["history_error"] = type(exc).__name__
+
+        start, end = bh.session_bounds(sess)
+        expected = max(0, int((min(now, end) - start).total_seconds() // 60))
+        health = {
+            "policy": "LOCAL_OFFLINE_ONLY",
+            "missing_at_load": expected - len(bars),
+            "history_sources": sorted({b.get("source", "desk_cache") for b in bars}),
+        }
+        info.update(bars_loaded=len(bars), bar_health=health)
+
+        bars_1d = [b for b in self.store.load_bars_1d(tk) if b["time"] < sess and bh.valid_bar(b)]
+        prev = date.fromisoformat(sess) - timedelta(days=1)
+        while not is_nyse_trading_day(prev):
+            prev -= timedelta(days=1)
+        prev_day = prev.isoformat()
+        if not bars_1d or bars_1d[-1]["time"] != prev_day:
+            previous = bh.clean_minutes(self.store.load_bars_1m(prev_day, ticker=tk), prev_day, now)
+            derived = bh.daily(previous, prev_day)
+            if derived:
+                bars_1d.append(derived)
+                self.store.save_bars_1d(tk, [derived])
+
+        gex_data: dict[str, Any] | None = None
+        cached_gex = self.store.load_hist_gex_1m(sess, ticker=tk)
+        if cached_gex:
+            gex_data = cached_gex[-1]
+        else:
+            gex_data = self._load_latest_archived_gex_live(sess, tk)
+
+        with self._lock:
+            self._bar_health = health
+            self.bars_1m = bars
+            self._last_saved_bar_time = bars[-1]["time"] if bars else 0
+            if bars:
+                self.spot = float(bars[-1]["close"])
+            self.bars_1d = bars_1d
+            self.prev_close = bars_1d[-1]["close"] if bars_1d and bars_1d[-1]["time"] == prev_day else None
+            info["bars_1d_loaded"] = len(bars_1d)
+            if isinstance(gex_data, dict) and gex_data:
+                self.gex_live = gex_data
+                if self.spot is None and isinstance(gex_data.get("spot_usd"), (int, float)) and gex_data["spot_usd"] > 0:
+                    self.spot = float(gex_data["spot_usd"])
+                info["gex_loaded"] = True
+
+        hist_orders = self.store.load_hist_flow_orders(sess, ticker=tk)
+        with self._lock:
+            self.cached_flow_orders = hist_orders
+        if hist_orders:
+            try:
+                replay_info = self._replay_cached_session(sess, ticker=tk)
+                info["cached_pulse_markers"] = replay_info.get("markers_count", 0)
+            except Exception:
+                pass
+        return info
 
     def backfill_session(
         self,
@@ -2642,6 +2765,82 @@ class PulseDeskService:
                 "generated_at": datetime.now(timezone.utc).isoformat(),
             }
 
+    def _load_causal_archived_morning_5m(self, ds: str, now_dt: datetime) -> dict[int, dict[str, Any]]:
+        """Read-only causal fallback for morning 5m bars from research archive when WS missed a minute."""
+        cached = self._archived_morning_5m_cache.get(ds)
+        if cached is not None:
+            return cached
+        idx_path = self.forecast_root / "index.sqlite3"
+        out: dict[int, dict[str, Any]] = {}
+        if not idx_path.exists():
+            return out
+        now_utc = now_dt.astimezone(timezone.utc)
+        open_dt = spx_forecast_v2.session_open_dt(ds)
+        try:
+            arch = ra.ResearchArchive(self.forecast_root, read_only=True)
+            try:
+                for row in spx_forecast_v2.originals(arch, "spx_bars_5m_live", ds):
+                    try:
+                        if row.get("metadata", {}).get("received_at_known") is not True:
+                            continue
+                        end_dt = spx_forecast_v2.ts(row["event_at_utc"]).astimezone(ET)
+                        recv_dt = spx_forecast_v2.ts(row["received_at_utc"]).astimezone(timezone.utc)
+                        if not end_dt <= recv_dt <= now_utc or end_dt.date().isoformat() != ds:
+                            continue
+                        ohlc = spx_forecast_v2.candle(row["payload"], end_dt)
+                        start_sec = int(end_dt.timestamp()) - 300
+                        out.setdefault(start_sec, {
+                            "ticker": "SPX",
+                            "end_at": end_dt.isoformat(),
+                            "open": ohlc[0],
+                            "high": ohlc[1],
+                            "low": ohlc[2],
+                            "close": ohlc[3],
+                        })
+                    except Exception:
+                        continue
+                for row in spx_forecast_v2.originals(arch, spx_forecast_v2.VERSION, ds):
+                    try:
+                        pred = row.get("payload")
+                        if not isinstance(pred, dict) or pred.get("status") != "OK":
+                            continue
+                        issued_dt = spx_forecast_v2.ts(pred["issued"]).astimezone(timezone.utc)
+                        if issued_dt > now_utc:
+                            continue
+                        if pred.get("anchor_hm") == "10:05" and isinstance(pred.get("opening"), list) and len(pred["opening"]) == 7:
+                            for idx, ohlc in enumerate(pred["opening"]):
+                                b_end = open_dt + (idx + 1) * spx_forecast_v2.STEP
+                                if b_end <= now_utc and spx_forecast_v2._valid_vector(ohlc, 4):
+                                    start_sec = int(b_end.timestamp()) - 300
+                                    out.setdefault(start_sec, {
+                                        "ticker": "SPX",
+                                        "end_at": b_end.isoformat(),
+                                        "open": float(ohlc[0]),
+                                        "high": float(ohlc[1]),
+                                        "low": float(ohlc[2]),
+                                        "close": float(ohlc[3]),
+                                    })
+                        anchor_et = spx_forecast_v2.ts(pred["anchor_et"]).astimezone(ET)
+                        if anchor_et <= now_utc and spx_forecast_v2._valid_vector(pred.get("bar"), 4):
+                            start_sec = int(anchor_et.timestamp()) - 300
+                            b_vec = pred["bar"]
+                            out.setdefault(start_sec, {
+                                "ticker": "SPX",
+                                "end_at": anchor_et.isoformat(),
+                                "open": float(b_vec[0]),
+                                "high": float(b_vec[1]),
+                                "low": float(b_vec[2]),
+                                "close": float(b_vec[3]),
+                            })
+                    except Exception:
+                        continue
+            finally:
+                arch.close()
+        except Exception:
+            return out
+        self._archived_morning_5m_cache = {ds: out}
+        return out
+
     def _maybe_capture_afternoon_forecast_v2(self, now_dt: datetime) -> None:
         """Passively archive completed afternoon V2 rolling frames from live Pulse SPX bars & GEX."""
         if self.archive_tap is None or self.mode != "LIVE" or self.ticker != "SPX":
@@ -2676,20 +2875,27 @@ class PulseDeskService:
                 t_sec = int(b["time"])
                 if open_sec <= t_sec < anchor_sec:
                     grouped.setdefault(t_sec - (t_sec % 300), []).append(b)
+            morning_fallback: dict[int, dict[str, Any]] | None = None
             bars_5m: list[dict[str, Any]] = []
             for start_sec in range(open_sec, anchor_sec, 300):
                 grp = sorted(grouped.get(start_sec, []), key=lambda item: int(item["time"]))
-                if len(grp) != 5:
-                    return
-                end_et = datetime.fromtimestamp(start_sec + 300, tz=timezone.utc).astimezone(ET)
-                bars_5m.append({
-                    "ticker": "SPX",
-                    "end_at": end_et.isoformat(),
-                    "open": float(grp[0]["open"]),
-                    "high": max(float(item["high"]) for item in grp),
-                    "low": min(float(item["low"]) for item in grp),
-                    "close": float(grp[-1]["close"]),
-                })
+                if len(grp) == 5 and [int(item["time"]) for item in grp] == [start_sec + 60 * m for m in range(5)]:
+                    end_et = datetime.fromtimestamp(start_sec + 300, tz=timezone.utc).astimezone(ET)
+                    bars_5m.append({
+                        "ticker": "SPX",
+                        "end_at": end_et.isoformat(),
+                        "open": float(grp[0]["open"]),
+                        "high": max(float(item["high"]) for item in grp),
+                        "low": min(float(item["low"]) for item in grp),
+                        "close": float(grp[-1]["close"]),
+                    })
+                else:
+                    if morning_fallback is None:
+                        morning_fallback = self._load_causal_archived_morning_5m(ds, now_dt)
+                    fb_bar = morning_fallback.get(start_sec)
+                    if fb_bar is None:
+                        return
+                    bars_5m.append(fb_bar)
 
             _, cur_recv, cur_body = ring[-1]
             old_snap = None
@@ -2844,6 +3050,7 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                         date_filter=date_q,
                         full=full_q,
                         live_ticker=live_ticker,
+                        pulse_db_path=service.store.path,
                     )
                 except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, EOFError):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast v2 archive unavailable"})
@@ -3125,6 +3332,9 @@ def main() -> int:
                 },
                 db_path=service.store.path.parent / "discord_events.sqlite3",
             )
+    elif not args.demo:
+        local_info = service.hydrate_local_session()
+        print(json.dumps({"startup_local_hydrate": local_info}, ensure_ascii=False), flush=True)
 
     if args.demo:
         service.run_demo_replay()

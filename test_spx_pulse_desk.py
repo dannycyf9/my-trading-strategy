@@ -841,6 +841,149 @@ class TestPulseDesk(unittest.TestCase):
         self.assertEqual(rc4, 0)
         self.assertEqual(sent4, [])
 
+    def test_hydrate_local_session_loads_bars_and_archived_gex_zero_api(self) -> None:
+        import spx_pulse_desk as desk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "spx_pulse_desk.sqlite3"
+            arch_dir = root / "research"
+            ds = "2026-12-16"
+            open_dt = datetime(2026, 12, 16, 9, 30, tzinfo=desk.ET)
+            now_dt = datetime(2026, 12, 16, 16, 10, tzinfo=desk.ET).astimezone(timezone.utc)
+
+            service = PulseDeskService(db_path=db_path, now_fn=lambda: now_dt)
+            service.forecast_root = arch_dir
+            try:
+                bars = []
+                for m in range(15):
+                    t_sec = int((open_dt + timedelta(minutes=m)).timestamp())
+                    bars.append({
+                        "time": t_sec,
+                        "open": 6900.0 + m,
+                        "high": 6901.0 + m,
+                        "low": 6899.0 + m,
+                        "close": 6900.5 + m,
+                        "volume": 100.0,
+                    })
+                service.store.save_bars_1m(ds, bars, ticker="SPX")
+                arch = desk.ra.ResearchArchive(arch_dir)
+                try:
+                    arch.append_records([{
+                        "record_key": f"pgl:{ds}:1600",
+                        "dataset": "pulse_gex_live",
+                        "ticker": "SPX",
+                        "session_date_et": ds,
+                        "event_at_utc": datetime(2026, 12, 16, 16, 0, tzinfo=desk.ET).astimezone(timezone.utc).isoformat(),
+                        "received_at_utc": datetime(2026, 12, 16, 16, 0, 5, tzinfo=desk.ET).astimezone(timezone.utc).isoformat(),
+                        "metadata": {"received_at_known": True},
+                        "payload": {
+                            "data": {
+                                "ticker": "SPX",
+                                "session_date_et": ds,
+                                "snapshot_at": datetime(2026, 12, 16, 16, 0, tzinfo=desk.ET).astimezone(timezone.utc).isoformat(),
+                                "spot_usd": 6914.5,
+                                "strikes": [
+                                    {"strike_usd": 6910, "net_gex_usd": -1_200_000.0},
+                                    {"strike_usd": 6920, "net_gex_usd": 2_400_000.0},
+                                ],
+                            }
+                        },
+                    }])
+                finally:
+                    arch.close()
+
+                info = service.hydrate_local_session(session_date_et=ds, ticker="SPX")
+                self.assertEqual(info["bars_loaded"], 15)
+                self.assertTrue(info["gex_loaded"])
+                self.assertEqual(len(service.bars_1m), 15)
+                self.assertAlmostEqual(service.spot, 6914.5)
+                self.assertEqual(len(service.gex_live.get("strikes") or []), 2)
+            finally:
+                service.store.close()
+
+    def test_afternoon_forecast_v2_uses_causal_archived_morning_5m_fallback(self) -> None:
+        import spx_pulse_desk as desk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "spx_pulse_desk.sqlite3"
+            arch_dir = root / "research"
+            ds = "2026-12-16"
+            open_dt = datetime(2026, 12, 16, 9, 30, tzinfo=desk.ET)
+            anchor_et = datetime(2026, 12, 16, 13, 5, tzinfo=desk.ET)
+            now_dt = (anchor_et + timedelta(seconds=20)).astimezone(timezone.utc)
+
+            captured_records = []
+
+            class _FakeTap:
+                def tap_record(self, **kwargs):
+                    captured_records.append(kwargs)
+                    return True
+
+            # Archive the 09:35 5m bar causally in research archive (simulating live_monitor)
+            arch = desk.ra.ResearchArchive(arch_dir)
+            try:
+                end_0935 = open_dt + timedelta(minutes=5)
+                arch.append_records([{
+                    "record_key": f"b5:{ds}:0935",
+                    "dataset": "spx_bars_5m_live",
+                    "ticker": "SPX",
+                    "session_date_et": ds,
+                    "event_at_utc": end_0935.astimezone(timezone.utc).isoformat(),
+                    "received_at_utc": (end_0935 + timedelta(seconds=10)).astimezone(timezone.utc).isoformat(),
+                    "metadata": {"received_at_known": True},
+                    "payload": {
+                        "ticker": "SPX",
+                        "end_at": end_0935.isoformat(),
+                        "open": 6900.0,
+                        "high": 6903.0,
+                        "low": 6898.0,
+                        "close": 6902.0,
+                    },
+                }])
+            finally:
+                arch.close()
+
+            service = PulseDeskService(db_path=db_path, now_fn=lambda: now_dt, archive_tap=_FakeTap())
+            service.forecast_root = arch_dir
+            service.session_date_et = ds
+            try:
+                # Pulse WS missed 09:30..09:33 (first 5m bucket incomplete), has all 1m bars from 09:35..13:04
+                bars_1m = []
+                for m in range(5, 215):
+                    t_et = open_dt + timedelta(minutes=m)
+                    px = 6902.0 + (m - 5) * 0.1
+                    bars_1m.append({
+                        "time": int(t_et.timestamp()),
+                        "open": px - 0.1,
+                        "high": px + 0.6,
+                        "low": px - 0.5,
+                        "close": px,
+                        "volume": 50.0,
+                    })
+                service.bars_1m = bars_1m
+                gex_snap = {
+                    "data": {
+                        "ticker": "SPX",
+                        "session_date_et": ds,
+                        "snapshot_at": anchor_et.astimezone(timezone.utc).isoformat(),
+                        "spot_usd": 6922.0,
+                        "strikes": [
+                            {"strike_usd": 6915, "net_gex_usd": -2_000_000.0},
+                            {"strike_usd": 6930, "net_gex_usd": 3_000_000.0},
+                        ],
+                    }
+                }
+                service._forecast_gex_ring.append((anchor_et, now_dt, gex_snap))
+                service._maybe_capture_afternoon_forecast_v2(now_dt)
+                self.assertEqual(len(captured_records), 1)
+                self.assertEqual(captured_records[0]["dataset"], desk.spx_forecast_v2.VERSION)
+                self.assertEqual(captured_records[0]["payload"]["anchor_hm"], "13:05")
+                self.assertEqual(captured_records[0]["payload"]["status"], "OK")
+            finally:
+                service.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

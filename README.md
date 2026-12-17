@@ -323,8 +323,8 @@ python3 -B -m unittest test_spx_forecast
 ### 盘中滚动路径预测与 60fps 交互画布（研究版 V2 · ADR-019）
 
 - 新增独立引擎 [spx_forecast_v2.py](spx_forecast_v2.py)（完整保留 `spx_forecast.py` V1 不变）：每帧自当前锚点动态延伸至当日收盘终点（`10:05–15:55 ET` 全天实盘共 71 帧延伸至 `16:00`；半日市与 `08/31–12/11` 仅含上午历史归档的交易日 `10:05–12:55 ET` 共 35 帧延伸至 `13:00`；30 分钟共有 GEX 覆盖 `< 80%` 自动降级置零 `ΔD`，缺桶或迟到仅标单帧 `SKIPPED`）。
-- 零额外 Nightwatch API：`market_monitor.py`（上午）与 `spx_pulse_desk.py`（下午被动复用 `pulse_gex_live` + WS 1m K 线）已接入每个 5 分钟健康桶的被动 `capture_frame`；Pulse 新增只读接口 `GET /api/forecast/v2`（可选 `?mode=...&date=...&full=1`），并在 `LIVE` 模式下零配额叠加正在形成的 5m 实盘 K 线与 WS 现货点位（`10s` 轮询 + `/api/stream` 增量补丁）。
-- [spx_forecast_ui.html](spx_forecast_ui.html) 升级为 HiDPI 60fps `<canvas>` 渲染与 25 点平滑形变动效，预测路径始终贴合至右端收盘线，支持按住图表左右直接拖动回放、底部变向节点跳转、V2/V1 模型切换与 `V1 基准` 同屏对比；按 `+15m / +30m / +60m / 收盘目标` 分别输出首选/任一路 MAE、通道命中率、方向命中率、`flip_rate`、`whipsaw_count` 及与 `Flat`、`Intraday Mean`、`V1 锁死`（同重叠区间）的严格配对对照。
+- 零额外 Nightwatch API：`market_monitor.py`（上午）与 `spx_pulse_desk.py`（下午被动复用 `pulse_gex_live` + WS 1m K 线，早盘 WS 若短暂缺分钟自动回退只读因果归档 `spx_bars_5m_live` 补齐缺失 5m 桶）已接入每个 5 分钟健康桶的被动 `capture_frame`；Pulse 离线启动 `--no-stream` 同样零联网自动加载本地当日 1m/1D K 线与归档 GEX；只读接口 `GET /api/forecast/v2`（可选 `?mode=...&date=...&full=1`）在前向模式下会按严格因果合并本地已完成 Pulse 5m 实际 K 线，并在 `LIVE` 模式下零配额叠加正在形成的 5m 实盘 K 线与 WS 现货点位（`10s` 轮询 + `/api/stream` 增量补丁）。
+- [spx_forecast_ui.html](spx_forecast_ui.html) 升级为 HiDPI 60fps `<canvas>` 渲染与 25 点平滑形变动效，预测路径始终贴合至右端收盘线，遇到缺失帧回退展示旧帧时严格钉死在真实签发锚点 K 线并标出锚点虚线（不随播放头悬空漂移），支持按住图表左右直接拖动回放、底部变向节点跳转、V2/V1 模型切换与 `V1 基准` 同屏对比；按 `+15m / +30m / +60m / 收盘目标` 分别输出首选/任一路 MAE、通道命中率、方向命中率、`flip_rate`、`whipsaw_count` 及与 `Flat`、`Intraday Mean`、`V1 锁死`（同重叠区间）的严格配对对照。
 
 ```bash
 python3 -B spx_forecast_v2.py   # 0 API 消耗离线生成 V2 历史滚动回放 json + 单文件交互 HTML

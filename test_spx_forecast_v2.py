@@ -456,6 +456,82 @@ class ForecastV2Test(unittest.TestCase):
         self.assertEqual(day["frames"][-1]["gex_source"], "pulse_gex_live")
         self.assertGreater(day["score"]["by_horizon"]["close"]["n"], 60)
 
+    def test_forward_days_merges_causal_pulse_afternoon_bars_without_fabricating_frames(self) -> None:
+        bars_5m, _, hm_rows, _ = _build_session_data(self.ds)
+        open_dt = v2.session_open_dt(self.ds)
+        # Capture only a single 10:05 live V2 frame
+        at = open_dt + 7 * v2.STEP
+        frame = v2.issue_frame(
+            self.ds,
+            bars_5m[:7],
+            hm_rows[0]["payload"],
+            hm_rows[6]["payload"],
+            anchor_et=at,
+            received=at + timedelta(seconds=10),
+            issued=at + timedelta(seconds=20),
+            horizon_end_et=v2.session_close_dt(self.ds),
+        )
+        # Populate a temporary pulse SQLite with complete 1m bars through 14:30 ET (including afternoon)
+        import sqlite3
+
+        pulse_db = self.root / "pulse_test.sqlite3"
+        conn = sqlite3.connect(pulse_db)
+        conn.execute(
+            """
+            CREATE TABLE bars_1m_v2 (
+                ticker TEXT, session_date_et TEXT, time_sec INTEGER,
+                open REAL, high REAL, low REAL, close REAL, volume REAL
+            )
+            """
+        )
+        rows_1m = []
+        # 13:00..14:30 ET (18 five-minute buckets = 90 one-minute bars)
+        start_aft = open_dt + 42 * v2.STEP
+        for m in range(90):
+            t_et = start_aft + timedelta(minutes=m)
+            px = 6060.0 + m * 0.2
+            rows_1m.append(("SPX", self.ds, int(t_et.timestamp()), px - 0.1, px + 0.5, px - 0.5, px, 100.0))
+        conn.executemany(
+            "INSERT INTO bars_1m_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows_1m,
+        )
+        conn.commit()
+        conn.close()
+
+        with closing(ra.ResearchArchive(self.root)) as archive:
+            archive.append_records(
+                [
+                    {
+                        "record_key": f"{v2.VERSION}:{self.ds}:1005",
+                        "dataset": v2.VERSION,
+                        "ticker": "SPX",
+                        "session_date_et": self.ds,
+                        "event_at_utc": at.astimezone(v2.UTC).isoformat(),
+                        "received_at_utc": frame["issued"],
+                        "payload": frame,
+                        "metadata": {
+                            "source": "live.run_once",
+                            "received_at_known": True,
+                            "snapshot_received": (at + timedelta(seconds=5)).astimezone(v2.UTC).isoformat(),
+                            "bars_received": (at + timedelta(seconds=10)).astimezone(v2.UTC).isoformat(),
+                        },
+                    }
+                ]
+            )
+            # Cutoff at 14:05 ET: afternoon bars <= 14:05 must appear; 14:10..14:30 must NOT leak!
+            cutoff_now = open_dt + 55 * v2.STEP + timedelta(seconds=10)
+            days = v2.forward_days(archive, cutoff_now, pulse_db_path=pulse_db)
+
+        self.assertEqual(len(days), 1)
+        by_hm = {b["end_hm"]: b["ohlc"] for b in days[0]["bars"]}
+        self.assertIsNotNone(by_hm["13:05"])
+        self.assertIsNotNone(by_hm["14:05"])
+        self.assertIsNone(by_hm["14:10"])
+        # Afternoon V2 frames remain honestly SKIPPED (never fabricated)
+        aft_frames = [f for f in days[0]["frames"] if f["anchor_hm"] == "14:00"]
+        self.assertEqual(len(aft_frames), 1)
+        self.assertEqual(aft_frames[0]["status"], "SKIPPED")
+
 
 if __name__ == "__main__":
     unittest.main()

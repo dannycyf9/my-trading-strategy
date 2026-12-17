@@ -844,6 +844,7 @@ def forward_days(
     *,
     v1_by_date: dict[str, dict] | None = None,
     end_hm: tuple[int, int] = ANCHOR_END_HM,
+    pulse_db_path: Path | None = None,
 ) -> list[dict]:
     """Read-only strict forward V2 sessions (earliest valid version=1 frame per slot)."""
     now_utc = now.astimezone(UTC)
@@ -912,6 +913,15 @@ def forward_days(
                     day_bars[end] = ohlc
             except ROW_ERRORS:
                 continue
+        if pulse_db_path is not None:
+            open_dt = session_open_dt(ds)
+            close_dt = session_close_dt(ds)
+            for end_dt, bar_dict in _load_pulse_1m_buckets(pulse_db_path, ds, open_dt, close_dt).items():
+                if end_dt <= now_utc and end_dt not in day_bars:
+                    try:
+                        day_bars[end_dt] = candle(bar_dict, end_dt)
+                    except ROW_ERRORS:
+                        continue
 
     days: list[dict] = []
     for ds in sorted(by_date_frames):
@@ -1373,6 +1383,7 @@ def payload(
     date_filter: str | None = None,
     full: bool = False,
     live_ticker: dict | None = None,
+    pulse_db_path: Path | None = None,
 ) -> dict:
     root = Path(root)
     now = now or datetime.now(UTC)
@@ -1393,11 +1404,19 @@ def payload(
 
     v1_map: dict[str, dict] = {}
     forward: list[dict] = []
+    effective_pulse_db = (
+        pulse_db_path
+        if pulse_db_path is not None
+        else (root.parent / "spx_pulse_desk.sqlite3" if root.name == "research" else None)
+    )
     if (root / "index.sqlite3").exists():
         with closing(ResearchArchive(root, read_only=True)) as archive:
             v1_map = _load_v1_map(root, archive, now)
             v1_forecasts = {ds: d["forecast"] for ds, d in v1_map.items() if isinstance(d.get("forecast"), dict)}
-            forward = [strip_internal(d) for d in forward_days(archive, now, v1_by_date=v1_forecasts)]
+            forward = [
+                strip_internal(d)
+                for d in forward_days(archive, now, v1_by_date=v1_forecasts, pulse_db_path=effective_pulse_db)
+            ]
     else:
         v1_map = _load_v1_map(root, None, now)
 

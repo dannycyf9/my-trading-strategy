@@ -670,13 +670,18 @@ function syncV2Dom(k) {
   const { frame: fr, exactOk } = nearestOkFrame(d.frames, k);
   const lt = state.liveTicker && state.liveTicker.session_date_et === d.date ? state.liveTicker : null;
 
-  const displaySpot = lt ? lt.spot : (fr ? fr.price : null);
+  const anchorCloseIdx = Math.min(d.bars.length - 1, 6 + k);
+  const playBar = d.bars[anchorCloseIdx] && d.bars[anchorCloseIdx].ohlc ? d.bars[anchorCloseIdx].ohlc : null;
+  const displaySpot = (lt && k === state.maxPos) ? lt.spot : (playBar ? playBar[3] : (fr ? fr.price : null));
   $("price").textContent = displaySpot !== null ? fmt(displaySpot) : "--";
   const issuedTxt = fr && fr.issued ? `${etTime(fr.issued)} ET` : "缺失";
   const liveSuffix = lt ? ` · 实盘现货更新 ${lt.updated_at_utc ? etTime(lt.updated_at_utc) + " ET" : "实时"}` : "";
   const scopeMap = { FULL_DAY_1600: "全天 09:30–16:00", HALF_DAY_1300: "半日市 09:30–13:00", MORNING_ARCHIVE_1300: "上午归档 09:30–13:00" };
   const scopeTxt = scopeMap[d.session_scope] || `截止 ${d.horizon_end_hm || "13:00"} ET`;
-  $("issue").textContent = `${d.date} (${scopeTxt}) · 锚点 ${curSlot ? curSlot.anchor_hm : "--"} → ${d.horizon_end_hm || "16:00"} ET · 签发 ${issuedTxt}${liveSuffix} · 仅观察研究`;
+  const anchorDesc = (!exactOk && fr && curSlot)
+    ? `预测锚点 ${fr.anchor_hm} (当前 ${curSlot.anchor_hm} 无新帧)`
+    : `锚点 ${curSlot ? curSlot.anchor_hm : "--"}`;
+  $("issue").textContent = `${d.date} (${scopeTxt}) · ${anchorDesc} → ${d.horizon_end_hm || "16:00"} ET · 签发 ${issuedTxt}${liveSuffix} · 仅观察研究`;
 
   if (!fr) {
     $("metrics").innerHTML = [["有效帧", "0", ""], ["当前锚点", curSlot ? curSlot.anchor_hm : "--", ""], ["状态", "SKIPPED", "lv-neg"], ["日内翻转", "0", ""], ["回翻", "0", ""]].map(([a, b, c]) => `<div class="kpi-tile"><small>${a}</small><b class="${c}">${b}</b></div>`).join("");
@@ -698,7 +703,6 @@ function syncV2Dom(k) {
   ].map(([label, val, cls]) => `<div class="kpi-tile"><small>${label}</small><b class="${cls}">${val}</b></div>`).join("");
 
   const fmtWall = (w) => w ? `${fmt(w[0], 0)} <span class="${w[1] >= 0 ? "lv-pos" : "lv-neg"}">(${dollars(w[1])})</span>` : "未知";
-  const anchorCloseIdx = Math.min(d.bars.length - 1, 6 + k);
   const visBars = d.bars.slice(0, anchorCloseIdx + 1).filter(b => b && b.ohlc);
   const sessLo = visBars.length ? Math.min(...visBars.map(b => b.ohlc[2])) : fr.price;
   const sessHi = visBars.length ? Math.max(...visBars.map(b => b.ohlc[1])) : fr.price;
@@ -1007,9 +1011,10 @@ function computeTargetVisualState() {
   if (state.model === "v2") {
     const d = state.v2Day;
     const k = activeV2SlotIndex();
-    const { frame: fr } = nearestOkFrame(d.frames, k);
+    const { frame: fr, exactOk, refIdx } = nearestOkFrame(d.frames, k);
     const totalBars = Math.max(42, d.bars.length);
     const anchorBarFloat = 6 + state.scrubPos; // bar index (0-based, where 6 is 10:05 ET = bar 7)
+    const frameAnchorBarFloat = exactOk ? anchorBarFloat : (refIdx >= 0 ? 6 + refIdx : anchorBarFloat);
     const anchorBarCeil = Math.min(d.bars.length - 1, 6 + k);
     const showActual = $("show").checked;
     const priceList = [];
@@ -1040,7 +1045,9 @@ function computeTargetVisualState() {
     return {
       isV2: true,
       k,
+      exactOk,
       anchorBarFloat,
+      frameAnchorBarFloat,
       anchorBarCeil,
       totalSlots: totalBars + 3,
       endBarIdx: totalBars - 1,
@@ -1071,7 +1078,9 @@ function computeTargetVisualState() {
   return {
     isV2: false,
     k,
+    exactOk: true,
     anchorBarFloat: 6 + state.scrubPos,
+    frameAnchorBarFloat: 6,
     anchorBarCeil: 6 + k,
     totalSlots: 36,
     yMin: rawLo - pad,
@@ -1149,6 +1158,7 @@ function drawLoop(nowTs) {
       yMin: target.yMin,
       yMax: target.yMax,
       cursorBar: target.anchorBarFloat,
+      frameAnchorBar: target.frameAnchorBarFloat,
       price: target.fr ? target.fr.price : 0,
       pivot: target.fr ? target.fr.pivot : 0,
       boxLo: target.fr && target.fr.reference_box ? target.fr.reference_box.lower : 0,
@@ -1161,6 +1171,11 @@ function drawLoop(nowTs) {
     a.yMin = lerp(a.yMin, target.yMin, alpha);
     a.yMax = lerp(a.yMax, target.yMax, alpha);
     a.cursorBar = lerp(a.cursorBar, target.anchorBarFloat, state.dragging ? 0.80 : alpha);
+    a.frameAnchorBar = lerp(
+      a.frameAnchorBar !== undefined ? a.frameAnchorBar : target.frameAnchorBarFloat,
+      target.frameAnchorBarFloat,
+      state.dragging ? 0.80 : alpha
+    );
     if (target.fr) {
       a.price = lerp(a.price, target.fr.price, alpha);
       a.pivot = lerp(a.pivot, target.fr.pivot, alpha);
@@ -1202,7 +1217,12 @@ function drawLoop(nowTs) {
   const a = state.animState;
   let moving = state.dragging || Boolean(state.playTimer);
   if (!moving) {
-    if (Math.abs(a.yMin - target.yMin) > 0.03 || Math.abs(a.yMax - target.yMax) > 0.03 || Math.abs(a.cursorBar - target.anchorBarFloat) > 0.004) {
+    if (
+      Math.abs(a.yMin - target.yMin) > 0.03
+      || Math.abs(a.yMax - target.yMax) > 0.03
+      || Math.abs(a.cursorBar - target.anchorBarFloat) > 0.004
+      || Math.abs((a.frameAnchorBar !== undefined ? a.frameAnchorBar : target.frameAnchorBarFloat) - target.frameAnchorBarFloat) > 0.004
+    ) {
       moving = true;
     } else if (target.fr) {
       for (const pid of Object.keys(normPaths)) {
@@ -1278,6 +1298,9 @@ function renderCanvas(target, anim) {
   const span = Math.max(1, yMax - yMin);
   const y = val => top + (bottom - top) * (yMax - val) / span;
   const cxPlay = xBar(anim.cursorBar);
+  const cxFrame = target.isV2
+    ? xBar(anim.frameAnchorBar !== undefined ? anim.frameAnchorBar : target.frameAnchorBarFloat)
+    : xBar(6);
 
   // Header phase bands
   ctx.fillStyle = "#121b2a";
@@ -1361,11 +1384,11 @@ function renderCanvas(target, anim) {
     const yBot = y(anim.boxLo);
     const col = DIR_COLOR[target.fr.dominant_id] || "#60a5fa";
     ctx.fillStyle = col + "14";
-    ctx.fillRect(cxPlay, Math.min(yTop, yBot), right - cxPlay, Math.abs(yBot - yTop));
+    ctx.fillRect(cxFrame, Math.min(yTop, yBot), right - cxFrame, Math.abs(yBot - yTop));
     ctx.strokeStyle = col + "55";
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
-    ctx.strokeRect(cxPlay, Math.min(yTop, yBot), right - cxPlay, Math.abs(yBot - yTop));
+    ctx.strokeRect(cxFrame, Math.min(yTop, yBot), right - cxFrame, Math.abs(yBot - yTop));
     ctx.setLineDash([]);
   } else if (!target.isV2 && target.fr) {
     const loB = y(target.fr.price - 0.5 * target.fr.unit);
@@ -1482,7 +1505,7 @@ function renderCanvas(target, anim) {
       const pts = [];
       const upperPts = [];
       const lowerPts = [];
-      const startX = target.isV2 ? cxPlay : xBar(6);
+      const startX = target.isV2 ? cxFrame : xBar(6);
       for (let m = 0; m < N_MORPH_PTS; m++) {
         const u = m / (N_MORPH_PTS - 1);
         const px = startX + (endX - startX) * u;
@@ -1563,6 +1586,13 @@ function renderCanvas(target, anim) {
   }
 
   // Playhead / Active Anchor Vertical Beacon
+  if (target.isV2 && target.fr && !target.exactOk && Math.abs(cxPlay - cxFrame) > 2) {
+    ctx.strokeStyle = "rgba(251,191,36,0.55)";
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(cxFrame, top); ctx.lineTo(cxFrame, bottom); ctx.stroke();
+    ctx.setLineDash([]);
+  }
   ctx.strokeStyle = "#93c5fd";
   ctx.lineWidth = 1.5;
   ctx.setLineDash([4, 3]);
@@ -1573,9 +1603,22 @@ function renderCanvas(target, anim) {
     ctx.fillStyle = "#ffffff";
     ctx.strokeStyle = DIR_COLOR[target.fr.dominant_id] || "#60a5fa";
     ctx.lineWidth = 2.5;
-    ctx.beginPath(); ctx.arc(cxPlay, cy, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cxFrame, cy, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
   }
   ctx.restore();
+  if (target.isV2 && target.fr && !target.exactOk && Math.abs(cxPlay - cxFrame) > 48) {
+    const aLbl = `${target.fr.anchor_hm} 锚`;
+    const bw = 54;
+    const bx = Math.max(left, Math.min(right - bw, cxFrame - bw / 2));
+    ctx.fillStyle = "rgba(38,28,12,0.92)";
+    ctx.strokeStyle = "#fbbf24";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect(bx, top + 4, bw, 17, 4); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#fde68a";
+    ctx.font = "700 9.5px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(aLbl, bx + bw / 2, top + 15.5);
+  }
 
   // Anchor/Cursor Pill & Current Price Axis Badges
   if (target.fr) {
