@@ -49,6 +49,13 @@ class TestPulseDesk(unittest.TestCase):
         self.assertIn("SPXW261202C07400000", syms)
         self.assertIn("SPXW261202P07420000", syms)
         self.assertEqual(len(syms), 10)  # 5 strikes * 2
+        # ATM strike must appear first (ATM-outward priority for live WS quote slots)
+        from nightwatch_stream import build_nearest_contracts
+
+        self.assertEqual(syms[:2], ["SPXW261202C07410000", "SPXW261202P07410000"])
+        _, spx_near = build_nearest_contracts("SPX", "2026-12-02", 7412.3)
+        self.assertEqual(spx_near[:2], ["SPXW261202C07410000", "SPXW261202P07410000"])
+        self.assertLessEqual(len(spx_near), 30)
 
     def test_2_ws_fragmented_permessage_deflate_decoder(self) -> None:
         raw_json = json.dumps({"channel": "flow", "data": {"ticker": "SPX", "premium_usd": 250000}}).encode("utf-8")

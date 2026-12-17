@@ -52,8 +52,9 @@ def build_0dte_spxw_contracts(
     anchor = int(round(float(center_spot) / step) * step)
     lo = max(step, anchor - abs(int(half_range_pts)))
     hi = anchor + abs(int(half_range_pts))
+    strikes = sorted(range(lo, hi + 1, step), key=lambda k: (abs(k - anchor), -k))
     contracts: list[str] = []
-    for k in range(lo, hi + 1, step):
+    for k in strikes:
         k_str = f"{k * 1000:08d}"
         contracts.append(f"SPXW{yymmdd}C{k_str}")
         contracts.append(f"SPXW{yymmdd}P{k_str}")
@@ -83,7 +84,9 @@ def build_nearest_contracts(
     tk = str(ticker or "SPX").strip().upper()
     exp = nearest_option_expiration(session_date_et, tk)
     if tk == "SPX":
-        return exp, build_0dte_spxw_contracts(exp, center_spot, half_range_pts=75, step=5)
+        # Keep SPX dashboard chain within Nightwatch's live WS slot budget (~50 total with pinned positions)
+        # while prioritizing ATM outward so Radar & microstructure skew always receive quote_mode="live".
+        return exp, build_0dte_spxw_contracts(exp, center_spot, half_range_pts=35, step=5)
     yymmdd = date.fromisoformat(exp).strftime("%y%m%d")
     step = 1 if center_spot < 250 else (5 if center_spot >= 600 else 2)
     half = max(6 * step, min(20 * step, int(round((center_spot * 0.04) / step) * step)))
