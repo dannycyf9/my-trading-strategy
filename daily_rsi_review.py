@@ -975,6 +975,8 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             lines.append(f"  - 假设：{p['hypothesis']}")
             lines.append(f"  - 建议：{p['suggested_change']}")
     lines.append("")
+    if report.get("flow_entry_abcd"):
+        lines.extend(["## 五、Flow 开仓时间与 DTE 配对实验", "", report["flow_entry_abcd"]["markdown"]])
     return "\n".join(lines)
 
 
@@ -1054,6 +1056,21 @@ def run_daily_rsi_review(
         "junkman_cross_matches": cross_matches,
         "auto_proposals": auto_proposals,
     }
+
+    # Isolate this optional report from the existing daily review and proposal lifecycle.
+    try:
+        import flow_entry_review as entry
+
+        experiment = entry.build_report(st_dir, target_date, now=health_at if target_date == today_et else None)
+        compact = entry.summary(experiment)
+        compact["markdown"] = entry.render_markdown(compact, brief=True)
+        entry.write_report(experiment, hub)
+        report["flow_entry_abcd"] = compact
+    except Exception as exc:
+        report["flow_entry_abcd"] = {
+            "status": "UNAVAILABLE", "promotion_ready": False,
+            "markdown": f"实验不可用（{type(exc).__name__}），本日无对照结论。",
+        }
 
     reviews_dir = hub / "rsi_reviews"
     reviews_dir.mkdir(parents=True, exist_ok=True)

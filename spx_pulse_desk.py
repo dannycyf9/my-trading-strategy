@@ -31,6 +31,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 from zoneinfo import ZoneInfo
 
+import radar_store
 from desk_overlays import (
     aggregate_candles,
     compute_cross_index_smt,
@@ -494,6 +495,7 @@ class PulseDeskService:
         self.now_fn = now_fn
         self.archive_tap = archive_tap
         self.tail_observer = tail_observer
+        self.radar = None
         self.forecast_root = ra.DEFAULT_RESEARCH_DIR
         self.low_freq_cache = None
         self._lock = threading.RLock()
@@ -864,6 +866,8 @@ class PulseDeskService:
             }
             self.latest_micro_frame = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
 
+        if self.radar is not None:
+            self.radar.reset()
         self.backfill_session(client, session_date_et=sess, ticker=tk)
         if self.tail_observer is not None:
             try:
@@ -2329,6 +2333,8 @@ class PulseDeskService:
                     "cached_flow_orders": list(self.cached_flow_orders),
                 }
             self.mode = "DEMO"
+            if self.radar is not None:
+                self.radar.reset()
             sess = _latest_trading_date_et()
             self.session_date_et = sess
             if self.tail_observer is not None:
@@ -2529,6 +2535,31 @@ class PulseDeskService:
 
     # ---------- State snapshot & SSE broadcast ----------
 
+    def tap_research(self, event):
+        # The tail path has priority and its own failure boundary.
+        if self.tail_observer is not None:
+            try:
+                self.tail_observer.ingest_raw_event(event)
+            except Exception:
+                pass
+        worker = self.radar
+        if worker and self.mode == "LIVE" and not self._manual_historical and self.ticker == "SPX":
+            worker.ingest(event)
+
+    def radar_now(self):
+        worker = self.radar
+        if (worker is None or self.mode != "LIVE" or self._manual_historical
+                or self.ticker != "SPX" or worker.day != self.session_date_et):
+            return None
+        report = worker.latest
+        if report.get("as_of"):
+            now = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+            # A closed snapshot is intentionally frozen at the session cutoff.
+            age = (now - radar_store.utc(report["as_of"])).total_seconds()
+            if age < 0 or (age > 3 and report.get("status") != "CLOSED"):
+                return {"status": "STALE", "reason": "WRITER_DELAY"}
+        return report
+
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             tk = self.ticker
@@ -2575,6 +2606,7 @@ class PulseDeskService:
                 "vix": self.vix,
                 "quota_remaining": self.quota_remaining,
                 "ws_status": dict(self.ws_status),
+                "radar": self.radar_now(),
                 "bar_health": {**self._bar_health, "last_tick_delay_ms": dict(self._tick_latency_ms),
                                "qqq_fresh": bool(sib_bars), "dropped_ticks": self._dropped_late_ticks},
                 "bars_1m": bars_1m,
@@ -2780,7 +2812,7 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "spx_pulse_ui.html missing"})
                 return
-            if parsed.path == "/forecast":
+            if parsed.path in ("/forecast", "/forecast/"):
                 try:
                     template = spx_forecast.UI.read_bytes()
                 except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
@@ -2817,6 +2849,25 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast v2 archive unavailable"})
                     return
                 self._send_json(HTTPStatus.OK, report)
+                return
+            if parsed.path == "/api/radar":
+                try:
+                    args = parse_qs(parsed.query, keep_blank_values=True)
+                    if set(args) - {"date", "as_of"} or any(len(v) != 1 for v in args.values()):
+                        raise ValueError
+                    now = service.now_fn() if service.now_fn else datetime.now(timezone.utc)
+                    at = radar_store.utc(args["as_of"][0]) if "as_of" in args else now
+                    day = args.get("date", [at.astimezone(ET).date().isoformat()])[0]
+                    if (date.fromisoformat(day).isoformat() != day or at > now
+                            or day > now.astimezone(ET).date().isoformat()):
+                        raise ValueError
+                    if "as_of" in args and day != at.astimezone(ET).date().isoformat():
+                        raise ValueError
+                    data = radar_store.read(service.forecast_root / radar_store.DB_NAME, day, at)
+                except (ValueError, OverflowError):
+                    self._send_json(400, {"error": "expected ET date and timezone-aware as_of, no future"})
+                    return
+                self._send_json(200, data)
                 return
             if parsed.path == "/api/state":
                 self._send_json(HTTPStatus.OK, service.get_state())
@@ -2871,6 +2922,7 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
+                    self.close_connection = True
                     service.unsubscribe_sse(q)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -2932,6 +2984,7 @@ def main() -> int:
     parser.add_argument("--reconstruct", action="store_true", help="Backfill 1m GEX + SPXW 0DTE flow to reconstruct today's real Pulse markers")
     parser.add_argument("--min-premium", type=int, default=50000, help="Min option order notional USD for --reconstruct (default 50000)")
     parser.add_argument("--max-flow-pages", type=int, default=80, help="Max flow pages for --reconstruct (default 80)")
+    parser.add_argument("--no-radar", action="store_true", help="Disable passive SPX Radar collection")
     parser.add_argument("--no-stream", action="store_true", help="Disable live Nightwatch WS streams")
     parser.add_argument("--discord", action="store_true", help="Send live multi-indicator resonance alerts to Discord")
     parser.add_argument("--discord-min-tier", type=int, default=2, choices=(2, 3), help="Min resonance tier for Discord alerts (2 or 3, default 2)")
@@ -2989,6 +3042,20 @@ def main() -> int:
     preflight_ok = True
     startup_error: str | None = None
 
+    def ensure_radar():
+        if args.no_radar or args.no_research_archive or args.no_stream or args.demo:
+            return
+        day = datetime.now(ET).date().isoformat()
+        if service.radar is not None and service.radar.day == day:
+            return
+        try:
+            if service.radar is not None:
+                service.radar.close()
+            service.radar = radar_store.RadarWorker(service.forecast_root / radar_store.DB_NAME, day)
+        except Exception as exc:
+            service.radar = None
+            print(f"Radar unavailable ({type(exc).__name__})", file=sys.stderr)
+
     if args.tail_observe and not args.no_stream and not args.demo:
         try:
             from tail_observer import TailObserverRuntime
@@ -3001,6 +3068,7 @@ def main() -> int:
                 discord_reversal_cards=bool(args.tail_discord_reversals),
             )
             service.tail_observer = tail_obs
+            tail_obs.radar_provider = service.radar_now
         except Exception as exc:
             tail_obs = None
             print(json.dumps({"tail_observer_init_error": str(exc)[:140]}, ensure_ascii=False), file=sys.stderr, flush=True)
@@ -3023,6 +3091,7 @@ def main() -> int:
                         max_flow_pages=args.max_flow_pages,
                     )
                     print(json.dumps({"historical_reconstruct": rec}, ensure_ascii=False), flush=True)
+                ensure_radar()
                 ws_manager = NightwatchStreamManager(
                     api_key=client._key,
                     session_date_et=service.session_date_et,
@@ -3035,7 +3104,7 @@ def main() -> int:
                     coordinator=getattr(client, "_coordinator", None),
                     archive_tap=research_tap,
                     position_contracts=open_strategy_contracts,
-                    on_tail_event=(tail_obs.ingest_raw_event if tail_obs is not None else None),
+                    on_tail_event=service.tap_research if (tail_obs or service.radar) else None,
                 )
                 service.ws_manager = ws_manager
                 ws_manager.start()
@@ -3092,6 +3161,8 @@ def main() -> int:
                     and service.session_date_et != latest_sess
                 ):
                     service.switch_context(client, service.ticker, latest_sess)
+                if service.radar is not None:
+                    ensure_radar()
                 service.step_5s_frame()
             except Exception as exc:
                 err_txt = f"bg_5s_loop: {str(exc)[:120]}"
@@ -3168,6 +3239,8 @@ def main() -> int:
         stop_ev.set()
         if ws_manager is not None:
             ws_manager.stop()
+        if service.radar is not None:
+            service.radar.close()
         if tail_obs is not None:
             try:
                 tail_obs.close()

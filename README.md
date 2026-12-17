@@ -90,6 +90,29 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 
 四套本地组件共享跨进程 Nightwatch 限流协调器（`state/nightwatch_rate_limit.json` 文件锁：全账户 60s 内 ≤55 RPM、Heatmap `/snapshot` ≥1.05s 间隔、429 `Retry-After` 完整跨进程冷却不截断）与月度配额保护（`/v1/discover` 启动预检 + `< 15,000` 预警、`< 3,000` 暂停开新仓），4 本本地影子账本彼此资金隔离（`spx_vertical` / `pulse_t3` / `gex_buyer` 各 `$5,000`，`flow` MAIN `$7,500`），正常交易日合计月消耗约占 100,000 配额的 35%–40%。
 
+## SPX Radar 日内参考带（ADR-023，研究观察）
+
+正常交易日启动实时 Pulse 时自动采集到 `state/research/spx_radar.sqlite3`（自定义 `--research-archive-dir` 时跟随归档目录）。`--no-radar` 可单独关闭。Demo、无流、禁用研究归档均不开采集。复用原生 SPX 和已确认的同日 SPXW 报价，无新增订阅、REST、订单或第五本账本。需要 Pulse 在锚点前持续订阅 SPX。查看其他标的、断线、数据过期、休市或提前收盘都可能没有区间，系统不会自动补拉。
+
+- 09:35 和 12:00 ET 分别冻结全日尺度的参考半幅。午间缺失时保留早盘原标签。滚动带从 09:35 开始，10:00 至 15:30 每半小时换档。启动错过窗口不会补写。手动版单独保存。盘前带等待可靠的非临期 IV 和正式收盘数据。
+- `GET /api/radar` 返回当天最新可知状态。历史例子为 `/api/radar?date=2026-12-15&as_of=2026-12-15T17:04:02Z`。日期为 ET，时刻必须含时区，二者同时给出时必须同日。仅给日期则截至当日收盘后 5 秒或当前时刻中较早者。只读接口不发起行情请求。Pulse 的 `/api/state` 与 SSE 的 `radar` 为实时 SPX 缓存摘要，历史和演示模式不混入实时值。
+- Pulse 的 SPX 分钟图默认显示 **Radar**。工具栏可独立开关。紫色实线标示上下轨，虚线为锚点。可切换固定、滚动和手动版本。点「详情」查看实际生效时间、锚定与当前跨式中价、触轨、确认突破和收回时间。手机初次打开默认收起 GEX 侧栏，可单独开启。
+- 移动十字线按对应 K 线的起始时刻回看 Radar，移出恢复最新摘要。只回溯 Radar，其他 Pulse 面板保持原口径。回看只查询本地归档，不会触发行情请求。断线或摘要过期隐藏现价定位，已冻结的收盘版本标注为历史。切换非 SPX、日线或演示时隐藏图层。
+- `fixed`、`rolling`、`manual` 各有独立 `version_id` 和 `available_at`。历史游标应按可见时间查询。位置和占用率可越界。全日半幅 `halfwidth` 与最新同步跨式中价和 `live_straddle.straddle_mid` 分开显示。上轨和下轨均不代表固定概率、方向或到期回本价。触轨只代表观察到，突破需要连续两根同代次完整分钟。缺少完整分钟时 `breakout=UNKNOWN`。尾盘专属 Discord 已启用时仅在点位新鲜的 15:51 / 15:55 卡片追加位置说明，不参与投票。
+- 以下命令只用标准库。演示使用临时数据库。仅 `--manual` 需要当前实时采集且写独立版本。CSV 必须使用新路径。日期范围含首尾，常规日需等到 16:20 ET 后。空样本和缺报价不算策略胜负。
+
+```bash
+python3 -B radar_review.py --demo
+python3 -B radar_review.py --manual
+python3 -B radar_review.py --as-of 2026-12-17T17:15:00Z
+python3 -B radar_review.py --from-date 2026-12-17 --to-date 2026-12-18 --shadows --csv /tmp/radar-days.csv
+python3 -B -m unittest test_spx_radar
+```
+
+可选浏览器回归需本机 Node、Playwright、Chromium 和 Lightweight Charts 4.2.1 standalone 文件。运行 `CHART_JS=/path/to/lightweight-charts.standalone.production.js node test_spx_radar_ui.cjs`，可用 `CHROME_PATH` 指定 Chrome。浏览器请求全部由本地夹具响应，合成截图写到 `review/spx-radar/`。
+
+`--shadows` 只读四本账本和研究索引，默认 `--state-dir state`，可用 `--db` 指定 Radar 库。逐档 CSV 区分事件与收盘评分。采用通过质量校验的 15:59 分钟收盘代理，按共同有效日对照开盘后固定带、午间固定带、15:30 滚动带、锚点和固定 ±0.5% 基线，另列月份及午间 IV 分组。最近边界是事后选取。Vertical 短腿轨内、T3 同向已到轨分别模拟跳过，忽略释放资金后的替代交易。T3 同侧触轨收回的提前退出仅统计有可验证报价的配对，按原平仓顺序统计已实现回撤。GEX、Flow 和 Forecast V2 仅作背景对照。该报告不能直接晋级或改变开平仓。
+
 ## 历史 K 线与实时行情
 
 历史价格补缺在 `bar_history.py` 中执行，夜航社 REST 消耗为 0。默认只读本地 Pulse 缓存和原生 SPX 分钟归档。SPX Pass-1 只向夜航社请求 Heatmap 并做权限、余额核对。缺分钟线时显示 `LOCAL_GAPS`，不得拿 SPY 替代 SPX 或把 5 分钟线拆成 1 分钟。
@@ -365,6 +388,20 @@ python3 research_backfill.py --execute --execute-flow-history --start 2026-10-02
 - 结果为 `PARTIAL` 时，查看 `incremental_quote_plan`、`blocked_dates`、`incomplete_days` 和 `refused_5m_to_1m_split_days`。未决持仓会冻结该延迟路径。只有 5m 的日期可进行信号研究，不能拆成 1m 盯市。预览在 `replay_only_missing_1m_dates` 列出缺口，`replay_only_1m_units` 为 0。入场筛选数与部分回放均不能用于策略晋级。
 - 每个付费任务先验证 `/v1/discover` 权限与余额。任务已被领取会暂停，超时或落盘失败的预留保留待核账。重启时可根据归档中的精确 PIT 响应恢复检查点。无法确认的请求须先核对服务端用量和分片，避免手动删除检查点重跑。分页达到本轮上限可从游标续跑。Flow 按 ET 交易日查询，异常时间原文进入 `flow_quarantine`，历史结果只用于研究。
 - Pulse 已有的行情连接每约 5 秒只读检查四本本地持仓，优先保留持仓合约。已发送订阅与已确认订阅分开计数。IV Rank 只复用当日当前阶段已可见的数据。SPX REST 在取价处逐腿归档。归档初始化失败会告警并停用旁路，写入失败的时间窗在进程存活且存储恢复后写入 `archive_gaps`。
+
+## Flow 开仓过滤实验（Stage 1 · ADR-024）
+
+本地 20:00 ET 的每日 RSI 复盘自动附带四组对照摘要，独立结果写在 `knowledge_hub/rsi_reviews/flow_entry_abcd/YYYY-MM-DD.{md,json,csv}`。可单独生成，不更新提案状态，不发 Discord，不进入分享站。
+
+```bash
+python3 -B flow_entry_review.py --date 2026-12-16
+python3 -B -m unittest test_flow_entry_review test_daily_rsi_review
+```
+
+- `--date` 默认今天 ET，拒绝未来日期。当日只统计运行时已经平仓的交易。可指定 `--state-dir` 和 `--hub-dir`。重复运行替换同日实验文件。CSV 每笔列出 A–D 的 KEEP / SKIP，JSON 的 `sections.*.curve` 包含每天的净额、相对 A 差额和累计净额。
+- 只读 Flow MAIN，A 保留 2–45 DTE，B 仅跳过 09:45 ET 前的 2–14 DTE，C 全日仅保留 15–45 DTE，D 跳过所有 09:45 前的交易。取实际开仓时刻，09:45 整允许入场。用原数量与进出价核对双边费用后净额，跳过记零，不模拟替代交易、资金复用或后续风控路径。单笔期望按保留笔数统计，回撤按平仓顺序，压力每张另扣 $10。此实验与 Flow O2 退出实验独立。
+- 2026-12-16 ET 以前（含当天）为历史探索，显示混合样本、按版本拆分和报价时间核验子集。旧账本缺版本归旧版。2026-12-17 ET 起按开仓日进入前向观察，版本间独立。前向排除缺版本、报价缺时戳、晚于决策或开平仓报价分别超过 15/120 秒的记录。报告列出原因，未平仓不计损益。
+- 按各版本 A 组有效平仓日计数，5 天查质量、20 天中期观察、60 天可复核。所有结果仅供研究，仍需验证资金复用和真实样本外表现，经完整晋级门禁与人工批准后才可修改主策略。实验不发起网络请求，失败时复盘标注不可用。
 
 ## Junkman V4 研究与组合报价校验
 

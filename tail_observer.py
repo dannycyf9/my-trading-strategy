@@ -622,6 +622,7 @@ class TailObserverRuntime:
         self.max_db_mb = float(max_db_mb)
 
         self.index_control_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(index_queue_size)))
+        self.radar_provider = None
         self.quote_q = _PendingQuotes(quote_queue_size)
         self._quote_generation = 0
         self.flow_q: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue(maxsize=max(1, int(flow_queue_size)))
@@ -2305,6 +2306,13 @@ class TailObserverRuntime:
                     w_end = sched_cp.get("window_end_dt") or issued_at
                     ttl_delta = timedelta(hours=2) if checkpoint_id == "CP_61" else timedelta(seconds=120)
                     card_ev = build_tail_checkpoint_event(snap)
+                    if self.radar_provider and checkpoint_id in ("CP_51", "CP_55"):
+                        try:
+                            from tail_discord import add_radar_context
+                            add_radar_context(card_ev, self.radar_provider(), issued_at)
+                        except Exception:
+                            pass  # optional context cannot block a checkpoint or its outbox
+
                     enqueue_tail_outbox_conn(
                         self.store.conn,
                         outbox_id=f"cp:{sess}:{VERSION}:{checkpoint_id}",

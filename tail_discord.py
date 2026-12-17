@@ -459,3 +459,20 @@ class TailDiscordDispatcher:
                 pass
             self._wake.wait(timeout=self.poll_interval_sec)
             self._wake.clear()
+
+
+def add_radar_context(card, report, issued_at):
+    """Only annotate the frozen observation. No vote, expiry or direction changes."""
+    if not report or report.get("status") != "OK" or report["session_date"] != card["session_date_et"]:
+        return
+    band = report["fixed"]
+    if not band or not (0 <= (issued_at-parse_ts_utc(report["as_of"])).total_seconds() <= 3
+                        and 0 <= (issued_at-parse_ts_utc(report["spot_ts"])).total_seconds() <= 2):
+        return
+    pos = band["position"]
+    field = _field(f"Radar 全日参考带 · {_fmt_et(band['scheduled_at'])}",
+                   f"{band['lower']:,.2f} – {band['upper']:,.2f} · 已走半幅的 {pos['used_pct']:.0f}%"
+                   f"（{_fmt_et(report['spot_ts'])}）。仅作位置参考。")
+    updated = {**card, "embed_fields": [*card["embed_fields"], field]}
+    validate_embed_budget(build_payload(updated))
+    card.update(updated)

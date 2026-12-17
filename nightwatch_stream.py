@@ -1042,7 +1042,7 @@ class NightwatchStreamManager:
         outer_mode = msg.get("mode")
         cur_mkt_epoch = self._market_epoch
         cur_flow_epoch = self._flow_epoch
-        cur_confirmed = self._confirmed_snapshot if tail_cb is not None else frozenset()
+        cur_confirmed = self._confirmed_snapshot
 
         for payload in rows:
             if not isinstance(payload, dict):
@@ -1072,6 +1072,8 @@ class NightwatchStreamManager:
                         "inner_mode": payload.get("mode"),
                         "inner_quote_mode": payload.get("quote_mode"),
                         "supplier_visible_at": payload.get("available_at"),
+                        "revision_at": payload.get("revised_at") or payload.get("revision_at"),
+                        "withdrawn": bool(payload.get("is_busted") or payload.get("revision_status") == "WITHDRAWN"),
                         "epoch": cur_mkt_epoch,
                         "active_ticker": self.active_ticker,
                         "session_date_et": self.session_date_et,
@@ -1103,6 +1105,8 @@ class NightwatchStreamManager:
                         "ask_size": payload.get("ask_size"),
                         "raw_ts": payload.get("quoted_at") if payload.get("quoted_at") is not None else (payload.get("as_of") or payload.get("timestamp")),
                         "supplier_visible_at": payload.get("available_at"),
+                        "revision_at": payload.get("revised_at") or payload.get("revision_at"),
+                        "withdrawn": bool(payload.get("is_busted") or payload.get("revision_status") == "WITHDRAWN"),
                         "outer_mode": outer_mode,
                         "outer_quote_mode": msg.get("quote_mode"),
                         "inner_mode": payload.get("mode"),
@@ -1133,6 +1137,9 @@ class NightwatchStreamManager:
                                 "quoted_at": q_ts,
                                 "received_at_utc": now_iso,
                                 "quote_mode": q_mode,
+                                "confirmed": sym in cur_confirmed,
+                                **{k:payload[k] for k in ("available_at","revision_at","revised_at","is_busted","revision_status")
+                                   if payload.get(k) is not None},
                             },
                             metadata={"source": "nightwatch_stream.ws_option_quote", "quote_mode": q_mode},
                         )

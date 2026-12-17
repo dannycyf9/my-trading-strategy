@@ -64,6 +64,7 @@
     .date-btn.open { border-color: var(--blue); background: rgba(59, 130, 246, 0.16); color: #fff; }
     .date-ico { width: 13px; height: 13px; color: #93c5fd; flex-shrink: 0; }
     .forecast-link {
+      position: relative; z-index: 2; white-space: nowrap; flex-shrink: 0; cursor: pointer;
       display: inline-flex; align-items: center; gap: 6px; text-decoration: none;
       background: linear-gradient(135deg, rgba(30, 58, 138, 0.28), rgba(15, 23, 42, 0.92));
       border: 1px solid #2b4c7e; color: #93c5fd;
@@ -303,6 +304,62 @@
     }
     .modal-body { flex: 1; display: grid; grid-template-rows: 1fr 1fr; gap: 6px; padding: 10px; min-height: 0; }
     .modal-pane { border: 1px solid var(--border); border-radius: 6px; position: relative; min-height: 0; }
+    #btnRadar.active { border-color:#9377d5; background:#261f42; color:#d7c8ff }
+    #radarPanel {
+      flex:none; padding:7px 12px 9px; background:linear-gradient(110deg,#181931,#0e1626 65%);
+      border-bottom:1px solid #302e50; font-variant-numeric:tabular-nums; color:#a6b4ca; font-size:11px;
+    }
+    .rad-head, .rad-head strong, .rad-modes, .rad-scale { display:flex; align-items:center; gap:8px }
+    .rad-head { min-height:24px; flex-wrap:nowrap }
+    .rad-head strong { color:#c8b5ff; font-size:13px; gap:5px; flex-shrink:0 }
+    .rad-modes { background:#0a1020; border:1px solid #30344d; border-radius:6px; padding:2px; gap:1px; flex-shrink:0 }
+    #radClock { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0 }
+    #radarPanel button { cursor:pointer; color:#aebad0; font:inherit; padding:3px 9px; border:0; border-radius:4px; background:transparent; flex-shrink:0 }
+    #radarPanel button[aria-pressed=true], #radarPanel button:hover { color:#f2ebff; background:#44386b }
+    #radMore { margin-left:auto }
+    .rad-data { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-top:5px; height:36px; min-height:36px; line-height:18px; overflow:hidden }
+    .rad-data > div { min-width:0 }
+    .rad-data > :last-child { text-align:right }
+    .rad-data b { font-weight:550; color:#e2e8f0; font-size:12px }
+    #radWidth, #radSource, #radStatus, #radDist { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:18px; min-height:18px }
+    #radGauge { flex:1; min-width:185px; max-width:520px; padding:0 4px }
+    .rad-scale { justify-content:space-between; color:#cebfff; font-weight:550; white-space:nowrap; line-height:18px; height:18px }
+    #radAnchor { color:#aab8d0 }
+    .rad-track { position:relative; margin:6px 2px; height:4px; border-radius:2px; background:linear-gradient(90deg,#b69afb,#54497d 50%,#b69afb) }
+    .rad-track:after { content:''; position:absolute; left:50%; top:-2px; height:8px; border-left:1px solid #dacfef }
+    #radDot { position:absolute; z-index:1; top:50%; transform:translate(-50%,-50%); width:10px; height:10px; border-radius:50%; background:white; border:2px solid #9c7bed; box-shadow:0 0 6px #9776ff }
+    #radDot.out { background:#ffce72; border-color:#bc7715 }
+    #radDetail { border-top:1px solid #30344d; margin-top:6px; padding-top:5px; line-height:18px; overflow-wrap:anywhere }
+    #radDetail span { display:block; min-height:18px; line-height:18px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+    @media (max-width:1000px), (max-height:650px) {
+      html, body { height:auto; overflow:auto }
+      .app { height:auto; min-height:100vh }
+      .main { display:block }
+      .chart-stage { flex:none; height:clamp(340px,50vh,600px) }
+      .sidebar { overflow:visible }
+    }
+    @media (max-width:760px) {
+      .brand, .toolbar, .controls { min-width:0; max-width:100% }
+      .topbar, .toolbar { padding:6px 8px }
+      .ticker-bar { order:1; width:100%; flex-wrap:nowrap; overflow-x:auto }
+      .tk-btn, button.btn { padding:5px 7px }
+      .cal-pop { position:fixed; left:10px; top:88px }
+      .tab-bar { flex-wrap:wrap; gap:4px }
+      .tab-group { max-width:100%; overflow-x:auto; white-space:nowrap }
+      .micro-popover { position:fixed; left:10px; top:15vh }
+      .gex-rail { flex-basis:40%; width:40% }
+      .gex-rail-head { overflow-x:auto }
+      .gex-rail-head > * { flex-shrink:0 }
+      #radarPanel { padding:7px 9px }
+      .rad-head { gap:5px; flex-wrap:wrap }
+      #radarPanel button { padding:5px 6px }
+      .rad-data { flex-wrap:wrap; gap:4px 8px; height:76px; min-height:76px; align-content:center }
+      #radGauge { order:1; max-width:none; flex-basis:100% }
+      #radClock, #radSource, #radDist { font-size:10px }
+      .rad-data b { font-size:11px }
+      #radDetail span { white-space:normal }
+      .chart-label { max-width:90%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+    }
   </style>
 </head>
 <body>
@@ -371,6 +428,7 @@
       <button class="btn" id="tf1d" onclick="setTimeframe('1d')">1D</button>
       <button class="btn" onclick="resetViewport()">重置视图</button>
 
+      <button class="btn active" id="btnRadar" hidden aria-pressed="true">☑ Radar</button>
       <button class="btn active" id="btnVwap" onclick="toggleOverlay('showVwap')">☑ VWAP</button>
       <button class="btn active" id="btnMagnet" onclick="toggleOverlay('showMagnet')">☑ 磁吸/墙位</button>
       <button class="btn active" id="btnGexRail" onclick="toggleOverlay('showGexRail')">☑ GEX侧栏</button>
@@ -400,6 +458,27 @@
 
   <div class="main">
     <div class="left-col">
+      <section id="radarPanel" hidden aria-label="SPX 日内参考带">
+        <div class="rad-head">
+          <strong><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="10" cy="10" r="8"/><circle cx="10" cy="10" r="4"/><path d="M10 10L17 3M10 0V4M0 10H4M10 16V20M16 10H20"/></svg> Radar</strong>
+          <div class="rad-modes" role="group" aria-label="锚点模式">
+            <button data-band="fixed" aria-pressed="true">固定</button>
+            <button data-band="rolling" aria-pressed="false">滚动</button>
+            <button data-band="manual" aria-pressed="false" title="查看本地 CLI 保存的版本">手动</button>
+          </div>
+          <span id="radClock"></span>
+          <button id="radMore" aria-expanded="false" aria-controls="radDetail">详情 ▾</button>
+        </div>
+        <div class="rad-data">
+          <div><b id="radWidth"></b><div id="radSource"></div></div>
+          <div id="radGauge" hidden>
+            <div class="rad-scale"><span id="radLower"></span><span id="radAnchor"></span><span id="radUpper"></span></div>
+            <div class="rad-track"><i id="radDot" hidden></i></div>
+          </div>
+          <div><b id="radStatus"></b><div id="radDist"></div></div>
+        </div>
+        <div id="radDetail" hidden><span id="radExtra"></span><span id="radEvents"></span></div>
+      </section>
       <div class="chart-stage" id="chartStage">
         <div class="chart-main" id="mainChartBox">
           <div class="chart-label" id="mainChartLabel">SPX · 1m K线 + VWAP + GEX磁吸 + ICT结构 + ⚡点火</div>
@@ -577,6 +656,270 @@ function playBeep(kind) {
   } catch (_) {}
 }
 
+// Radar is read-only. Keep the crosshair snapshot isolated from incoming live updates.
+const radar = {
+  enabled:true, mode:'fixed', key:'', day:'', history:false, versions:new Map(),
+  latest:null, cursor:null, past:null, initial:null, lookup:null, timer:null,
+  active:null, drawActive:null, scaleBand:null, segments:[]
+};
+const radEl = id => document.getElementById(id);
+const radNum = v => Number.isFinite(v) ? v.toFixed(2) : '—';
+const radTime = iso => formatChartTime(Date.parse(iso)/1000, false);
+const radSeconds = iso => radTime(iso) + ':' + String(new Date(iso).getUTCSeconds()).padStart(2,'0');
+function validRadar(data) {
+  return data?.session_date === radar.day && data.symbol === 'SPX' && Number.isFinite(Date.parse(data.as_of));
+}
+function visibleVersion(v, limit) {
+  return v?.quality === 'OK' && v.symbol === 'SPX' && v.session_date === radar.day &&
+    Date.parse(v.available_at) <= limit && Number.isFinite(v.lower) && Number.isFinite(v.upper) &&
+    v.lower < v.anchor_spot && v.anchor_spot < v.upper;
+}
+function rememberRadar(data) {
+  for (const v of [...(data.versions || []), data.fixed, data.rolling, data.manual]) {
+    if (visibleVersion(v, Date.parse(data.as_of))) radar.versions.set(v.version_id, v);
+  }
+}
+function updateRadar(state) {
+  const supported = state.mode === 'LIVE' && state.ticker === 'SPX' && opts.tf !== '1d' && state.session_date_et;
+  radEl('btnRadar').hidden = !supported;
+  const key = supported && radar.enabled ? [state.session_date_et, !!state.is_historical, opts.tf].join('/') : '';
+  const changed = key !== radar.key;
+  if (changed) {
+    radar.initial?.abort();
+    radar.lookup?.abort();
+    clearTimeout(radar.timer);
+    radar.versions.clear();
+    Object.assign(radar, { key, day:state.session_date_et, history:!!state.is_historical, latest:null,
+      cursor:null, past:null, initial:null, lookup:null, active:null, drawActive:null, scaleBand:null, segments:[] });
+    radEl('radarPanel').hidden = !key;
+    if (!key) {
+      radEl('radDot').hidden = true;
+      radEl('radGauge').title = '';
+    }
+  }
+  if (!key) return;
+  if (!radar.history) {
+    if (validRadar(state.radar)) radar.latest = state.radar;
+    else if (radar.latest?.status !== 'CLOSED') radar.latest = null;
+    if (radar.latest) rememberRadar(radar.latest);
+  }
+  if (changed) loadRadar(null);
+  if (radar.cursor === null) renderRadar();
+}
+async function loadRadar(time) {
+  const slot = time === null ? 'initial' : 'lookup';
+  const req = radar[slot] = new AbortController();
+  const query = new URLSearchParams({date:radar.day});
+  if (time !== null) query.set('as_of',new Date(time*1000).toISOString());
+  const timeout = setTimeout(() => req.abort(), 5000);
+  try {
+    const response = await fetch('/api/radar?' + query, {signal:req.signal, cache:'no-store'});
+    const data = await response.json();
+    if (!response.ok || req.signal.aborted || !validRadar(data)) return;
+    if (time === null) {
+      rememberRadar(data);
+      if (radar.history || data.status === 'CLOSED') radar.latest = data;
+    } else if (Date.parse(data.as_of) <= time*1000) radar.past = data;
+  } catch (_) {
+    // A missing archive must never interrupt Pulse or fall back to a newer snapshot.
+  } finally {
+    clearTimeout(timeout);
+    if (req === radar[slot]) {
+      radar[slot] = null;
+      if (radar.cursor === time) renderRadar();
+    }
+  }
+}
+function radarCursor(time) {
+  if (!radar.key) return;
+  if (!Number.isFinite(time)) time = null;
+  if (time === radar.cursor) return;
+  clearTimeout(radar.timer);
+  radar.lookup?.abort();
+  radar.lookup = radar.past = null;
+  radar.cursor = time;
+  if (time !== null) radar.timer = setTimeout(() => {
+    radar.timer = null;
+    loadRadar(time);
+  }, 110);
+  else radar.timer = null;
+  renderRadar();
+}
+function radarExpired(data) {
+  if (!data || radar.history || radar.cursor !== null || data.status === 'CLOSED') return false;
+  const age = Date.now() - Date.parse(data.as_of);
+  return age > 3000 || age < -3000;
+}
+function rollingEnd(v) {
+  // NY half hours coincide with UTC half hours in both EST and EDT.
+  const step = 30*60*1000;
+  return (Math.floor(Date.parse(v.scheduled_at)/step)+1)*step;
+}
+function slotExpired(v) {
+  return v?.mode === 'rolling' && !radar.history && radar.cursor === null &&
+    radar.latest?.status !== 'CLOSED' && Date.now() >= rollingEnd(v);
+}
+function renderRadar() {
+  const back = radar.cursor !== null;
+  const pending = back ? Boolean(radar.timer || radar.lookup) : Boolean(radar.initial);
+  const data = back ? radar.past : radar.latest;
+  const limit = data ? Date.parse(data.as_of) : 0;
+  const mode = radar.mode;
+  const v = visibleVersion(data?.[mode], limit) && !slotExpired(data[mode]) ? data[mode] : null;
+  radar.active = v;
+
+  // Keep Y-axis autoscale anchored to the session's current Radar band, never oscillating on crosshair hover/lookup.
+  const latestLimit = radar.latest ? Date.parse(radar.latest.as_of) : 0;
+  const latestV = visibleVersion(radar.latest?.[mode], latestLimit) && !slotExpired(radar.latest[mode]) ? radar.latest[mode] : null;
+  const prevScale = radar.scaleBand;
+  radar.scaleBand = latestV;
+
+  if (data) {
+    radar.segments = [...(back ? data.versions || [] : radar.versions.values())]
+      .filter(row => row.mode === mode && visibleVersion(row, limit))
+      .sort((a,b) => Date.parse(a.available_at)-Date.parse(b.available_at));
+    radar.drawActive = v;
+  } else if (back && pending) {
+    // Strictly causal preview from already-loaded versions (available_at <= cursor) to avoid canvas flicker while fetching.
+    const cursorMs = radar.cursor * 1000;
+    radar.segments = [...radar.versions.values()]
+      .filter(row => row.mode === mode && visibleVersion(row, cursorMs))
+      .sort((a,b) => Date.parse(a.available_at)-Date.parse(b.available_at));
+    const tail = radar.segments.length ? radar.segments[radar.segments.length - 1] : null;
+    radar.drawActive = tail && (mode !== 'rolling' || cursorMs < rollingEnd(tail)) ? tail : null;
+  } else {
+    radar.segments = [];
+    radar.drawActive = null;
+  }
+  if (prevScale?.version_id !== latestV?.version_id) refreshPriceScale();
+  else scheduleOverlayDraw();
+
+  const put = (id, text) => { radEl(id).textContent = text; };
+  const historical = radar.history || data?.status === 'CLOSED';
+  const stale = data?.status === 'STALE' || radarExpired(data);
+  const clock = back ? '回看 ' + formatChartTime(radar.cursor,false)
+    : data ? (historical ? '历史 ' : '截至 ') + radSeconds(data.as_of) : '';
+  put('radClock', clock && clock + ' ET');
+  radEl('radGauge').hidden = !v;
+  radEl('radDot').hidden = true;
+  radEl('radGauge').title = '';
+  for (const id of ['radSource','radStatus','radDist','radExtra','radEvents','radLower','radAnchor','radUpper']) put(id,'');
+  if (!v) {
+    put('radWidth', pending ? '正在读取本地归档…' : !data ? '参考带不可用' :
+      mode === 'manual' ? '暂无手动锚点' : mode === 'rolling' ? '本档滚动带缺失' : '暂无固定锚点');
+    put('radExtra', '只使用当时已发布的 SPX 版本。缺档不会自动补拉。');
+    radEl('radExtra').title = radEl('radExtra').textContent;
+    radEl('radEvents').title = '';
+    return;
+  }
+  const p = stale ? null : v.position;
+  const source = v.iv_source === 'WS_SPXW_PARITY_BLACK76' ? 'SPXW · WS' :
+    v.iv_source === 'SYNTHETIC_DEMO' ? '合成样本' : v.iv_source;
+  put('radWidth','±' + radNum(v.halfwidth) + ' 点  ·  ' + radNum(v.width_pct) + '%  ·  IV ' + radNum(v.iv_clock*100) + '%');
+  put('radSource',radTime(v.scheduled_at) + ' ET · ' + source + (mode === 'fixed' && data.midday_missing ? ' · 午间缺档' : ''));
+  put('radLower','0% · ' + radNum(v.lower));
+  put('radAnchor','50% · ' + radNum(v.anchor_spot));
+  put('radUpper',radNum(v.upper) + ' · 100%');
+  const side = {UPPER:'上轨外', LOWER:'下轨外', INSIDE:'带内'};
+  const breakout = {UNKNOWN:'分钟证据不足', UPPER:'上破确认', LOWER:'下破确认', NOT_CONFIRMED:'突破未确认'};
+  const state = breakout[v.breakout] || breakout.UNKNOWN;
+  if (p) {
+    const dot = radEl('radDot');
+    dot.hidden = false;
+    dot.classList.toggle('out', p.side !== 'INSIDE');
+    dot.style.left = Math.min(100,Math.max(0,p.position_pct)) + '%';
+    const location = p.spot === v.upper ? '触上轨' : p.spot === v.lower ? '触下轨' : side[p.side];
+    put('radStatus', location + ' · 占用 ' + radNum(p.used_pct) + '% · ' + state);
+    put('radDist','距上轨 ' + radNum(p.to_upper) + '  /  距下轨 ' + radNum(p.to_lower));
+  } else put('radStatus', stale ? '行情过期 · 暂停定位' : '无有效现价');
+  const quote = !stale && data.status !== 'CLOSED' ? data.live_straddle : null;
+  const extra = '生效 ' + radSeconds(v.available_at) + ' ET  ·  ' +
+    (p ? 'SPX ' + radNum(p.spot) + '  ·  位置 ' + radNum(p.position_pct) + '%  ·  ' : '') +
+    '锚定跨式 ' + radNum(v.straddle_mid) + '  ·  ' + (back || historical ? '当时' : '实时') +
+    '跨式 ' + radNum(quote?.straddle_mid) + '  ·  ' + source;
+  const actions = {TOUCH:'触及', BREAK:'突破', RETURN:'收回'};
+  const events = (v.events || []).filter(e => Date.parse(e.available_at) <= limit).map(e =>
+    radSeconds(e.available_at) + ' ' + actions[e.kind] + (e.side === 'UPPER' ? '上轨' : '下轨'));
+  put('radExtra', extra);
+  put('radEvents', events.join('   →   ') || '本档暂无已验证事件');
+  radEl('radExtra').title = extra;
+  radEl('radEvents').title = radEl('radEvents').textContent;
+  radEl('radGauge').title = extra + '\n' + radEl('radEvents').textContent;
+}
+function drawRadar(ctx, ts, candles, width, height) {
+  if (!radar.segments.length || !candles.length) return;
+  const step = opts.tf === '15m' ? 900 : opts.tf === '5m' ? 300 : 60;
+  const spacing = ts.options().barSpacing;
+  // Interpolate inside a candle, never round a publication back to the candle open.
+  const xAt = ms => {
+    const t = ms/1000;
+    const bar = candles.find(b => b.time + step > t);
+    if (!bar) return width;
+    const x = ts.timeToCoordinate(bar.time);
+    return x === null ? width : x + Math.max(0, t-bar.time)/step * spacing;
+  };
+  ctx.save();
+  radar.segments.forEach((v,i) => {
+    const start = Math.max(0,xAt(Date.parse(v.available_at)));
+    let end = radar.cursor === null ? Infinity : radar.cursor*1000;
+    const next = radar.segments[i+1];
+    if (next) end = Math.min(end, Date.parse(next.available_at));
+    if (v.mode === 'rolling') end = Math.min(end, rollingEnd(v));
+    const right = Math.min(width,xAt(end));
+    if (right <= start) return;
+    const active = v.version_id === (radar.drawActive || radar.active)?.version_id;
+    const levels = [v.upper,v.anchor_spot,v.lower];
+    const ys = levels.map(price => candleSeries.priceToCoordinate(price));
+    if (!ys.every(Number.isFinite)) return;
+    ctx.fillStyle = active ? 'rgba(160,132,244,.085)' : 'rgba(160,132,244,.04)';
+    ctx.fillRect(start,ys[0],right-start,ys[2]-ys[0]);
+    ys.forEach((y,j) => {
+      ctx.setLineDash(j === 1 ? [5,4] : []);
+      ctx.strokeStyle = active ? '#b79afa' : '#796a9d';
+      ctx.beginPath(); ctx.moveTo(start,y); ctx.lineTo(right,y); ctx.stroke();
+      if (!active || y < 0 || y > height || (j === 1 && Math.abs(ys[0]-ys[1]) < 17)) return;
+      const label = ['STR+','锚','STR−'][j] + (width > 460 ? '  ' + radNum(levels[j]) : '');
+      ctx.font = '600 11px -apple-system, sans-serif';
+      ctx.textBaseline = 'middle';
+      const w = Math.ceil(ctx.measureText(label).width) + 10;
+      if (right-start < w) return;
+      const center = Math.min(height-9, Math.max(9,y));
+      ctx.fillStyle = '#342b53';
+      ctx.fillRect(right-w,center-8,w,16);
+      ctx.fillStyle = '#e1d5ff';
+      ctx.fillText(label,right-w+5,center);
+    });
+  });
+  ctx.restore();
+}
+function initRadar() {
+  const button = radEl('btnRadar');
+  button.onclick = () => {
+    radar.enabled = !radar.enabled;
+    button.setAttribute('aria-pressed', String(radar.enabled));
+    button.classList.toggle('active', radar.enabled);
+    button.textContent = (radar.enabled ? '☑' : '☐') + ' Radar';
+    updateRadar(lastState);
+    refreshPriceScale();
+  };
+  const modes = document.querySelectorAll('[data-band]');
+  for (const item of modes) item.onclick = () => {
+    radar.mode = item.dataset.band;
+    for (const b of modes) b.setAttribute('aria-pressed',String(item === b));
+    renderRadar();
+  };
+  radEl('radMore').onclick = e => {
+    const detail = radEl('radDetail');
+    detail.hidden = !detail.hidden;
+    e.currentTarget.setAttribute('aria-expanded', String(!detail.hidden));
+    e.currentTarget.textContent = detail.hidden ? '详情 ▾' : '收起 ▴';
+  };
+  mainChart?.subscribeCrosshairMove(e => radarCursor(e.time));
+  setInterval(() => {
+    if (slotExpired(radar.active) || (radarExpired(radar.latest) && !radEl('radDot').hidden)) renderRadar();
+  }, 1000);
+}
+
 function buildCandleAutoscale(original) {
   if (customPriceRange && customPriceRange.maxValue > customPriceRange.minValue) {
     return {
@@ -586,6 +929,10 @@ function buildCandleAutoscale(original) {
   }
   const res = original();
   if (!res || !res.priceRange || opts.tf === '1d') return res;
+  if (radar.scaleBand) {
+    res.priceRange.minValue = Math.min(res.priceRange.minValue, radar.scaleBand.lower);
+    res.priceRange.maxValue = Math.max(res.priceRange.maxValue, radar.scaleBand.upper);
+  }
   if (opts.showGexRail && opts.gexFullRange) {
     let minV = res.priceRange.minValue;
     let maxV = res.priceRange.maxValue;
@@ -946,6 +1293,7 @@ function drawIctCanvas() {
     }
   }
 
+  drawRadar(ctx, ts, candles, plotW, plotH);
   if (opts.showIct) {
     const ict = lastState.ict || {};
     // Macro / Silver Bullet shading
@@ -1173,7 +1521,16 @@ function applyDefaultViewport(n) {
   if (!mainChart || !n) return;
   syncingRange = true;
   try {
-    if (opts.tf === '5m' || opts.tf === '15m' || opts.tf === '1d' || n <= 120) {
+    if (radar.key) {
+      // Leave room for the tags even on a narrow screen. Respect user zoom after reset.
+      const width = Math.max(120, radEl('mainChartBox').clientWidth-68);
+      const margin = width > 460 ? 98 : 48;
+      const count = opts.tf === '1m' ? Math.min(n, width < 460 ? 60 : 120) : n;
+      const range = {from:n-count-0.5, to:n-0.5+count*margin/(width-margin)};
+      for (const chart of [mainChart, flowChart, miniChart]) {
+        if (chart) chart.timeScale().setVisibleLogicalRange(range);
+      }
+    } else if (opts.tf === '5m' || opts.tf === '15m' || opts.tf === '1d' || n <= 120) {
       [mainChart, flowChart, miniChart].forEach((c) => {
         if (!c) return;
         try { c.timeScale().fitContent(); } catch (_) {}
@@ -1239,6 +1596,7 @@ function renderState(state) {
   }
   lastContextKey = ctxKey;
   lastState = state;
+  updateRadar(state);
   ensureHeatmapLoaded(opts.hmMetric);
 
   const tk = state.ticker || 'SPX';
@@ -2258,7 +2616,9 @@ async function reconstructHistory() {
 }
 
 function boot() {
+  if (window.matchMedia('(max-width:760px)').matches) toggleOverlay('showGexRail');
   initCharts();
+  initRadar();
   fetch('/api/state').then((r) => r.json()).then(renderState).catch(() => {});
   const es = new EventSource('/api/stream');
   es.addEventListener('state_full', (e) => renderState(JSON.parse(e.data)));
