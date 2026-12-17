@@ -445,6 +445,54 @@ class DeskStore:
             )
             self.conn.commit()
 
+    def load_events(
+        self,
+        session_date_et: str,
+        *,
+        kind: str | None = None,
+        ticker: str | None = None,
+    ) -> list[dict[str, Any]]:
+        tk = str(ticker).strip().upper() if ticker else None
+        with self._lock:
+            if kind is not None:
+                rows = self.conn.execute(
+                    "SELECT event_id, kind, ts_ms, payload FROM events WHERE session_date_et = ? AND kind = ? ORDER BY ts_ms ASC",
+                    (session_date_et, kind),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT event_id, kind, ts_ms, payload FROM events WHERE session_date_et = ? ORDER BY ts_ms ASC",
+                    (session_date_et,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            ev_id = str(row["event_id"] or "")
+            ev_kind = str(row["kind"] or "")
+            try:
+                payload = json.loads(row["payload"])
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if tk is not None:
+                if ev_kind == "RESONANCE":
+                    if not ev_id.startswith(f"RES-{tk}-"):
+                        continue
+                elif ev_kind == "PULSE":
+                    if ev_id.startswith("pulse-"):
+                        if tk != "SPX":
+                            continue
+                    elif not ev_id.startswith(f"{tk}-"):
+                        p_tk = str(payload.get("ticker") or "SPX").strip().upper()
+                        if p_tk != tk:
+                            continue
+                else:
+                    p_tk = str(payload.get("ticker") or "SPX").strip().upper()
+                    if p_tk != tk:
+                        continue
+            out.append(payload)
+        return out
+
     def close(self) -> None:
         with self._lock:
             self.conn.close()
@@ -543,6 +591,8 @@ class PulseDeskService:
         self.recent_tape: deque[dict[str, Any]] = deque(maxlen=80)
         self.generations: deque[dict[str, Any]] = deque(maxlen=420)  # ~35m of 5s frames
         self.cached_flow_orders: list[dict[str, Any]] = []
+        self._cached_resonance_signals: list[dict[str, Any]] = []
+        self._cached_micro_signals: list[dict[str, Any]] = []
         self._heatmap_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
         self.micro = MicrostructureEngine(is_index=True)
@@ -653,6 +703,33 @@ class PulseDeskService:
                 best_ts = dt
         return best_data
 
+    def _hydrate_saved_events(self, session_date_et: str, ticker: str) -> dict[str, int]:
+        """Load persisted RESONANCE / PULSE / MICRO events for offline review and restart continuity."""
+        saved_res = self.store.load_events(session_date_et, kind="RESONANCE", ticker=ticker)
+        saved_pulse = self.store.load_events(session_date_et, kind="PULSE", ticker=ticker)
+        saved_micro = self.store.load_events(session_date_et, kind="MICRO", ticker=ticker)
+
+        dedup_res: dict[tuple[int, str], dict[str, Any]] = {}
+        for r in saved_res:
+            if isinstance(r.get("time"), (int, float)) and r.get("direction"):
+                dedup_res[(int(r["time"]), str(r["direction"]))] = r
+        sorted_res = [dedup_res[k] for k in sorted(dedup_res, key=lambda item: (item[0], item[1]))]
+
+        with self._lock:
+            self._cached_resonance_signals = sorted_res
+            self._cached_micro_signals = saved_micro
+            if saved_pulse and not self.tracker.markers:
+                self.tracker.reset(session_date_et)
+                self.tracker.markers = list(saved_pulse)
+                self.tracker.logs = list(reversed(saved_pulse[-80:]))
+                if saved_pulse:
+                    self.latest_pulse = dict(saved_pulse[-1])
+        return {
+            "saved_resonance": len(sorted_res),
+            "saved_pulse": len(saved_pulse),
+            "saved_micro": len(saved_micro),
+        }
+
     def hydrate_local_session(
         self,
         session_date_et: str | None = None,
@@ -736,6 +813,8 @@ class PulseDeskService:
                 info["cached_pulse_markers"] = replay_info.get("markers_count", 0)
             except Exception:
                 pass
+        info.update(self._hydrate_saved_events(sess, tk))
+        self._seed_resonance_cursor()
         return info
 
     def backfill_session(
@@ -895,6 +974,7 @@ class PulseDeskService:
             except Exception:
                 pass
 
+        info.update(self._hydrate_saved_events(sess, tk))
         self._seed_resonance_cursor()
         return info
 
@@ -922,6 +1002,10 @@ class PulseDeskService:
                 sibling_bars_1m=(self._fresh_sibling_locked(datetime.now(timezone.utc)) if tk == "SPX" else None),
             )
             for r in signals:
+                self._notified_res_keys.add(f"{tk}:{sess}:{r['time']}:{r['direction']}")
+                if int(r["time"]) > self._last_notified_res_time:
+                    self._last_notified_res_time = int(r["time"])
+            for r in self._cached_resonance_signals:
                 self._notified_res_keys.add(f"{tk}:{sess}:{r['time']}:{r['direction']}")
                 if int(r["time"]) > self._last_notified_res_time:
                     self._last_notified_res_time = int(r["time"])
@@ -976,6 +1060,8 @@ class PulseDeskService:
             self.recent_tape.clear()
             self.generations.clear()
             self.cached_flow_orders = []
+            self._cached_resonance_signals = []
+            self._cached_micro_signals = []
             self._notified_res_keys.clear()
             self._last_notified_res_time = 0
             self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
@@ -2454,6 +2540,8 @@ class PulseDeskService:
                     "flow_bars_1m": list(self.flow_bars_1m),
                     "gex_live": dict(self.gex_live),
                     "cached_flow_orders": list(self.cached_flow_orders),
+                    "cached_resonance_signals": list(self._cached_resonance_signals),
+                    "cached_micro_signals": list(self._cached_micro_signals),
                 }
             self.mode = "DEMO"
             if self.radar is not None:
@@ -2470,6 +2558,8 @@ class PulseDeskService:
             self.recent_tape.clear()
             self.generations.clear()
             self.cached_flow_orders = []
+            self._cached_resonance_signals = []
+            self._cached_micro_signals = []
             self.micro.reset(sess)
             self.tracker.reset(sess)
 
@@ -2645,6 +2735,8 @@ class PulseDeskService:
                 self.flow_bars_1m = list(self._live_backup["flow_bars_1m"])
                 self.gex_live = dict(self._live_backup["gex_live"])
                 self.cached_flow_orders = list(self._live_backup.get("cached_flow_orders") or [])
+                self._cached_resonance_signals = list(self._live_backup.get("cached_resonance_signals") or [])
+                self._cached_micro_signals = list(self._live_backup.get("cached_micro_signals") or [])
                 self._live_backup = None
         self._seed_resonance_cursor()
         if self.tail_observer is not None:
@@ -2697,6 +2789,12 @@ class PulseDeskService:
             gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
             flow_cum = compute_cumulative_flow(flow_1m, step_sec=60)
             micro_snap = self.micro.snapshot()
+            if self._cached_micro_signals:
+                live_micro = list(micro_snap.get("signals") or [])
+                seen_micro = {(s.get("id"), s.get("ts_ms")) for s in live_micro}
+                merged_micro = [s for s in self._cached_micro_signals if (s.get("id"), s.get("ts_ms")) not in seen_micro] + live_micro
+                merged_micro.sort(key=lambda s: int(s.get("ts_ms") or 0))
+                micro_snap["signals"] = merged_micro
             nday_base = dict(self._nday_skew_baseline) if self._nday_skew_baseline else None
             if nday_base is not None:
                 micro_snap["nday_skew_baseline"] = nday_base
@@ -2717,6 +2815,14 @@ class PulseDeskService:
                 micro_signals=micro_snap.get("signals"),
                 sibling_bars_1m=(sib_bars if is_spx else None),
             )
+            if self._cached_resonance_signals:
+                merged_res: dict[tuple[int, str], dict[str, Any]] = {
+                    (int(r["time"]), str(r["direction"])): r
+                    for r in self._cached_resonance_signals
+                }
+                for r in resonance_signals:
+                    merged_res[(int(r["time"]), str(r["direction"]))] = r
+                resonance_signals = [merged_res[k] for k in sorted(merged_res, key=lambda item: (item[0], item[1]))]
             return {
                 "mode": self.mode,
                 "ticker": tk,

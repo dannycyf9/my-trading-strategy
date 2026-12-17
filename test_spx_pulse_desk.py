@@ -867,6 +867,39 @@ class TestPulseDesk(unittest.TestCase):
                         "volume": 100.0,
                     })
                 service.store.save_bars_1m(ds, bars, ticker="SPX")
+                res_ts = int((open_dt + timedelta(minutes=10)).timestamp())
+                service.store.save_event(
+                    f"RES-SPX-{ds}-{res_ts}-BULL",
+                    ds,
+                    "RESONANCE",
+                    res_ts * 1000,
+                    {
+                        "time": res_ts,
+                        "ts_ms": res_ts * 1000,
+                        "et_time": "09:40",
+                        "direction": "BULL",
+                        "tier": 3,
+                        "tags": ["▲买卖翻多", "▲承接吸收", "⚡多头点火"],
+                        "price": 6910.5,
+                        "high": 6911.0,
+                        "low": 6909.0,
+                        "label": "▲买卖翻多 · ▲承接吸收 · ⚡多头点火",
+                    },
+                )
+                service.store.save_event(
+                    "pulse-test-1",
+                    ds,
+                    "PULSE",
+                    res_ts * 1000,
+                    {"event_id": "pulse-test-1", "ts_ms": res_ts * 1000, "direction": "BULL", "label": "⚡ 多头点火", "spot": 6910.5},
+                )
+                service.store.save_event(
+                    f"micro-test-{res_ts * 1000}",
+                    ds,
+                    "MICRO",
+                    res_ts * 1000,
+                    {"id": "test_micro", "ts_ms": res_ts * 1000, "label": "微结构测试", "direction": "WATCH"},
+                )
                 arch = desk.ra.ResearchArchive(arch_dir)
                 try:
                     arch.append_records([{
@@ -896,9 +929,18 @@ class TestPulseDesk(unittest.TestCase):
                 info = service.hydrate_local_session(session_date_et=ds, ticker="SPX")
                 self.assertEqual(info["bars_loaded"], 15)
                 self.assertTrue(info["gex_loaded"])
+                self.assertEqual(info["saved_resonance"], 1)
+                self.assertEqual(info["saved_pulse"], 1)
+                self.assertEqual(info["saved_micro"], 1)
                 self.assertEqual(len(service.bars_1m), 15)
                 self.assertAlmostEqual(service.spot, 6914.5)
                 self.assertEqual(len(service.gex_live.get("strikes") or []), 2)
+                st = service.get_state()
+                self.assertEqual(len(st["resonance_signals"]), 1)
+                self.assertEqual(st["resonance_signals"][0]["direction"], "BULL")
+                self.assertEqual(len(st["pulse_markers"]), 1)
+                self.assertEqual(len(st["micro"]["signals"]), 1)
+                self.assertIn(f"SPX:{ds}:{res_ts}:BULL", service._notified_res_keys)
             finally:
                 service.store.close()
 
