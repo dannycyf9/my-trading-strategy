@@ -108,6 +108,57 @@ def finite_float(raw: Any, *, positive: bool = False, nonneg: bool = False) -> f
     return val
 
 
+def minute_grade(snapshot: dict) -> tuple[str, str]:
+    """Presentation only. Never mutate frozen evidence or promote an observed hint."""
+    m = next(iter((snapshot.get("minutes") or {}).values()), {})
+    obs = m.get("observed") or {}
+    secs = obs.get("distinct_source_seconds")
+    delay = finite_float(obs.get("max_delay_ms"), nonneg=True)
+    gap = finite_float(obs.get("max_gap_sec"), nonneg=True)
+    if snapshot.get("status") == "MISSED":
+        return "C", "错过观察窗口"
+    if type(secs) is not int or not 1 <= secs <= 60:
+        return "C", "无可用点位"
+    if (any(finite_float(obs.get(k), positive=True) is None
+            for k in ("sample_open", "sample_high", "sample_low", "sample_close"))
+            or finite_float(obs.get("range_pts"), nonneg=True) is None
+            or finite_float(obs.get("delta_pts")) is None):
+        return "C", "缺少有效价格"
+    issues = []
+    if secs < 60:
+        issues.append(f"缺 {60-secs} 秒")
+    if delay is None:
+        issues.append("延迟未知")
+    elif delay > MAX_DELAY_SEC * 1000:
+        issues.append(f"最大延迟 {delay/1000:.3f} 秒")
+    if len(m.get("epochs") or []) != 1:
+        issues.append("连接切换或代次未知")
+    if m.get("quality_class") == "UNAVAILABLE":
+        issues.append("采集断档")
+    if snapshot.get("status") not in ("STAGE_A_OBSERVED", "OBSERVED_PARTIAL"):
+        issues.append("检查点条件未满足")
+    if (not issues and m.get("verified_minute") is True and m.get("quality_class") == "VERIFIED_MINUTE"
+            and not m.get("unavailable_reasons") and snapshot["status"] == "STAGE_A_OBSERVED"):
+        return "A", "完整分钟"
+    start = parse_ts_utc(m.get("window_start_utc"))
+    first = parse_ts_utc(obs.get("first_source_ts"))
+    last = parse_ts_utc(obs.get("last_source_ts"))
+    edges = (start and first and last and 0 <= (first-start).total_seconds() < 1
+             and 59 <= (last-start).total_seconds() < 60)
+    if not edges:
+        issues.append("首秒或末秒缺失")
+    if gap is None or gap > 2:
+        issues.append("最大间隔未知" if gap is None else f"最大间隔 {gap:g} 秒")
+    reference = (
+        snapshot.get("status") == "OBSERVED_PARTIAL" and m.get("quality_class") == "OBSERVED_ONLY"
+        and not m.get("verified_minute") and len(m.get("epochs") or []) == 1
+        and edges and gap is not None and gap <= 2 and secs >= 57 and delay is not None and delay <= 5000
+        and (secs < 60 or delay > MAX_DELAY_SEC * 1000)
+        and all(r.startswith(("SECONDS_", "DELAY_")) for r in m.get("unavailable_reasons", []))
+    )
+    return ("B" if reference else "C"), "，".join(issues) or "未通过完整性检查"
+
+
 def safe_epoch(raw: Any, default: int = 0) -> int:
     if raw is None or isinstance(raw, bool):
         return default

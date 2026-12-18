@@ -16,7 +16,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from flow_strategy import parse_occ_symbol
-from tail_engine import MAX_DELAY_SEC, MAX_QUOTE_AGE_SEC, finite_float, parse_ts_utc
+from tail_engine import ALL_CHECKPOINTS, minute_grade, MAX_QUOTE_AGE_SEC, finite_float, parse_ts_utc
 from tail_stage_bc import VOTE_SPREAD_THRESHOLD
 from discord_notifier import (
     DeliveryError,
@@ -43,18 +43,33 @@ def _field(name: str, value: str) -> dict[str, Any]:
     return {"name": name, "value": value, "inline": False}
 
 
-def _minute_text(m: dict) -> str:
-    obs = m.get("observed") or {}
-    seconds = obs.get("distinct_source_seconds") or 0
-    if not seconds:
-        return "上一分钟没有收到可用的 SPX 点位。"
-    quality = "完整分钟" if m.get("verified_minute") else f"样本覆盖 {seconds}/60 秒"
-    text = (f"{quality} · SPX {obs['sample_open']:,.2f} → {obs['sample_close']:,.2f}\n"
-            f"净变动 {obs['delta_pts']:+.2f} 点 · 振幅 {obs['range_pts']:.2f} 点")
-    delay = obs.get("max_delay_ms")
-    if delay is not None and delay > 1000 * MAX_DELAY_SEC:
-        text += f" · 最大延迟 {delay/1000:.2f} 秒"
-    return text
+_GRADES = {"A": "🟢 A 完整", "B": "🟡 B 仅参考", "C": "🔴 C 不可用"}
+_DIRECTIONS = {"BULL": "偏多", "BEAR": "偏空", "NEUTRAL": "震荡"}
+
+
+def _minute_view(snap: dict) -> tuple[str, int, str, str]:
+    grade, reason = minute_grade(snap)
+    obs = next(iter((snap.get("minutes") or {}).values()), {}).get("observed") or {}
+    secs = obs.get("distinct_source_seconds") or 0
+    if snap.get("status") == "MISSED" or not isinstance(secs, int) or not 0 <= secs <= 60:
+        secs = 0
+    bl = (snap.get("stage_b") or {}).get("baseline") or {}
+    direction = None
+    if grade == "A" and bl.get("status") == "OK":
+        direction = bl.get("direction")
+    elif grade == "B":
+        direction = bl.get("observed_hint")
+    bias = _DIRECTIONS.get(direction, "")
+    text = _GRADES[grade]
+    if bias:
+        text += f" · {bias}"
+    delta = finite_float(obs.get("delta_pts"))
+    if grade != "C" and delta is not None:
+        text += f" {delta:+.2f} 点"
+    text += f" · {secs}/60 秒"
+    if grade != "A":
+        text += f" · {reason}"
+    return grade, secs, bias, text
 
 
 def _lottery(snap: dict, m: dict) -> tuple[dict | None, str]:
@@ -63,11 +78,11 @@ def _lottery(snap: dict, m: dict) -> tuple[dict | None, str]:
     if cid not in ("CP_51", "CP_55") or snap["status"] == "MISSED":
         return None, "未在指定窗口完成观察。"
     obs = m.get("observed") or {}
-    delay = finite_float(obs.get("max_delay_ms"), nonneg=True)
-    if not m.get("verified_minute") or obs.get("distinct_source_seconds") != 60 or delay is None or delay > MAX_DELAY_SEC * 1000:
-        if obs.get("distinct_source_seconds", 0) < 60:
-            return None, "上一分钟缺少部分点位，无法确认方向。"
-        return None, "行情延迟或连接中断，无法确认方向。"
+    grade, reason = minute_grade(snap)
+    if grade == "B":
+        return None, "方向仅供参考，只有 A 级分钟可筛选合约。"
+    if grade != "A":
+        return None, reason + "，跳过合约筛选。"
     sb = snap.get("stage_b") or {}
     bl = sb.get("baseline") or {}
     direction = bl.get("direction")
@@ -159,7 +174,12 @@ def build_tail_checkpoint_event(snap: dict[str, Any]) -> dict[str, Any]:
         event.update(embed_title=f"🏁 {label}｜SPX 收盘核对", embed_fields=[_field("收盘前最后点位", _close_text(snap))])
     else:
         m = (snap.get("minutes") or {}).get("m50" if cid == "CP_51" else "m54") or {}
-        move = _field("上一分钟怎么走", _minute_text(m))
+        grade, _, _, text = _minute_view(snap)
+        obs = m.get("observed") or {}
+        if grade != "C":
+            text += (f"\nSPX {obs['sample_open']:,.2f} → {obs['sample_close']:,.2f}"
+                     f" · 振幅 {obs['range_pts']:.2f} 点")
+        move = _field("上一分钟怎么走", text)
         pick, reason = _lottery(snap, m)
         wait = f"⚪ {label}｜SPX 观望 · 不选彩票"
         if not pick:
@@ -235,30 +255,37 @@ def build_tail_summary_event(summary: dict[str, Any]) -> dict[str, Any]:
     sess = str(summary["session_date_et"])
     ver = str(summary.get("version") or "tail")
     cps = summary.get("checkpoints") or []
-    verified_cnt = sum(
-        1 for c in cps
-        if c.get("checkpoint_id") != "CP_61"
-        and any(m.get("verified_minute") for m in (c.get("minutes") or {}).values())
-    )
-    missed_cnt = sum(1 for c in cps if c.get("status") == "MISSED")
+    by_id = {c["checkpoint_id"]: c for c in cps if c["checkpoint_id"] in ALL_CHECKPOINTS}
+    missed_cnt = sum(c.get("status") == "MISSED" for c in by_id.values())
     revs = summary.get("reversals") or []
     rev_cands = sum(1 for r in revs if r.get("event_kind") == "REVERSAL_CANDIDATE")
     rev_inv = sum(1 for r in revs if r.get("event_kind") == "REVERSAL_INVALIDATED")
-    cp_lines = []
-    for c in cps:
-        if c["checkpoint_id"] == "CP_61":
-            continue
-        bl = (c.get("stage_b") or {}).get("baseline") or {}
-        m = next(iter((c.get("minutes") or {}).values()), {})
-        secs = (m.get("observed") or {}).get("distinct_source_seconds", 0)
-        desc = "错过观察窗口" if c.get("status") == "MISSED" else f"数据不足（覆盖 {secs}/60 秒）"
-        if bl.get("status") == "OK":
-            desc = {"BULL": "偏多", "BEAR": "偏空", "NEUTRAL": "多空拉锯"}.get(bl.get("direction"), desc)
-        cp_lines.append(f"{c['label_et']} · {desc}")
+    counts = dict.fromkeys("ABC", 0)
+    covered = 0
+    sections = []
+    recap = []
+    for title, ids in (("第一段", ALL_CHECKPOINTS[:3]), ("第二段", ALL_CHECKPOINTS[3:-1])):
+        lines, biases = [], []
+        for cid in ids:
+            c = by_id.get(cid)
+            if not c:
+                continue
+            grade, secs, bias, text = _minute_view(c)
+            counts[grade] += 1
+            covered += secs
+            lines.append(f"**{c['label_et']}** · {text}")
+            if bias and (not biases or biases[-1] != bias):
+                biases.append(bias)
+        if lines:
+            sections.append(_field(title + " · 上一分钟观察", "\n".join(lines)))
+            recap.append(title + (" → ".join(biases) if biases else "无可用方向"))
 
     fields = [
-        _field("今天的数据够用吗", f"记录 {len(cps)}/8 个时点，错过 {missed_cnt} 个窗口。完整盘中分钟 {verified_cnt}/7。"),
-        _field("逐分钟方向观察", "\n".join(cp_lines) or "暂无盘中记录"),
+        _field("数据健康", f"记录 {len(by_id)}/8 个时点，错过 {missed_cnt} 个窗口。"
+               f"采样覆盖 {covered}/420 秒（{covered/420:.2%}）\n"
+               f"A 完整 {counts['A']} · B 仅参考 {counts['B']} · C 不可用 {counts['C']}"),
+        *sections,
+        _field("走势回顾（含 B 级参考）", "，".join(recap) or "暂无盘中记录"),
         _field("尾盘反转观察", f"发现 {rev_cands} 次，后续失效 {rev_inv} 次。"),
     ]
     ev = {
@@ -269,7 +296,7 @@ def build_tail_summary_event(summary: dict[str, Any]) -> dict[str, Any]:
         "strategy_version": ver,
         "embed_username": "SPX 尾盘观察 Bot",
         "embed_title": f"📊 SPX 尾盘观察日终汇总｜{sess}",
-        "embed_description": "纯研究质量与对照复盘，无真实或模拟交易账本记录。",
+        "embed_description": "时间为判定时点，方向描述此前一分钟。仅 A 级计入正式方向统计，B 级不选合约。",
         "embed_fields": fields,
         "embed_footer": f"{sess} · 方向观察，不计期权盈亏",
     }

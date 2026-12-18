@@ -10,7 +10,7 @@ import tempfile
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from tail_engine import PREVIEW_CHECKPOINTS, VERSION
+from tail_engine import PREVIEW_CHECKPOINTS, VERSION, minute_grade
 
 ET = ZoneInfo("America/New_York")
 
@@ -127,7 +127,7 @@ def render_checkpoint_card(snap: dict[str, Any]) -> str:
     bl = sb.get("baseline") or {}
     if cid != "CP_61":
         lines.append(f"- Stage B 预设基线：`{bl.get('direction') or 'UNAVAILABLE'}`（`{bl.get('status', 'UNAVAILABLE')}`"
-                     + (f"，未认证参考 `{bl.get('observed_hint')}`" if bl.get("status") != "OK" and bl.get("observed_hint") else "")
+                     + (f"，未认证参考 `{bl.get('observed_hint')}`" if minute_grade(snap)[0] == "B" and bl.get("observed_hint") else "")
                      + "）")
     if sb.get("comparison"):
         cmp_d = sb["comparison"]
@@ -238,6 +238,9 @@ def render_quality_report(
     for cp in checkpoints:
         m_items = list((cp.get("minutes") or {}).values())
         m_cls = m_items[0]["quality_class"] if m_items else "N/A"
+        if cp["checkpoint_id"] != "CP_61":
+            grade, reason = minute_grade(cp)
+            m_cls = f"{grade} · {reason} · {m_cls}"
         sp_st = (cp.get("straddle_space") or {}).get("status", "N/A")
         fl_st = (cp.get("flow_health") or {}).get("status", "N/A")
         dig = str(cp.get("input_digest_sha256") or "")[:10]

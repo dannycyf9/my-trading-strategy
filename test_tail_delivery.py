@@ -14,7 +14,7 @@ from discord_notifier import build_payload
 from nightwatch_stream import NightwatchStreamManager, SimpleWebSocketClient, WebSocketClosed
 from tail_discord import (TailDiscordDispatcher, build_tail_checkpoint_event,
                           build_tail_summary_event, enqueue_tail_outbox_conn)
-from tail_engine import evaluate_checkpoint
+from tail_engine import evaluate_checkpoint, minute_grade
 from tail_observer import TailObserverRuntime, TailObserverStore, _PendingQuotes
 
 DAY = "2026-12-16"
@@ -185,6 +185,60 @@ class TailDeliveryTests(unittest.TestCase):
             snap = checkpoint()
             snap[key].update(changes)
             self.assert_skip(snap)
+
+    def test_reference_is_display_only_even_with_full_coverage(self):
+        snap = checkpoint(False)
+        m = snap["minutes"]["m50"]
+        self.assertEqual(minute_grade(snap)[0], "A")
+        snap["status"] = "OBSERVED_PARTIAL"
+        m.update(verified_minute=False, quality_class="OBSERVED_ONLY",
+                 unavailable_reasons=["DELAY_3915MS_GT_2000MS"])
+        m["observed"]["max_delay_ms"] = 3915
+        snap["stage_b"]["baseline"].update(status="UNAVAILABLE", direction=None)
+        frozen = json.dumps(snap)
+        self.assert_skip(snap)
+        card = str(build_tail_checkpoint_event(snap)["embed_fields"])
+        for token in ("B 仅参考", "偏空", "60/60", "3.915 秒"):
+            self.assertIn(token, card)
+        self.assertEqual(json.dumps(snap), frozen)
+
+    def test_grade_boundaries_and_c_suppresses_hints(self):
+        snap = checkpoint()
+        snap["status"] = "OBSERVED_PARTIAL"
+        m = snap["minutes"]["m50"]
+        m.update(verified_minute=False, quality_class="OBSERVED_ONLY",
+                 unavailable_reasons=["SECONDS_57_OF_60", "DELAY_5000MS_GT_2000MS"])
+        obs = m["observed"]
+        obs.update(distinct_source_seconds=57, max_gap_sec=2, max_delay_ms=5000)
+        self.assertEqual(minute_grade(snap)[0], "B")
+        for key, bad in [("distinct_source_seconds", 56), ("max_delay_ms", 5001),
+                         ("max_gap_sec", 2.001), ("first_source_ts", obs["last_source_ts"]),
+                         ("last_source_ts", obs["first_source_ts"]), ("sample_high", None)]:
+            with self.subTest(key=key), patch.dict(obs, {key: bad}):
+                self.assertEqual(minute_grade(snap)[0], "C")
+                self.assert_skip(snap)
+                self.assertNotIn("偏多", str(build_tail_checkpoint_event(snap)))
+        for bad in [dict(epochs=[1, 2]), dict(quality_class="UNAVAILABLE"),
+                    dict(unavailable_reasons=["INDEX_GAP"])]:
+            with patch.dict(m, bad):
+                self.assertEqual(minute_grade(snap)[0], "C")
+        with patch.dict(snap, status="MISSED"):
+            self.assertEqual(minute_grade(snap)[0], "C")
+
+    def test_recap_orders_windows_and_excludes_close(self):
+        a, b = checkpoint(second=True), checkpoint(False)
+        b["status"] = "OBSERVED_PARTIAL"
+        m = b["minutes"]["m50"]
+        m.update(verified_minute=False, quality_class="OBSERVED_ONLY",
+                 unavailable_reasons=["SECONDS_59_OF_60"])
+        m["observed"].update(distinct_source_seconds=59, max_gap_sec=2)
+        b["stage_b"]["baseline"].update(status="UNAVAILABLE", direction=None)
+        close = dict(a, checkpoint_id="CP_61")
+        event = build_tail_summary_event(dict(session_date_et=DAY, checkpoints=[close, a, b]))
+        text = str(build_payload(event))
+        self.assertLess(text.index("15:51"), text.index("15:55"))
+        for token in ("119/420", "A 完整 1", "B 仅参考 1", "偏空 -8.00", "偏多 +8.00"):
+            self.assertIn(token, text)
 
     def test_close_and_recap_are_not_trade_cards(self):
         snap = checkpoint()
