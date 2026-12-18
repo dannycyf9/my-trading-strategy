@@ -106,6 +106,7 @@ def _validate(row, opened, closed):
         "opened_at_et": opened.isoformat(), "closed_at_et": closed.isoformat(),
         "close_day": closed.date().isoformat(), "dte": dte, "quantity": qty,
         "entry_ask_usd": ask, "exit_bid_usd": bid, "fees_usd": round(entry_fee + exit_fee, 2),
+        "right": row.get("right"), "gex_structure": row.get("gex_structure"),
         "pnl_usd": net, "quote_flags": flags, "keep": decisions(opened, dte),
     }
 
@@ -140,11 +141,11 @@ def _read(path, until, now):
     return trades, dict(sorted(excluded.items()))
 
 
-def _compare(rows):
+def compare_entries(rows, arms):
     days = sorted({r["close_day"] for r in rows})
-    daily = {day: dict.fromkeys(ARMS, 0) for day in days}
+    daily = {day: dict.fromkeys(arms, 0) for day in days}
     groups = {}
-    for arm in ARMS:
+    for arm in arms:
         kept = [r for r in rows if r["keep"][arm]]
         dropped = [r["pnl_usd"] for r in rows if not r["keep"][arm]]
         for r in kept:
@@ -164,7 +165,7 @@ def _compare(rows):
             ex_top2_usd=round(total - sum(winners[:2]), 2),
         )
     curve = []
-    running = dict.fromkeys(ARMS, 0)
+    running = dict.fromkeys(arms, 0)
     for day, amounts in daily.items():
         point = {"date_et": day}
         for arm, cents in amounts.items():
@@ -187,13 +188,13 @@ def build_report(state_dir, date_et, *, now=None):
     for r in rows:
         versions[(r["period"], r["strategy_version"])].append(r)
     sections = {
-        "history_all": _compare(history),
-        "history_quote_checked": _compare([r for r in history if not r["quote_flags"]]),
+        "history_all": compare_entries(history, ARMS),
+        "history_quote_checked": compare_entries([r for r in history if not r["quote_flags"]], ARMS),
     }
     for period in ("history", "forward"):
         keys = {v for p, v in versions if p == period} | {STRATEGY_VERSION}
         for version in sorted(keys):
-            section = _compare(versions[period, version])
+            section = compare_entries(versions[period, version], ARMS)
             if period == "forward":
                 d = section["paired_days"]
                 section["checkpoint"] = ("REVIEW_ONLY" if d >= 60 else "INTERIM" if d >= 20
@@ -222,7 +223,7 @@ def _num(value):
     return "—" if value is None else f"{value:,.2f}"
 
 
-def _table(section):
+def entry_table(section):
     lines = ["| 组 | 保留 / 跳过 | 有成交日 | 胜率 % | 净额 | 单笔期望 | PF | 回撤 | 压力净额 | 少亏 | 错失盈利 | 较 A |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for arm, s in section["groups"].items():
@@ -256,7 +257,7 @@ def render_markdown(report, *, brief=False):
         if not count:
             lines.append("暂无符合条件的已平仓样本。")
             continue
-        lines.extend(_table(section))
+        lines.extend(entry_table(section))
         if not brief:
             lines.extend(["", "| 组 | 双边费用 | 最差交易 | CVaR 95% | 去最大盈利 | 去两笔最大盈利 |",
                           "|---|---|---|---|---|---|"])

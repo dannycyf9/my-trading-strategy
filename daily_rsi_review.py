@@ -977,6 +977,8 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
     lines.append("")
     if report.get("flow_entry_abcd"):
         lines.extend(["## 五、Flow 开仓时间与 DTE 配对实验", "", report["flow_entry_abcd"]["markdown"]])
+    if report.get("s_tier"):
+        lines.extend(["## 六、GEX 入场与止损、Flow 方向、Pulse 锁利", "", report["s_tier"]["markdown"]])
     return "\n".join(lines)
 
 
@@ -1070,6 +1072,16 @@ def run_daily_rsi_review(
         report["flow_entry_abcd"] = {
             "status": "UNAVAILABLE", "promotion_ready": False,
             "markdown": f"实验不可用（{type(exc).__name__}），本日无对照结论。",
+        }
+
+    try:
+        import s_tier_review
+
+        report["s_tier"] = s_tier_review.run(st_dir, hub, target_date)
+    except Exception as exc:
+        report["s_tier"] = {
+            "status": "UNAVAILABLE", "promotion_ready": False,
+            "markdown": f"S 级实验不可用（{type(exc).__name__}），本日无对照结论。",
         }
 
     reviews_dir = hub / "rsi_reviews"

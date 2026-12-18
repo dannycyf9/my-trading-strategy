@@ -834,10 +834,16 @@
           }).join("");
       }
 
+      function researchComplete(p) {
+        return isLocal() && String(p.note || "").startsWith("[COMPLETE]");
+      }
+
       function renderRsi() {
         var list = (STATE.hub.rsi_proposals || []).filter(function (p) {
           if (STATE.rsiEngine !== "ALL" && p.engine !== STATE.rsiEngine) return false;
-          if (STATE.rsiStatus !== "ALL" && p.status !== STATE.rsiStatus && p.lifecycle_stage !== STATE.rsiStatus) return false;
+          if (STATE.rsiStatus === "COMPLETE") {
+            if (!researchComplete(p)) return false;
+          } else if (STATE.rsiStatus !== "ALL" && p.status !== STATE.rsiStatus && p.lifecycle_stage !== STATE.rsiStatus) return false;
           if (STATE.searchQuery) {
             var q = STATE.searchQuery.toLowerCase();
             var blob = [p.title, p.engine, p.target_file, p.hypothesis, p.suggested_change, p.note].join(" ").toLowerCase();
@@ -849,6 +855,7 @@
         var engines = ["ALL", "SPX_VERTICAL", "GEX_BUYER", "FLOW", "PULSE", "PULSE_T3"];
         var statuses = ["ALL", "OBSERVED", "HYPOTHESIS", "BACKTEST_CHECK", "HUMAN_APPROVED", "DEPLOYED", "POST_MONITOR", "CANDIDATE", "WATCHING", "IMPLEMENTED", "REJECTED"];
 
+        if (isLocal()) statuses.splice(1, 0, "COMPLETE");
         var subtitleHtml = isLocal()
           ? '把每日蒸馏提炼的新规则映射至 4 套量化引擎，所有状态变更需通过 <code>unittest + strategy_eval_gate.py</code> 样本外晋级门禁后才合入。'
           : '只读分享视图：展示 4 套引擎的策略演进提案与验证状态（仅本机可编辑）。';
@@ -883,6 +890,7 @@
               '<div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">' +
                 '<div><span class="tag ticker">' + esc(p.engine) + '</span> ' +
                   (p.target_file ? '<code>' + esc(p.target_file) + "</code> " : "") +
+                  (researchComplete(p) ? '<span class="tag status-IMPLEMENTED">✓ COMPLETE · 研究实现</span> ' : '') +
                   '<span class="tag">' + esc(p.coverage) + "</span> " +
                   '<span class="tier-badge tier-' + esc(p.evidence_tier) + '">' + esc(p.evidence_tier) + "</span>" +
                 '</div>' +
