@@ -353,6 +353,7 @@ def _compute_input_hash(report: dict[str, Any]) -> str:
         "session_date_et": report["session_date_et"],
         "cutoff_utc": report["cutoff_utc"],
         "status": report["status"],
+        "research_note": report.get("research_note"),
         "research_archive_status": (report.get("research_archive") or {}).get("status"),
         "engine_schemas": {
             eng: {

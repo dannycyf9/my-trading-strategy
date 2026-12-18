@@ -14,6 +14,8 @@ Read-only offline diagnostics; never submits broker orders.
 from __future__ import annotations
 
 import argparse
+import strategy_trials
+from market_calendar import is_nyse_trading_day
 import itertools
 import json
 import math
@@ -37,7 +39,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
         "capital_usd": 5000.0,
         "id_col": "id",
         "pnl_col": "realized_pnl_usd",
-        "fee_expr": "COALESCE(fees_usd, 0.0)",
+        "fee_expr": "fees_usd",
         "where": "status = 'CLOSED'",
         "qty_expr": "1",
     },
@@ -46,7 +48,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
         "capital_usd": 5000.0,
         "id_col": "id",
         "pnl_col": "realized_pnl_usd",
-        "fee_expr": "COALESCE(fees_usd, 0.0)",
+        "fee_expr": "fees_usd",
         "where": "status = 'CLOSED'",
         "qty_expr": "initial_qty",
     },
@@ -55,7 +57,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
         "capital_usd": 7500.0,
         "id_col": "position_id",
         "pnl_col": "net_pnl_usd",
-        "fee_expr": "COALESCE(entry_fee_usd, 0.0) + COALESCE(exit_fee_usd, 0.0)",
+        "fee_expr": "entry_fee_usd + exit_fee_usd",
         "where": "status = 'CLOSED' AND ledger = 'MAIN'",
         "qty_expr": "quantity",
     },
@@ -64,7 +66,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
         "capital_usd": 5000.0,
         "id_col": "id",
         "pnl_col": "realized_pnl_usd",
-        "fee_expr": "COALESCE(fees_usd, 0.0)",
+        "fee_expr": "fees_usd",
         "where": "status = 'CLOSED'",
         "qty_expr": "quantity",
     },
@@ -157,9 +159,11 @@ def load_ledger_trades(
             # Only SPX vertical and Pulse have an invariant one-contract quantity.
             qty_expr = "1" if ledger_name in ("spx_vertical", "pulse_t3") else "NULL"
         id_col = spec["id_col"] if spec["id_col"] in cols else "rowid"
+        provenance = ", ".join(c if c in cols else f"NULL AS {c}"
+                               for c in ("opened_at", "strategy_version", "params_hash"))
         query = (
             f"SELECT {id_col} AS pk_id, session_date_et, closed_at, {spec['pnl_col']} AS pnl_usd, "
-            f"{spec['fee_expr']} AS fees_usd, {qty_expr} AS qty "
+            f"{spec['fee_expr']} AS fees_usd, {qty_expr} AS qty, {provenance} "
             f"FROM positions WHERE {spec['where']} "
             f"ORDER BY closed_at ASC"
         )
@@ -173,15 +177,19 @@ def load_ledger_trades(
             closed_et = closed_dt.astimezone(ET)
             if cutoff_et is not None and closed_et >= cutoff_et:
                 continue
+            if r["pnl_usd"] is None or not math.isfinite(float(r["pnl_usd"])):
+                raise ValueError("missing or invalid realized PnL")
             pk_val = str(r["pk_id"])
             out.append({
+                "opened_at": r["opened_at"], "strategy_version": r["strategy_version"],
+                "params_hash": r["params_hash"],
                 "ledger": ledger_name,
                 "trade_id": f"{ledger_name}:{pk_val}",
                 "session_date_et": str(r["session_date_et"]),
                 "closed_at": closed_et.isoformat(),
                 "closed_date_et": closed_et.date().isoformat(),
-                "pnl_usd": float(r["pnl_usd"] or 0.0),
-                "fees_usd": float(r["fees_usd"] or 0.0),
+                "pnl_usd": float(r["pnl_usd"]),
+                "fees_usd": float(r["fees_usd"]) if r["fees_usd"] is not None else None,
                 "quantity": r["qty"],
             })
         out.sort(key=lambda tr: (tr["closed_at"], tr["session_date_et"]))
@@ -540,6 +548,7 @@ def evaluate_walkforward_folds(
     top_rationale = str(selection_rationale or "").strip()
     has_unverified_ledger = False
 
+    evidence_errors = []
     for idx, fold in enumerate(folds):
         if not isinstance(fold, dict):
             return _fail(f"fold_{idx + 1}_not_dict", fold_summaries)
@@ -622,6 +631,12 @@ def evaluate_walkforward_folds(
             if open_date is not None and realized_d < open_date:
                 return _fail(f"fold_{idx + 1}_trade_closed_before_open", fold_summaries)
 
+            if open_date is None:
+                evidence_errors.append("missing_session_date")
+            elif open_date < te_s:
+                return _fail(f"fold_{idx+1}_entry_before_test_window", fold_summaries)
+            if not is_nyse_trading_day(realized_d):
+                evidence_errors.append("non_trading_day")
             pnl_raw = t.get("pnl_usd")
             fee_raw = t.get("fees_usd")
             try:
@@ -663,7 +678,10 @@ def evaluate_walkforward_folds(
         sharpes.append(sr_ann)
         if fold_ok:
             pos_count += 1
+        if len(fold_dates) < 10:
+            evidence_errors.append("fold_under_10_days")
         fold_summaries.append({
+            "days": len(fold_dates),
             "fold": fold.get("fold", idx + 1),
             "strategy_version": strat_ver,
             "params_id": params_id or "custom",
@@ -702,14 +720,21 @@ def evaluate_walkforward_folds(
     )
     if passed and has_unverified_ledger:
         return _fail("unverified_trade_ledger", fold_summaries, diagnostic_only=True)
+    if len(seen_test_dates) < 60 or len(folds) < 3:
+        evidence_errors.append("insufficient_oos_days_or_folds")
+    short = bool(evidence_errors)
     return {
+        "error": evidence_errors[0] if short else None,
+        "diagnostic_only": short and passed,
+        "days": len(seen_test_dates),
+        "t_eff": compute_moments([r for _, _, r in aggregate_daily_pnl(pooled_trades, capital_usd)])["t_eff"],
         "mode": "TRUE_WALKFORWARD_OOS",
         "n_folds": len(folds),
         "min_folds_required": int(min_folds),
         "median_oos_sharpe_annual": med_sr,
         "positive_fold_ratio": pos_ratio,
         "pooled_oos": pooled_tail,
-        "passed": passed,
+        "passed": passed and not short,
         "folds": fold_summaries,
     }
 
@@ -777,6 +802,47 @@ def trade_tail_and_cost_metrics(
     }
 
 
+def _check_frozen_cohort(ledger, trades, folds, registry):
+    """Require the complete held-out subset of one independently loaded ledger."""
+    def evidence(t):
+        key, error, _, unknown = _canonical_trade_identity(t, expected_ledger=ledger)
+        if error or unknown:
+            raise ValueError("identity")
+        opened = parse_ts_tz_strict(t["opened_at"]).astimezone(ET)
+        closed = parse_ts_tz_strict(t["closed_at"]).astimezone(ET)
+        if (opened > closed or opened.date().isoformat() != t["session_date_et"]
+                or not is_nyse_trading_day(opened.date()) or not is_nyse_trading_day(closed.date())
+                or t.get("closed_date_et", closed.date().isoformat()) != closed.date().isoformat()):
+            raise ValueError("timestamps")
+        if not math.isfinite(float(t["fees_usd"])) or float(t["fees_usd"]) < 0:
+            raise ValueError("fees")
+        return key, (opened, closed, float(t["pnl_usd"]), float(t["fees_usd"]),
+                     _trade_quantity(t, ledger), t["strategy_version"], t["params_hash"])
+
+    try:
+        main = dict(evidence(t) for t in trades)
+        if len(main) != len(trades):
+            return "duplicate_main_identity"
+        cohort = {row[-2:] for row in main.values()}
+        if len(cohort) != 1:
+            return "mixed_main_versions_or_parameters"
+        spec = next(iter(cohort))
+        freeze = registry["frozen"].get(spec)
+        if not freeze or any(r[0].date() <= freeze for r in main.values()):
+            return "unregistered_or_pre_freeze"
+        for f in folds:
+            params = strategy_trials.fingerprint(f["selected_params"])
+            if (f["strategy_version"], params) != spec:
+                return "wrong_frozen_cohort"
+            lo, hi = (date.fromisoformat(f[k]) for k in ("test_start_date", "test_end_date"))
+            expected = {k: v for k, v in main.items() if lo <= v[1].date() <= hi}
+            if dict(evidence(t) for t in f["test_trades"]) != expected:
+                return "incomplete_or_mismatched_oos"
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return "unverified_provenance"
+    return None
+
+
 def evaluate_promotion_gate(
     ledger_name: str,
     trades: list[dict[str, Any]],
@@ -788,7 +854,10 @@ def evaluate_promotion_gate(
     oos_fold_results: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run offline diagnostic audit plus strict true-OOS promotion gate (Doc 07 + Doc 09)."""
-    eff_trials = max(1, int(n_trials))
+    registry = strategy_trials.family(ledger_name)
+    eff_trials = max(DEFAULT_PROMOTION_TRIALS, registry["count"], int(n_trials))
+    min_days = max(60, min_days)
+    extra_slippage_per_contract_usd = max(10.0, extra_slippage_per_contract_usd)
     main_error = None
     main_unverified = False
     normalized_trades = []
@@ -849,7 +918,13 @@ def evaluate_promotion_gate(
     cvar = tail_stats["cvar_95_usd"]
     med_oos = cpcv_stats["median_oos_sharpe_annual"]
 
+    provenance_error = "no_verified_folds"
+    if oos_eval and oos_eval.get("passed"):
+        folds = oos_fold_results if isinstance(oos_fold_results, list) else oos_fold_results["folds"]
+        provenance_error = _check_frozen_cohort(ledger_name, trades, folds, registry)
     gates = {
+        "G8_TRIAL_HISTORY": registry["complete"],
+        "G9_FROZEN_COHORT": provenance_error is None,
         "G0_MIN_DAYS": t_days >= min_days,
         "G1_POSITIVE_NET_AND_STRESSED": (
             tail_stats["total_net_pnl_usd"] > 0.0 and tail_stats["stressed_net_pnl_usd"] is not None
@@ -882,7 +957,8 @@ def evaluate_promotion_gate(
     elif not diag_ok:
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"
     elif gates["G6_TRUE_OOS_EVIDENCE"] and gates["G7_MAIN_PROVENANCE_AND_QUANTITY"]:
-        verdict = "PROMOTE_READY"
+        verdict = ("PROMOTE_READY" if gates["G8_TRIAL_HISTORY"] and not provenance_error
+                   else "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
     elif oos_eval is None or oos_eval.get("mode") == "UNVERIFIED_SUMMARY" or oos_eval.get("diagnostic_only") or (main_unverified and oos_eval.get("passed")):
         verdict = "DIAGNOSTIC_ONLY_NO_OOS_PROOF"
     else:
@@ -891,6 +967,8 @@ def evaluate_promotion_gate(
     return {
         "ledger": ledger_name,
         "verdict": verdict,
+        "trial_registry": {"count": registry["count"], "complete": registry["complete"]},
+        "provenance_error": provenance_error,
         "main_input_error": main_error or ("unverified_ledger_or_quantity" if main_unverified else None),
         "capital_usd": float(capital_usd),
         "min_days_required": int(min_days),
@@ -914,6 +992,8 @@ def _format_report(results: list[dict[str, Any]]) -> str:
             f"(days={ds['t_days']}/{res['min_days_required']}, t_eff={ds['t_eff']}, "
             f"trades={tc['closed_trades']}, trials={ds['n_trials']})"
         )
+        if not res["trial_registry"]["complete"]:
+            lines.append("  Trial history incomplete; diagnostic only.")
         stressed = tc["stressed_net_pnl_usd"]
         stress_text = f"${stressed:+.2f}" if stressed is not None else "unverified"
         lines.append(
@@ -938,6 +1018,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Offline anti-overfitting & DSR promotion gate evaluator")
     parser.add_argument("--ledger", choices=sorted(LEDGER_SPECS), help="single shadow ledger to audit")
     parser.add_argument("--all", action="store_true", help="audit all four shadow ledgers")
+    parser.add_argument("--oos", type=Path, help="Walk-forward evidence JSON for one ledger")
     parser.add_argument("--db", help="override SQLite DB path when auditing a single --ledger")
     parser.add_argument("--trials", type=int, default=DEFAULT_PROMOTION_TRIALS, help="independent parameter trials tested (N)")
     parser.add_argument("--min-days", type=int, default=60, help="minimum trading days required")
@@ -948,6 +1029,8 @@ def main() -> int:
     if not args.all and not args.ledger:
         parser.error("specify --all or --ledger <name>")
 
+    if args.all and args.oos:
+        parser.error("--oos requires a single ledger")
     targets = sorted(LEDGER_SPECS) if args.all else [args.ledger]
     results = []
     for name in targets:
@@ -960,6 +1043,7 @@ def main() -> int:
                 trades,
                 capital_usd=float(spec["capital_usd"]),
                 n_trials=max(1, int(args.trials)),
+                oos_fold_results=json.loads(args.oos.read_text()) if args.oos else None,
                 min_days=max(2, int(args.min_days)),
                 extra_slippage_per_contract_usd=max(0.0, float(args.extra_slippage)),
             )

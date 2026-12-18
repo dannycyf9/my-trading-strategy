@@ -2142,7 +2142,21 @@ class PulseDeskService:
                         and (now - self._latest_micro_at).total_seconds() <= 15.0
                     )
                     liq_shock = bool(micro_ok and self.latest_micro_frame.get("liq_withdrawal_shock"))
+                def audit_t3(reason):
+                    if self.archive_tap is None:
+                        return
+                    try:
+                        decided = datetime.now(timezone.utc)
+                        self.archive_tap.tap_decision(
+                            audit_id="lab:"+ev_id, engine="pulse_t3", ticker="SPX",
+                            session_date_et=sess, decided_at_utc=decided.isoformat(), status="T3_ENTRY_CHECK",
+                            payload=dict(direction=r["direction"], tier=r["tier"], first_visible_at=now.isoformat(),
+                                         stage=reason))
+                    except Exception:
+                        # Optional research must never interrupt the next signal.
+                        pass
                 if not (spot_fresh_now and latest_bar_ok):
+                    audit_t3("stale spot/bar")
                     print(json.dumps({
                         "status": "T3_SHADOW_SKIPPED",
                         "reason": "SPX spot or 1m bar stale/missing",
@@ -2153,12 +2167,13 @@ class PulseDeskService:
                     "liq_withdrawal_shock": liq_shock,
                     "liq_snapshot_available": micro_ok,
                 }
-                self._maybe_open_t3_shadow(
+                result = self._maybe_open_t3_shadow(
                     sig_for_t3,
                     session_date_et=sess,
                     now=now,
                     verify_live_freshness=True,
                 )
+                audit_t3("filled" if result else sig_for_t3.get("_lab_skip", "unknown"))
         return pending
 
     def _fetch_single_option_quote(self, symbol: str) -> dict[str, Any] | None:
@@ -2240,8 +2255,10 @@ class PulseDeskService:
                     json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": self.startup_quota_error or "quota/discover guard active"}, ensure_ascii=False),
                     flush=True,
                 )
+                res["_lab_skip"] = "quota"
                 return None
         if self.t3_book.open_position() is not None:
+            res["_lab_skip"] = "occupied"
             return None
         clock = now.astimezone(ET).time()
         bounds = nyse_session_boundaries(
@@ -2253,6 +2270,7 @@ class PulseDeskService:
         )
         end_h, end_m = bounds["entry_end_hm"]
         if clock < T3_ENTRY_START_ET or clock > dt_time(end_h, end_m):
+            res["_lab_skip"] = "entry_cutoff"
             return None
         effective_now_fn = now_fn if now_fn is not None else self.now_fn
         try:
@@ -2274,11 +2292,13 @@ class PulseDeskService:
             p_end_h, p_end_m = post_bounds["entry_end_hm"]
             if post_et.date().isoformat() != session_date_et or post_et.time() < T3_ENTRY_START_ET or post_et.time() > dt_time(p_end_h, p_end_m):
                 print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": "post-fetch entry window closed"}, ensure_ascii=False), flush=True)
+                res["_lab_skip"] = "entry_cutoff"
                 return None
             with self._lock:
                 post_rem = self._sync_runtime_quota_locked()
                 if not self.entries_allowed_by_quota or (post_rem is not None and post_rem < self.PULSE_MIN_QUOTA_REMAINING):
                     print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": self.startup_quota_error or "post-fetch quota guard active"}, ensure_ascii=False), flush=True)
+                    res["_lab_skip"] = "quota"
                     return None
                 if verify_live_freshness:
                     post_sec = int(post_now.timestamp())
@@ -2293,6 +2313,7 @@ class PulseDeskService:
                     )
                     if not (post_spot_ok and post_bar_ok and post_micro_ok):
                         print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": "post-fetch spot/bar/micro stale"}, ensure_ascii=False), flush=True)
+                        res["_lab_skip"] = "stale spot/bar"
                         return None
             opened = self.t3_book.open_from_signal(
                 res,
@@ -2304,6 +2325,7 @@ class PulseDeskService:
             )
         except (PulseT3BookError, ValueError, KeyError, TypeError) as exc:
             print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": str(exc)}, ensure_ascii=False), flush=True)
+            res["_lab_skip"] = str(exc)[:120]
             return None
         self._last_t3_mark_at = post_now
         print(json.dumps(opened, ensure_ascii=False), flush=True)

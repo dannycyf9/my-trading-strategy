@@ -412,9 +412,24 @@
       .sidebar-right { display: none; }
     }
     @media (max-width: 780px) {
-      .layout { grid-template-columns: 1fr; padding: 12px; }
+      .layout { grid-template-columns: minmax(0,1fr); padding: 12px; }
+      .topbar,.brand,.topbar-tools {flex-wrap:wrap;height:auto}
+      .topbar-tools {min-width:0;flex-basis:100%}
+      .search-wrap {min-width:0}
+      .sidebar-left {min-width:0}
       .sidebar-left { position: static; max-height: none; }
     }
+    .lab section {background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin:14px 0}
+    .lab h2 {font-size:17px;margin:0 0 12px}
+    .lab p,.lab small {color:var(--text-muted);line-height:1.75}
+    .lab small {display:block}
+    .lab .scroll {overflow:auto;max-height:360px}
+    .lab table {width:100%;font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums;border-collapse:collapse}
+    .lab td,.lab th {padding:10px 8px;text-align:right;border-bottom:1px solid var(--border)}
+    .lab tr>*:first-child {text-align:left}
+    .lab th {background:var(--card);position:sticky;top:0}
+    .lab summary {cursor:pointer;padding:8px 0}
+    .lab select {background:var(--bg);color:var(--text);padding:6px;border-radius:6px}
   </style>
 </head>
 <body>
@@ -570,6 +585,7 @@
           { id: "rsi", label: "RSI 引擎优化看板", badge: String((hub.rsi_proposals || []).length) },
         ];
 
+        if (isLocal()) items.push({id:"lab", label:"策略研究", badge:"LAB"});
         document.getElementById("main-nav").innerHTML = items.map(function (it) {
           var cls = "nav-item" + (STATE.view === it.id ? " active" : "");
           var badge = it.badge ? '<span class="count-badge">' + esc(it.badge) + "</span>" : "";
@@ -966,6 +982,65 @@
         });
       }
 
+      async function renderLab(pane) {
+        pane.textContent = "正在读取本地研究报告…";
+        let r;
+        try {
+          const res = await fetch("/api/strategy-lab", {cache:"no-store"});
+          r = await res.json();
+          if (!res.ok || !r.engines) throw Error();
+        } catch {
+          if (STATE.view==="lab") pane.textContent="暂无本地报告，请先运行 strategy_lab.py --date YYYY-MM-DD";
+          return;
+        }
+        if (STATE.view!=="lab") return;
+        const entries=Object.entries, engines=Object.values(r.engines);
+        const fmt=x=>Number.isFinite(x)?x.toFixed(2):"—";
+        const name=k=>esc(r.engines[k].label);
+        const table=(heads,rows)=>'<div class="scroll"><table><thead><tr>'+heads.split("|").map(h=>'<th>'+esc(h)+'</th>').join("")+
+          '</tr></thead><tbody>'+rows.map(cells=>'<tr>'+cells.map(c=>'<td>'+c+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>';
+        const card=(title,body)=>'<section><h2>'+title+'</h2>'+body+'</section>';
+        const details=(title,body)=>'<details><summary>'+esc(title)+'</summary>'+body+'</details>';
+        const windows=v=>[5,15,30,60].map(h=>{
+          const x=v[h], color=x.mean_bp>0?"var(--emerald)":x.mean_bp<0?"var(--rose)":"inherit";
+          return '<b style="color:'+color+'">'+fmt(x.mean_bp)+'</b><small>'+x.valid+'/'+x.total+'</small>';
+        });
+        function draw(group,unit) {
+          const rows=engines.map(e=>[esc(e.label),...windows(e[group])]);
+          const comp=engines.map(e=>{
+            const x=e[group]["15"];
+            return [esc(e.label),x.matched+"/"+x.valid,x.paired_days,fmt(x.matched_bp),fmt(x.control_bp),fmt(x.excess_bp),x.ci95?x.ci95.map(fmt).join(" ~ "):"—"];
+          });
+          pane.innerHTML='<div class="lab"><small>RESEARCH / 01 · '+esc(r.date_et)+' ET</small><h1>策略研究</h1>'+
+            '<p>累计探索与前向样本 · '+esc(r.forward)+' 起前向观察 · 仅诊断，暂停晋级。缺少当时候选链与可用资金路径，随机期权收益不可估。</p>'+
+            card("方向收益 · bp",'<select aria-label="样本组" id="lab-group"><option value="opened">已平仓 · 开仓时点代理</option><option value="rejected">拒绝且可追溯</option><option value="all_signals">合并观察</option></select>'+
+              table("引擎|5 分钟|15 分钟|30 分钟|60 分钟",rows)+
+              '<small>按日等权，正值代表标的顺向。下方为覆盖笔数 / 样本数。</small>'+
+              details("按阶段和版本拆分",table("阶段 / 版本 / 样本|5m|15m|30m|60m",engines.flatMap(e=>entries(e.groups).map(([k,v])=>[esc(e.label+" · "+k),...windows(v)])))))+
+            card("15 分钟 · 匹配对照",table("引擎|配对 / 覆盖|天数|观察 bp|随机 bp|超额 bp|95% 区间",comp)+
+              '<small>同日同半小时内非重叠起点，有放回抽取 500 次。至少 5 个配对日才展示日级区间。</small>')+
+            card("成本敏感度 · USD",'<select aria-label="盈亏口径" id="lab-unit"><option value="total">累计</option><option value="each">每笔</option></select>'+
+              table("引擎|笔数|前向日|原账本|统一费用|压力|试验下限",engines.map(e=>[esc(e.label),e.trades,e.forward_days,
+                ...["original","standard","stress"].map(k=>fmt(unit==="each"?e.costs[k]/e.trades:e.costs[k])),e.trials]))+
+              details("方向有利但仍亏损 · "+r.losses.length+" 笔",table("日期|引擎|标的|15m bp|净额|退出",r.losses.map(x=>[esc(x.day),name(x.engine),esc(x.ticker),fmt(x.bp),fmt(x.costs.original),esc(x.reason)]))))+
+            card("入场漏斗与退出",engines.map(e=>details(e.label, '<p>'+entries(e.funnel).map(([k,v])=>esc(k)+" "+v).join(" · ")+'</p>'+
+              table("退出原因|笔数|原账本|退出后 15m 覆盖|顺向 bp",entries(e.exits).map(([k,x])=>[esc(k),x.n,fmt(x.original),x.post_n,fmt(x.post_bp)])))).join("")+
+              '<small>通过检查不代表开仓。缺时间证据的拒绝只计入漏斗。</small>')+
+            card("组合观察 · 仅已平仓",table("ET|净额|峰值风险估算|同向重叠分钟",entries(r.portfolio.daily).sort().reverse().map(([d,x])=>[esc(d),fmt(x.original),fmt(x.max_risk)+(x.partial?" *":""),fmt(x.overlap_sec/60)]))+
+              details("共同平仓日相关性",table("组合|共同日|相关性",r.portfolio.pairs.map(x=>[name(x.a)+" / "+name(x.b),x.n,fmt(x.correlation)])))+
+              '<small>* 风险证据不全。无净 Delta 估值。</small>')+
+            card("影子对照",'<p>Flow O2 配对 '+(r.o2.paired??"—")+'/'+(r.o2.closed_main??"—")+' · ICT 启用 '+r.ict_enabled+'/'+r.flow_n+'</p>'+
+              entries(r.comparisons).map(([k,v])=>details(k,table("分组|平仓|相对 A|压力净额",entries(v).map(([a,x])=>[esc(a),x.closed_trades,fmt(x.delta_vs_a_usd),fmt(x.stressed_net_pnl_usd)])))).join(""))+
+            card("SPX 强平时间 · 补数估算",table("ET|交易日|缺分钟|缺腿报价点",r.spx_budget.map(x=>[esc(x.flat),x.sessions,x.missing_bars,x.missing_units]))+
+              '<small>只查索引，尚未核验可成交性，未发出补数请求。</small>')+
+            '<p>'+esc(Object.keys(r.warnings).join(" · "))+'</p></div>';
+          const a=pane.querySelector("#lab-group"), b=pane.querySelector("#lab-unit");
+          a.value=group; b.value=unit;
+          a.onchange=b.onchange=()=>draw(a.value,b.value);
+        }
+        draw("opened","total");
+      }
+
       function renderAll() {
         if (!STATE.hub) return;
         renderNav();
@@ -973,6 +1048,7 @@
         if (STATE.view === "daily") pane.innerHTML = renderDaily();
         else if (STATE.view === "playbook") pane.innerHTML = renderPlaybook();
         else if (STATE.view === "rsi") pane.innerHTML = renderRsi();
+        else if (STATE.view === "lab" && isLocal()) renderLab(pane);
         else pane.innerHTML = renderOverview();
         bindViewEvents();
         renderRightRail();

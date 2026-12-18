@@ -71,7 +71,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertGreater(res_diag["cpcv_oos"]["positive_oos_ratio"], 0.8)
         self.assertFalse(res_diag["gates"]["G6_TRUE_OOS_EVIDENCE"])
 
-        # True walk-forward OOS proof (with train/test split boundaries, version, and costs) upgrades verdict
+        # Unverified legacy folds including weekends cannot promote
         wf_folds = []
         for idx in range(3):
             sl = good_trades[idx * 20:(idx + 1) * 20]
@@ -94,8 +94,8 @@ class StrategyEvalGateTests(unittest.TestCase):
             min_days=60,
             oos_fold_results=wf_folds,
         )
-        self.assertEqual(res_good["verdict"], "PROMOTE_READY")
-        self.assertTrue(res_good["gates"]["G6_TRUE_OOS_EVIDENCE"])
+        self.assertEqual(res_good["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
+        self.assertFalse(res_good["gates"]["G6_TRUE_OOS_EVIDENCE"])
         self.assertEqual(res_good["true_oos"]["mode"], "TRUE_WALKFORWARD_OOS")
 
         # Insufficient sample (< min_days) reports INSUFFICIENT_SAMPLE
@@ -378,7 +378,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertEqual(evaluate_walkforward_folds(overlap_folds).get("error"), "fold_2_overlapping_test_windows")
 
         # T1-02c: Mixed strategy_version or mixed params_id without selection_rationale rejects;
-        # valid overnight trade closing inside test window with uniform version + rationale passes
+        # opening before the test window invalidates an otherwise positive fold
         good_disjoint = [
             {
                 **paradox_folds[0],
@@ -402,6 +402,8 @@ class StrategyEvalGateTests(unittest.TestCase):
                 ],
             },
         ]
+        self.assertIn("entry_before_test_window", evaluate_walkforward_folds(good_disjoint)["error"])
+        good_disjoint[0]["test_trades"][0]["session_date_et"] = "2026-04-06"
         mixed_ver = [dict(good_disjoint[0]), dict(good_disjoint[1], strategy_version="spx_v2.4"), dict(good_disjoint[2])]
         self.assertEqual(evaluate_walkforward_folds(mixed_ver).get("error"), "mixed_strategy_version_in_cohort")
 
@@ -413,7 +415,8 @@ class StrategyEvalGateTests(unittest.TestCase):
             for i, f in enumerate(mixed_params_no_rat)
         ]
         wf_ok = evaluate_walkforward_folds(mixed_params_with_rat, capital_usd=5000.0)
-        self.assertTrue(wf_ok["passed"])
+        self.assertFalse(wf_ok["passed"])
+        self.assertEqual(wf_ok["error"], "fold_under_10_days")
         self.assertEqual(wf_ok["pooled_oos"]["total_net_pnl_usd"], 525.0)
 
     def test_u1_01_and_u1_02_trade_id_dedup_mandatory_closed_at_and_param_conflict(self) -> None:
@@ -481,7 +484,7 @@ class StrategyEvalGateTests(unittest.TestCase):
 
         valid_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
         ok_res = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=valid_folds)
-        self.assertEqual(ok_res["verdict"], "PROMOTE_READY")
+        self.assertEqual(ok_res["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
 
         # 2. U1-01: Missing trade_id/id -> diagnostic_only=True -> DIAGNOSTIC_ONLY_NO_OOS_PROOF
         no_id_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
@@ -496,7 +499,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         # U1-01b: Integer id=0 must NOT be treated as missing, while bool id must be rejected
         zero_id_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
         zero_id_folds[0]["test_trades"][0]["id"] = 0
-        self.assertTrue(evaluate_walkforward_folds(zero_id_folds, capital_usd=5000.0)["passed"])
+        self.assertEqual(evaluate_walkforward_folds(zero_id_folds, capital_usd=5000.0)["days"], 60)
         bool_id_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
         bool_id_folds[0]["test_trades"][0]["id"] = False
         self.assertEqual(evaluate_walkforward_folds(bool_id_folds, capital_usd=5000.0)["error"], "fold_1_missing_trade_id")
@@ -514,12 +517,12 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertEqual(dup_across_gate["true_oos"]["error"], "fold_3_duplicate_trade_id")
         self.assertEqual(dup_across_gate["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
 
-        # Multiple distinct trades realized on the same date with unique IDs still pass
+        # Multiple distinct trades realized on the same date with unique IDs still require sufficient OOS days
         same_day_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
         same_day_folds[0]["test_trades"][1]["session_date_et"] = same_day_folds[0]["test_trades"][0]["session_date_et"]
         same_day_folds[0]["test_trades"][1]["closed_at"] = same_day_folds[0]["test_trades"][0]["session_date_et"] + "T14:00:00-05:00"
         same_day_res = evaluate_promotion_gate("spx_vertical", base_trades, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=same_day_folds)
-        self.assertEqual(same_day_res["verdict"], "PROMOTE_READY")
+        self.assertEqual(same_day_res["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
 
         # 4. U1-02: Missing closed_at -> DIAGNOSTIC_ONLY_NO_OOS_PROOF (must NOT fall back to session_date_et/closed_date_et)
         no_closed_folds = [_make_fold(idx, base_trades[idx * 20:(idx + 1) * 20]) for idx in range(3)]
@@ -619,7 +622,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertEqual(gex_dup["true_oos"]["error"], "fold_2_duplicate_trade_id")
         self.assertEqual(gex_dup["verdict"], "REJECT_OVERFIT_OR_NEGATIVE")
 
-        # Legitimate distinct trades on the same realized day with unique IDs still pass
+        # Legitimate distinct trades on the same realized day with unique IDs still require sufficient OOS days
         spx_win_folds = [
             _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)]),
             _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)]),
@@ -636,7 +639,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         })
         self.assertEqual(
             evaluate_promotion_gate("spx_vertical", main_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=spx_win_folds)["verdict"],
-            "PROMOTE_READY",
+            "DIAGNOSTIC_ONLY_NO_OOS_PROOF",
         )
 
         pulse_curve = [dict(t, ledger="pulse_t3") for t in main_curve]
@@ -674,7 +677,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertEqual(res_unattr["true_oos"]["error"], "unverified_trade_ledger")
         self.assertEqual(res_unattr["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
 
-        # Pure pulse_t3 folds promote cleanly
+        # Same-ledger folds still need sufficient test days
         pulse_ok = [
             _v1_fold(0, [("2026-04-06", 30.0), ("2026-04-07", 40.0)], ledger="pulse_t3"),
             _v1_fold(1, [("2026-04-13", 30.0), ("2026-04-14", 40.0)], ledger="pulse_t3"),
@@ -686,7 +689,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         self.assertIn("mismatch", wrong_main["main_input_error"])
         self.assertEqual(
             evaluate_promotion_gate("pulse_t3", pulse_curve, capital_usd=5000.0, n_trials=4, min_days=60, oos_fold_results=pulse_ok)["verdict"],
-            "PROMOTE_READY",
+            "DIAGNOSTIC_ONLY_NO_OOS_PROOF",
         )
 
 
@@ -714,7 +717,7 @@ class StrategyEvalGateTests(unittest.TestCase):
         def gate(oos, curve=main):
             return evaluate_promotion_gate("gex_buyer", curve, oos_fold_results=oos)
 
-        self.assertEqual(gate(folds)["verdict"], "PROMOTE_READY")
+        self.assertEqual(gate(folds)["verdict"], "DIAGNOSTIC_ONLY_NO_OOS_PROOF")
         self.assertEqual(gate(folds, [dict(t, ledger="flow") for t in main])["verdict"],
                          "REJECT_OVERFIT_OR_NEGATIVE")
         for layer in ("wrapper", "fold", "trade"):

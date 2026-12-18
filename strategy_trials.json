@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "metric": "paired_after_cost_pnl_usd",
+  "expected_improvement": ">0 after stress",
+  "history": [{"date":"2026-12-18","source":"ADR-017/024/025 + local review","scope":"partial historical reconstruction"}],
+  "families": {
+    "flow": {
+      "complete": false,
+      "experiments": [
+        {"version":"flow-gex-1.0","frozen":null,"hypothesis":"旧版","evaluated":["baseline"]},
+        {"version":"flow-gex-ict-1.2","frozen":"2026-12-14","hypothesis":"复用日内资金","evaluated":["baseline"]},
+        {"version":"ADR-024","frozen":"2026-12-17","hypothesis":"时间和期限过滤","evaluated":["B","C","D"]},
+        {"version":"ADR-025","frozen":"2026-12-18","hypothesis":"无序结构方向过滤","evaluated":["B","C","D"]},
+        {"version":"O2","frozen":null,"hypothesis":"15% 后保护 4%","evaluated":["B"]},
+        {"version":"ICT-shadow","frozen":"2026-12-14","hypothesis":"结构衰竭，未获有效样本","evaluated":[]}
+      ]
+    },
+    "gex_buyer": {
+      "complete": false,
+      "experiments": [
+        {"version":"pre-c83003d","frozen":null,"hypothesis":"两次确认","evaluated":["baseline"]},
+        {"version":"c83003d","frozen":"2026-12-11","hypothesis":"一次锁利确认","evaluated":["baseline"]},
+        {"version":"ADR-025","frozen":"2026-12-18","hypothesis":"评分、期限、真空挤压过滤和初始止损","evaluated":["B","C","D","E","next_bid"]}
+      ]
+    },
+    "spx_vertical": {
+      "complete": false,
+      "experiments": [
+        {"version":"pre-c83003d","frozen":null,"hypothesis":"原始缓冲","evaluated":["baseline"]},
+        {"version":"c83003d","frozen":"2026-12-11","hypothesis":"扩大失效缓冲","evaluated":["baseline"]}
+      ]
+    },
+    "pulse_t3": {
+      "complete": false,
+      "experiments": [
+        {"version":"pre-c83003d","frozen":null,"hypothesis":"历史分桶","evaluated":["baseline","z0.8","ask20"]},
+        {"version":"c83003d","frozen":"2026-12-11","hypothesis":"限制追价和权利金","evaluated":["baseline"]},
+        {"version":"ADR-025","frozen":"2026-12-18","hypothesis":"逐笔锁利，暂无可核验收益","evaluated":[]}
+      ]
+    }
+  }
+}

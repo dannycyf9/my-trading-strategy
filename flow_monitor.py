@@ -502,6 +502,8 @@ def run_flow_scan_cycle(
         conv = classify_flow_conviction(alert)
         base_log: dict[str, Any] = {
             "ts_et": et.isoformat(),
+            "first_visible_at": received.isoformat(),
+            "strategy_version": STRATEGY_VERSION,
             "session_date_et": session,
             "aggregate_id": alert.aggregate_id,
             "ticker": alert.ticker,

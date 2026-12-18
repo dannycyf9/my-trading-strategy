@@ -1553,11 +1553,57 @@ function resetViewport() {
   refreshPriceScale();
 }
 
+// Price-only repair. Never mutate the stream, indicators or trading inputs.
+const localSessions = new Map();
+function cachedCandles(payload, day, step, firstMinute, cutoff) {
+  const data = payload.day;
+  if (data?.date !== day || data.mode !== 'forward' || !Array.isArray(data.bars)) return [];
+  const buckets = new Map();
+  for (const b of data.bars) {
+    if (!b?.end_et?.startsWith(day+'T') || !Array.isArray(b.ohlc) || b.ohlc.length !== 4) continue;
+    const end = Date.parse(b.end_et)/1000;
+    if (!Number.isFinite(end) || end%300 || !(end<=cutoff) || end-300 >= firstMinute ||
+        b.end_hm <= '09:30' || b.end_hm > data.close_hm) continue;
+    const [open,high,low,close] = b.ohlc;
+    if (!b.ohlc.every(x=>Number.isFinite(x) && x>0) || low>Math.min(open,close) || high<Math.max(open,close)) continue;
+    buckets.set(end-300,{open,high,low,close});
+  }
+  const out = [];
+  for (const [time, bar] of buckets) {
+    if (time%step) continue;
+    const parts = step===300 ? [bar] : [bar,buckets.get(time+300),buckets.get(time+600)];
+    if (!parts.every(Boolean)) continue;
+    out.push({time,open:bar.open,close:parts.at(-1).close,high:Math.max(...parts.map(x=>x.high)),
+      low:Math.min(...parts.map(x=>x.low)),cacheOnly:true});
+  }
+  return out;
+}
+
 function getActiveCandles(state) {
   if (opts.tf === '1d') return state.bars_1d || [];
-  if (opts.tf === '15m') return state.bars_15m || [];
-  if (opts.tf === '5m') return state.bars_5m || [];
-  return state.bars_1m || [];
+  if (opts.tf === '1m') return state.bars_1m || [];
+  const live = (opts.tf==='5m'?state.bars_5m:state.bars_15m) || [];
+  if (state.mode!=='LIVE' || state.ticker!=='SPX' || state.is_historical ||
+      !(state.bar_health?.missing_at_load>0)) return live;
+  const day = state.session_date_et;
+  if (!localSessions.has(day)) {
+    localSessions.set(day,null);
+    fetch('/api/forecast/v2?mode=forward&date='+encodeURIComponent(day),{cache:'no-store'})
+      .then(r=>r.json()).then(data=>{
+        localSessions.set(day,data);
+        if (lastState?.session_date_et===day && lastState.ticker==='SPX') {
+          needsViewportReset=true;
+          renderState(lastState);
+        }
+      }).catch(()=>{setTimeout(()=>localSessions.delete(day),60000);});
+  }
+  const data = localSessions.get(day);
+  if (!data) return live;
+  const cached = cachedCandles(data,day,opts.tf==='5m'?300:900,state.bars_1m?.[0]?.time??Infinity,
+    Math.min(Date.parse(state.generated_at),Date.parse(data.asof))/1000);
+  const merged = new Map(live.map(b=>[b.time,b]));
+  for (const b of cached) merged.set(b.time,b);
+  return [...merged.values()].sort((a,b)=>a.time-b.time);
 }
 
 function fmtUsd(v) {
@@ -1621,6 +1667,11 @@ function renderState(state) {
 
   // Charts
   const candles = getActiveCandles(state);
+  const repaired = candles.filter(c=>c.cacheOnly).length;
+  const gap = tk==='SPX' && !state.is_historical && state.bar_health?.missing_at_load>0;
+  document.getElementById('mainChartLabel').textContent = tk+' · '+opts.tf+' K线'+
+    (repaired ? ' · 本地补齐 '+repaired+' 根，仅价格，指标缺早盘' :
+      gap && opts.tf==='1m' ? ' · 分钟数据有缺口，可切换 5m 查看缓存' : ' + VWAP + GEX磁吸 + ICT结构 + ⚡点火');
   const step = opts.tf === '15m' ? 900 : (opts.tf === '5m' ? 300 : 60);
   const vwapMap = new Map();
   for (const v of ((state.vwap && state.vwap.series) || [])) {
@@ -1652,26 +1703,27 @@ function renderState(state) {
       updatePriceLines(state);
 
       if (opts.showVwap && opts.tf !== '1d' && vwapMap.size > 0) {
-        vwapLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).vwap } : { time: c.time }));
-        vwapUpLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).upper1 } : { time: c.time }));
-        vwapDnLine.setData(candles.map((c) => vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).lower1 } : { time: c.time }));
-        vwapUp2Line.setData(candles.map((c) => (vwapMap.has(c.time) && vwapMap.get(c.time).upper2 != null) ? { time: c.time, value: vwapMap.get(c.time).upper2 } : { time: c.time }));
-        vwapDn2Line.setData(candles.map((c) => (vwapMap.has(c.time) && vwapMap.get(c.time).lower2 != null) ? { time: c.time, value: vwapMap.get(c.time).lower2 } : { time: c.time }));
+        vwapLine.setData(candles.map((c) => !c.cacheOnly && vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).vwap } : { time: c.time }));
+        vwapUpLine.setData(candles.map((c) => !c.cacheOnly && vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).upper1 } : { time: c.time }));
+        vwapDnLine.setData(candles.map((c) => !c.cacheOnly && vwapMap.has(c.time) ? { time: c.time, value: vwapMap.get(c.time).lower1 } : { time: c.time }));
+        vwapUp2Line.setData(candles.map((c) => (!c.cacheOnly && vwapMap.has(c.time) && vwapMap.get(c.time).upper2 != null) ? { time: c.time, value: vwapMap.get(c.time).upper2 } : { time: c.time }));
+        vwapDn2Line.setData(candles.map((c) => (!c.cacheOnly && vwapMap.has(c.time) && vwapMap.get(c.time).lower2 != null) ? { time: c.time, value: vwapMap.get(c.time).lower2 } : { time: c.time }));
       } else {
         vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]); vwapUp2Line.setData([]); vwapDn2Line.setData([]);
       }
 
       if (opts.tf !== '1d' && flowCallSeries && flowPutSeries && flowCumSeries) {
         let runCum = 0;
-        flowCallSeries.setData(candles.map((c) => ({ time: c.time, value: (flowBucket.get(c.time) || { call: 0 }).call })));
-        flowPutSeries.setData(candles.map((c) => ({ time: c.time, value: -(flowBucket.get(c.time) || { put: 0 }).put })));
+        flowCallSeries.setData(candles.map((c) => c.cacheOnly ? {time:c.time} : ({ time: c.time, value: (flowBucket.get(c.time) || { call: 0 }).call })));
+        flowPutSeries.setData(candles.map((c) => c.cacheOnly ? {time:c.time} : ({ time: c.time, value: -(flowBucket.get(c.time) || { put: 0 }).put })));
         flowCumSeries.setData(candles.map((c) => {
+          if (c.cacheOnly) return {time:c.time};
           if (flowBucket.has(c.time)) runCum = flowBucket.get(c.time).cum;
           return { time: c.time, value: runCum };
         }));
       }
       if (opts.tf !== '1d' && miniZSeries) {
-        miniZSeries.setData(candles.map((c) => zBucket.has(c.time) ? { time: c.time, value: zBucket.get(c.time) } : { time: c.time }));
+        miniZSeries.setData(candles.map((c) => !c.cacheOnly && zBucket.has(c.time) ? { time: c.time, value: zBucket.get(c.time) } : { time: c.time }));
       }
     } else if (candleSeries) {
       candleSeries.setData([]); vwapLine.setData([]); vwapUpLine.setData([]); vwapDnLine.setData([]); vwapUp2Line.setData([]); vwapDn2Line.setData([]);
@@ -2619,6 +2671,7 @@ function boot() {
   if (window.matchMedia('(max-width:760px)').matches) toggleOverlay('showGexRail');
   initCharts();
   initRadar();
+  if (new URLSearchParams(location.search).get("tf")==="5m") setTimeframe("5m");
   fetch('/api/state').then((r) => r.json()).then(renderState).catch(() => {});
   const es = new EventSource('/api/stream');
   es.addEventListener('state_full', (e) => renderState(JSON.parse(e.data)));

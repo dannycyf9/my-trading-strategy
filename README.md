@@ -461,3 +461,23 @@ python3 -B -m unittest test_local_paper test_flow_engine test_flow_ict test_flow
 - [Nightwatch options 报价与权限](https://docs.yehangshe.com/api/domains/options)
 - [Nightwatch 配额与限速](https://docs.yehangshe.com/api/quota-and-rate-limits)
 - [Robinhood 价差平仓说明](https://robinhood.com/us/en/support/articles/advanced-options-strategies/)
+
+### Pulse 早盘缺口与本地缓存
+
+盘中启动若缺少 SPX 早盘分钟线，打开 [5 分钟视图](http://127.0.0.1:8765/?tf=5m) 或切换 5m / 15m。浏览器按交易日读取一次本机 Forecast V2 forward 的已完成真实 OHLC，按结束时间对齐至柱首。仅补实时分钟序列开始前的价格，跨越接入点的残缺五分钟柱以完整缓存为准。15m 需要连续三根。不会拆分伪造 1m、回填资金流、重算历史信号、写入账本或额外请求行情。刷新可重读缓存。历史调试实例请使用独立端口，避免占用定时任务的 8765。
+
+### Strategy Research Lab V1（ADR-028）
+
+```sh
+python3 -B strategy_lab.py --date 2026-12-17
+python3 -B junkman_web.py --port 8788
+python3 -B strategy_eval_gate.py --all
+python3 -B -m unittest test_strategy_lab test_strategy_eval_gate
+```
+
+每日 RSI 复盘在原有对照实验后生成累计报告。单跑 CLI 只读本机 state 数据，默认输出至 knowledge_hub/rsi_reviews/strategy_lab/ 下的日期 JSON、Markdown 与精简 web.json。Junkman 本机「策略研究」通过 GET /api/strategy-lab 读取最近日期的摘要，分享站不提供此数据。原有日终交易复盘的 Discord 摘要仅增加当日平仓中入场后 15 分钟方向覆盖，沿用原有发送开关。无需手动发送。
+
+- 四本账独立。开仓代理仅含已平仓且证据完整的记录，未通过检查的候选须有方向和可核验时间才能进入事件统计。漏斗通过数不等于成交。2026-12-21 ET 开仓起单列前向观察，旧版或缺版本不自动晋级。收盘后补录的数据只作事后标签。
+- 5/15/30/60 分钟标的收益、最大有利/不利波动与峰值时间详见逐事件 JSON。15 分钟为主，按日等权；同日同半小时不重叠对照抽样 500 次，30/60 分钟仅描述。退出后标的 15 分钟走势、报告日 Pulse/GEX 退出后 5 分钟附近 Bid 仅作观察。缺完整合约链和资金路径时不提供随机期权收益。SPX 三种强平时刻只估索引缺口，不回补、不计算假设成交。
+- 成本情景与组合风险定义见 ADR-028。组合只覆盖可核验已平仓区间，不能代替实时敞口或净 Delta。历史 A/B、S 级、O2、ICT 统计不改变交易规则。
+- strategy_trials.json 按引擎登记已查看结果的变体。--trials 只能提高默认值和登记数的较大者。历史未补齐、缺版本或参数指纹均阻断晋级。单账本用 --oos 提供 folds，主账本及样本外各需至少 60 个交易日，至少三段各 10 日，逐笔与冻结版本、参数和原账本核对。不得给旧记录事后补造出处。

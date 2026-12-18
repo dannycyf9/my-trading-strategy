@@ -237,6 +237,8 @@ def _render_summary_fields(report: dict[str, Any]) -> list[dict[str, Any]]:
                 f"• Flow {ver} ICT 观察：有效就绪 {fs.get('ict_ready_count', 0)} 笔 / 触发 {fs.get('ict_triggered_count', 0)} 笔 / "
                 f"无有效观测 {fs.get('ict_no_valid_obs_count', 0)} 笔（帧状态：{st_desc}）。"
             )
+    if report.get("research_note"):
+        cov_lines.append(report["research_note"])
     fields.extend(_chunk_field_parts("调查与反事实覆盖", "\n".join(cov_lines)))
     return fields
 
@@ -514,6 +516,8 @@ def render_markdown(report: dict[str, Any], *, revision: int = 1, intraday_previ
         summary_line,
         "",
     ]
+    if report.get("research_note"):
+        lines.extend([report["research_note"], ""])
     if report["unresolved"] or report["warnings"]:
         lines.extend(["## 0. 未结持仓与异常告警", ""])
         for u in report["unresolved"]:

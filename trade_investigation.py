@@ -900,7 +900,13 @@ def investigate_session_snapshot(snapshot: dict[str, Any], *, state_dir: Path | 
         ),
     )
 
+    try:
+        from lab_events import daily_line
+        research_note = daily_line(closed_today, state_root, cutoff_utc) if closed_today else ""
+    except Exception:
+        research_note = "入场后走势暂不可查。"
     return {
+        "research_note": research_note,
         "schema_version": 1,
         "session_date_et": session_date_et,
         "cutoff_utc": cutoff_utc.isoformat(),

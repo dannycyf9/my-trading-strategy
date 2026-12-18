@@ -87,6 +87,15 @@ def make_handler(
                 self._send_json(HTTPStatus.OK, {"status": "ok", "profile": "local", "hub_dir": str(hub)})
                 return
 
+            if req_path == "/api/strategy-lab":
+                files = sorted((hub / "rsi_reviews" / "strategy_lab").glob("????-??-??.web.json"))
+                try:
+                    data = json.loads(files[-1].read_text()) if files else {}
+                except (OSError, ValueError):
+                    data = {}
+                self._send_json(HTTPStatus.OK, data)
+                return
+
             if req_path == "/api/hub":
                 self._send_json(HTTPStatus.OK, jd.load_hub_snapshot(hub, profile="local"))
                 return

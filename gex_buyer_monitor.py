@@ -209,6 +209,7 @@ def run_scan_cycle(
     open_tickers = {r["ticker"] for r in open_rows}
 
     candidates: list[BuyerCandidate] = []
+    entry_checks = {}
     latest_spot_recs = store.latest_spot_records(session, now)
     latest_spots: dict[str, float] = {tk: v[0] for tk, v in latest_spot_recs.items()}
     latest_spot_times: dict[str, datetime] = {tk: v[1] for tk, v in latest_spot_recs.items()}
@@ -256,8 +257,11 @@ def run_scan_cycle(
             if allow_new_entries and tk not in open_tickers:
                 history = store.session_frames(tk, session, now)
                 cand, _reasons = evaluate_gex_buyer(tk, history, now)
+                entry_checks[tk] = {"visible": received_utc, "reasons": list(_reasons or [])}
                 if cand is not None:
                     candidates.append(cand)
+            else:
+                entry_checks[tk] = {"reasons": ["occupied" if tk in open_tickers else "quota"]}
         except (NightwatchError, BuyerDataError, KeyError, TypeError, ValueError) as exc:
             ticker_errors[tk] = str(exc)
 
@@ -343,7 +347,7 @@ def run_scan_cycle(
             ticker="MULTI",
             decided_at_utc=now.astimezone(timezone.utc).isoformat(),
             status="SCAN_5M",
-            payload=result_payload,
+            payload=dict(result_payload, entry_checks=entry_checks, decision_at=q_now_iso),
         )
     return result_payload
 

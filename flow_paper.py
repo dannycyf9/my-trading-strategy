@@ -561,7 +561,7 @@ class FlowBook:
 def append_decision_log(record: dict[str, Any], path: Path = DEFAULT_DECISION_LOG) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        handle.write(json.dumps(dict(record, decided_at=datetime.now(ET).isoformat()), ensure_ascii=False) + "\n")
 
 
 def main() -> int:
