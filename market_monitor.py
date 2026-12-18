@@ -24,6 +24,7 @@ from statistics import median
 from zoneinfo import ZoneInfo
 
 from discord_notifier import DeliveryError, deliver
+from quote_health import QuoteHealth, pulse_pair
 from local_paper import ShadowBook, ShadowError
 from market_calendar import is_nyse_trading_day, spx_vertical_flat_by_hm
 from nightwatch_client import NightwatchClient, NightwatchError
@@ -1001,12 +1002,12 @@ def _format_summary(summary: dict) -> str:
     )
 
 
-def publish_daily_report(book: ShadowBook, session_date: str, quota_remaining: int | None, *, deliver_fn=deliver) -> str:
+def publish_daily_report(book: ShadowBook, session_date: str, quota_remaining: int | None, *, deliver_fn=deliver, health=None) -> str:
     event = {
         "event_type": "report",
         "signal_id": "daily-close-13et",
         "session_date_et": session_date,
-        "session_summary": _format_summary(book.summary(session=session_date)),
+        "session_summary": _format_summary(book.summary(session=session_date)) + (health.summary() if health else ""),
         "cumulative_summary": _format_summary(book.summary()),
         "quota_remaining": quota_remaining,
         "reason": "SPX 0DTE 垂直价差 13:00 ET 收盘自动复盘（本地影子账本）",
@@ -1150,10 +1151,15 @@ def _finalize_session_end_exit(
     discord_enabled: bool,
     session_et: str,
     deliver_fn=deliver,
+    health=None, held=None,
 ) -> int:
     """Persist King follow-up, deliver shadow_close Discord alert, and return process exit_code increment."""
     print(json.dumps(res_end, ensure_ascii=False), flush=True)
     if res_end.get("status") == "SHADOW_CLOSE":
+        if health and held:
+            event = health.observe(f"{held['short_symbol']} / {held['long_symbol']}", datetime.now(ET))
+            if event and discord_enabled:
+                _safe_deliver(event)
         try:
             record_king_close(store, res_end, last_spot_usd, now)
         except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
@@ -1335,6 +1341,9 @@ def main() -> int:
                 })
             store = Store()
             book = ShadowBook() if args.shadow else None
+            health = QuoteHealth("SPX")
+            if book is not None and args.watch:
+                book.ws_reader = pulse_pair
             research_arch, research_tap = ra.create_engine_archive_tap(
                 "market_monitor",
                 root_dir=args.research_archive_dir,
@@ -1386,6 +1395,7 @@ def main() -> int:
                     flat_h, flat_m = spx_vertical_flat_by_hm(et.date())
                     cutoff_t = time(flat_h, flat_m, 25)
                     flat_t = time(flat_h, flat_m)
+                    held = book.open_position() if had_open and book else None
                     if args.watch and et.time() >= cutoff_t:
                         if had_open and book is not None:
                             res_end = handle_session_end_open_position(
@@ -1400,7 +1410,7 @@ def main() -> int:
                                 res_end,
                                 last_spot_usd=last_spot_usd,
                                 now=now,
-                                discord_enabled=args.discord,
+                                discord_enabled=args.discord, health=health, held=held,
                                 session_et=et.date().isoformat(),
                             )
                             if rc:
@@ -1429,7 +1439,7 @@ def main() -> int:
                                     res_end,
                                     last_spot_usd=last_spot_usd,
                                     now=end_now,
-                                    discord_enabled=args.discord,
+                                    discord_enabled=args.discord, health=health, held=held,
                                     session_et=end_now.astimezone(ET).date().isoformat(),
                                 )
                                 if rc:
@@ -1452,7 +1462,7 @@ def main() -> int:
                                 res_end,
                                 last_spot_usd=last_spot_usd,
                                 now=now,
-                                discord_enabled=args.discord,
+                                discord_enabled=args.discord, health=health, held=held,
                                 session_et=et.date().isoformat(),
                             )
                             if rc:
@@ -1555,6 +1565,24 @@ def main() -> int:
                     except (OSError, sqlite3.Error, KeyError, TypeError, ValueError) as obs_exc:
                         print(json.dumps({"king_obs": "ERROR", "reason": str(obs_exc)}), file=sys.stderr)
                     _check_quota(client.monthly_remaining)
+                    if held and shadow_result:
+                        failed = shadow_result["status"] == "SHADOW_URGENT_REVIEW" or shadow_result.get("stops_on_hold")
+                        reason = str(shadow_result.get("reason", ""))
+                        if "stale" in reason:
+                            detail = f"报价延迟 {book.quote_age:.1f} 秒或时钟异常" if book.quote_age else "报价时间异常"
+                        elif "conflicting" in reason:
+                            detail = "REST 与 WS 同时刻价格冲突"
+                        elif shadow_result.get("stops_on_hold"):
+                            detail = "报价重复、倒序或点差过宽，期权止损暂停"
+                        else:
+                            detail = "双腿报价或退出检查失败"
+                        label = f"{held['short_symbol']} / {held['long_symbol']}"
+                        event = health.observe(label, datetime.now(ET),
+                            detail if failed else None,
+                            age=book.quote_age, backup=not failed and book.quote_source == "WS",
+                            immediate=not args.watch or "URGENT_MANUAL" in reason)
+                        if event and args.discord:
+                            _safe_deliver(event)
                     if args.discord:
                         try:
                             delivery = publish_observation(result, now)
@@ -1565,7 +1593,7 @@ def main() -> int:
                                 miss_streaks,
                                 min_fault_streak=2 if args.watch else 1,
                             )
-                            if discord_shadow:
+                            if discord_shadow and not (held and discord_shadow["status"] == "SHADOW_URGENT_REVIEW"):
                                 st = discord_shadow["status"]
                                 shadow_side = discord_shadow.get("side", "PUT_CREDIT")
                                 leg_type = "Put" if shadow_side == "PUT_CREDIT" else "Call"
@@ -1640,7 +1668,7 @@ def main() -> int:
                 if args.watch and args.discord and book is not None:
                     try:
                         status = publish_daily_report(
-                            book, datetime.now(ET).date().isoformat(), client.monthly_remaining
+                            book, datetime.now(ET).date().isoformat(), client.monthly_remaining, health=health
                         )
                         print(json.dumps({"discord": status}, ensure_ascii=False), flush=True)
                     except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:

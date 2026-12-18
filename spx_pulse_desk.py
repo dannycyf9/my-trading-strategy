@@ -1749,6 +1749,8 @@ class PulseDeskService:
                 if prev_dt is not None and q_dt < prev_dt:
                     return
             self.quotes_by_symbol[sym] = {
+                "exit_live": (self.mode == "LIVE" and not self._manual_historical
+                              and not isinstance(bid, bool) and not isinstance(ask, bool)),
                 "symbol": sym,
                 "right": right,
                 "strike": strike,
@@ -3134,6 +3136,19 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast template unavailable"})
                     return
                 self._send_html(template)
+                return
+            if parsed.path == "/api/exit-pair":
+                symbols = parse_qs(parsed.query).get("symbol", [])
+                pair = []
+                with service._lock:
+                    if (self.client_address[0] == "127.0.0.1" and service.mode == "LIVE"
+                            and service.ticker == "SPX" and not service._manual_historical
+                            and len(set(symbols)) == len(symbols) == 2):
+                        pair = [service.quotes_by_symbol.get(sym, {}) for sym in symbols]
+                if len(pair) == 2 and all(q.get("exit_live") for q in pair):
+                    self._send_json(200, pair)
+                else:
+                    self._send_json(503, {})
                 return
             if parsed.path == "/api/forecast":
                 try:

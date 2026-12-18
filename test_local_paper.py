@@ -56,6 +56,20 @@ class ShadowTests(unittest.TestCase):
         self.book = ShadowBook(Path(self.temp.name) / "shadow.sqlite3")
         self.assertEqual(self.book.open_position()["id"], self.obs["bucket_at"])
 
+    def test_live_pair_fallback_and_conflict(self):
+        self.book.open_from_candidate(self.obs, self.now)
+        t = self.now + timedelta(minutes=1)
+        self.book.ws_reader = lambda symbols: [
+            dict(symbol=s, bid=b, ask=a, quoted_at=t.isoformat(), received_at=t.isoformat())
+            for s, b, a in zip(symbols, (1.5, .7), (1.6, .8))]
+        with self.assertRaisesRegex(ShadowError, "conflicting"):
+            self.book.evaluate_open(Quotes(t), 6000, t)
+        out = self.book.evaluate_open(Quotes(t, stale=True), 6000, t)
+        self.assertEqual((out["status"], self.book.quote_source), ("SHADOW_HOLD", "WS"))
+        self.assertEqual(self.book.quote_age, 30)
+        with self.assertRaisesRegex(ShadowError, "stale"):
+            self.book.evaluate_open(Quotes(t, stale=True), 6000, t + timedelta(seconds=16))
+
     def test_stale_exit_keeps_position_open(self):
         self.book.open_from_candidate(self.obs, self.now)
         with self.assertRaisesRegex(ShadowError, "stale"):
@@ -263,6 +277,7 @@ class ShadowTests(unittest.TestCase):
             client_recover,
             6000,
             t1,
+            now_fn=lambda: t1_retry if sleeps else t1,
             retry_delay_sec=1.5,
             sleep_fn=lambda s: sleeps.append(s),
         )

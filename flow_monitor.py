@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from quote_health import QuoteHealth
 import research_archive as ra
 import shared_heatmap_cache as shc
 from discord_notifier import DeliveryError, deliver
@@ -319,6 +320,7 @@ def _fetch_quotes_map(
     client: NightwatchClient,
     symbols: list[str],
     *,
+    priority=(),
     retry_delay_sec: float = 1.0,
     sleep_fn: Callable[[float], None] = wall_time.sleep,
 ) -> dict[str, dict[str, Any]]:
@@ -327,7 +329,7 @@ def _fetch_quotes_map(
     for idx in range(0, len(unique), 50):
         chunk = unique[idx : idx + 50]
         resp = client.option_quotes_batch(chunk)
-        if not isinstance(resp, dict) or resp.get("_meta", {}).get("stale"):
+        if not isinstance(resp, dict) or not isinstance(resp.get("_meta", {}), dict) or resp.get("_meta", {}).get("stale"):
             raise NightwatchError("option quotes response stale or invalid")
         data = resp.get("data")
         if not isinstance(data, dict) or not isinstance(data.get("quotes"), list):
@@ -337,17 +339,22 @@ def _fetch_quotes_map(
                 sym = str(quote["contract_symbol"]).strip().upper().split(":")[-1]
                 out[sym] = quote
         missing = [s for s in chunk if s not in out]
+        # Spend the existing retry on MAIN first. F1-only misses must not delay MAIN.
+        if priority:
+            missing = [sym for sym in missing if sym in priority]
         if missing:
             if retry_delay_sec > 0:
                 sleep_fn(retry_delay_sec)
             retry_resp = client.option_quotes_batch(missing)
-            if isinstance(retry_resp, dict) and not retry_resp.get("_meta", {}).get("stale"):
+            if (isinstance(retry_resp, dict) and isinstance(retry_resp.get("_meta", {}), dict)
+                    and not retry_resp.get("_meta", {}).get("stale")):
                 retry_data = retry_resp.get("data")
                 if isinstance(retry_data, dict) and isinstance(retry_data.get("quotes"), list):
                     for quote in retry_data["quotes"]:
                         if isinstance(quote, dict) and quote.get("contract_symbol"):
                             sym = str(quote["contract_symbol"]).strip().upper().split(":")[-1]
-                            out[sym] = quote
+                            if sym in missing:
+                                out[sym] = quote
     return out
 
 
@@ -777,7 +784,9 @@ def _extract_fresh_bid(
     if q_et.date() != now_ref.date():
         return None, None, f"closing quote not from current session ({q_et.date().isoformat()})"
     age = (now_ref - q_et).total_seconds()
-    if age > max_age_sec or age < 0:
+    if age < 0:
+        return None, None, f"closing quote ahead by {-age*1000:.1f}ms"
+    if age > max_age_sec:
         return None, None, f"closing quote stale ({age:.0f}s)"
     if isinstance(quote.get("bid_usd"), bool):
         return None, None, "invalid closing bid_usd"
@@ -798,6 +807,49 @@ def _extract_optional_ask(quote: dict[str, Any] | None) -> float | None:
     except (TypeError, ValueError):
         return None
     return round(ask, 4) if (math.isfinite(ask) and ask >= 0) else None
+
+
+def _wait_for_clock(quotes, priority, now, clock, sleep=wall_time.sleep):
+    """Wait once, never advance the clock synthetically or relax freshness."""
+    if clock is None:
+        return now
+    leads = []
+    for sym in priority:
+        stamp = parse_ts_tz(quotes.get(sym, {}).get("quoted_at"))
+        if stamp:
+            lead = (stamp - now).total_seconds()
+            if 0 < lead <= .25:
+                leads.append(lead)
+    if leads:
+        sleep(max(leads))
+        return clock().astimezone(ET)
+    return now
+
+
+def _publish_marks(result, rows, health, now, enabled, final=False):
+    problems = {e["position_id"]: e["reason"] for e in result["shadow_events"]
+                if e["status"] == "SHADOW_URGENT_REVIEW"}
+    for row in rows:
+        if row["ledger"] != "MAIN":
+            continue
+        pid = row["position_id"]
+        problem = problems.get(pid)
+        if not problem and pid not in result.get("fresh_ids", []):
+            problem = "未取得更新的可用报价"
+        if problem:
+            if problem.startswith("closing quote ahead"):
+                problem = problem.replace("closing quote ahead by", "报价时间超前")
+            elif problem.startswith("closing quote stale") or problem.startswith("stale"):
+                problem = "报价过期或倒序"
+            else:
+                problem = "缺少有效平仓报价"
+        event = health.observe(f"{pid} {row['contract_symbol']}", now, problem,
+                               age=result.get("ages", {}).get(pid), immediate=final)
+        if enabled and event:
+            _safe_deliver(event, channel="ops")
+    if enabled:
+        publish_shadow_events([e for e in result["shadow_events"]
+                               if e["status"] != "SHADOW_URGENT_REVIEW"], now)
 
 
 def run_flow_mark_cycle(
@@ -827,9 +879,15 @@ def run_flow_mark_cycle(
             "shadow_events": [],
         }
 
+    open_rows = sorted(open_rows, key=lambda r: r["ledger"] != "MAIN")
     symbols = [str(r["contract_symbol"]) for r in open_rows]
+    priority = {r["contract_symbol"] for r in open_rows if r["ledger"] == "MAIN"}
     try:
-        quotes = _fetch_quotes_map(client, symbols)
+        flat = nyse_flat_by_hm(et.date(), cfg.flat_by_hm, lead_minutes=20)
+        if priority and set(symbols) - priority and (et.hour, et.minute) < flat:
+            quotes = _fetch_quotes_map(client, symbols, priority=priority)
+        else:
+            quotes = _fetch_quotes_map(client, symbols)
     except (NightwatchError, ValueError) as exc:
         urgent = [
             {
@@ -850,12 +908,17 @@ def run_flow_mark_cycle(
             "shadow_events": urgent,
         }
 
-    quote_now = now_fn().astimezone(ET) if now_fn is not None else et
+    received = now_fn().astimezone(ET) if now_fn is not None else et
+    quote_now = _wait_for_clock(quotes, priority, received, now_fn)
+    ages, fresh_ids = {}, []
     shadow_events: list[dict[str, Any]] = []
     ict_statuses, ict_signals = {}, {}
     for row in open_rows:
         sym = str(row["contract_symbol"])
         quote_obj = quotes.get(sym)
+        stamp = parse_ts_tz((quote_obj or {}).get("quoted_at"))
+        if stamp and row["ledger"] == "MAIN":
+            ages[row["position_id"]] = (quote_now - stamp).total_seconds()
         bid, q_et, quote_err = _extract_fresh_bid(quote_obj, quote_now, cfg.max_mark_quote_age_sec)
         if quote_err is not None or bid is None or q_et is None:
             if row["ledger"] == "MAIN":
@@ -913,6 +976,7 @@ def run_flow_mark_cycle(
                 })
             continue
 
+        fresh_ids.append(row["position_id"])
         window, signal, window_status = None, None, "DISABLED"
         if row["ledger"] == "MAIN" and stock_feed is not None:
             window_status, window = stock_feed.observation(row, quote_now)
@@ -961,6 +1025,7 @@ def run_flow_mark_cycle(
         "checked_at": quote_now.isoformat(),
         "open_count": len(book.open_positions()),
         "marked_count": len(open_rows),
+        "ages": ages, "fresh_ids": fresh_ids,
         "ict_windows": ict_statuses,
         "ict_shadow_signals": ict_signals,
         "shadow_events": shadow_events,
@@ -975,7 +1040,7 @@ def run_flow_mark_cycle(
                 session_date_et=session,
                 ticker=str(sym),
                 event_at_utc=str(q.get("quoted_at") or q_now_iso),
-                received_at_utc=q_now_iso,
+                received_at_utc=received.astimezone(timezone.utc).isoformat(),
                 payload=q,
                 metadata={"source": "flow_monitor.run_flow_mark_cycle"},
             )
@@ -1195,7 +1260,7 @@ def publish_daily_report(
     session_date: str,
     quota_remaining: int | None,
     *,
-    deliver_fn=deliver,
+    deliver_fn=deliver, health=None,
 ) -> str:
     event = {
         "event_type": "report",
@@ -1203,7 +1268,7 @@ def publish_daily_report(
         "strategy_version": STRATEGY_VERSION,
         "signal_id": "flow-daily-close",
         "session_date_et": session_date,
-        "session_summary": _format_flow_summary(book.summary(session_date_et=session_date, version=STRATEGY_VERSION)),
+        "session_summary": _format_flow_summary(book.summary(session_date_et=session_date, version=STRATEGY_VERSION)) + (health.summary() if health else ""),
         "cumulative_summary": _format_flow_summary(book.summary(version=STRATEGY_VERSION)),
         "quota_remaining": quota_remaining,
         "reason": "Flow 异常大单 × GEX 三维归因收盘自动汇总（含 F1 容量拒单影子对照）",
@@ -1349,7 +1414,7 @@ def main() -> int:
 
             _check_quota(remaining)
             last_f1_mark_at: datetime | None = None
-            miss_streaks: dict[str, int] = {}
+            health = QuoteHealth("Flow")
             try:
                 while True:
                     et = datetime.now(ET)
@@ -1374,8 +1439,7 @@ def main() -> int:
                                     archive_tap=research_tap,
                                 )
                                 print(json.dumps(final_mark, ensure_ascii=False), flush=True)
-                                if args.discord and final_mark.get("shadow_events"):
-                                    publish_shadow_events(final_mark["shadow_events"], et)
+                                _publish_marks(final_mark, open_all, health, datetime.now(ET), args.discord, True)
                             expired_f1 = book.expire_unquoted_f1_shadow(
                                 now_et=et,
                                 reason="EOD_NO_QUOTE_CLEANUP",
@@ -1433,19 +1497,8 @@ def main() -> int:
                         urgent_ids = {ev["position_id"] for ev in mark_out["shadow_events"]
                                       if ev["status"] == "SHADOW_URGENT_REVIEW"}
                         print(json.dumps(mark_out, ensure_ascii=False), flush=True)
-                        marked_main_ids = (
-                            {str(r["position_id"]) for r in open_all if r["ledger"] == "MAIN"}
-                            if "MAIN" in ledgers_to_mark
-                            else set()
-                        )
-                        events_to_send = filter_flow_mark_discord_events(
-                            mark_out.get("shadow_events") or [],
-                            marked_main_ids,
-                            miss_streaks,
-                            min_fault_streak=2 if args.watch else 1,
-                        )
-                        if args.discord and events_to_send:
-                            publish_shadow_events(events_to_send, et)
+                        _publish_marks(mark_out, open_all, health, datetime.now(ET), args.discord,
+                                       not args.watch or et.time() >= flat_cutoff)
 
                     should_poll_flow = (not args.watch) or (et.minute % 2 == 1) or (main_open == 0)
                     cutoff_h, cutoff_m = entry_cutoff_hm(et.date())
@@ -1484,7 +1537,7 @@ def main() -> int:
                 if args.watch and args.discord:
                     try:
                         status = publish_daily_report(
-                            book, datetime.now(ET).date().isoformat(), client.monthly_remaining
+                            book, datetime.now(ET).date().isoformat(), client.monthly_remaining, health=health
                         )
                         print(json.dumps({"discord": status, "channel": "report"}, ensure_ascii=False), flush=True)
                     except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
