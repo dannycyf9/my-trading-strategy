@@ -15,20 +15,12 @@
 
 ## Token and context efficiency
 
-- Prefer the smallest correct implementation that satisfies the task.
-- Use targeted searches before reading files. Read only relevant files and sections; expand scope when correctness requires it.
-- Avoid repeated reads of unchanged files and documents within the same session.
-- Do not scan the entire repository unless necessary.
-- Avoid reading generated artifacts, dependency directories, caches, large datasets, and historical logs unless directly relevant.
-- Limit command output to relevant results. Filter large logs and API responses before inspecting them.
-- Reuse existing utilities, abstractions, tests, and established project patterns.
-- Avoid unrelated refactoring, formatting changes, speculative improvements, and unnecessary dependencies.
-- Skip elaborate planning for straightforward tasks.
-- Run targeted tests first. Expand validation according to the risk and scope of the change.
-- Avoid redundant test runs when the relevant code and configuration have not changed.
-- Use subagents and parallel investigations only when they provide clear value.
-- Keep final responses concise: changes, validation results, and remaining issues. Do not reproduce code already written to files.
-- Stop when the requested task is complete and adequately verified.
+- Keep simple tasks simple. Reuse existing utilities, tests, and patterns. Avoid unrelated refactors, formatting, speculation, and new dependencies unless needed.
+- Search first. Read relevant sections only. Expand scope when needed for correctness. Skip full scans, generated files, dependencies, caches, datasets, and logs unless necessary.
+- Reuse verified findings within a session. Inspect diffs and changed ranges instead of rereading or retransmitting unchanged content. Filter large outputs locally to counts, summaries, and relevant excerpts.
+- Run targeted tests first, expanding with risk. Reuse valid results for unchanged inputs. Use subagents or parallel investigations only for clear benefit.
+- For optimization tasks, benchmark representative workloads before and after. Eliminate repeated work and data transfer, check for regressions, and stop when gains become marginal.
+- Once adequately verified, stop. Report changes, checks, and open issues briefly without repeating written code.
 - Token efficiency must never override trading safety, security, data integrity, or required validation.
 
 ## Multi-agent collaboration and handoff
