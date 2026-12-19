@@ -132,8 +132,18 @@ def post_bid(reader, row, closed, cutoff):
               end_utc=end.astimezone(timezone.utc), cutoff_utc=end.astimezone(timezone.utc))
     if pulse and reader.query_stream_anomalies_window(**kw):
         return {"status": "stream_gap"}
-    if any(g["dataset"] == dataset and g["ticker"] in (None, "", "*", row["contract_symbol"])
-           for g in reader.query_archive_gaps(session_date_et=kw["session_date_et"], cutoff_utc=kw["cutoff_utc"])):
+    # Use the session/dataset/ticker index. A capped cross-dataset summary can
+    # miss a later gap for this contract and read millions of unrelated rows.
+    try:
+        gap = reader.conn.execute(
+            """SELECT 1 FROM archive_gaps
+               WHERE session_date_et=? AND dataset=? AND ticker IN ('', '*', ?)
+                 AND created_at_utc<=? LIMIT 1""",
+            (kw["session_date_et"], dataset, row["contract_symbol"], kw["cutoff_utc"].isoformat()),
+        ).fetchone()
+    except sqlite3.Error:
+        return {"status": "gap_check_unavailable"}
+    if gap:
         return {"status": "archive_gap"}
     records, meta = reader.query_records_sampled(dataset=dataset, ticker=row["contract_symbol"],
                                                  latest_only=False, **kw)

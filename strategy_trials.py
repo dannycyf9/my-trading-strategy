@@ -1,6 +1,7 @@
 """Offline experiment families. No unregistered result is sufficient for promotion."""
 import hashlib
 import json
+import sqlite3
 from datetime import date
 from pathlib import Path
 
@@ -14,7 +15,7 @@ def fingerprint(params):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def family(ledger):
+def family(ledger, trials_db=None):
     try:
         doc = json.loads(REGISTRY.read_text())
         row = doc["families"][ledger]
@@ -37,7 +38,17 @@ def family(ledger):
                 else:
                     key = (version, fingerprint(params))
                     frozen[key] = date.fromisoformat(item["frozen"])
+        local = trials_db or REGISTRY.parent / "state/optimization/loop.sqlite3"
+        if local.exists():
+            db = sqlite3.connect(local.resolve().as_uri()+"?mode=ro",uri=True)
+            try:
+                for version, day, params in db.execute(
+                        "SELECT version,frozen,params FROM trials WHERE engine=?", (ledger,)):
+                    variants.add((version, "candidate"))
+                    frozen[version,fingerprint(json.loads(params))] = date.fromisoformat(day)
+            finally:
+                db.close()
         return {"count": len(variants), "complete": bool(complete and variants),
                 "frozen": frozen, "experiments": row["experiments"]}
-    except (ValueError, OSError, KeyError, AttributeError, TypeError):
+    except (sqlite3.Error, ValueError, OSError, KeyError, AttributeError, TypeError):
         return {"count": 0, "complete": False, "frozen": {}, "experiments": []}

@@ -852,9 +852,10 @@ def evaluate_promotion_gate(
     min_days: int = 60,
     extra_slippage_per_contract_usd: float = 10.0,
     oos_fold_results: dict[str, Any] | list[dict[str, Any]] | None = None,
+    trials_db: Path | None = None,
 ) -> dict[str, Any]:
     """Run offline diagnostic audit plus strict true-OOS promotion gate (Doc 07 + Doc 09)."""
-    registry = strategy_trials.family(ledger_name)
+    registry = strategy_trials.family(ledger_name, trials_db)
     eff_trials = max(DEFAULT_PROMOTION_TRIALS, registry["count"], int(n_trials))
     min_days = max(60, min_days)
     extra_slippage_per_contract_usd = max(10.0, extra_slippage_per_contract_usd)

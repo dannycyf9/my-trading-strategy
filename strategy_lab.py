@@ -273,6 +273,23 @@ def build(root, day, *, now=None):
                 o2=o2,ict_enabled=sum(e["ict_enabled"] for e in flow),flow_n=len(flow), promotion_ready=False)
 
 
+def research_priorities(engines):
+    """Rank data repair opportunities, not trading variants or expected returns."""
+    gaps = []
+    tasks = []
+    for eng in engines.values():
+        n = eng["opened"]["15"]["missing"].get("bar_gap", 0)
+        if n:
+            gaps.append((n, eng["label"]))
+    for n, label in sorted(gaps, reverse=True):
+        tasks.append(f"{label} · 核查 {n} 笔开仓后 15 分钟的缺失分钟线，区分采集缺口和数据源覆盖限制。")
+    incomplete = [e["label"] for e in engines.values() if not e["complete"]]
+    if incomplete:
+        tasks.append("补核试验登记与冻结参数依据 · " + "、".join(incomplete))
+    tasks.append("按版本积累前向样本，主账本与可核验样本外各至少 60 个交易日，再按成本后期望及完整门禁复核。")
+    return tasks
+
+
 def render(report):
     lines = [f"策略研究 · 截至 {report['date_et']} ET（累计，含探索样本）", "",
              "|引擎|15 分钟覆盖|匹配数|超额 bp|原账本 $|统一情景 $|压力 $|",
@@ -284,11 +301,14 @@ def render(report):
                      f"{c['original']}|{c['standard']}|{c['stress']}|")
     lines.extend(["", "开仓时点代理信号。超额仅比较可匹配的标的走势，缺行情不填零。"
                   "缺完整候选链与资金路径，不估随机期权盈亏，不作晋级依据。"])
+    lines.extend(["", "### 研究优先级（不自动改策略）", ""])
+    lines.extend(f"{i}. {task}" for i,task in enumerate(report["priorities"],1))
     return "\n".join(lines)
 
 
-def run(state_dir, hub_dir, day):
-    report = build(state_dir, day)
+def run(state_dir, hub_dir, day, *, report=None):
+    report = build(state_dir, day) if report is None else dict(report, warnings=dict(report["warnings"]))
+    report["priorities"] = research_priorities(report["engines"])
     base = Path(hub_dir)/"rsi_reviews"
     report["comparisons"] = {}
     for name in ("s_tier", "flow_entry_abcd"):

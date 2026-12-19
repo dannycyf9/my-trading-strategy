@@ -55,6 +55,14 @@ SERVICES = {
         "stdout": "pulse_desk.stdout.log",
         "stderr": "pulse_desk.stderr.log",
     },
+    "optimization": {
+        "label": "com.mytradingstrategy.optimization",
+        "script": "optimization_loop.py",
+        "args": ["--scheduled","--free-data","--develop","--send"],
+        "et_hour": 16, "et_minute": 25,
+        "et_times": [(13,25),(16,25),(20,30),(21,30)],
+        "stdout": "optimization.stdout.log", "stderr": "optimization.stderr.log",
+    },
     "distiller": {
         "label": "com.mytradingstrategy.junkman-distiller",
         "script": "junkman_distiller.py",
@@ -128,6 +136,9 @@ def build_plist_dict(
             if spec.get("everyday")
             else [{"Weekday": day, "Hour": hour, "Minute": minute} for day in range(1, 6)]
         )
+    if service == "optimization":
+        calendar_interval.append({"Weekday": 6,"Hour": ((600+delta_min)%1440)//60,
+                                  "Minute": (600+delta_min)%60})
     prog_args = [
         "/usr/bin/caffeinate",
         "-ims",

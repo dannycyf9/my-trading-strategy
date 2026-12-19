@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import re
 import sys
 import urllib.parse
 from datetime import datetime
@@ -87,12 +88,33 @@ def make_handler(
                 self._send_json(HTTPStatus.OK, {"status": "ok", "profile": "local", "hub_dir": str(hub)})
                 return
 
+            match = re.fullmatch(r"/api/optimization(?:/(OPT-[0-9]{4,}))?", req_path)
+            if match:
+                path = hub.parent / "state/optimization/view.json"
+                try:
+                    if path.is_symlink() or not path.resolve().is_relative_to(hub.parent.resolve()):
+                        raise ValueError
+                    data = json.loads(path.read_text()) if path.exists() else {"tasks":[]}
+                    if not isinstance(data.get("tasks"), list):
+                        raise ValueError
+                    if match[1]:
+                        item = next((x for x in data["tasks"] if x["id"]==match[1]), None)
+                        self._send_json(HTTPStatus.OK if item else HTTPStatus.NOT_FOUND, item or {"error":"unknown task"})
+                    else:
+                        self._send_json(HTTPStatus.OK, data)
+                except (ValueError, AttributeError, KeyError, TypeError, OSError):
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error":"optimization unavailable"})
+                return
+
             if req_path == "/api/strategy-lab":
                 files = sorted((hub / "rsi_reviews" / "strategy_lab").glob("????-??-??.web.json"))
                 try:
                     data = json.loads(files[-1].read_text()) if files else {}
+                    if files and (not isinstance(data, dict) or not data.get("engines")):
+                        raise ValueError("Invalid report")
                 except (OSError, ValueError):
-                    data = {}
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Report unreadable"})
+                    return
                 self._send_json(HTTPStatus.OK, data)
                 return
 

@@ -803,10 +803,13 @@ class TestPulseDesk(unittest.TestCase):
                 if discover_error:
                     backfill_res["discover_error"] = discover_error
 
+                # A no-stream start walks earlier sessions. Keep the real calendar for that walk.
+                calendar = desk.is_nyse_trading_day if "--no-stream" in argv else lambda _: trading_day
                 with patch.object(sys, "argv", ["spx_pulse_desk.py", *argv]), \
                      patch("spx_pulse_desk.DEFAULT_DB_PATH", db_path), \
                      patch("spx_pulse_desk.DEFAULT_T3_DB_PATH", t3_db_path), \
-                     patch("spx_pulse_desk.is_nyse_trading_day", return_value=trading_day), \
+                     patch("spx_pulse_desk._latest_trading_date_et", return_value=backfill_res["session_date_et"]), \
+                     patch("spx_pulse_desk.is_nyse_trading_day", side_effect=calendar), \
                      patch("spx_pulse_desk.NightwatchClient", _FakeClient), \
                      patch("spx_pulse_desk.NightwatchStreamManager", _FakeWs), \
                      patch("spx_pulse_desk.ThreadingHTTPServer", _FakeServer), \

@@ -106,3 +106,23 @@ class ResearchTests(unittest.TestCase):
             state.ticker="SPY"; opts.tf="5m";
             assert.strictEqual(getActiveCandles(state),state.bars_5m);
         """],check=True)
+
+    def test_priorities_exclude_outside_session(self):
+        def engine(label, n):
+            return dict(label=label, complete=True, opened={"15":{"missing":{"bar_gap":n,"outside_session":50}}})
+        tasks = report.research_priorities({"a":engine("first",0),"b":engine("second",2),"c":engine("third",4)})
+        self.assertIn("third",tasks[0])
+        self.assertIn("second",tasks[1])
+        self.assertNotIn("first",str(tasks))
+
+    def test_gap_after_summary_limit(self):
+        import sqlite3
+        from types import SimpleNamespace
+        with sqlite3.connect(":memory:") as db:
+            db.execute("create table archive_gaps(session_date_et,dataset,ticker,created_at_utc)")
+            db.executemany("insert into archive_gaps values ('2026-12-18','gex_option_quote',?,'2026-12-18T14:30:00+00:00')",
+                           [(str(n),) for n in range(30)])
+            start,end=lab.session_bounds("2026-12-18")
+            result=lab.post_bid(SimpleNamespace(conn=db),dict(engine="gex_buyer",contract_symbol="29"),start,end)
+            self.assertEqual(result["status"],"archive_gap")
+        db.close()

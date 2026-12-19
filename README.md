@@ -476,7 +476,7 @@ python3 -B strategy_eval_gate.py --all
 python3 -B -m unittest tests.test_strategy_lab tests.test_strategy_eval_gate
 ```
 
-每日 RSI 复盘在原有对照实验后生成累计报告。单跑 CLI 只读本机 state 数据，默认输出至 knowledge_hub/rsi_reviews/strategy_lab/ 下的日期 JSON、Markdown 与精简 web.json。Junkman 本机「策略研究」通过 GET /api/strategy-lab 读取最近日期的摘要，分享站不提供此数据。原有日终交易复盘的 Discord 摘要仅增加当日平仓中入场后 15 分钟方向覆盖，沿用原有发送开关。无需手动发送。
+每日 RSI 复盘在原有对照实验后生成累计报告。研究优先级按 15 分钟窗口缺失分钟线的笔数降序列出，再提示登记与前向验证任务。此排序不代表策略收益或晋级许可。单跑 CLI 只读本机 state 数据，默认输出至 knowledge_hub/rsi_reviews/strategy_lab/ 下的日期 JSON、Markdown 与精简 web.json。[Junkman 本机「策略研究」](http://127.0.0.1:8788/#lab) 通过 GET /api/strategy-lab 读取最近日期的摘要，分享站不提供此数据。升级后若接口返回 404，请重启本地 junkman_web.py 服务。原有日终交易复盘的 Discord 摘要仅增加当日平仓中入场后 15 分钟方向覆盖，沿用原有发送开关。无需手动发送。
 
 - 四本账独立。开仓代理仅含已平仓且证据完整的记录，未通过检查的候选须有方向和可核验时间才能进入事件统计。漏斗通过数不等于成交。2026-12-21 ET 开仓起单列前向观察，旧版或缺版本不自动晋级。收盘后补录的数据只作事后标签。
 - 5/15/30/60 分钟标的收益、最大有利/不利波动与峰值时间详见逐事件 JSON。15 分钟为主，按日等权；同日同半小时不重叠对照抽样 500 次，30/60 分钟仅描述。退出后标的 15 分钟走势、报告日 Pulse/GEX 退出后 5 分钟附近 Bid 仅作观察。缺完整合约链和资金路径时不提供随机期权收益。SPX 三种强平时刻只估索引缺口，不回补、不计算假设成交。
@@ -509,3 +509,38 @@ python3 -B -m unittest tests.test_pulse_ignition tests.test_desk_overlays tests.
 重复附加 `--replay-day YYYY-MM-DD` 可由 `ignition_replay.py` 逐日读取本地 SPX 原始归档，比较缓冲区与固定 5 分钟价格位移、全量与采样评分参数的四种组合。大型归档耗时较长。`--root` 默认为 `state`。缺失的原始帧不以收盘后补录 K 线替代。旧图表只知道分钟标签，旧 Pulse 按原观察台标的归属规则推断，历史微结构匹配只作关联分析。只有新记录能计算预热至确认的实际间隔。
 
 以信号后下一完整分钟开盘为起点。15 分钟最大顺向波动达到 `T = max(floor, factor × 1m ATR14)` 后，期末保留至少 0.5T 算有效，否则为衰竭。未达 T 且期末反向至少 T 算反向，剩余为无延续。后两类计入假点火。5 和 30 分钟为辅助窗口。缺少 ATR、分钟数据或剩余交易时间时单列。示例参数仅作诊断，结果不作为期权净收益或策略晋级依据。
+
+## 自动优化中心（ADR-032）
+
+在本机 [Junkman → 策略研究](http://127.0.0.1:8788/#lab) 查看研究队列、前向验证、待审、归档和上线记录。网页及 `GET /api/optimization`、`GET /api/optimization/OPT-0001` 只读。页面展示上次批次的状态，需刷新查看新结果。分享站不包含任务数据。仅在 Codex 对话里明确批准具体 OPT 编号后才允许人工提取候选。收益实验没有下单、改正式参数、自动合并或重启服务的权限。
+
+### 离线检查和运行控制
+
+上线实例使用 `work/optimization-release/` 独立 Git 工作树，固定到经审查的提交。主目录的开发改动不会自动发布。该实例通过本地链接复用主目录的 `state/`、`knowledge_hub/`、`logs/` 和受保护的 `.env`，不要在已连接数据的实例内跑全量测试。维护时先用 `cd work/optimization-release` 进入该工作树，再运行下列命令。审批和检查也须在运行版本执行，避免把开发版的证据混入队列。升级时先暂停，核准并测试新提交后再切换研究实例和检查调度。保持研究工作树干净。
+
+离线检查只写本机研究状态。默认取最近完成收盘且已过去 20 分钟的交易日，指定过去日期不会倒退当前看板。已有每日蒸馏和复盘任务保持独立。
+
+```sh
+python3 -B optimization_loop.py --date 2026-12-18
+python3 -B optimization_loop.py --control status
+python3 -B manage_schedule.py --service optimization --preview
+python3 -B manage_schedule.py --service optimization --status
+python3 -B -m unittest tests.test_optimization tests.test_strategy_lab tests.test_bar_history
+```
+
+只有在**研究服务上线另获批准后**才执行 `python3 -B manage_schedule.py --service optimization --install`。安装会注册本机 LaunchAgent，自动传入 `--scheduled --free-data --develop --send`，允许免费历史补数、受限 Codex 调用和专用频道通知。安装前先确认已冻结 Git 基准、现有 Alpaca 免费权限、Codex 登录、隔离能力和 `DISCORD_REPORT_WEBHOOK_URL`。不传这些开关的手工检查不消耗外部额度。
+
+- `python3 -B optimization_loop.py --control pause` 写入暂停标志。已启动的任务仍计次，不强杀正在运行的进程。暂停时仍可手工做离线检查。修复并确认后用 `--control resume` 恢复。永久停用通过 `python3 -B manage_schedule.py --service optimization --uninstall`，保留本地记录。
+- 本机状态在 `state/optimization/`。保留 `loop.sqlite3` 的预算、试验登记、封存日、通知和审批，以及 `state/discord_events.sqlite3` 的回执。不要通过清库重试。检查 `logs/optimization.stderr.log` 和只读快照 `view.json`。异常中断后已预占的开发名额继续保留。
+- 美东交易日 13:25（半日市）、16:25、20:30、21:30 有调度槽。正常日午后第一个槽只可补检上次漏掉的本地报告。收盘至少 20 分钟后检查缺口。晚间核验当天 RSI 报告，缺失时调用本地 S 级、Flow ABCD 和研究报告生成器，不调用蒸馏模型。周六 10:00 做周评。机器休眠错过的前向证据不能追认。按机器本地时区生成启动时间，跨时区后需要重新预览配置。
+- 工作日合计最多 2 次、周末 1 次，每天至多一次自主开发，按 ET 周一重置。只有合格的新证据才启动。模型只接收受限源文件和结构化摘要。代码版本变化、脏工作区、缺少 macOS 沙箱或登录失败时不派发。模型输出、测试和补丁均需独立校验。隔离回归不运行浏览器，正式升级前需另跑完整测试。
+- Discord 只使用 report 专用频道，发送每周汇总、数据或安全故障和待审通知。无频道时留队。限流等待后再检查，回执不明要人工核对，禁止盲重发。
+
+### 证据与决策
+
+1. `optimization_data.py` 从本地原生分钟线检查开仓后的 5、15、30、60 分钟。仅在已授权的定时模式下用现有 Alpaca 历史 SIP 权限补个股及 ETF，单并发，含分页最多 5 请求/分钟、50 请求/美东日，每标的交易日最多 5 页。受限后推迟到后续检查。SPX 只查本地原生归档，不调用夜航社或用 SPY 替代。历史视图保存冲突证据，补录只可作事后标签。
+2. `optimization_loop.py` 优先研究数据问题。普通缺档不证明程序有错。工程候选由 `optimization_worker.py` 在一次性副本先复现，再验证修复与回归。只接受指定研究文件的局部改动。涉及交易行为的修改必须另走策略实验。没有足够证据时可暂缓。
+3. 策略候选先追加本地登记，合并 `strategy_trials.json` 计算试验数。首版仅允许按入场分钟、方向、数量过滤既有入场。两臂分别记账，跳过的交易仍占用原风险额度，不补新仓。未知版本只做历史探索。缺少同时点报价、资金路径、可复核费用、交易日证明或有跨日及部分平仓时不得据此晋级。详见 `optimization_eval.py` 和 ADR-032。
+4. 冻结后固定 90 个交易日，三段各 30 日。候选和可核实样本外各至少 60 个有效交易日，每段至少 10 日。完整 G0–G9 及配对增量、压力、回撤、尾部条件同时通过后才待审。历史试验登记不完整时继续阻断。不得把方向统计、工程验收或一次历史回放当成盈利证明。
+5. 对话示例为「复核 OPT-0001，批准该版本用于本地影子研究」。由操作员比对详情页与代码后，使用 `optimization_loop.py --control approve --task OPT-0001 --token <审批指纹>` 登记决定，拒绝用 `reject`。指纹只绑定证据，不代表授权。批准生成本机 `state/optimization/OPT-0001/review.json`。上线前另行审批变更范围，验证干净副本、完整测试、敏感信息、持仓和回滚预演。合并、推送、切换、重启均不随批准自动执行。
+6. `deployed` 与 `rollback` 仅在人工实际完成相应操作后登记，使用同一编号和指纹。要求盘后、无未结持仓、干净源版本。工程发布必须与获批源文件指纹相同，策略发布提交说明须含 `OPT-编号 审批指纹`，另需独立核对实际实现。发现数据污染、重复执行或权限异常先暂停研究并保持旧仓退出监控，经授权恢复基线、复测后登记回滚。

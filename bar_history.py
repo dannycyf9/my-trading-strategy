@@ -131,21 +131,28 @@ def history_path(state, ticker, day):
     return Path(state) / "bar_history" / ticker / (day + ".json")
 
 
-def repair(state, ticker, day, cached, now, *, fetch=False):
+def repair(state, ticker, day, cached, now, *, fetch=False, opener=None):
     """Fill holes in a separate historical view. Never rewrite live or original bars."""
     file = history_path(state, ticker, day)
     start, end = session_bounds(day)
     base = clean_minutes(cached, day, now)
     indexed = {b["time"]: dict(b, source="desk_cache") for b in base}
+    conflicts = []
+    disputed = {}
     if file.exists():
         doc = json.loads(file.read_text())
         if doc["ticker"] != ticker or doc["day"] != day:
             raise ValueError("History file does not match session")
+        conflicts.extend(doc.get("conflicts", []))
+        disputed.update(doc.get("disputed", {}))
         for b in clean_minutes(doc["bars"], day, now):
             if b.get("source") in ("alpaca_sip", "spx_archive"):
-                indexed.setdefault(b["time"], b)
+                t = b["time"]
+                if t in indexed and any(indexed[t][k]!=b[k] for k in FIELDS):
+                    conflicts.append(t)
+                    disputed[str(t)] = [indexed[t], b]
+                indexed.setdefault(t, b)
     grid = range(int(start.timestamp()), min(int(end.timestamp()), int(now.timestamp()) // 60 * 60), 60)
-    conflicts = []
     source = None
     extra = []
     if fetch and ticker in INDEXES:
@@ -158,22 +165,23 @@ def repair(state, ticker, day, cached, now, *, fetch=False):
                 extra = spx_archive_minutes(archive, day, now)
             source = "spx_archive"
         elif fetch:
-            extra = alpaca_minutes(ticker, day, now)
+            extra = alpaca_minutes(ticker, day, now, opener=opener) if opener else alpaca_minutes(ticker, day, now)
             source = "alpaca_sip"
     for b in extra:
         t = b["time"]
         if t in indexed and any(indexed[t][k] != b[k] for k in FIELDS):
             conflicts.append(t)
+            disputed[str(t)] = [indexed[t], dict(b,source=source)]
         indexed.setdefault(t, dict(b, source=source))
     bars = [indexed[t] for t in grid if t in indexed]
     missing = [t for t in grid if t not in indexed]
     result = dict(ticker=ticker, day=day, expected=len(grid), missing=missing,
-                  conflicts=conflicts, available=len(bars), source_checked=source,
+                  conflicts=sorted(set(conflicts)), available=len(bars), source_checked=source,
                   yhs_rest_calls=0, history_only=True, as_of=now.astimezone(UTC).isoformat())
     if extra:
         file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", dir=file.parent, delete=False) as tmp:
-            json.dump(dict(result, bars=bars), tmp, allow_nan=False)
+            json.dump(dict(result, bars=bars, disputed=disputed), tmp, allow_nan=False)
         os.replace(tmp.name, file)
     return result, bars
 

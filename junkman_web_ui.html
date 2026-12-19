@@ -419,6 +419,23 @@
       .sidebar-left {min-width:0}
       .sidebar-left { position: static; max-height: none; }
     }
+    .lab [hidden] {display:none!important}
+    .opt-head,.opt-filter,.opt-summary {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    .opt-head {justify-content:space-between}
+    .lab .opt-head h2 {margin:0}
+    .opt-chip,.opt-filter button {padding:5px 10px;border-radius:7px;color:var(--text-muted);background:var(--bg);border:1px solid var(--border);font:inherit;font-size:12px}
+    .opt-filter button {cursor:pointer}
+    .opt-filter button[aria-pressed=true] {background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+    .opt-task {border-bottom:1px solid var(--border);font-size:14px}
+    .opt-task summary {padding:14px 0;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    .opt-task summary::before {content:"＋";color:var(--text-muted)}
+    .opt-task[open] summary::before {content:"−"}
+    .opt-task summary strong {margin-left:auto}
+    .opt-task pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;background:var(--bg);padding:12px}
+    .opt-task p {overflow-wrap:anywhere}
+    .lab .opt-summary {font-size:13px;margin:12px 0;gap:5px 16px}
+    .lab .opt-summary span {white-space:nowrap}
+    .lab .opt-task a {color:var(--accent);font-size:13px}
     .lab section {background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin:14px 0}
     .lab h2 {font-size:17px;margin:0 0 12px}
     .lab p,.lab small {color:var(--text-muted);line-height:1.75}
@@ -560,6 +577,7 @@
           })
           .then(function (data) {
             STATE.hub = data;
+            if (isLocal() && location.hash === "#lab") STATE.view = "lab";
             if (STATE.hub.daily_records && STATE.hub.daily_records.length && !STATE.selectedDate) {
               STATE.selectedDate = STATE.hub.daily_records[0].date_et;
             }
@@ -982,17 +1000,82 @@
         });
       }
 
+      function optimizerView(data, day, name) {
+        if (!data?.budget) return '<section><h2>自动优化中心</h2><small>'+esc(data?.message || '尚未完成首次离线检查')+'</small></section>';
+        const groups = [
+          ["队列",["QUEUED","RUNNING","BLOCKED","DEFERRED"]],["验证中",["FORWARD"]],
+          ["待批准",["REVIEW","APPROVED"]],["已归档",["REJECTED","INSUFFICIENT","STALE","ROLLED_BACK","SUPERSEDED"]],
+          ["已上线",["DEPLOYED"]]
+        ];
+        const states = {QUEUED:"等待研究",RUNNING:"开发中",BLOCKED:"需复核",DEFERRED:"已暂缓",FORWARD:"前向验证",
+          REVIEW:"待批准",APPROVED:"已批准待部署",STALE:"版本变化",REJECTED:"已淘汰",INSUFFICIENT:"证据不足",
+          SUPERSEDED:"已更新",DEPLOYED:"已上线",ROLLED_BACK:"已回滚"};
+        const b=data.budget, r=data.report||{}, gaps=r.gaps||{};
+        const filter=[["全部",[]],...groups].map(([title,list],i)=>{
+          const count=data.tasks.filter(x=>!i||list.includes(x.status)).length;
+          return '<button data-opt-filter="'+i+'" aria-pressed="'+(!i)+'">'+title+' '+count+'</button>';
+        }).join("");
+        const tasks=data.tasks.map(t=>{
+          const s=t.inputs, ev=t.evaluation, category=groups.findIndex(g=>g[1].includes(t.status))+1;
+          const money=v=>Number.isFinite(v)?v.toFixed(2):"—";
+          const lines=[
+            t.reason || (t.kind==="repair" ? "核查未覆盖的 "+s.missing+" 笔入场后分钟线，区分来源限制和采集故障。" : "冻结可检验的入场过滤假设并与基准配对。"),
+            "研究依据 · 15 分钟覆盖 "+s.valid+"/"+s.total+"，匹配 "+s.matched+" 笔，覆盖 "+s.paired_days+" 个配对日",
+            t.end && ("前向进度 "+(t.observed||0)+"/90 天 · 候选有效日 "+(t.candidate_days||0)+" · 评估日 "+t.end),
+            t.kind==="strategy" && s.engine_version==="unknown" && "原账未记录策略版本，仅能做探索，不具备晋级资格。",
+            t.test, t.rule && ("保留条件 "+t.rule),t.exploration && ("历史探索保留 "+t.exploration.kept+"/"+t.exploration.total+" 笔"),
+            ev?.reason,ev?.oos_error,ev?.provenance,
+            ev?.baseline && ("基准 → 候选（美元） · 净额 "+money(ev.baseline.total_net_pnl_usd)+" → "+money(ev.candidate.total_net_pnl_usd)+
+              " · 最大回撤 "+money(ev.baseline.max_drawdown_usd)+" → "+money(ev.candidate.max_drawdown_usd)+
+              " · 压力日均增量 "+money(ev.stress_delta)+" · 日均增量 95% 区间 "+ev.ci95.map(money).join(" 至 ")),
+            ev?.gates && ("未过门禁 · "+(Object.keys(ev.gates).filter(k=>!ev.gates[k]).join(" / ")||"无")),
+            "基准 "+t.base.slice(0,10)+" · 数据截至 "+t.day+" ET",
+            t.status==="REVIEW" && ("请在 Codex 对话中复核 "+t.id+" · 审批指纹 "+t.token)
+          ].filter(Boolean);
+          return '<details class="opt-task" data-opt-category="'+category+'"><summary><span class="opt-chip">'+esc(t.id)+'</span><b>'+
+            name(t.engine)+'</b> '+(t.kind==="repair"?"数据质量":"策略实验")+'<strong style="color:var(--'+(t.status==="REVIEW"?"emerald":"accent")+
+            ')">'+esc(states[t.status]||t.status)+'</strong></summary><p>'+lines.map(esc).join("<br>")+'</p>'+
+            '<p><a href="/api/optimization/'+encodeURIComponent(t.id)+'" target="_blank" rel="noopener">查看本地证据摘要 ↗</a></p>'+
+            (t.diff?'<pre>'+esc(t.diff)+'</pre>':"")+'</details>';
+        }).join("");
+        const status=data.paused?"已暂停":!data.installed?"离线检查 · 未安装定时任务":data.outcome||"本地记录";
+        const timing=data.paused?"已暂停自动运行":data.installed?"下次计划 "+(data.next_check||"").slice(0,16).replace("T"," ")+" ET":"定时运行待批准";
+        const stamp=data.report_at?data.report_at.slice(0,16).replace("T"," "):"暂无";
+        const warn=data.latest_session && data.latest_session>r.day?" · 待更新至 "+data.latest_session:"";
+        return '<section id="optimization"><div class="opt-head"><h2>自动优化中心</h2><span class="opt-chip">'+esc(status)+'</span></div>'+
+          '<div class="opt-summary"><span>本周 Codex '+(b.weekday+b.weekend)+'/3</span><span>工作日 '+b.weekday+'/2 · 周末 '+b.weekend+'/1</span><span>15 分钟补回 '+(gaps.recovered||0)+' 笔</span></div>'+
+          '<div class="opt-summary"><span>最近检查 '+esc(stamp)+' ET'+esc(warn)+'</span><span>'+esc(timing)+'</span></div>'+
+          '<div class="opt-filter">'+filter+'</div>'+tasks+'<small id="opt-empty" '+(tasks?"hidden":"")+'>这个分组还没有任务。</small>'+
+          '<small>报告 '+esc(r.day||"—")+' ET · '+esc((r.issues||[]).join(" / "))+(r.day!==day?" 数据日期与研究页不一致":"")+
+          ' · 仅在 Codex 对话中审批</small></section>';
+      }
+
       async function renderLab(pane) {
         pane.textContent = "正在读取本地研究报告…";
         let r;
         try {
           const res = await fetch("/api/strategy-lab", {cache:"no-store"});
+          if (STATE.view!=="lab") return;
+          if (res.status===404) {
+            pane.textContent="当前本地服务缺少策略研究接口，请重启 junkman_web.py 后刷新。";
+            return;
+          }
+          if (!res.ok) throw Error();
           r = await res.json();
-          if (!res.ok || !r.engines) throw Error();
+          if (!r.engines) {
+            if (STATE.view==="lab") pane.textContent="暂无本地报告。每日复盘会自动生成，也可运行 strategy_lab.py --date YYYY-MM-DD。";
+            return;
+          }
         } catch {
-          if (STATE.view==="lab") pane.textContent="暂无本地报告，请先运行 strategy_lab.py --date YYYY-MM-DD";
+          if (STATE.view==="lab") pane.textContent="无法读取策略研究报告，请检查本地服务和报告文件后重试。";
           return;
         }
+        if (STATE.view!=="lab") return;
+        let optimizer;
+        try {
+          const res=await fetch("/api/optimization",{cache:"no-store"});
+          optimizer=res.ok?await res.json():{message:res.status===404?"需重启本地网页服务":"读取失败"};
+        } catch { optimizer={message:"本地服务不可用"}; }
         if (STATE.view!=="lab") return;
         const entries=Object.entries, engines=Object.values(r.engines);
         const fmt=x=>Number.isFinite(x)?x.toFixed(2):"—";
@@ -1013,6 +1096,8 @@
           });
           pane.innerHTML='<div class="lab"><small>RESEARCH / 01 · '+esc(r.date_et)+' ET</small><h1>策略研究</h1>'+
             '<p>累计探索与前向样本 · '+esc(r.forward)+' 起前向观察 · 仅诊断，暂停晋级。缺少当时候选链与可用资金路径，随机期权收益不可估。</p>'+
+            optimizerView(optimizer,r.date_et,name)+
+            (r.priorities?.length ? card("研究优先级 · 不自动改策略",r.priorities.map((x,i)=>'<p>'+(i+1)+'. '+esc(x)+'</p>').join("")) : "")+
             card("方向收益 · bp",'<select aria-label="样本组" id="lab-group"><option value="opened">已平仓 · 开仓时点代理</option><option value="rejected">拒绝且可追溯</option><option value="all_signals">合并观察</option></select>'+
               table("引擎|5 分钟|15 分钟|30 分钟|60 分钟",rows)+
               '<small>按日等权，正值代表标的顺向。下方为覆盖笔数 / 样本数。</small>'+
@@ -1034,6 +1119,17 @@
             card("SPX 强平时间 · 补数估算",table("ET|交易日|缺分钟|缺腿报价点",r.spx_budget.map(x=>[esc(x.flat),x.sessions,x.missing_bars,x.missing_units]))+
               '<small>只查索引，尚未核验可成交性，未发出补数请求。</small>')+
             '<p>'+esc(Object.keys(r.warnings).join(" · "))+'</p></div>';
+          const filters=pane.querySelectorAll("[data-opt-filter]");
+          filters.forEach(btn=>btn.onclick=()=>{
+            filters.forEach(x=>x.setAttribute("aria-pressed",String(x===btn)));
+            const k=btn.dataset.optFilter;
+            let count=0;
+            pane.querySelectorAll("[data-opt-category]").forEach(row=>{
+              row.hidden=k!=="0" && k!==row.dataset.optCategory;
+              if(!row.hidden)count++;
+            });
+            pane.querySelector("#opt-empty").hidden=!!count;
+          });
           const a=pane.querySelector("#lab-group"), b=pane.querySelector("#lab-unit");
           a.value=group; b.value=unit;
           a.onchange=b.onchange=()=>draw(a.value,b.value);
