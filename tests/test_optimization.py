@@ -403,3 +403,50 @@ assert result==[]
             invoke.assert_not_called()
         self.assertEqual(self.db.execute("SELECT status FROM tasks WHERE id=?",(n,)).fetchone()[0],"BLOCKED")
         self.assertEqual(loop.budget(self.db,NOW)["weekday"],1)
+
+    def test_pause_stops_remaining_discord_messages(self):
+        pause=self.folder/"optimization"/"PAUSE"
+        pause.parent.mkdir()
+        with self.db:
+            loop.notice(self.db,"first",DAY,"one")
+            loop.notice(self.db,"second",DAY,"two")
+        def pause_during_delivery(*args,**kwargs):
+            pause.touch()
+            return {"status":"sent"}
+        with patch.object(loop.discord_notifier,"deliver_strict",side_effect=pause_during_delivery) as send:
+            loop.send_pending(self.db,self.folder,NOW)
+            loop.send_pending(self.db,self.folder,NOW)
+            send.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT status FROM notices WHERE key='second'").fetchone()[0],"PENDING")
+
+    def test_pause_between_pages_and_before_model_process(self):
+        pause=self.folder/"PAUSE"
+        req=Request("https://data.alpaca.markets/v2/stocks/bars?symbols=ABC")
+        def page(*args,**kwargs):
+            pause.touch()
+            return BytesIO(b"{}")
+        feed=data.FreeFeed(self.db,NOW,page,pause=pause)
+        feed(req,1)
+        with self.assertRaisesRegex(data.Limit,"paused"):
+            feed(req,1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM requests").fetchone()[0],1)
+        with patch.object(worker,"execute") as execute,self.assertRaisesRegex(RuntimeError,"paused"):
+            worker.invoke({"kind":"strategy"},"unused",{},pause=pause)
+        execute.assert_not_called()
+
+    def test_scheduled_pause_before_run_or_during_fault(self):
+        folder=self.folder/"state"/"optimization"
+        folder.mkdir(parents=True)
+        flag=folder/"PAUSE"
+        flag.touch()
+        def fail(*args,**kwargs):
+            flag.touch()
+            raise RuntimeError("stop")
+        args=["--scheduled","--send","--develop","--free-data"]
+        with patch.object(loop,"ROOT",self.folder),patch.object(loop,"cycle",side_effect=fail) as cycle, \
+                patch.object(loop,"send_pending") as send,patch("builtins.print"):
+            self.assertEqual(loop.main(args),0)
+            cycle.assert_not_called()
+            flag.unlink()
+            self.assertEqual(loop.main(args),1)
+            send.assert_not_called()

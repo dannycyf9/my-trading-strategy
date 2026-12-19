@@ -19,7 +19,8 @@ class Limit(Exception):
 
 
 class FreeFeed:
-    def __init__(self, db, now, opener=None):
+    def __init__(self, db, now, opener=None, *, pause=None):
+        self.pause = pause
         self.db = db
         self.now = now
         self.open = opener or build_opener(bars.NoRedirect).open
@@ -29,6 +30,8 @@ class FreeFeed:
         self.symbol = self.session = None
 
     def __call__(self, req, timeout):
+        if self.pause is not None and self.pause.exists():
+            raise Limit("paused")
         if not req.full_url.startswith("https://data.alpaca.markets/v2/stocks/bars?"):
             raise Limit("endpoint")
         with self.db:
@@ -43,6 +46,8 @@ class FreeFeed:
             num = self.db.execute("INSERT INTO requests VALUES(?,?,?,?,?,0)",
                                   (self.day, at, self.symbol, self.session, "reserved")).lastrowid
         try:
+            if self.pause is not None and self.pause.exists():
+                raise Limit("paused")
             response=self.open(req, timeout=timeout)
             with self.db:
                 self.db.execute("UPDATE requests SET status='received' WHERE rowid=?",(num,))

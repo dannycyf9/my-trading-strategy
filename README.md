@@ -530,7 +530,7 @@ python3 -B -m unittest tests.test_optimization tests.test_strategy_lab tests.tes
 
 只有在**研究服务上线另获批准后**才执行 `python3 -B manage_schedule.py --service optimization --install`。安装会注册本机 LaunchAgent，自动传入 `--scheduled --free-data --develop --send`，允许免费历史补数、受限 Codex 调用和专用频道通知。安装前先确认已冻结 Git 基准、现有 Alpaca 免费权限、Codex 登录、隔离能力和 `DISCORD_REPORT_WEBHOOK_URL`。不传这些开关的手工检查不消耗外部额度。
 
-- `python3 -B optimization_loop.py --control pause` 写入暂停标志。已启动的任务仍计次，不强杀正在运行的进程。暂停时仍可手工做离线检查。修复并确认后用 `--control resume` 恢复。永久停用通过 `python3 -B manage_schedule.py --service optimization --uninstall`，保留本地记录。
+- `python3 -B optimization_loop.py --control pause` 写入暂停标志。每页补数、开发进程启动和每条 Discord 推送前再次检查暂停标志。暂停期间待发通知留队，已发出的请求不能撤回，已预占的开发名额保留。暂停时仍可手工做离线检查。修复并确认后用 `--control resume` 恢复。永久停用通过 `python3 -B manage_schedule.py --service optimization --uninstall`，保留本地记录。
 - 本机状态在 `state/optimization/`。保留 `loop.sqlite3` 的预算、试验登记、封存日、通知和审批，以及 `state/discord_events.sqlite3` 的回执。不要通过清库重试。检查 `logs/optimization.stderr.log` 和只读快照 `view.json`。异常中断后已预占的开发名额继续保留。
 - 美东交易日 13:25（半日市）、16:25、20:30、21:30 有调度槽。正常日午后第一个槽只可补检上次漏掉的本地报告。收盘至少 20 分钟后检查缺口。晚间核验当天 RSI 报告，缺失时调用本地 S 级、Flow ABCD 和研究报告生成器，不调用蒸馏模型。周六 10:00 做周评。机器休眠错过的前向证据不能追认。按机器本地时区生成启动时间，跨时区后需要重新预览配置。
 - 工作日合计最多 2 次、周末 1 次，每天至多一次自主开发，按 ET 周一重置。只有合格的新证据才启动。模型只接收受限源文件和结构化摘要。代码版本变化、脏工作区、缺少 macOS 沙箱或登录失败时不派发。模型输出、测试和补丁均需独立校验。隔离回归不运行浏览器，正式升级前需另跑完整测试。

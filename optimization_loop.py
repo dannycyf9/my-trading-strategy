@@ -169,6 +169,9 @@ def plan(db, day, base, report, gaps, issues):
 
 
 def develop(db, now, base, day, summary, state):
+    pause=state/"optimization"/"PAUSE"
+    if pause.exists():
+        return "已暂停"
     if not worker.clean() or worker.baseline()!=base or summary.get("base")!=base:
         return "版本未冻结或工作区有改动"
     weekend=now.weekday()>=5
@@ -187,7 +190,7 @@ def develop(db, now, base, day, summary, state):
         if (b["weekend"]>=1 if weekend else b["weekday"]>=2):
             return "本时段预算已用完"
         cli,env=worker.preflight()
-        if (state/"optimization"/"PAUSE").exists():
+        if pause.exists():
             return "已暂停"
         num=task["id"]
         if not reserve(db,num,now):
@@ -197,7 +200,9 @@ def develop(db, now, base, day, summary, state):
             if weekend:
                 args["weekly"]=dict(engines=summary["engines"],gaps=summary["gaps"],
                                     evidence=summary["evidence"])
-            output=worker.invoke(args,cli,env)
+            if pause.exists():
+                raise RuntimeError("paused")
+            output=worker.invoke(args,cli,env,pause=pause)
             result=worker.validate(task["kind"],output)
             if worker.baseline()!=base or not worker.clean():
                 raise ValueError("source_changed")
@@ -458,6 +463,9 @@ def weekly(db,now):
 
 
 def send_pending(db,state,now):
+    pause=state/"optimization"/"PAUSE"
+    if pause.exists():
+        return
     for r in db.execute("SELECT * FROM notices WHERE status='PENDING' AND retry<=? ORDER BY rowid LIMIT 5",
                         (now.timestamp(),)).fetchall():
         if r["key"].startswith("OPT-"):
@@ -471,6 +479,8 @@ def send_pending(db,state,now):
                    embed_fields=[dict(name=r["day"]+" ET",value=r["body"],inline=False)],
                    embed_footer="本地研究 · 仅在 Codex 对话中审批")
         try:
+            if pause.exists():
+                return
             reply=discord_notifier.deliver_strict(event,channel="report",db_path=str(state/"discord_events.sqlite3"))
         except Exception:
             return
@@ -509,6 +519,8 @@ def recent(now):
 
 
 def cycle(db, state, hub, folder, now, args):
+    if args.scheduled and (folder/"PAUSE").exists():
+        return "已暂停"
     day=args.date or recent(now)
     if day>recent(now) or date.fromisoformat(day).isoformat()!=day:
         raise ValueError("unfinished_session")
@@ -535,7 +547,7 @@ def cycle(db, state, hub, folder, now, args):
     gaps=latest(db,day,"repair")
     deferred=any(p["status"] in ("minute_limit","daily_or_cooldown") for p in gaps.get("pairs",[]))
     if not gaps or not scheduled or (args.free_data and current and (not gaps.get("enabled") or deferred)):
-        feed=data.FreeFeed(db,now) if args.free_data and current else None
+        feed=data.FreeFeed(db,now,pause=folder/"PAUSE") if args.free_data and current else None
         prior=gaps
         gaps=data.coverage(state,events,now,feed)
         if scheduled and prior:
@@ -640,7 +652,7 @@ def main(argv=None):
                     if args.scheduled:
                         notice(db,"fault-"+str(now.date()),str(now.date()),"研究任务异常 · "+type(exc).__name__)
                 outcome="failed:"+type(exc).__name__
-            if args.send:
+            if args.send and not pause.exists():
                 send_pending(db,state,now)
         view=display(db,folder,datetime.now(ET))
         view["outcome"]=outcome
