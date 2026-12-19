@@ -15,7 +15,7 @@ from flow_strategy import ET, FlowConfig, classify_gex_3d, execution_gate, norma
 from research_archive import AsyncArchiveTap, ResearchArchive
 from research_backfill import BackfillError, FlowVersionStore
 from spx_pulse_desk import PulseDeskService
-from test_flow_engine import FakeFlowClient, _sample_flow_row, _sample_heatmap
+from tests.test_flow_engine import FakeFlowClient, _sample_flow_row, _sample_heatmap
 
 NOW = datetime(2026, 12, 1, 10, 30, tzinfo=ET)
 DAY = NOW.date().isoformat()

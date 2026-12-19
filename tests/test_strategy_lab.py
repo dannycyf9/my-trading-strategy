@@ -82,7 +82,7 @@ class ResearchTests(unittest.TestCase):
         import subprocess
         if not shutil.which("node"):
             self.skipTest("node unavailable")
-        html=Path(__file__).with_name("spx_pulse_ui.html").read_text()
+        html=(Path(__file__).resolve().parents[1] / "spx_pulse_ui.html").read_text()
         code=html[html.index("function cachedCandles"):html.index("function fmtUsd")]
         subprocess.run(["node","-e", "const localSessions=new Map();"+code+"""
             const assert=require("assert"), day="2026-12-18";

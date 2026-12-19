@@ -13,8 +13,8 @@ import research_archive as ra
 import spx_forecast as fc_v1
 import spx_forecast_v2 as v2
 import spx_pulse_desk as desk
-from test_market_monitor import FakeClient
-from test_strategy import fixture
+from tests.test_market_monitor import FakeClient
+from tests.test_strategy import fixture
 
 
 def _build_session_data(

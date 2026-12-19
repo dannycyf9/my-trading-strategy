@@ -11,7 +11,7 @@ from preflight_check import (
     run_preflight,
     summarize_discover,
 )
-from test_strategy import fixture
+from tests.test_strategy import fixture
 
 ET = ZoneInfo("America/New_York")
 

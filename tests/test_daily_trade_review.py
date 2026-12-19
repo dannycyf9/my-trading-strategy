@@ -502,7 +502,7 @@ class DailyTradeReviewDataTests(unittest.TestCase):
         from flow_paper import FlowBook
         from flow_strategy import FlowConfig, classify_gex_3d, execution_gate, normalize_flow_trade
         from flow_monitor import run_flow_mark_cycle
-        from test_flow_engine import FakeFlowClient, _sample_flow_row, _sample_heatmap
+        from tests.test_flow_engine import FakeFlowClient, _sample_flow_row, _sample_heatmap
 
         sess = "2026-12-14"
         t_open = datetime(2026, 12, 14, 10, 35, tzinfo=ET)
@@ -930,7 +930,7 @@ class DailyTradeReviewDataTests(unittest.TestCase):
         from dataclasses import asdict
         from flow_paper import FlowBook
         from flow_strategy import FlowConfig, STRATEGY_VERSION, classify_gex_3d, execution_gate, normalize_flow_trade
-        from test_flow_engine import _sample_flow_row, _sample_heatmap
+        from tests.test_flow_engine import _sample_flow_row, _sample_heatmap
 
         sess = "2026-12-14"
         t_open = datetime(2026, 12, 14, 10, 35, 0, tzinfo=ET)

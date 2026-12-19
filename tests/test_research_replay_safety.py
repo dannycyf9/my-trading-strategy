@@ -13,7 +13,7 @@ import research_archive as ra
 import research_backfill as rb
 import spx_backtest as sb
 from spx_pulse_desk import open_strategy_contracts
-from test_spx_backtest import _build_call_candidate_session
+from tests.test_spx_backtest import _build_call_candidate_session
 
 DAY = "2026-12-04"
 T = datetime(2026, 12, 4, 15, 50, tzinfo=timezone.utc)

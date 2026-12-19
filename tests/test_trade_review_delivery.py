@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import discord_notifier as dn
 from daily_trade_review import ReviewRunStore, execute_daily_review
-from test_daily_trade_review import _create_empty_books
+from tests.test_daily_trade_review import _create_empty_books
 from trade_review_render import MAX_EMBED_UTF16, MAX_FIELD_UTF16, MAX_PAGE_FIELDS
 
 ET = ZoneInfo("America/New_York")

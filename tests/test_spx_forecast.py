@@ -10,8 +10,8 @@ from unittest.mock import patch
 import market_monitor
 import research_archive as ra
 import spx_forecast as fc
-from test_market_monitor import FakeClient
-from test_strategy import fixture
+from tests.test_market_monitor import FakeClient
+from tests.test_strategy import fixture
 
 
 class ForecastTest(unittest.TestCase):

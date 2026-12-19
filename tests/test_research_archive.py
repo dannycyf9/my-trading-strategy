@@ -453,7 +453,7 @@ class ResearchArchiveTests(unittest.TestCase):
                 )
                 proc = subprocess.Popen(
                     [sys.executable, "-c", script, str(root), str(flag_file)],
-                    cwd=str(Path(__file__).resolve().parent),
+                    cwd=str(Path(__file__).resolve().parents[1]),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,

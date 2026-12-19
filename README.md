@@ -30,7 +30,7 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
 
 **判定规则**。无发现才可给 `PASS`，仅有 P2 时为 `PASS_WITH_NOTES`，含 P0 或 P1 时为 `CHANGES_REQUESTED`。关键证据不足时可单列 `BLOCKED`。结论与问题列表矛盾会阻断本轮，不生成有效报告。轮次按现存最大编号加一。CLI 调用失败时查看当轮的 `diagnostic.txt`，其中只记录分类提示及可用的退出码，不保存原始错误输出。分类仅供排查，不自动重试。
 
-**数据范围与费用**。脚本从 Git 对象导出暂存于临时目录的已提交源码快照，含根目录 Python、Markdown、HTML、.gitignore 和作为普通文本的项目技能，以及指定版本的代码差异。只发送交接单隐私分隔符前的文字。不会复制工作区的 .env、行情分片、账本或本地归档。内置检查覆盖常见 Nightwatch 密钥前缀及无引号的环境变量赋值等部分格式，送审前仍需核对全部快照及差异。审查进程通过 [Codex 配置项](https://developers.openai.com/codex/config-reference/) `web_search="disabled"` 关闭网页搜索。CLI 只读沙箱不承诺隔离所有本机读取。仅对可信项目使用。需要已登录的 Codex CLI，正式调用仍需连接模型服务并使用额度，最长等待 15 分钟。运行 `python3 -B -m unittest test_agent_review` 可离线检查协作流程。
+**数据范围与费用**。脚本从 Git 对象导出暂存于临时目录的已提交源码快照，含根目录 Python、Markdown、HTML、.gitignore 和作为普通文本的项目技能，以及指定版本的代码差异。只发送交接单隐私分隔符前的文字。不会复制工作区的 .env、行情分片、账本或本地归档。内置检查覆盖常见 Nightwatch 密钥前缀及无引号的环境变量赋值等部分格式，送审前仍需核对全部快照及差异。审查进程通过 [Codex 配置项](https://developers.openai.com/codex/config-reference/) `web_search="disabled"` 关闭网页搜索。CLI 只读沙箱不承诺隔离所有本机读取。仅对可信项目使用。需要已登录的 Codex CLI，正式调用仍需连接模型服务并使用额度，最长等待 15 分钟。运行 `python3 -B -m unittest tests.test_agent_review` 可离线检查协作流程。
 
 ## 多引擎架构总览（盘中 Nightwatch 优先｜历史 K 线独立补缺）
 
@@ -107,10 +107,10 @@ python3 -B radar_review.py --demo
 python3 -B radar_review.py --manual
 python3 -B radar_review.py --as-of 2026-12-17T17:15:00Z
 python3 -B radar_review.py --from-date 2026-12-17 --to-date 2026-12-18 --shadows --csv /tmp/radar-days.csv
-python3 -B -m unittest test_spx_radar
+python3 -B -m unittest tests.test_spx_radar
 ```
 
-可选浏览器回归需本机 Node、Playwright、Chromium 和 Lightweight Charts 4.2.1 standalone 文件。运行 `CHART_JS=/path/to/lightweight-charts.standalone.production.js node test_spx_radar_ui.cjs`，可用 `CHROME_PATH` 指定 Chrome。浏览器请求全部由本地夹具响应，合成截图写到 `review/spx-radar/`。
+可选浏览器回归需本机 Node、Playwright、Chromium 和 Lightweight Charts 4.2.1 standalone 文件。运行 `CHART_JS=/path/to/lightweight-charts.standalone.production.js node tests/test_spx_radar_ui.cjs`，可用 `CHROME_PATH` 指定 Chrome。浏览器请求全部由本地夹具响应，合成截图写到 `review/spx-radar/`。
 
 `--shadows` 只读四本账本和研究索引，默认 `--state-dir state`，可用 `--db` 指定 Radar 库。逐档 CSV 区分事件与收盘评分。采用通过质量校验的 15:59 分钟收盘代理，按共同有效日对照开盘后固定带、午间固定带、15:30 滚动带、锚点和固定 ±0.5% 基线，另列月份及午间 IV 分组。最近边界是事后选取。Vertical 短腿轨内、T3 同向已到轨分别模拟跳过，忽略释放资金后的替代交易。T3 同侧触轨收回的提前退出仅统计有可验证报价的配对，按原平仓顺序统计已实现回撤。GEX、Flow 和 Forecast V2 仅作背景对照。该报告不能直接晋级或改变开平仓。
 
@@ -129,7 +129,7 @@ python3 -B bar_history.py --ticker QQQ --date 2026-12-14 --alpaca
 - `--alpaca` 仅在常规或半日交易结束 20 分钟后、存在缺口时请求单个美股或 ETF 的未复权 SIP。最多 5 页，403、429、超时或分页异常不回退到夜航社。没有自动定时下载。参考 [Alpaca 数据权限](https://docs.alpaca.markets/docs/market-data-faq) 和 [历史 K 线接口](https://docs.alpaca.markets/reference/stockbars)。
 - 输出的 `missing` 和 `conflicts` 使用分钟起始 Unix 秒。仅统计已收完的常规时段分钟，退出码 2 表示有缺口或输入错误。新取到的数据分源记录于 `state/bar_history/<ticker>/<日期>.json`，旧值优先，价格冲突留待核查。Pulse 查看早于当前会话的日期时读取补缺结果。延迟数据禁止进入盘中决策、实时模拟成交和策略晋级。日线沿用本地缓存，上一交易日缺日线时只从完整的本地分钟序列合成。
 - Pulse 的 `/api/state` 提供 `bar_health`，包含加载时缺口、最近接收延迟毫秒、QQQ 鲜度和拒绝计数。WS 指数与正股 tick 的接收延迟须在 0 至 15 秒之间。QQQ 停更时跳过该对照，保留持仓盯市。SPX 监控读取同目录 `spx_pulse_desk.sqlite3` 的专用秒覆盖表，要求从开盘到当前已结束桶每分钟 60 个不同秒、每条延迟最多 2 秒、写入不晚于判断。未命中时仍使用原实时价格路径。
-- 以上零额度范围只含历史价格补缺。实时风控、Heatmap、期权报价、Flow、GEX、显式 `--reconstruct` 和接口探针仍可能用额度。运行中的进程在下次启动时加载改动。测试见 `test_bar_history.py`、`test_spx_pulse_desk.py` 与 `test_research_backfill.py`。
+- 以上零额度范围只含历史价格补缺。实时风控、Heatmap、期权报价、Flow、GEX、显式 `--reconstruct` 和接口探针仍可能用额度。运行中的进程在下次启动时加载改动。测试见 `tests/test_bar_history.py`、`tests/test_spx_pulse_desk.py` 与 `tests/test_research_backfill.py`。
 
 ## 策略版本 2.3（SPX 0DTE 双向垂直价差）
 
@@ -182,16 +182,17 @@ python3 junkman_distiller.py --export-site knowledge_hub/exports/share_managed -
 
 ```bash
 # 运行全部单元测试（含策略、GEX买方、Flow归因、脉冲/微结构、Pulse T3+、Junkman蒸馏/RSI台、报价重试/告警防抖与防过拟合晋级门禁）
+# 从仓库根目录运行 tests/ 下的全部 Python 测试
 python3 -m unittest discover -v
 
 # 单跑 SPX 尾盘观察，使用临时 SQLite 和模拟时钟
-python3 -B -m unittest -v test_tail_observer test_tail_stage_bc test_tail_delivery
+python3 -B -m unittest -v tests.test_tail_observer tests.test_tail_stage_bc tests.test_tail_delivery
 
 # 离线查看 4 套影子账本的日频 DSR / 固定曲线块稳定性 / CVaR95 诊断（必须提供归属目标账本的可验证 provenance、规范化 `(ledger, raw_pk)` 唯一身份、强制时区化平仓戳 closed_at、互不重叠测试区间、统一版本与选参 selected_params 溯源、逐笔成本及聚合 OOS 正净/压力期望的 Walk-Forward 样本外记录才可晋级 PROMOTE_READY）
 python3 strategy_eval_gate.py --all --trials 4
 
 # 单跑核心垂直价差研究测试与夹具评估
-python3 -m unittest -v test_strategy.py
+python3 -m unittest -v tests.test_strategy
 python3 spx_vertical.py /path/to/fixture.json
 ```
 
@@ -315,7 +316,7 @@ python3 local_paper.py --summary --session 2026-11-11
 # 已有 SPX 研究归档时，离线生成或刷新历史回放及可直接打开的单文件页面
 python3 -B spx_forecast.py
 # 仅验证预测模块
-python3 -B -m unittest test_spx_forecast
+python3 -B -m unittest tests.test_spx_forecast
 ```
 
 - 默认输出 `state/research/spx_forecast_v1.json` 与 `state/research/spx_forecast_v1.html`。HTML 内嵌本地研究数据，打开不联网，重新导出才更新。自定义路径时，传入 `--research-dir` 与两个服务的 `--research-archive-dir` 保持一致。
@@ -333,17 +334,17 @@ python3 -B -m unittest test_spx_forecast
 
 ```bash
 python3 -B spx_forecast_v2.py   # 0 API 消耗离线生成 V2 历史滚动回放 json + 单文件交互 HTML
-python3 -B -m unittest -v test_spx_forecast_v2 test_spx_forecast
+python3 -B -m unittest -v tests.test_spx_forecast_v2 tests.test_spx_forecast
 ```
 
 ## 离线研究归档、额度预估与 SPX 因果回放（Phase A–C & 复审加固）
 
 在不改动任何现有策略 Alpha 参数、四本独立影子账本、风控上限、脱敏分享站及自动调度路径的前提下，提供以下零副作用离线研究模块与实盘默认旁路归档：
 
-- `research_archive.py` + `test_research_archive.py`（Phase A）：四引擎（`market_monitor.py`、`gex_buyer_monitor.py`、`flow_monitor.py`、`spx_pulse_desk.py`）常规启动**默认开启**非阻塞旁路归档（可通过 `--no-research-archive` 关闭或 `--research-archive-dir` 指定目录），将实时行情、持仓盯市报价、WS 报价/断流区间及决策经 `AsyncArchiveTap`（队列满自动写入 `archive_gaps`）写入 `state/research/shards/` 与 `state/research/index.sqlite3`；支持跨进程 `fcntl` 分片锁与写租约保护的 `.tmp` 恢复（`--recover`）、内容哈希幂等去重与 `REVISION` 版本追加、严格 `?mode=ro` 本地 9 日盘点导入，以及按发布时段严格隔离盘前/盘后的因果低频缓存 `LowFreqMetadataCache`（严禁盘后字段回填盘中）。
+- `research_archive.py` + `tests/test_research_archive.py`（Phase A）：四引擎（`market_monitor.py`、`gex_buyer_monitor.py`、`flow_monitor.py`、`spx_pulse_desk.py`）常规启动**默认开启**非阻塞旁路归档（可通过 `--no-research-archive` 关闭或 `--research-archive-dir` 指定目录），将实时行情、持仓盯市报价、WS 报价/断流区间及决策经 `AsyncArchiveTap`（队列满自动写入 `archive_gaps`）写入 `state/research/shards/` 与 `state/research/index.sqlite3`；支持跨进程 `fcntl` 分片锁与写租约保护的 `.tmp` 恢复（`--recover`）、内容哈希幂等去重与 `REVISION` 版本追加、严格 `?mode=ro` 本地 9 日盘点导入，以及按发布时段严格隔离盘前/盘后的因果低频缓存 `LowFreqMetadataCache`（严禁盘后字段回填盘中）。
 - `nightwatch_stream.py`：新增 `pin_strategy_contracts` / `unpin_strategy_contracts` 在看板切换或中心点迁移时锁定保护策略必需合约不被退订，持久化 WS 报价（含 `quote_mode` `live`/`snapshot` 与订阅确认/断线缺口）与 `compute_ws_dual_leg_freshness` 15 秒双腿鲜度统计，并在 `volatility_bundle` 支持可选 `low_freq_cache` 因果复用。
-- `research_backfill.py` + `test_research_backfill.py`（Phase B）：支持读取既有归档与完成页检查点的零联网 `--dry-run` 增量测算（未传 `--monthly-remaining` 时显式标记 `UNKNOWN_REQUIRES_DISCOVER`）、基于预期窗口集合差的 `plan_gap_repair_tasks` 缺口补洞任务、SQLite `BEGIN IMMEDIATE` 原子预算预留与 `PENDING_RECONCILE` 核账恢复、`/v1/discover` `capabilities_detail` 逐端点预检与 `403 PAUSED_PERMISSION_403` 可恢复重跑（`--retry-paused-permission`）、串行 Flow 历史回补入口 `--execute-flow-history`（强制 `research_only_no_early_entry=True`）、`FlowVersionStore` 先取可见最新版本再筛阈值，以及 Junkman 建议的 `simulate_peripheral_tiered_sampling` 外围观察池 10m/15m 离线降频模拟（`SPX` 与持仓除外）。
-- `spx_backtest.py` + `test_spx_backtest.py`（Phase C）：离线两遍式（Pass 1 信号与选腿 → Pass 2 精确时点报价 + 独立 1 分钟盯市与 `spread_exit.py` 强平映射）SPX 0DTE 因果回测引擎；支持按交易日历预期窗口精确识别缺失桶/异常 `WAITING`、`bar_at + 1m` 严格可见性与无现货时仍触发期权退出检查、最新状态优先报价校验（绝不回退旧好价）、逐腿独立 15s 鲜度/OCC/毫秒时间戳与重算选腿校验、按独立 `run_id` 目录隔离的 `--replay-backtest`，以及基于单持仓串行约束且严禁 5m 拆假 1m 的 `--plan-exit-quotes` 增量退出补价清单。
+- `research_backfill.py` + `tests/test_research_backfill.py`（Phase B）：支持读取既有归档与完成页检查点的零联网 `--dry-run` 增量测算（未传 `--monthly-remaining` 时显式标记 `UNKNOWN_REQUIRES_DISCOVER`）、基于预期窗口集合差的 `plan_gap_repair_tasks` 缺口补洞任务、SQLite `BEGIN IMMEDIATE` 原子预算预留与 `PENDING_RECONCILE` 核账恢复、`/v1/discover` `capabilities_detail` 逐端点预检与 `403 PAUSED_PERMISSION_403` 可恢复重跑（`--retry-paused-permission`）、串行 Flow 历史回补入口 `--execute-flow-history`（强制 `research_only_no_early_entry=True`）、`FlowVersionStore` 先取可见最新版本再筛阈值，以及 Junkman 建议的 `simulate_peripheral_tiered_sampling` 外围观察池 10m/15m 离线降频模拟（`SPX` 与持仓除外）。
+- `spx_backtest.py` + `tests/test_spx_backtest.py`（Phase C）：离线两遍式（Pass 1 信号与选腿 → Pass 2 精确时点报价 + 独立 1 分钟盯市与 `spread_exit.py` 强平映射）SPX 0DTE 因果回测引擎；支持按交易日历预期窗口精确识别缺失桶/异常 `WAITING`、`bar_at + 1m` 严格可见性与无现货时仍触发期权退出检查、最新状态优先报价校验（绝不回退旧好价）、逐腿独立 15s 鲜度/OCC/毫秒时间戳与重算选腿校验、按独立 `run_id` 目录隔离的 `--replay-backtest`，以及基于单持仓串行约束且严禁 5m 拆假 1m 的 `--plan-exit-quotes` 增量退出补价清单。
 
 ```bash
 # 1) 只读盘点本地 9 日状态与缺口（不改写源库、0 API 消耗）
@@ -382,7 +383,7 @@ python3 research_backfill.py --execute --execute-spx-pass1 --start 2026-08-31 --
 python3 research_backfill.py --execute --execute-flow-history --start 2026-10-02 --end 2026-12-11 \
   --report-json state/research/flow_backfill_run.json
 
-# 6) 运行全量回归测试，包含 test_research_replay_safety.py
+# 6) 运行全量回归测试，包含 tests/test_research_replay_safety.py
 /opt/homebrew/opt/python@3.14/bin/python3.14 -B -m unittest discover -v
 ```
 
@@ -400,7 +401,7 @@ python3 research_backfill.py --execute --execute-flow-history --start 2026-10-02
 
 ```bash
 python3 -B flow_entry_review.py --date 2026-12-16
-python3 -B -m unittest test_flow_entry_review test_daily_rsi_review
+python3 -B -m unittest tests.test_flow_entry_review tests.test_daily_rsi_review
 ```
 
 - `--date` 默认今天 ET，拒绝未来日期。当日只统计运行时已经平仓的交易。可指定 `--state-dir` 和 `--hub-dir`。重复运行替换同日实验文件。CSV 每笔列出 A–D 的 KEEP / SKIP，JSON 的 `sections.*.curve` 包含每天的净额、相对 A 差额和累计净额。
@@ -412,7 +413,7 @@ python3 -B -m unittest test_flow_entry_review test_daily_rsi_review
 
 本地 Junkman RSI 看板可按 `COMPLETE` 筛选备注以 `[COMPLETE]` 开头的研究实现。绿色标记与策略晋级阶段分开统计，仍需回测和人工批准。
 
-默认随每日 RSI 本地复盘运行。单独执行 `python3 -B s_tier_review.py --date 2026-12-17` 可复核指定日期。可指定 `--state-dir` 和 `--hub-dir`。结果位于 `knowledge_hub/rsi_reviews/s_tier/YYYY-MM-DD.{md,json}`。不新增网络请求、定时器、订单或 Discord 通知。运行 `python3 -B -m unittest test_s_tier_review test_flow_entry_review test_daily_rsi_review` 验证。
+默认随每日 RSI 本地复盘运行。单独执行 `python3 -B s_tier_review.py --date 2026-12-17` 可复核指定日期。可指定 `--state-dir` 和 `--hub-dir`。结果位于 `knowledge_hub/rsi_reviews/s_tier/YYYY-MM-DD.{md,json}`。不新增网络请求、定时器、订单或 Discord 通知。运行 `python3 -B -m unittest tests.test_s_tier_review tests.test_flow_entry_review tests.test_daily_rsi_review` 验证。
 
 - GEX 比较评分 ≥80、过滤个股 0DTE 真空挤压、两项合并、评分 ≥80 且 1DTE+。Flow 按入场 GEX 结构与 Call/Put 拆分，独立比较跳过无序 Call、无序 Put 和两者。统计包含盈利单，未知结构排除。A–D 标签仅在各自实验内有效。累计结果按 2026-12-18 ET 开仓界线区分历史与前向，Flow 另按版本分组。只做成交过滤，不模拟补位。
 - 退出检查仅覆盖指定平仓日。Pulse 以可见 Bid 重建连续移动锁利线，GEX 观察首次跌到初始止损线。须在原退出前收到触发后新生成的合格双边报价，按下一 Bid 扣原费用。GEX 使用既有轮询数据，下一报价可能已相隔一分钟以上。单列线差和间隔，不推断必然成交或可节省金额。报价修订、断档、超时及不完整路径不评分。同源时刻相同价去重，Pulse 修订路径仅另列首版触发诊断。缺归档仍可做账本统计。
@@ -427,7 +428,7 @@ python3 flow_o2_review.py --state-dir state --as-of 2026-12-11T16:15:00-05:00 --
 python3 flow_o2_review.py --state-dir state --as-of 2026-12-14T16:15:00-05:00
 python3 flow_context.py --root-dir state/research --ticker NVDA --as-of 2026-12-11T14:00:00-05:00
 python3 daily_rsi_review.py --date 2026-12-11 --hub-dir state/research/health_preview --no-merge
-python3 -B -m unittest test_local_paper test_flow_engine test_flow_ict test_flow_research test_research_replay_safety
+python3 -B -m unittest tests.test_local_paper tests.test_flow_engine tests.test_flow_ict tests.test_flow_research tests.test_research_replay_safety
 ```
 
 **SPX 报价。** 开仓两腿时间差最多 2 秒，平仓最多 5 秒。平仓先检查短腿 Ask 减长腿 Bid，再计滑点。负值或高于宽度超过 0.05 点时重取一次，仍无法核实则保留敞口并要求紧急复核。长腿零 Bid 保留短腿成本。回放中两腿都在但组合异常时无可自动补采的缺腿。
@@ -472,7 +473,7 @@ python3 -B -m unittest test_local_paper test_flow_engine test_flow_ict test_flow
 python3 -B strategy_lab.py --date 2026-12-17
 python3 -B junkman_web.py --port 8788
 python3 -B strategy_eval_gate.py --all
-python3 -B -m unittest test_strategy_lab test_strategy_eval_gate
+python3 -B -m unittest tests.test_strategy_lab tests.test_strategy_eval_gate
 ```
 
 每日 RSI 复盘在原有对照实验后生成累计报告。单跑 CLI 只读本机 state 数据，默认输出至 knowledge_hub/rsi_reviews/strategy_lab/ 下的日期 JSON、Markdown 与精简 web.json。Junkman 本机「策略研究」通过 GET /api/strategy-lab 读取最近日期的摘要，分享站不提供此数据。原有日终交易复盘的 Discord 摘要仅增加当日平仓中入场后 15 分钟方向覆盖，沿用原有发送开关。无需手动发送。
@@ -502,7 +503,7 @@ SPX 三级点火图表和本地记录默认开启。工具栏「三级点火演�
 
 ```sh
 python3 -B ignition_study.py --start 2026-12-03 --split 2026-12-14 --end 2026-12-18 --floor 5 --factor 2
-python3 -B -m unittest test_pulse_ignition test_desk_overlays test_spx_flow_pulse test_spx_microstructure test_spx_pulse_desk test_pulse_t3_paper test_strategy_lab test_strategy_eval_gate
+python3 -B -m unittest tests.test_pulse_ignition tests.test_desk_overlays tests.test_spx_flow_pulse tests.test_spx_microstructure tests.test_spx_pulse_desk tests.test_pulse_t3_paper tests.test_strategy_lab tests.test_strategy_eval_gate
 ```
 
 重复附加 `--replay-day YYYY-MM-DD` 可由 `ignition_replay.py` 逐日读取本地 SPX 原始归档，比较缓冲区与固定 5 分钟价格位移、全量与采样评分参数的四种组合。大型归档耗时较长。`--root` 默认为 `state`。缺失的原始帧不以收盘后补录 K 线替代。旧图表只知道分钟标签，旧 Pulse 按原观察台标的归属规则推断，历史微结构匹配只作关联分析。只有新记录能计算预热至确认的实际间隔。

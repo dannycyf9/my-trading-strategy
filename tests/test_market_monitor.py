@@ -17,7 +17,7 @@ from market_monitor import (DataUnavailable, Store, _aggregate_ticks_to_5m_bar,
                             publish_daily_report, record_king_close,
                             record_king_open, run_once, select_strikes)
 from nightwatch_client import NightwatchClient, NightwatchError
-from test_strategy import ET, bearish_fixture, fixture
+from tests.test_strategy import ET, bearish_fixture, fixture
 
 
 class FakeClient:

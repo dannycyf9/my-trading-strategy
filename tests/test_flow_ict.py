@@ -21,7 +21,7 @@ from flow_strategy import (ET, FlowConfig, LEGACY_STRATEGY_VERSION, STRATEGY_VER
                            execution_gate, normalize_flow_trade)
 from nightwatch_client import NightwatchError
 from research_archive import AsyncArchiveTap, ResearchArchive
-from test_flow_engine import FakeFlowClient, _sample_flow_row, _sample_heatmap
+from tests.test_flow_engine import FakeFlowClient, _sample_flow_row, _sample_heatmap
 
 
 END = datetime(2026, 12, 1, 10, 30, tzinfo=ET)

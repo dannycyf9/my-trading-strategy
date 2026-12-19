@@ -14,7 +14,7 @@ import radar_store as rs
 import spx_radar as r
 from spx_pulse_desk import PulseDeskService, make_http_handler
 from tail_discord import add_radar_context
-from test_tail_delivery import build_tail_checkpoint_event, checkpoint
+from tests.test_tail_delivery import build_tail_checkpoint_event, checkpoint
 
 DAY = "2026-12-15"
 T = r.et_minute(DAY, 575)
@@ -518,7 +518,7 @@ class StoreTests(unittest.TestCase):
         )
 
     def test_ui_hover_stability_and_forecast_route(self):
-        ui_html = Path(__file__).with_name("spx_pulse_ui.html").read_text(encoding="utf-8")
+        ui_html = (Path(__file__).resolve().parents[1] / "spx_pulse_ui.html").read_text(encoding="utf-8")
         self.assertIn("if (radar.scaleBand)", ui_html)
         self.assertNotIn("if (radar.active)", ui_html)
         self.assertIn("prevScale?.version_id !== latestV?.version_id", ui_html)

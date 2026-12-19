@@ -7,7 +7,7 @@ const {chromium} = require('playwright');
 const chart = fs.readFileSync(process.env.CHART_JS);
 const html = fs.readFileSync('spx_pulse_ui.html', 'utf8');
 const {state, latest, snapshots} = JSON.parse(execFileSync('python3', [
-  '-B', '-c', 'from test_spx_radar import browser_fixture; print(browser_fixture())'
+  '-B', '-c', 'from tests.test_spx_radar import browser_fixture; print(browser_fixture())'
 ]));
 const out = 'review/spx-radar';
 fs.mkdirSync(out, {recursive:true});
