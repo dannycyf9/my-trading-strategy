@@ -999,6 +999,7 @@ def compute_resonance_signals(
     gex_live: dict[str, Any] | None = None,
     micro_signals: list[dict[str, Any]] | None = None,
     sibling_bars_1m: list[dict[str, Any]] | None = None,
+    minute_ignition: dict | None = None,
 ) -> list[dict[str, Any]]:
     """Compute strictly causal multi-indicator resonance signal clusters (tier >= 2).
 
@@ -1236,19 +1237,25 @@ def compute_resonance_signals(
         overbought = (z_vwap >= 1.25 and move_8m >= 2.8 * atr) or (z_vwap >= 1.85)
         oversold = (z_vwap <= -1.25 and move_8m <= -2.8 * atr) or (z_vwap <= -1.85)
 
+        bull_flow = net_1m >= 1.1 * flow_unit and (c - o) >= 0.45 * atr
+        bear_flow = net_1m <= -1.1 * flow_unit and (o - c) >= 0.45 * atr
         has_bull_ig = (
             any(m.get("direction") == "BULL" for m in pm_win)
-            or (net_1m >= 1.1 * flow_unit and (c - o) >= 0.45 * atr)
+            or bull_flow
         ) and c > o
         has_bear_ig = (
             any(m.get("direction") == "BEAR" for m in pm_win)
-            or (net_1m <= -1.1 * flow_unit and (o - c) >= 0.45 * atr)
+            or bear_flow
         ) and c < o
 
         if has_bull_ig and not bear_tags and not overbought:
             bull_tags.append("⚡中继点火" if ema9[i] >= ema21[i] else "⚡多头点火")
+            if minute_ignition is not None and bull_flow and active_src == "ORDERS":
+                minute_ignition[t] = "BULL"
         if has_bear_ig and not bull_tags and not oversold:
             bear_tags.append("⚡空头点火" if ema9[i] <= ema21[i] else "⚡空头反转")
+            if minute_ignition is not None and bear_flow and active_src == "ORDERS":
+                minute_ignition[t] = "BEAR"
 
         # Anti-chase suppression on stretched extensions
         if overbought and len(bull_tags) < 3:

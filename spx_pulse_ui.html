@@ -451,7 +451,8 @@
       </div>
 
       <button class="btn" id="btnReconstruct" onclick="reconstructHistory()">还原当日点火</button>
-      <button class="btn accent" onclick="triggerDemoReplay()">演示回放</button>
+      <button class="btn accent" onclick="previewIgnition()">三级点火演示</button>
+      <button class="btn" onclick="triggerDemoReplay()">演示回放</button>
       <button class="btn" onclick="resetToLive()">切回实时</button>
     </div>
   </div>
@@ -550,6 +551,11 @@
         <div class="kv"><span>VWAP 口径 / ICT 区间</span><span id="overlayMeta">--</span></div>
       </div>
 
+      <div class="card" id="ignitionCard" hidden>
+        <div class="card-title"><span>顺势点火 · 观察</span><span class="c-muted" id="ignitionCount"></span></div>
+        <div id="ignitionGuard" class="c-muted"></div>
+        <div class="list-box" id="ignitionList"></div>
+      </div>
       <div class="card">
         <div class="card-title"><span>脉冲与拐点历史（点击定位）</span><span class="c-muted" id="evCount">0 条</span></div>
         <div class="list-box" id="eventsList"></div>
@@ -581,7 +587,90 @@
   </div>
 </div>
 
+<dialog id="stagePreview" style="margin:auto;width:min(920px,94vw);background:#101827;color:#eef4ff;border:1px solid #354561;border-radius:16px;padding:20px">
+  <button class="btn" style="float:right" onclick="this.closest('dialog').close()">退出演示 ×</button>
+  <h2 style="font-size:18px;margin:0 0 8px">SPX · 三级点火演示</h2>
+  <p id="stageCaption" style="color:#fbbf24;margin-bottom:14px"></p>
+  <svg id="stagePlot" viewBox="0 0 840 336" style="display:block;width:100%;background:#090f1b;border-radius:10px"></svg>
+  <div id="stageSteps" style="display:flex;gap:8px;flex-wrap:wrap;margin:14px 0"></div>
+  <button class="btn accent" id="stagePlay">重新播放</button>
+  <span class="c-muted">点击各级查看升级过程 · 不写入历史，不发送通知</span>
+</dialog>
+<style>#stagePreview::backdrop {background:rgba(3,7,18,.85)}</style>
 <script>
+async function previewIgnition() {
+  const dialog = document.getElementById('stagePreview');
+  if (dialog.open) return;
+  dialog.showModal();
+  const caption = document.getElementById('stageCaption');
+  const plot = document.getElementById('stagePlot');
+  const steps = document.getElementById('stageSteps');
+  const play = document.getElementById('stagePlay');
+  caption.textContent = '正在读取本机历史 K 线…';
+  plot.replaceChildren();
+  steps.replaceChildren();
+  play.disabled = true;
+  let bars = [];
+  try {
+    const state = await (await fetch('/api/state')).json();
+    if (state.ticker === 'SPX' && state.mode !== 'DEMO') {
+      for (const b of state.bars_1m) {
+        if (b.time + 60 > Date.now()/1000) break;
+        if (bars.length && b.time !== bars.at(-1).time + 60) bars = [];
+        bars.push(b);
+        if (bars.length === 25) break;
+      }
+    }
+    caption.textContent = state.session_date_et + ' · 1 分钟历史价格 · 三级信号均为模拟示例';
+  } catch { bars = []; }
+  if (bars.length < 25) {
+    caption.textContent = '模拟价格与模拟信号 · 仅演示三级升级';
+    bars = Array.from({length:25}, (_,i) => {
+      const open = 7300 + i*.6 + Math.sin(i);
+      return {time:Date.UTC(2026,11,18,15,i)/1000, open, high:open+2, low:open-1, close:open+.6+Math.sin(i+1)-Math.sin(i)};
+    });
+  }
+  const clock = i => new Date(bars[i].time*1000).toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});
+  const stages = [[5,'👀 预热','短期资金与价格同向','#fbbf24'],[9,'⚡ 确认','顺势点火条件达标','#38bdf8'],[16,'🔥 强势','微结构同向确认','#34d399']];
+  const low = Math.min(...bars.map(b=>b.low)), high = Math.max(...bars.map(b=>b.high));
+  const x = i => 28+i*30, y = p => 286-174*(p-low)/Math.max(.01,high-low);
+  let timer;
+  function show(level) {
+    clearTimeout(timer);
+    let svg = '';
+    for(let k=0;k<=4;k++){
+      const p=low+(high-low)*k/4;
+      svg += `<path d="M10 ${y(p)}H762" stroke="#233148"/><text x="772" y="${y(p)+4}" fill="#a4b4cc">${p.toFixed(1)}</text>`;
+    }
+    bars.forEach((b,i)=>{
+      if(i%4===0) svg+=`<text x="${x(i)}" y="318" fill="#9caec7" text-anchor="middle">${clock(i)}</text>`;
+      if(level<2 && i>stages[level][0]) return;
+      const color=b.close>=b.open?'#34d399':'#fb7185';
+      svg+=`<path stroke="${color}" d="M${x(i)} ${y(b.low)}V${y(b.high)}"/><rect x="${x(i)-8}" width="16" y="${y(Math.max(b.open,b.close))}" height="${Math.max(2,Math.abs(y(b.open)-y(b.close)))}" fill="${color}"/>`;
+    });
+    steps.replaceChildren();
+    stages.forEach(([i,name,reason,c],j)=>{
+      if(j<=level) svg+=`<path stroke="${c}" stroke-dasharray="4 4" d="M${x(i)} 68V${y(bars[i].high)-5}"/><text x="${x(i)}" y="36" fill="${c}" text-anchor="middle" font-size="16">${name}</text><text x="${x(i)}" y="56" fill="#cbd5e1" text-anchor="middle">${clock(i)} ET</text>`;
+      const btn=document.createElement('button');
+      btn.className='btn';
+      btn.style.cssText='flex:1;padding:12px;min-width:160px;line-height:1.7;white-space:pre-line;color:'+c;
+      if(j===level) btn.style.borderColor=c;
+      btn.textContent=name+'  '+clock(i)+'\n'+reason;
+      btn.onclick=()=>show(j);
+      steps.append(btn);
+    });
+    plot.innerHTML=svg;
+  }
+  function run(level) {
+    show(level);
+    if(level<2) timer=setTimeout(()=>run(level+1),1700);
+  }
+  play.disabled=false;
+  play.onclick=()=>run(0);
+  dialog.onclose=()=>clearTimeout(timer);
+  show(2);
+}
+if (new URLSearchParams(location.search).has('ignitionDemo')) previewIgnition();
 const opts = {
   tf: '1m',
   foldSame: true,
@@ -1386,7 +1475,7 @@ function drawIctCanvas() {
       ctx.textBaseline = 'middle';
 
       for (const it of placed) {
-        const tags = (it.tags || []).slice(0, 3);
+        const tags = (it.tags || []).slice(0, 3).map(tag => resonanceLabel(lastState, tag));
         if (!tags.length) continue;
         const stackH = tags.length * pillH + (tags.length - 1) * pillGap;
         const clampedAnchor = Math.max(4, Math.min(plotH - 4, it.anchorY));
@@ -1451,15 +1540,60 @@ function drawIctCanvas() {
   ctx.restore();
 }
 
+function resonanceLabel(state, text) {
+  return state.ignitions ? text.replace(/⚡(中继|多头|空头)点火/g, '◇$1共振') : text;
+}
+
+function renderIgnitions(state) {
+  const rows = state.ignitions;
+  document.getElementById('ignitionCard').hidden = !rows;
+  if (!rows) return;
+  const p = state.pulse || {};
+  const blocked = {overextended_call_chase_suppressed:'⚠ 涨幅过大，防追高', positive_gamma_shallow_put_blocked:'⚠ 下跌破位不足'};
+  document.getElementById('ignitionGuard').textContent = blocked[p.reason_tag] || '强势表示微结构同向，未验证胜率提升';
+  const list = document.getElementById('ignitionList');
+  document.getElementById('ignitionCount').textContent = rows.length ? rows.length + ' 条 · ET' : '暂无已记录信号';
+  list.replaceChildren(...rows.slice().reverse().map(e => {
+    const bull = e.direction === 'BULL';
+    const row = document.createElement('button');
+    row.className = 'ev-row ' + (bull ? 'bull' : 'bear');
+    row.style.cssText = 'width:100%;color:inherit;text-align:left;font:inherit';
+    const info = document.createElement('span');
+    info.textContent = e.label + (bull ? ' · 多头' : ' · 空头') + '  ' + e.et_time;
+    const detail = document.createElement('small');
+    detail.className = 'c-muted';
+    detail.style.display = 'block';
+    detail.textContent = e.reason + (e.previous ? ' · 首次 ' + new Date(e.first_ms).toLocaleTimeString('en-GB', {timeZone:'America/New_York'}) : '');
+    info.append(detail);
+    row.append(info, String(e.spot));
+    row.onclick = () => jumpToTime(Math.floor(e.ts_ms / 1000));
+    return row;
+  }));
+}
+
 function buildMarkers(state) {
   if (opts.tf === '1d') return [];
   const sweeps = opts.showIct ? [...((state.ict && state.ict.sweeps) || [])] : [];
   const out = [];
 
+  const stages = new Map();
+  for (const e of state.ignitions || []) {
+    const time = snapBarTime(Math.floor(e.ts_ms / 1000));
+    const key = opts.foldSame ? e.wave : e.event_id;
+    stages.set(key, {e, time});
+  }
+  for (const {e, time} of stages.values()) {
+    const bull = e.direction === 'BULL';
+    out.push({time, position: bull ? 'belowBar' : 'aboveBar',
+      color: e.level === 1 ? '#fbbf24' : bull ? '#34d399' : '#fb7185',
+      shape: e.level === 1 ? 'circle' : bull ? 'arrowUp' : 'arrowDown',
+      text: opts.showText ? e.label + ' ' + e.et_time : '', size: e.level === 3 ? 2 : 1});
+  }
   if (opts.resMode === 'all') {
     const pulseMarkers = [...(state.pulse_markers || [])];
     const microSigs = [...((state.micro && state.micro.signals) || [])].filter((s) => s.verified);
     for (const m of pulseMarkers) {
+      if (state.ignitions && m.state === 'TREND_IGNITION' && state.ignitions.some(e => e.ts_ms === m.ts_ms && e.level >= 2)) continue;
       const barT = snapBarTime(Math.floor(m.ts_ms / 1000));
       const isBull = m.direction === 'BULL';
       let faded = false;
@@ -1799,7 +1933,8 @@ function renderState(state) {
   document.getElementById('popRes').textContent = (ml.res_atm_z != null || ml.res_rr25_z != null) ? `${(ml.res_atm_z??0).toFixed(2)} / ${(ml.res_rr25_z??0).toFixed(2)}` : '冷启动(<20桶)';
 
   // Events List
-  const resList = (state.resonance_signals || []);
+  renderIgnitions(state);
+  const resList = (state.resonance_signals || []).map(r => ({...r, label: resonanceLabel(state, r.label)}));
   let allEvents;
   if (opts.resMode === 'all') {
     allEvents = [

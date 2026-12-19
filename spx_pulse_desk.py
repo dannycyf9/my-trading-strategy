@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from zoneinfo import ZoneInfo
 
 import radar_store
+import pulse_ignition
 from desk_overlays import (
     aggregate_candles,
     compute_cross_index_smt,
@@ -43,7 +44,7 @@ from desk_overlays import (
     compute_vwap_bands,
     format_heatmap_grid,
 )
-from discord_notifier import deliver as deliver_event
+from discord_notifier import deliver as deliver_event, deliver_strict
 import bar_history as bh
 import research_archive as ra
 import shared_heatmap_cache as shc
@@ -525,6 +526,8 @@ class PulseDeskService:
         *,
         db_path: Path = DEFAULT_DB_PATH,
         enable_discord: bool = False,
+        enable_ignition: bool = True,
+        ignition_discord: bool | None = None,
         discord_min_tier: int = 2,
         enable_t3_shadow: bool = False,
         t3_book_path: Path | None = None,
@@ -534,6 +537,10 @@ class PulseDeskService:
     ) -> None:
         self.store = DeskStore(db_path)
         self.enable_discord = enable_discord
+        self.enable_ignition = enable_ignition
+        self.ignition_discord = enable_ignition and (enable_discord if ignition_discord is None else ignition_discord)
+        self.ignition = None
+        self.ignition_queue = queue.Queue(maxsize=32)
         self.discord_min_tier = max(2, int(discord_min_tier))
         self.enable_t3_shadow = bool(enable_t3_shadow)
         self.t3_book: PulseT3Book | None = (
@@ -2065,6 +2072,68 @@ class PulseDeskService:
             "resonance_emitted": emitted_res,
         }
 
+    def _ignition_for_day(self):
+        if self.ignition is None or self.ignition.day != self.session_date_et:
+            self.ignition = pulse_ignition.Ignition(self.store, self.session_date_et)
+        return self.ignition
+
+    def _observe_ignition(self, now, bars, minute_side):
+        # Called under the frame lock. No historical, replay, or stale frame can send.
+        if (not self.enable_ignition or self.ticker != "SPX" or self.mode != "LIVE"
+                or self._manual_historical or not self._spot_is_fresh_locked(now)
+                or now.astimezone(ET).date().isoformat() != self.session_date_et):
+            return
+        cutoff = int(now.timestamp()) // 60 * 60
+        source = _parse_ts(self.gex_live.get("snapshot_at"))
+        net = (self.gex_live.get("summary") or {}).get("total_gex_usd")
+        if (source is None or not 0 <= (now - source).total_seconds() <= 300
+                or self.gex_live.get("ticker") != "SPX"
+                or source.astimezone(ET).date().isoformat() != self.session_date_et
+                or net is None or not math.isfinite(float(net))
+                or not self.gex_live.get("strikes")
+                or not all(bh.valid_bar(b) for b in bars[-7:])
+                or [b["time"] for b in bars[-7:]] != list(range(cutoff-420, cutoff, 60))):
+            return
+        # Backfilled orders have no WS receipt. Never use them as a heartbeat.
+        for tr in self.recent_tape:
+            stamp = _parse_ts(tr.get("ts_utc"))
+            receipt = _parse_ts(tr.get("received_at"))
+            if (tr.get("is_0dte") and stamp and receipt and stamp <= receipt <= now
+                    and (now-stamp).total_seconds() <= 60):
+                break
+        else:
+            return
+        engine = self._ignition_for_day()
+        micro_ok = (self._latest_micro_at == now and self._latest_micro_session == self.session_date_et
+                    and self.latest_micro_frame.get("available"))
+        # Only consider a completed minute during the first 15 seconds after it closes.
+        event = engine.observe(now, self.latest_pulse, micro_ok, minute_side if now.second < 15 else None,
+                               [b for b in bars if b["time"] >= engine.start.timestamp()])
+        if event and self.ignition_discord:
+            self.ignition_queue.put_nowait(event)
+
+    def _send_ignition(self, event):
+        now = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        if (not self.ignition_discord or self.mode != "LIVE" or self._manual_historical
+                or self.ticker != "SPX" or event["session_date_et"] != self.session_date_et
+                or not 0 <= now.timestamp() - event["ts_ms"]/1000 <= 30):
+            return
+        return deliver_strict(pulse_ignition.message(event), channel="pulse",
+                              db_path=str(self.store.path.parent / "discord_events.sqlite3"))
+
+    def ignition_sender(self, stop):
+        while not stop.is_set():
+            try:
+                event = self.ignition_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                result = self._send_ignition(event)
+                if result and result["status"] not in ("sent", "already_sent"):
+                    print("Ignition delivery:", result["status"], file=sys.stderr)
+            except Exception as exc:
+                print("Ignition delivery:", type(exc).__name__, file=sys.stderr)
+
     def _check_and_deliver_live_resonance(self, now: datetime) -> list[dict[str, Any]]:
         """Detect newly completed live 1m multi-indicator resonance bars and send Discord alerts."""
         now_sec = int(now.timestamp())
@@ -2092,6 +2161,7 @@ class PulseDeskService:
                 vwap = compute_vwap_bands(bars_done, flow_1m, is_index=(tk == "SPX"))
                 gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
                 micro_snap = self.micro.snapshot()
+                minute_ignition = {} if self.enable_ignition and tk == "SPX" else None
                 signals = compute_resonance_signals(
                     bars_done,
                     flow_orders=orders_for_res,
@@ -2101,7 +2171,13 @@ class PulseDeskService:
                     gex_live=self.gex_live,
                     micro_signals=micro_snap.get("signals"),
                     sibling_bars_1m=(self._fresh_sibling_locked(now) if tk == "SPX" else None),
+                    minute_ignition=minute_ignition,
                 )
+                if minute_ignition is not None:
+                    try:
+                        self._observe_ignition(now, bars_done, minute_ignition.get(cutoff_t))
+                    except Exception as exc:
+                        self.ws_status["last_error"] = f"Ignition: {type(exc).__name__}"
                 min_tier = self.discord_min_tier
                 pending = []
                 for r in signals:
@@ -2488,23 +2564,30 @@ class PulseDeskService:
         gex_diag: dict[str, Any],
     ) -> str | None:
         stars = "★" * min(4, int(res["tier"]))
-        dir_cn = "🟢 多头共振" if res["direction"] == "BULL" else "🔴 空头共振"
+        icon, side = ("🟢", "多头") if res["direction"] == "BULL" else ("🔴", "空头")
+        conditions = re.sub(r"⚡(?=(中继|多头|空头)点火)", "◇", res["label"])
         struct = gex_diag.get("structure_label") if gex_diag.get("available") else "GEX观察"
         sig_id = f"RES-{ticker}-{session_date_et}-{res['time']}-{res['direction']}"
         ts_iso = datetime.fromtimestamp(int(res["time"]), tz=timezone.utc).isoformat()
         payload = {
             "event_type": "signal",
-            "title_prefix": f"{ticker} {stars} 多指标共振",
+            "title_prefix": f"V1 共振 · {ticker}",
             "signal_id": sig_id,
             "session_date_et": session_date_et,
             "data_at": ts_iso,
             "ticker": ticker,
             "direction": res["direction"],
             "score": f"T{res['tier']} 共振｜现价 {res['price']:.2f}｜VWAP {res['z_vwap']:+.2f}σ",
-            "reason": f"{res['label']}｜{struct}｜{SAFETY_TEXT}",
+            "reason": f"{conditions}｜{struct}｜{SAFETY_TEXT}",
             "embed_username": "Nightwatch 多指标点火观察台",
             "embed_color": 0x22C55E if res["direction"] == "BULL" else 0xEF4444,
-            "embed_title": f"{dir_cn} [{stars}] {ticker} @ {res['price']:.2f} ({res['et_time']} ET)",
+            "embed_title": f"【V1 共振】{icon} {ticker} {side} · T{res['tier']} {stars}",
+            "embed_fields": [
+                {"name": "现价 · 时间", "value": f"{res['price']:.2f} ｜ {res['et_time']} ET"},
+                {"name": "共振条件", "value": conditions},
+                {"name": "VWAP", "value": f"{res['z_vwap']:+.2f}σ", "inline": True},
+                {"name": "GEX", "value": struct or "暂无", "inline": True},
+            ],
             "embed_footer": f"{sig_id} · 交易日 {session_date_et} · {SAFETY_TEXT}",
         }
         try:
@@ -2884,6 +2967,9 @@ class PulseDeskService:
                 },
                 "qt_context": qt_state.get("latest"),
                 "pulse": dict(self.latest_pulse),
+                "ignitions": (list(self._ignition_for_day().events)
+                              if self.enable_ignition and is_spx and self.mode == "LIVE"
+                              and is_nyse_trading_day(date.fromisoformat(self.session_date_et)) else None),
                 "pulse_markers": pulse_markers,
                 "pulse_logs": list(self.tracker.logs),
                 "resonance_signals": resonance_signals,
@@ -3337,6 +3423,8 @@ def main() -> int:
     parser.add_argument("--no-radar", action="store_true", help="Disable passive SPX Radar collection")
     parser.add_argument("--no-stream", action="store_true", help="Disable live Nightwatch WS streams")
     parser.add_argument("--discord", action="store_true", help="Send live multi-indicator resonance alerts to Discord")
+    parser.add_argument("--ignition", action=argparse.BooleanOptionalAction, default=True, help="Show and record SPX ignition stages (observation only)")
+    parser.add_argument("--ignition-discord", action=argparse.BooleanOptionalAction, default=None, help="SPX stage alerts on Pulse (defaults to --discord, requires ignition)")
     parser.add_argument("--discord-min-tier", type=int, default=2, choices=(2, 3), help="Min resonance tier for Discord alerts (2 or 3, default 2)")
     parser.add_argument("--t3-shadow", action="store_true", help="Simulate buying 1 ATM 0DTE SPXW Call/Put on T3+ SPX signals with GEX-0DTE ratchet exits")
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
@@ -3373,6 +3461,8 @@ def main() -> int:
     )
     service = PulseDeskService(
         enable_discord=args.discord,
+        enable_ignition=args.ignition,
+        ignition_discord=False if args.no_stream or args.demo else args.ignition_discord,
         discord_min_tier=args.discord_min_tier,
         enable_t3_shadow=args.t3_shadow,
         now_fn=lambda: datetime.now(timezone.utc),
@@ -3388,6 +3478,8 @@ def main() -> int:
     client: NightwatchClient | None = None
     tail_obs: Any | None = None
     stop_ev = threading.Event()
+    if service.ignition_discord:
+        threading.Thread(target=service.ignition_sender, args=(stop_ev,), daemon=True).start()
     server_box: list[ThreadingHTTPServer] = []
     preflight_ok = True
     startup_error: str | None = None
