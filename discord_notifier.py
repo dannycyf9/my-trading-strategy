@@ -405,12 +405,17 @@ def deliver_strict(
     *,
     db_path: str = "state/discord_events.sqlite3",
     opener=_open_no_redirect,
+    chart_png: bytes | None = None,
+    expires_at: datetime | None = None,
     channel: str = "report",
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, object]:
     """Strictly route to dedicated channel webhook and return structured delivery status + message_id."""
     payload = build_payload(event)
     validate_embed_budget(payload)
+    if chart_png is not None and (channel != "pulse" or not chart_png.startswith(b"\x89PNG\r\n\x1a\n")
+                                  or len(chart_png)>2_000_000):
+        raise DeliveryError("invalid Pulse chart")
     expired_payload = None
     if channel == "tail" and "candidate_valid_until_utc" in event:
         try:
@@ -434,6 +439,8 @@ def deliver_strict(
         if "message_id" not in cols:
             conn.execute("ALTER TABLE deliveries ADD COLUMN message_id TEXT")
         conn.row_factory = sqlite3.Row
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
         prior = conn.execute(
             "SELECT status, message_id FROM deliveries WHERE event_key = ?", (key,)
         ).fetchone()
@@ -462,12 +469,27 @@ def deliver_strict(
         # Waiting on SQLite or the secret store can outlive a short-lived quote.
         if expired_payload is not None and (now_fn() if now_fn else datetime.now(timezone.utc)) > deadline:
             payload = expired_payload
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if expires_at is not None and (now_fn or (lambda: datetime.now(timezone.utc)))() >= expires_at:
+            conn.execute("UPDATE deliveries SET status='expired' WHERE event_key=?", (key,))
+            return {"status": "expired", "event_key": key}
+        content_type = "application/json"
+        if chart_png is not None:
+            import uuid
+            boundary = uuid.uuid4().hex
+            content_type = "multipart/form-data; boundary=" + boundary
+            payload["attachments"] = [{"id": 0, "filename": "spx.png"}]
+            payload["embeds"][0]["image"] = {"url": "attachment://spx.png"}
+            body = (f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+                    'Content-Type: application/json\r\n\r\n' + json.dumps(payload, ensure_ascii=False) +
+                    f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="files[0]"; filename="spx.png"\r\n'
+                    'Content-Type: image/png\r\n\r\n').encode() + chart_png + f"\r\n--{boundary}--\r\n".encode()
+        else:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             url + "?wait=true",
             data=body,
             headers={
-                "Content-Type": "application/json",
+                "Content-Type": content_type,
                 "User-Agent": "DiscordBot (https://github.com/dannycyf9/my-trading-strategy, 0.3)",
             },
             method="POST",

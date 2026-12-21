@@ -1036,6 +1036,276 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 service.store.close()
 
+    def test_watchlist_includes_new_tickers_and_pinned_spx_ws_manager(self) -> None:
+        import spx_pulse_desk as desk
+        from nightwatch_stream import NightwatchStreamManager
+
+        for sym in ("SPX", "SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL", "MSFT", "META", "AMD", "GOOGL", "AMZN", "MU", "SNDK"):
+            self.assertIn(sym, desk.WATCHLIST)
+        self.assertEqual(len(desk.WATCHLIST), 14)
+
+        mkt_sent: list[dict] = []
+        flow_sent: list[dict] = []
+        tail_events: list[dict] = []
+        idx_calls: list[tuple[str, float, str]] = []
+        flow_calls: list[dict] = []
+
+        class _FakeWS:
+            def __init__(self, sink: list[dict]) -> None:
+                self.sink = sink
+
+            def send_json(self, obj: dict) -> None:
+                self.sink.append(obj)
+
+        mgr = NightwatchStreamManager(
+            api_key="k",
+            session_date_et="2026-12-21",
+            active_ticker="SPX",
+            initial_spot=6950.0,
+            on_index_price=lambda tk, px, ts: idx_calls.append((tk, px, ts)),
+            on_option_quote=lambda *_a: None,
+            on_flow_trade=lambda p: flow_calls.append(p),
+            on_tail_event=lambda ev: tail_events.append(ev),
+            watchlist=desk.WATCHLIST,
+            keep_spx_pinned=True,
+        )
+        self.assertEqual(mgr.active_ticker, "SPX")
+        for sym in ("GOOGL", "AMZN", "MU", "SNDK", "QQQ"):
+            self.assertIn(sym, mgr._subscribed_stock_tickers)
+            self.assertIn(sym, mgr._subscribed_flow_tickers)
+        self.assertIn("SPX", mgr._subscribed_flow_tickers)
+        self.assertIn("SPXW", mgr._subscribed_flow_tickers)
+
+        mgr._market_ws = _FakeWS(mkt_sent)
+        mgr._flow_ws = _FakeWS(flow_sent)
+        mgr._subscribed_contracts = ["SPXW261221C06950000", "SPXW261221P06950000"]
+        before_contracts = list(mgr._subscribed_contracts)
+
+        # Switching to watchlist ticker GOOGL must NOT unsubscribe SPX or emit ticker_switch
+        mgr.switch_ticker("GOOGL", "2026-12-21", 195.0)
+        self.assertEqual(mkt_sent, [])
+        self.assertEqual(flow_sent, [])
+        self.assertEqual(tail_events, [])
+        self.assertEqual(mgr.active_ticker, "SPX")
+        self.assertEqual(mgr._subscribed_contracts, before_contracts)
+        self.assertEqual(mgr._market_epoch, 0)
+        self.assertEqual(mgr._flow_epoch, 0)
+
+        # Switching to custom ticker PLTR sends additive subscribe only
+        mgr.switch_ticker("PLTR", "2026-12-21", 75.0)
+        self.assertEqual(len(mkt_sent), 1)
+        self.assertEqual(mkt_sent[0]["type"], "subscribe")
+        self.assertEqual(mkt_sent[0]["channel"], "stock-trades")
+        self.assertEqual(mkt_sent[0]["tickers"], ["PLTR"])
+        self.assertEqual(len(flow_sent), 1)
+        self.assertEqual(flow_sent[0]["type"], "subscribe")
+        self.assertEqual(flow_sent[0]["channel"], "flow")
+        self.assertEqual(flow_sent[0]["tickers"], ["PLTR"])
+        self.assertEqual(tail_events, [])
+
+        # Dispatch non-SPX stock trade & flow: must reach on_index_price/on_flow_trade, NOT tail_cb
+        now_iso = "2026-12-21T15:00:00+00:00"
+        mgr._dispatch_message(
+            "market",
+            {"channel": "stock-trades", "data": {"ticker": "GOOGL", "price_usd": 196.25, "timestamp": now_iso}},
+        )
+        mgr._dispatch_message(
+            "flow",
+            {"channel": "flow", "data": {"ticker": "MU", "contract_symbol": "MU261225C00110000", "premium_usd": 120000}},
+        )
+        self.assertEqual(len(idx_calls), 1)
+        self.assertEqual(idx_calls[0][0], "GOOGL")
+        self.assertEqual(len(flow_calls), 1)
+        self.assertEqual(tail_events, [])
+
+        # Dispatch SPX index & SPXW flow: MUST reach tail_cb with active_ticker="SPX"
+        mgr._dispatch_message(
+            "market",
+            {"channel": "index-price", "data": {"ticker": "SPX", "index_points": 6952.5, "as_of": now_iso}},
+        )
+        mgr._dispatch_message(
+            "flow",
+            {"channel": "flow", "data": {"ticker": "SPXW", "contract_symbol": "SPXW261221C06955000", "premium_usd": 200000}},
+        )
+        self.assertEqual(len(tail_events), 2)
+        self.assertEqual(tail_events[0]["domain"], "index")
+        self.assertEqual(tail_events[0]["active_ticker"], "SPX")
+        self.assertEqual(tail_events[1]["domain"], "flow")
+        self.assertEqual(tail_events[1]["active_ticker"], "SPX")
+
+    def test_multi_ticker_live_background_and_offline_context_switch(self) -> None:
+        import io
+        import spx_pulse_desk as desk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "desk_mt.sqlite3"
+            sess = "2026-12-21"
+            t0 = datetime(2026, 12, 21, 10, 30, 0, tzinfo=desk.ET)
+            t1 = datetime(2026, 12, 21, 10, 31, 5, tzinfo=desk.ET)
+            t1_bar = datetime(2026, 12, 21, 10, 31, 10, tzinfo=desk.ET)
+
+            radar_events: list[dict] = []
+
+            class _FakeRadar:
+                day = sess
+
+                def ingest(self, ev: dict) -> None:
+                    radar_events.append(ev)
+
+                def reset(self) -> None:
+                    radar_events.append({"reset": True})
+
+                latest = {"status": "OK"}
+
+            class _FakeClient:
+                _key = "k"
+                _coordinator = None
+                monthly_remaining = 50000
+
+                def __init__(self) -> None:
+                    self.stock_bars_called = 0
+
+                def discover(self):
+                    return {"data": {"quota": {"monthly_remaining": 50000}, "user": {"access_scope": ["data-api:read"]}}}
+
+                def stock_bars(self, *a, **kw):
+                    self.stock_bars_called += 1
+                    raise AssertionError("stock_bars must not be called in live backfill")
+
+                def index_price_now(self, *a, **kw):
+                    return {"data": {}}
+
+                def get(self, *a, **kw):
+                    return {"data": {}}
+
+            svc = PulseDeskService(db_path=db_path, now_fn=lambda: t1.astimezone(timezone.utc))
+            svc.radar = _FakeRadar()
+            svc.ws_manager = MagicMock(keep_spx_pinned=True)
+            fake_client = _FakeClient()
+            svc.client = fake_client
+            try:
+                with patch("spx_pulse_desk._latest_trading_date_et", return_value=sess), \
+                     patch("spx_pulse_desk.dealer_gex_live", return_value=({"data": {"ticker": "SPX", "spot_usd": 6950.0, "summary": {"total_gex_usd": 1e6}, "strikes": []}}, '"e-spx"', 50000)), \
+                     patch("spx_pulse_desk.flow_ticker_bars", return_value={"data": []}):
+                    svc.session_date_et = sess
+                    svc._live_session_date = sess
+                    svc.ticker = "SPX"
+
+                    # While viewing SPX, ingest ticks & flow for SPX + GOOGL, AMZN, MU, SNDK
+                    svc.ingest_index_price("SPX", 6950.0, t0.isoformat(), now_utc=t0)
+                    for tk, px, occ in (
+                        ("GOOGL", 195.5, "GOOGL261225C00195000"),
+                        ("AMZN", 225.0, "AMZN261225C00225000"),
+                        ("MU", 108.2, "MU261225C00110000"),
+                        ("SNDK", 42.1, "SNDK261225C00042000"),
+                    ):
+                        svc.ingest_index_price(tk, px, t0.isoformat(), now_utc=t0)
+                        svc.ingest_flow_trade(
+                            {
+                                "aggregate_id": f"agg-{tk}-1",
+                                "occurred_at": t0.isoformat(),
+                                "contract_symbol": occ,
+                                "side": "ASK",
+                                "premium_usd": 75000.0,
+                                "contracts": 100,
+                            },
+                            now_utc=t0,
+                        )
+                    # Persist completed 10:30 minute bars across all background tickers
+                    svc._maybe_refresh_sibling_bars(t1)
+                    for tk, expected_px in (("GOOGL", 195.5), ("AMZN", 225.0), ("MU", 108.2), ("SNDK", 42.1)):
+                        saved = svc.store.load_bars_1m(sess, ticker=tk)
+                        self.assertEqual(len(saved), 1, f"{tk} bar should be persisted")
+                        self.assertAlmostEqual(saved[0]["close"], expected_px)
+
+                    # Switch UI view to GOOGL: live bars & flow are immediately present, 0 REST stock_bars calls
+                    st_goog = svc.switch_context(fake_client, "GOOGL", sess)
+                    self.assertEqual(st_goog["ticker"], "GOOGL")
+                    self.assertEqual(len(st_goog["bars_1m"]), 1)
+                    self.assertAlmostEqual(st_goog["bars_1m"][0]["close"], 195.5)
+                    self.assertEqual(len(st_goog["flow_bars_1m"]), 1)
+                    self.assertEqual(fake_client.stock_bars_called, 0)
+                    # Radar must NOT have been reset by ticker switch
+                    self.assertFalse(any("reset" in ev for ev in radar_events))
+
+                    # While viewing GOOGL, ingest SPX tick, SPXW option quotes, SPXW flow, and radar event
+                    svc.ingest_index_price("SPX", 6955.0, t1_bar.isoformat(), now_utc=t1_bar)
+                    svc.ingest_option_quote(
+                        {"contract_symbol": "SPXW261221C06955000", "bid_usd": 12.0, "ask_usd": 12.4, "quoted_at": t1_bar.isoformat()},
+                        now_utc=t1_bar,
+                    )
+                    svc.ingest_option_quote(
+                        {"contract_symbol": "SPXW261221P06955000", "bid_usd": 11.6, "ask_usd": 12.0, "quoted_at": t1_bar.isoformat()},
+                        now_utc=t1_bar,
+                    )
+                    svc.ingest_flow_trade(
+                        {
+                            "aggregate_id": "agg-spx-1",
+                            "occurred_at": t1_bar.isoformat(),
+                            "contract_symbol": "SPXW261221C06955000",
+                            "side": "ASK",
+                            "premium_usd": 150000.0,
+                            "contracts": 120,
+                        },
+                        now_utc=t1_bar,
+                    )
+                    svc.tap_research({"domain": "index", "ticker": "SPX", "active_ticker": "SPX", "session_date_et": sess})
+                    self.assertEqual(len(radar_events), 1)
+                    self.assertEqual(radar_events[0]["ticker"], "SPX")
+
+                    # SPX live ticker for Forecast V2 remains active even while UI is on GOOGL
+                    live_fc = svc.get_forecast_v2_live_ticker()
+                    self.assertIsNotNone(live_fc)
+                    self.assertAlmostEqual(live_fc["spot"], 6955.0)
+
+                    # /api/exit-pair serves fresh SPXW quotes even while UI is on GOOGL
+                    cls = make_http_handler(svc)
+                    h = object.__new__(cls)
+                    h.path = "/api/exit-pair?symbol=SPXW261221C06955000&symbol=SPXW261221P06955000"
+                    h.client_address = ("127.0.0.1", 12345)
+                    h.request_version = "HTTP/1.1"
+                    h.command = "GET"
+                    h.headers = {}
+                    h.wfile = io.BytesIO()
+                    status_box = {"code": 0}
+                    h.send_response = lambda c, m=None: status_box.__setitem__("code", int(c))
+                    h.send_header = lambda k, v: None
+                    h.end_headers = lambda: None
+                    h.do_GET()
+                    self.assertEqual(status_box["code"], 200)
+
+                    # Switch back to SPX: both 10:30 and 10:31 bars + SPX flow are intact
+                    st_spx = svc.switch_context(fake_client, "SPX", sess)
+                    self.assertEqual(st_spx["ticker"], "SPX")
+                    self.assertEqual(len(st_spx["bars_1m"]), 2)
+                    self.assertAlmostEqual(st_spx["bars_1m"][-1]["close"], 6955.0)
+                    self.assertEqual(len(st_spx["flow_bars_1m"]), 1)
+
+                    # Offline mode (client=None): /api/context switches cleanly using local SQLite
+                    svc.offline_mode = True
+                    svc.client = None
+                    h_off = object.__new__(cls)
+                    body = json.dumps({"ticker": "MU", "session_date_et": sess}).encode("utf-8")
+                    h_off.path = "/api/context"
+                    h_off.client_address = ("127.0.0.1", 12345)
+                    h_off.request_version = "HTTP/1.1"
+                    h_off.command = "POST"
+                    h_off.headers = {"Content-Length": str(len(body))}
+                    h_off.rfile = io.BytesIO(body)
+                    h_off.wfile = io.BytesIO()
+                    off_code = {"code": 0}
+                    h_off.send_response = lambda c, m=None: off_code.__setitem__("code", int(c))
+                    h_off.send_header = lambda k, v: None
+                    h_off.end_headers = lambda: None
+                    h_off.do_POST()
+                    self.assertEqual(off_code["code"], 200)
+                    off_res = json.loads(h_off.wfile.getvalue().decode("utf-8"))
+                    self.assertEqual(off_res["ticker"], "MU")
+                    self.assertEqual(off_res["bars_1m"], 1)
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

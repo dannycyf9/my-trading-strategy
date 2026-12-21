@@ -838,6 +838,42 @@ def summarize_v2(days: list[dict]) -> dict:
     }
 
 
+def validated_forward_frame(row, now_utc):
+    """Shared time and origin checks for archived originals."""
+    try:
+        ds = row["session_date_et"]
+        pred = row["payload"]
+        meta = row["metadata"]
+        d = date.fromisoformat(ds)
+        if not is_nyse_trading_day(d) or not isinstance(pred, dict) or not _valid_frame(pred):
+            return None
+        anchor_et = ts(pred["anchor_et"]).astimezone(ET)
+        hm_key = anchor_et.strftime("%H%M")
+        hm_str = anchor_et.strftime("%H:%M")
+        stamp = ts(pred["issued"])
+        row_recv = ts(row["received_at_utc"])
+        snap_recv = ts(meta["snapshot_received"])
+        bars_recv = ts(meta["bars_received"])
+        allowed_sources = ("live.run_once", "pulse.live_gex")
+        if (
+            anchor_et.date().isoformat() != ds
+            or pred.get("date") != ds
+            or pred.get("anchor_hm") != hm_str
+            or row["record_key"] != f"{VERSION}:{ds}:{hm_key}"
+            or meta.get("source") not in allowed_sources
+            or meta.get("received_at_known") is not True
+            or not anchor_et <= stamp < anchor_et + GRACE
+            or not stamp <= row_recv <= now_utc
+            or not anchor_et <= snap_recv <= bars_recv <= stamp
+            or anchor_et >= session_close_dt(ds)
+        ):
+            return None
+    except ROW_ERRORS:
+        return None
+
+    return ds, pred, anchor_et, hm_str
+
+
 def forward_days(
     archive: ResearchArchive,
     now: datetime,
@@ -853,37 +889,10 @@ def forward_days(
     first_bar_recv: dict[tuple[str, datetime], datetime] = {}
 
     for row in originals(archive, VERSION):
-        try:
-            ds = row["session_date_et"]
-            pred = row["payload"]
-            meta = row["metadata"]
-            d = date.fromisoformat(ds)
-            if not is_nyse_trading_day(d) or not isinstance(pred, dict) or not _valid_frame(pred):
-                continue
-            anchor_et = ts(pred["anchor_et"]).astimezone(ET)
-            hm_key = anchor_et.strftime("%H%M")
-            hm_str = anchor_et.strftime("%H:%M")
-            stamp = ts(pred["issued"])
-            row_recv = ts(row["received_at_utc"])
-            snap_recv = ts(meta["snapshot_received"])
-            bars_recv = ts(meta["bars_received"])
-            allowed_sources = ("live.run_once", "pulse.live_gex")
-            if (
-                anchor_et.date().isoformat() != ds
-                or pred.get("date") != ds
-                or pred.get("anchor_hm") != hm_str
-                or row["record_key"] != f"{VERSION}:{ds}:{hm_key}"
-                or meta.get("source") not in allowed_sources
-                or meta.get("received_at_known") is not True
-                or not anchor_et <= stamp < anchor_et + GRACE
-                or not stamp <= row_recv <= now_utc
-                or not anchor_et <= snap_recv <= bars_recv <= stamp
-                or anchor_et >= session_close_dt(ds)
-            ):
-                continue
-        except ROW_ERRORS:
+        checked = validated_forward_frame(row, now_utc)
+        if not checked:
             continue
-
+        ds, pred, anchor_et, hm_str = checked
         day_slots = by_date_frames.setdefault(ds, {})
         if hm_str not in day_slots:
             day_slots[hm_str] = pred

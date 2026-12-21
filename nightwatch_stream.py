@@ -523,6 +523,8 @@ class NightwatchStreamManager:
     archive_tap: Any = None
     position_contracts: Callable[[], set[str]] | None = None
     on_tail_event: Callable[[dict[str, Any]], None] | None = None
+    watchlist: tuple[str, ...] = ()
+    keep_spx_pinned: bool = False
     _position_pins: set[str] = field(default_factory=set, init=False)
     _confirmed: set[str] = field(default_factory=set, init=False)
     _confirmed_snapshot: frozenset[str] = field(default_factory=frozenset, init=False)
@@ -545,18 +547,37 @@ class NightwatchStreamManager:
     _subscribed_price_ticker: str = field(default="SPX", init=False)
     _subscribed_sibling_tickers: list[str] = field(default_factory=list, init=False)
     _subscribed_flow_tickers: list[str] = field(default_factory=lambda: ["SPX", "SPXW"], init=False)
+    _spx_center_spot: float = field(default=7400.0, init=False)
+    _view_ticker: str = field(default="SPX", init=False)
+    _subscribed_stock_tickers: list[str] = field(default_factory=list, init=False)
     _threads: list[threading.Thread] = field(default_factory=list, init=False)
     _status: dict[str, Any] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         self.active_ticker = str(self.active_ticker or "SPX").strip().upper()
+        self.watchlist = tuple(dict.fromkeys(str(t).strip().upper() for t in self.watchlist if str(t).strip()))
+        self._view_ticker = self.active_ticker
         self._center_spot = self.initial_spot
-        self._subscribed_price_ticker = self.active_ticker
-        self._subscribed_flow_tickers = ["SPX", "SPXW"] if self.active_ticker == "SPX" else [self.active_ticker]
+        self._spx_center_spot = self.initial_spot if self.active_ticker == "SPX" else 7400.0
+        if self.keep_spx_pinned:
+            # Keep active_ticker pinned to "SPX" so tail/radar evidence always carries active_ticker="SPX".
+            self.active_ticker = "SPX"
+            stock_list = [t for t in self.watchlist if t not in ("SPX", "VIX")]
+            if "QQQ" not in stock_list:
+                stock_list.append("QQQ")
+            if self._view_ticker not in ("SPX", "VIX") and self._view_ticker not in stock_list:
+                stock_list.append(self._view_ticker)
+            self._subscribed_price_ticker = "SPX"
+            self._subscribed_stock_tickers = stock_list
+            self._subscribed_sibling_tickers = list(stock_list)
+            self._subscribed_flow_tickers = list(dict.fromkeys(["SPX", "SPXW", *stock_list]))
+        else:
+            self._subscribed_price_ticker = self.active_ticker
+            self._subscribed_flow_tickers = ["SPX", "SPXW"] if self.active_ticker == "SPX" else [self.active_ticker]
         self._status = {
             "market_ws": "INIT",
             "flow_ws": "INIT",
-            "active_ticker": self.active_ticker,
+            "active_ticker": self._view_ticker if self.keep_spx_pinned else self.active_ticker,
             "contracts_count": 0,
             "last_index_at": None,
             "last_quote_at": None,
@@ -685,6 +706,46 @@ class NightwatchStreamManager:
     def switch_ticker(self, ticker: str, session_date_et: str, center_spot: float) -> None:
         """Dynamically switch WS price, quote, and flow subscriptions while protecting strategy contracts."""
         tk = str(ticker or "SPX").strip().upper()
+        if self.keep_spx_pinned:
+            self._view_ticker = tk
+            day_changed = session_date_et != self.session_date_et
+            if day_changed:
+                self.session_date_et = session_date_et
+                if tk == "SPX" and center_spot > 0:
+                    self._spx_center_spot = float(center_spot)
+                mkt_ws = self._market_ws
+                if mkt_ws is not None:
+                    try:
+                        _, raw_contracts = build_nearest_contracts("SPX", self.session_date_et, self._spx_center_spot)
+                        with self._sub_lock:
+                            self._sync_contracts(mkt_ws, raw_contracts)
+                    except Exception:
+                        pass
+            if tk not in ("SPX", "VIX"):
+                if tk not in self._subscribed_stock_tickers:
+                    self._subscribed_stock_tickers.append(tk)
+                    self._subscribed_sibling_tickers = list(self._subscribed_stock_tickers)
+                    mkt_ws = self._market_ws
+                    if mkt_ws is not None:
+                        try:
+                            mkt_ws.send_json({"type": "subscribe", "id": f"stk-add-{tk}", "channel": "stock-trades", "tickers": [tk]})
+                        except Exception:
+                            pass
+                if tk not in self._subscribed_flow_tickers:
+                    self._subscribed_flow_tickers.append(tk)
+                    flow_ws = self._flow_ws
+                    if flow_ws is not None:
+                        try:
+                            flow_ws.send_json({"type": "subscribe", "id": f"flow-add-{tk}", "channel": "flow", "tickers": [tk]})
+                        except Exception:
+                            pass
+            self._set_status(
+                active_ticker=tk,
+                pinned_spx=True,
+                watched_tickers_count=len(self._subscribed_stock_tickers) + 1,
+            )
+            return
+
         self.active_ticker = tk
         self.session_date_et = session_date_et
         if center_spot > 0:
@@ -744,6 +805,20 @@ class NightwatchStreamManager:
 
     def update_center_spot(self, spot: float) -> None:
         """Re-center subscribed contracts when underlying moves >= 0.25% (or >=15pt for SPX), preserving pinned contracts."""
+        if self.keep_spx_pinned:
+            if spot <= 0 or abs(spot - self._spx_center_spot) < 15.0:
+                return
+            self._spx_center_spot = spot
+            ws = self._market_ws
+            if ws is None:
+                return
+            _, raw_contracts = build_nearest_contracts("SPX", self.session_date_et, spot)
+            with self._sub_lock:
+                try:
+                    self._sync_contracts(ws, raw_contracts)
+                except Exception:
+                    self._set_status(last_error="Option subscription refresh failed")
+            return
         thresh = 15.0 if self.active_ticker == "SPX" else max(0.5, self._center_spot * 0.005)
         if spot <= 0 or abs(spot - self._center_spot) < thresh:
             return
@@ -813,8 +888,38 @@ class NightwatchStreamManager:
                         "received_at": datetime.now(timezone.utc),
                     })
                     refresh_at = time.monotonic() + 5
-                    self._set_status(market_ws="CONNECTED", active_ticker=self.active_ticker, last_error=None)
-                    if self.active_ticker == "SPX":
+                    self._set_status(
+                        market_ws="CONNECTED",
+                        active_ticker=self._view_ticker if self.keep_spx_pinned else self.active_ticker,
+                        last_error=None,
+                    )
+                    if self.keep_spx_pinned:
+                        ws.send_json({
+                            "type": "subscribe",
+                            "id": "idx-1",
+                            "channel": "index-price",
+                            "tickers": ["SPX", "VIX"],
+                        })
+                        stock_list = list(self._subscribed_stock_tickers)
+                        if self._view_ticker not in ("SPX", "VIX") and self._view_ticker not in stock_list:
+                            stock_list.append(self._view_ticker)
+                            self._subscribed_stock_tickers = stock_list
+                        for offset in range(0, len(stock_list), 50):
+                            chunk = stock_list[offset:offset + 50]
+                            sub_id = "stk-all" if offset == 0 else f"stk-all-{offset}"
+                            ws.send_json({
+                                "type": "subscribe",
+                                "id": sub_id,
+                                "channel": "stock-trades",
+                                "tickers": chunk,
+                            })
+                        self._subscribed_price_ticker = "SPX"
+                        self._subscribed_sibling_tickers = list(stock_list)
+                        self._set_status(pinned_spx=True, watched_tickers_count=len(stock_list) + 1)
+                        _, raw_contracts = build_nearest_contracts(
+                            "SPX", self.session_date_et, self._spx_center_spot,
+                        )
+                    elif self.active_ticker == "SPX":
                         ws.send_json({
                             "type": "subscribe",
                             "id": "idx-1",
@@ -828,6 +933,10 @@ class NightwatchStreamManager:
                             "tickers": ["QQQ"],
                         })
                         self._subscribed_sibling_tickers = ["QQQ"]
+                        self._subscribed_price_ticker = self.active_ticker
+                        _, raw_contracts = build_nearest_contracts(
+                            self.active_ticker, self.session_date_et, self._center_spot,
+                        )
                     else:
                         self._subscribed_sibling_tickers = []
                         ws.send_json({
@@ -842,10 +951,10 @@ class NightwatchStreamManager:
                             "channel": "stock-trades",
                             "tickers": [self.active_ticker],
                         })
-                    self._subscribed_price_ticker = self.active_ticker
-                    _, raw_contracts = build_nearest_contracts(
-                        self.active_ticker, self.session_date_et, self._center_spot,
-                    )
+                        self._subscribed_price_ticker = self.active_ticker
+                        _, raw_contracts = build_nearest_contracts(
+                            self.active_ticker, self.session_date_et, self._center_spot,
+                        )
                     with self._sub_lock:
                         self._sync_contracts(ws, raw_contracts)
                     if kind in self._disconnect_started_utc:
@@ -882,14 +991,29 @@ class NightwatchStreamManager:
                         "received_at": datetime.now(timezone.utc),
                     })
                     self._set_status(flow_ws="CONNECTED", last_error=None)
-                    want_flow = ["SPX", "SPXW"] if self.active_ticker == "SPX" else [self.active_ticker]
-                    self._subscribed_flow_tickers = want_flow
-                    ws.send_json({
-                        "type": "subscribe",
-                        "id": "flow-1",
-                        "channel": "flow",
-                        "tickers": want_flow,
-                    })
+                    if self.keep_spx_pinned:
+                        want_flow = list(dict.fromkeys(["SPX", "SPXW", *self._subscribed_stock_tickers]))
+                        if self._view_ticker not in ("SPX", "VIX") and self._view_ticker not in want_flow:
+                            want_flow.append(self._view_ticker)
+                        self._subscribed_flow_tickers = want_flow
+                        for offset in range(0, len(want_flow), 50):
+                            chunk = want_flow[offset:offset + 50]
+                            sub_id = "flow-1" if offset == 0 else f"flow-1-{offset}"
+                            ws.send_json({
+                                "type": "subscribe",
+                                "id": sub_id,
+                                "channel": "flow",
+                                "tickers": chunk,
+                            })
+                    else:
+                        want_flow = ["SPX", "SPXW"] if self.active_ticker == "SPX" else [self.active_ticker]
+                        self._subscribed_flow_tickers = want_flow
+                        ws.send_json({
+                            "type": "subscribe",
+                            "id": "flow-1",
+                            "channel": "flow",
+                            "tickers": want_flow,
+                        })
 
                 last_ping = time.monotonic()
                 next_stats = last_ping
@@ -1063,10 +1187,12 @@ class NightwatchStreamManager:
                     continue
                 raw_ts = payload.get("as_of") or payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts")
                 ts_str = str(raw_ts).strip() if raw_ts not in (None, "") else None
-                if tail_cb is not None:
+                eff_ch = ch or "index-price"
+                emit_tail = tail_cb is not None and (not self.keep_spx_pinned or (tk == "SPX" and eff_ch == "index-price"))
+                if emit_tail:
                     self._emit_tail_event({
                         "domain": "index",
-                        "channel": ch or "index-price",
+                        "channel": eff_ch,
                         "ticker": tk,
                         "raw_price": raw_p,
                         "raw_ts": raw_ts,
@@ -1089,7 +1215,8 @@ class NightwatchStreamManager:
                 if math.isfinite(px) and px > 0 and not isinstance(raw_p, bool):
                     at = _parse_iso_dt_opt(ts_str)
                     last = _parse_iso_dt_opt(latest_idx_ts or self._status.get("last_index_at"))
-                    if (tk == self.active_ticker and at is not None and (last is None or at >= last)
+                    recenter_tk = "SPX" if self.keep_spx_pinned else self.active_ticker
+                    if (tk == recenter_tk and at is not None and (last is None or at >= last)
                             and 0 <= (received_at - at).total_seconds() <= 15):
                         self.update_center_spot(px)
                         latest_idx_ts = ts_str
@@ -1149,7 +1276,10 @@ class NightwatchStreamManager:
                 self.on_option_quote(payload)
             elif ch == "flow" or kind == "flow" or payload.get("contract_symbol"):
                 saw_flow = True
-                if tail_cb is not None:
+                flow_tk = str(payload.get("ticker") or "").strip().upper()
+                flow_sym = str(payload.get("contract_symbol") or payload.get("option_symbol") or "").strip().upper()
+                is_spx_flow = flow_tk in ("SPX", "SPXW") or flow_sym.startswith("SPX")
+                if tail_cb is not None and (not self.keep_spx_pinned or is_spx_flow):
                     self._emit_tail_event({
                         "domain": "flow",
                         "channel": ch or "flow",

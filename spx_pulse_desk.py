@@ -81,7 +81,10 @@ ET = ZoneInfo("America/New_York")
 ROOT_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = ROOT_DIR / "state" / "spx_pulse_desk.sqlite3"
 UI_HTML_PATH = ROOT_DIR / "spx_pulse_ui.html"
-WATCHLIST = ("SPX", "SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL", "MSFT", "META", "AMD")
+WATCHLIST = (
+    "SPX", "SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL",
+    "MSFT", "META", "AMD", "GOOGL", "AMZN", "MU", "SNDK",
+)
 
 
 def _latest_trading_date_et(now_utc: datetime | None = None) -> str:
@@ -601,6 +604,15 @@ class PulseDeskService:
         self._cached_resonance_signals: list[dict[str, Any]] = []
         self._cached_micro_signals: list[dict[str, Any]] = []
         self._heatmap_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._live_session_date: str = self.session_date_et
+        self._live_states: dict[str, dict[str, Any]] = {}
+        self._spx_bg_micro: MicrostructureEngine | None = None
+        self._spx_bg_latest_micro_frame: dict[str, Any] = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
+        self._spx_bg_latest_micro_at: datetime | None = None
+        self._spx_bg_latest_micro_session: str = ""
+        self._spx_bg_nday_skew_baseline: dict[str, Any] | None = None
+        self._spx_bg_last_skew_saved_minute: str = ""
+        self.offline_mode: bool = False
 
         self.micro = MicrostructureEngine(is_index=True)
         self.tracker = FlowEventTracker()
@@ -635,6 +647,151 @@ class PulseDeskService:
             return False
         age = (now - self._last_spot_ts).total_seconds()
         return 0 <= age <= max_age_sec
+
+    @staticmethod
+    def _merge_bars_1m(sql_bars: list[dict[str, Any]], live_bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: dict[int, dict[str, Any]] = {}
+        for b in sql_bars:
+            t = int(b["time"])
+            merged[t] = dict(b)
+        for b in live_bars:
+            t = int(b["time"])
+            merged[t] = dict(b)
+        return [merged[t] for t in sorted(merged)]
+
+    @staticmethod
+    def _merge_flow_bars_1m(rest_bars: list[dict[str, Any]], live_bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        merged: dict[int, dict[str, Any]] = {}
+        for b in rest_bars:
+            merged[int(b["time"])] = dict(b)
+        for b in live_bars:
+            t = int(b["time"])
+            prev = merged.get(t)
+            if prev is None:
+                merged[t] = dict(b)
+            else:
+                merged[t] = {
+                    "time": t,
+                    "call_premium_usd": max(float(prev.get("call_premium_usd") or 0.0), float(b.get("call_premium_usd") or 0.0)),
+                    "put_premium_usd": max(float(prev.get("put_premium_usd") or 0.0), float(b.get("put_premium_usd") or 0.0)),
+                }
+        return [merged[t] for t in sorted(merged)]
+
+    @staticmethod
+    def _new_live_slot(ticker: str, session_date_et: str) -> dict[str, Any]:
+        tracker = FlowEventTracker()
+        tracker.reset(session_date_et)
+        return {
+            "ticker": ticker,
+            "session_date_et": session_date_et,
+            "spot": None,
+            "prev_spot": None,
+            "last_spot_ts": None,
+            "bars_1m": [],
+            "last_saved_bar_time": 0,
+            "flow_bars_1m": [],
+            "cached_flow_orders": [],
+            "recent_tape": deque(maxlen=80),
+            "pending_trades": [],
+            "generations": deque(maxlen=420),
+            "flow_heads": {},
+            "tracker": tracker,
+            "latest_pulse": {
+                "state": "WARMING",
+                "reason": "awaiting_live_frames",
+                "safety": SAFETY_TEXT,
+                "safety_code": OBSERVATION_SAFETY,
+            },
+            "gex_live": {},
+            "gex_etag": None,
+            "cached_resonance_signals": [],
+            "cached_micro_signals": [],
+        }
+
+    def _get_or_create_live_slot_locked(self, ticker: str, session_date_et: str) -> dict[str, Any]:
+        tk = str(ticker or "SPX").strip().upper()
+        slot = self._live_states.get(tk)
+        if slot is None or slot.get("session_date_et") != session_date_et:
+            slot = self._new_live_slot(tk, session_date_et)
+            self._live_states[tk] = slot
+        return slot
+
+    def _save_active_to_live_slot_locked(self) -> None:
+        if self.mode != "LIVE" or self._manual_historical or self.session_date_et != self._live_session_date:
+            return
+        tk = self.ticker
+        slot = self._get_or_create_live_slot_locked(tk, self._live_session_date)
+        slot["spot"] = self.spot
+        slot["prev_spot"] = self.prev_spot
+        slot["last_spot_ts"] = self._last_spot_ts
+        slot["bars_1m"] = list(self.bars_1m)
+        slot["last_saved_bar_time"] = self._last_saved_bar_time
+        slot["flow_bars_1m"] = list(self.flow_bars_1m)
+        slot["cached_flow_orders"] = list(self.cached_flow_orders)
+        slot["recent_tape"] = deque(self.recent_tape, maxlen=80)
+        slot["pending_trades"] = list(self.pending_trades)
+        slot["generations"] = deque(self.generations, maxlen=420)
+        slot["flow_heads"] = dict(self._flow_heads)
+        slot["tracker"] = self.tracker
+        slot["latest_pulse"] = dict(self.latest_pulse)
+        slot["gex_live"] = dict(self.gex_live)
+        slot["gex_etag"] = self.gex_etag
+        slot["cached_resonance_signals"] = list(self._cached_resonance_signals)
+        slot["cached_micro_signals"] = list(self._cached_micro_signals)
+        if tk == "SPX":
+            self._spx_bg_micro = self.micro
+            self._spx_bg_latest_micro_frame = dict(self.latest_micro_frame)
+            self._spx_bg_latest_micro_at = self._latest_micro_at
+            self._spx_bg_latest_micro_session = self._latest_micro_session
+            self._spx_bg_nday_skew_baseline = dict(self._nday_skew_baseline) if self._nday_skew_baseline is not None else None
+            self._spx_bg_last_skew_saved_minute = self._last_skew_saved_minute
+
+    def _restore_live_slot_to_active_locked(self, ticker: str, session_date_et: str) -> bool:
+        tk = str(ticker or "SPX").strip().upper()
+        slot = self._live_states.get(tk)
+        if slot is None or slot.get("session_date_et") != session_date_et:
+            if tk != "SPX":
+                self._nday_skew_baseline = None
+                self._last_skew_saved_minute = ""
+            return False
+        self.spot = slot["spot"]
+        self.prev_spot = slot["prev_spot"]
+        self._last_spot_ts = slot["last_spot_ts"]
+        self.bars_1m = list(slot["bars_1m"])
+        self._last_saved_bar_time = int(slot["last_saved_bar_time"] or 0)
+        self.flow_bars_1m = list(slot["flow_bars_1m"])
+        self.cached_flow_orders = list(slot["cached_flow_orders"])
+        self.recent_tape = deque(slot["recent_tape"], maxlen=80)
+        self.pending_trades = list(slot["pending_trades"])
+        self.generations = deque(slot["generations"], maxlen=420)
+        self._flow_heads = dict(slot["flow_heads"])
+        self.tracker = slot["tracker"]
+        self.latest_pulse = dict(slot["latest_pulse"])
+        self.gex_live = dict(slot["gex_live"])
+        self.gex_etag = slot["gex_etag"]
+        self._cached_resonance_signals = list(slot["cached_resonance_signals"])
+        self._cached_micro_signals = list(slot["cached_micro_signals"])
+        if tk == "SPX":
+            if self._spx_bg_micro is not None:
+                self.micro = self._spx_bg_micro
+            self.latest_micro_frame = dict(self._spx_bg_latest_micro_frame)
+            self._latest_micro_at = self._spx_bg_latest_micro_at
+            self._latest_micro_session = self._spx_bg_latest_micro_session
+            self._nday_skew_baseline = dict(self._spx_bg_nday_skew_baseline) if self._spx_bg_nday_skew_baseline is not None else None
+            self._last_skew_saved_minute = self._spx_bg_last_skew_saved_minute
+        else:
+            self._nday_skew_baseline = None
+            self._last_skew_saved_minute = ""
+        return True
+
+    def _get_live_spx_context_locked(self) -> tuple[str, float | None, datetime | None, list[dict[str, Any]]]:
+        """Return (session_date_et, spot, last_spot_ts, bars_1m) for live SPX regardless of UI view ticker."""
+        if self.ticker == "SPX" and not self._manual_historical:
+            return self.session_date_et, self.spot, self._last_spot_ts, list(self.bars_1m)
+        slot = self._live_states.get("SPX")
+        if slot is not None and slot.get("session_date_et") == self._live_session_date:
+            return self._live_session_date, slot["spot"], slot["last_spot_ts"], list(slot["bars_1m"])
+        return self._live_session_date, None, None, []
 
     PULSE_MIN_QUOTA_REMAINING = 3000
 
@@ -760,15 +917,15 @@ class PulseDeskService:
             self.session_date_et = sess
             self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
 
+        start, end = bh.session_bounds(sess)
         cached = self.store.load_bars_1m(sess, ticker=tk)
         bars = bh.clean_minutes(cached, sess, now)
-        if sess < latest_sess:
+        if sess < latest_sess or now >= end + timedelta(minutes=20):
             try:
                 _, bars = bh.repair(self.store.path.parent, tk, sess, cached, now)
             except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, AttributeError) as exc:
                 info["history_error"] = type(exc).__name__
 
-        start, end = bh.session_bounds(sess)
         expected = max(0, int((min(now, end) - start).total_seconds() // 60))
         health = {
             "policy": "LOCAL_OFFLINE_ONLY",
@@ -841,7 +998,16 @@ class PulseDeskService:
                 self._flow_heads.clear()
             self.ticker = tk
             self.session_date_et = sess
-            self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
+            if sess == latest_sess:
+                self._live_session_date = sess
+                if tk == "SPX" and self._spx_bg_micro is not None:
+                    self.micro = self._spx_bg_micro
+                else:
+                    self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
+                    if tk == "SPX":
+                        self._spx_bg_micro = self.micro
+            else:
+                self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
 
         if sess == latest_sess and not self.verify_startup_quota(client):
             info["discover_error"] = self.startup_quota_error
@@ -915,14 +1081,28 @@ class PulseDeskService:
         with self._lock:
             if (self.session_date_et, self.ticker) != (sess, tk):
                 return {"status": "CONTEXT_CHANGED"}
+            if sess == latest_sess and self.bars_1m:
+                live_only = [b for b in self.bars_1m if b.get("source") in (None, "desk_cache")]
+                if live_only:
+                    bars = self._merge_bars_1m(bars, live_only)
+            elif sess == latest_sess:
+                slot = self._live_states.get(tk)
+                if slot is not None and slot.get("session_date_et") == sess and slot.get("bars_1m"):
+                    live_only = [b for b in slot["bars_1m"] if b.get("source") in (None, "desk_cache")]
+                    if live_only:
+                        bars = self._merge_bars_1m(bars, live_only)
             self._bar_health = health
             self.bars_1m = bars
-            self._last_saved_bar_time = bars[-1]["time"] if bars else 0
+            if bars:
+                self._last_saved_bar_time = max(self._last_saved_bar_time, bars[-1]["time"])
             if sess < latest_sess and bars:
+                self.spot = bars[-1]["close"]
+            elif sess == latest_sess and self.spot is None and bars:
                 self.spot = bars[-1]["close"]
             self.bars_1d = bars_1d
             self.prev_close = bars_1d[-1]["close"] if bars_1d and bars_1d[-1]["time"] == prev_day else None
             info["bars_1d_loaded"] = len(bars_1d)
+            info["bars_loaded"] = len(bars)
 
         # 4) Current price if viewing today's session
         if sess == latest_sess:
@@ -965,21 +1145,45 @@ class PulseDeskService:
                         })
                     cleaned_fb.sort(key=lambda x: x["time"])
                     with self._lock:
-                        self.flow_bars_1m = cleaned_fb
-                        info["flow_bars_loaded"] = len(cleaned_fb)
+                        self.flow_bars_1m = self._merge_flow_bars_1m(cleaned_fb, self.flow_bars_1m)
+                        info["flow_bars_loaded"] = len(self.flow_bars_1m)
             except Exception as exc:
                 info["flow_bars_error"] = str(exc)
 
+        # 5b) Pre-seed local SQLite 1m bars for other watchlist tickers (0 API calls)
+        if tk == "SPX" and sess == latest_sess:
+            for other_tk in self.watchlist:
+                if other_tk == "SPX":
+                    continue
+                try:
+                    other_cached = self.store.load_bars_1m(sess, ticker=other_tk)
+                    other_bars = bh.clean_minutes(other_cached, sess, now)
+                except Exception:
+                    other_bars = []
+                with self._lock:
+                    other_slot = self._get_or_create_live_slot_locked(other_tk, sess)
+                    if other_bars:
+                        other_slot["bars_1m"] = self._merge_bars_1m(other_bars, other_slot["bars_1m"])
+                        other_slot["last_saved_bar_time"] = max(int(other_slot["last_saved_bar_time"] or 0), int(other_bars[-1]["time"]))
+                        if other_slot["spot"] is None:
+                            other_slot["spot"] = float(other_slot["bars_1m"][-1]["close"])
+                    if other_tk == "QQQ" and other_bars and not self.sibling_bars_1m:
+                        self.sibling_bars_1m = list(other_bars[-390:])
+                        self._saved_sibling_minute = max(self._saved_sibling_minute, int(other_bars[-1]["time"]))
+
         # 6) Auto-replay cached historical Pulse markers if saved in SQLite (0 API calls)
         hist_orders = self.store.load_hist_flow_orders(sess, ticker=tk)
-        with self._lock:
-            self.cached_flow_orders = hist_orders
         if hist_orders:
+            with self._lock:
+                self.cached_flow_orders = hist_orders
             try:
                 replay_info = self._replay_cached_session(sess, ticker=tk)
                 info["cached_pulse_markers"] = replay_info.get("markers_count", 0)
             except Exception:
                 pass
+        elif sess < latest_sess:
+            with self._lock:
+                self.cached_flow_orders = []
 
         info.update(self._hydrate_saved_events(sess, tk))
         self._seed_resonance_cursor()
@@ -1019,17 +1223,20 @@ class PulseDeskService:
 
     def switch_context(
         self,
-        client: NightwatchClient,
+        client: NightwatchClient | None,
         ticker: str,
         session_date_et: str | None = None,
     ) -> dict[str, Any]:
-        """Switch active symbol and/or session date dynamically."""
+        """Switch active symbol and/or session date dynamically without interrupting live SPX pipelines."""
         tk = str(ticker or "SPX").strip().upper()
         if not re.fullmatch(r"[A-Z]{1,6}", tk):
             raise ValueError("ticker must be 1-6 uppercase letters")
         sess = str(session_date_et or self.session_date_et or _latest_trading_date_et()).strip()
         if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", sess):
             raise ValueError("session_date_et must be YYYY-MM-DD")
+        latest_sess = _latest_trading_date_et()
+        ws_pinned = bool(self.ws_manager is not None and getattr(self.ws_manager, "keep_spx_pinned", False))
+        day_rollover = False
 
         with self._lock:
             if self.t3_book is not None:
@@ -1039,21 +1246,35 @@ class PulseDeskService:
                     or sess != str(open_pos["session_date_et"]).strip()
                 ):
                     raise ValueError("cannot switch ticker or session_date_et while an open T3 shadow position exists")
+            # Preserve current live ticker's accumulated bars/flow/state before switching view.
+            self._save_active_to_live_slot_locked()
+            day_rollover = (sess == latest_sess and sess != self._live_session_date)
+            if day_rollover:
+                self._live_session_date = sess
+                self._live_states.clear()
+                self._spx_bg_micro = None
+                self._spx_bg_latest_micro_frame = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
+                self._spx_bg_latest_micro_at = None
+                self._spx_bg_latest_micro_session = ""
+                self._spx_bg_nday_skew_baseline = None
+                self._spx_bg_last_skew_saved_minute = ""
+                self.quotes_by_symbol.clear()
+                self.sibling_bars_1m = []
+                self._saved_sibling_minute = 0
+                self._last_sibling_ts = None
+            elif sess != self._live_session_date and not ws_pinned:
+                pass
             self.mode = "LIVE"
             self.ticker = tk
             self.session_date_et = sess
-            self._manual_historical = (sess != _latest_trading_date_et())
+            self._manual_historical = (sess != latest_sess)
             self.spot = None
             self.prev_spot = None
             self._last_spot_ts = None
-            self._last_sibling_ts = None
             self._latest_micro_at = None
             self._latest_micro_session = ""
             self.prev_close = None
             self.bars_1m = []
-            self.sibling_bars_1m = []
-            self._ws_minutes.clear()
-            self._saved_sibling_minute = 0
             self._bar_health = {}
             self._tick_latency_ms = {}
             self._last_skew_saved_minute = ""
@@ -1061,7 +1282,6 @@ class PulseDeskService:
             self.flow_bars_1m = []
             self.gex_live = {}
             self.gex_etag = None
-            self.quotes_by_symbol.clear()
             self.pending_trades.clear()
             self._flow_heads.clear()
             self.recent_tape.clear()
@@ -1069,8 +1289,12 @@ class PulseDeskService:
             self.cached_flow_orders = []
             self._cached_resonance_signals = []
             self._cached_micro_signals = []
-            self._notified_res_keys.clear()
-            self._last_notified_res_time = 0
+            self._last_saved_bar_time = 0
+            if not ws_pinned and sess != self._live_session_date:
+                self.quotes_by_symbol.clear()
+            if not ws_pinned and tk != "SPX":
+                self._notified_res_keys.clear()
+                self._last_notified_res_time = 0
             self.micro = MicrostructureEngine(is_index=(tk == "SPX"))
             self.tracker = FlowEventTracker()
             self.tracker.reset(sess)
@@ -1081,17 +1305,25 @@ class PulseDeskService:
                 "safety_code": OBSERVATION_SAFETY,
             }
             self.latest_micro_frame = {"available": False, "status": "等待行情帧", "safety": SAFETY_TEXT}
+            if sess == self._live_session_date:
+                self._restore_live_slot_to_active_locked(tk, sess)
+            elif tk != "SPX":
+                self._nday_skew_baseline = None
+                self._last_skew_saved_minute = ""
 
-        if self.radar is not None:
+        if self.radar is not None and day_rollover:
             self.radar.reset()
-        self.backfill_session(client, session_date_et=sess, ticker=tk)
-        if self.tail_observer is not None:
+        if self.offline_mode or client is None:
+            self.hydrate_local_session(session_date_et=sess, ticker=tk)
+        else:
+            self.backfill_session(client, session_date_et=sess, ticker=tk)
+        if self.tail_observer is not None and (day_rollover or not ws_pinned):
             try:
                 eff_mode = "HISTORICAL" if self._manual_historical else self.mode
                 self.tail_observer.on_context_change(mode=eff_mode, ticker=tk, session_date_et=sess)
             except Exception:
                 pass
-        if self.ws_manager is not None and sess == _latest_trading_date_et():
+        if self.ws_manager is not None and sess == latest_sess:
             self.ws_manager.switch_ticker(tk, sess, self.spot or (7400.0 if tk == "SPX" else 100.0))
 
         state = self.get_state()
@@ -1557,41 +1789,62 @@ class PulseDeskService:
         summary["quota_remaining"] = self.quota_remaining
         return summary
 
-    def poll_gex_once(self, api_key: str) -> bool:
-        """ETag-conditional poll; consumes 0 quota on 304."""
-        if self.session_date_et != _latest_trading_date_et():
-            return False
-        tk = self.ticker
-        try:
-            body, new_etag, rem = dealer_gex_live(
-                api_key,
-                ticker=tk,
-                etag=self.gex_etag,
-                coordinator=getattr(self.client, "_coordinator", None),
-            )
+    def _poll_single_gex(self, api_key: str, tk: str, sess: str, etag: str | None) -> tuple[dict[str, Any] | None, str | None, int | None]:
+        body, new_etag, rem = dealer_gex_live(
+            api_key,
+            ticker=tk,
+            etag=etag,
+            coordinator=getattr(self.client, "_coordinator", None),
+        )
+        if rem is not None:
             with self._lock:
-                if self.ticker != tk:
-                    return False
-                self.gex_etag = new_etag
-                if rem is not None:
-                    self.quota_remaining = rem
-                    if rem < self.PULSE_MIN_QUOTA_REMAINING:
-                        self.entries_allowed_by_quota = False
-                        self.startup_quota_error = f"monthly quota {rem} below minimum {self.PULSE_MIN_QUOTA_REMAINING}"
+                self.quota_remaining = rem
+                if rem < self.PULSE_MIN_QUOTA_REMAINING:
+                    self.entries_allowed_by_quota = False
+                    self.startup_quota_error = f"monthly quota {rem} below minimum {self.PULSE_MIN_QUOTA_REMAINING}"
+        return body, new_etag, rem
+
+    def poll_gex_once(self, api_key: str) -> bool:
+        """ETag-conditional poll; consumes 0 quota on 304. Keeps live SPX GEX updated regardless of UI ticker."""
+        latest_sess = _latest_trading_date_et()
+        live_sess = self._live_session_date if self._manual_historical else self.session_date_et
+        if live_sess != latest_sess:
+            return False
+        updated_any = False
+
+        # 1) Always poll SPX so Forecast V2, Tail Observer, and SPX background engines never pause.
+        try:
+            with self._lock:
+                spx_active = (self.ticker == "SPX" and not self._manual_historical)
+                if spx_active:
+                    spx_etag = self.gex_etag
+                else:
+                    spx_etag = self._get_or_create_live_slot_locked("SPX", live_sess).get("gex_etag")
+            body, new_etag, _ = self._poll_single_gex(api_key, "SPX", live_sess, spx_etag)
+            with self._lock:
+                spx_active = (self.ticker == "SPX" and not self._manual_historical)
+                if spx_active:
+                    self.gex_etag = new_etag
+                else:
+                    self._get_or_create_live_slot_locked("SPX", live_sess)["gex_etag"] = new_etag
                 if isinstance(body, dict) and isinstance(body.get("data"), dict):
-                    self.gex_live = body["data"]
+                    spx_gex = body["data"]
+                    if spx_active:
+                        self.gex_live = spx_gex
+                    else:
+                        self._get_or_create_live_slot_locked("SPX", live_sess)["gex_live"] = spx_gex
                     if self.archive_tap is not None:
                         now_dt = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
                         ev_ts = str(
-                            self.gex_live.get("generated_at")
-                            or self.gex_live.get("as_of")
+                            spx_gex.get("generated_at")
+                            or spx_gex.get("as_of")
                             or now_dt.astimezone(timezone.utc).isoformat()
                         )
                         self.archive_tap.tap_record(
-                            record_key=f"pulse_gex_live:{tk}:{ev_ts}",
+                            record_key=f"pulse_gex_live:SPX:{ev_ts}",
                             dataset="pulse_gex_live",
-                            session_date_et=self.session_date_et,
-                            ticker=tk,
+                            session_date_et=live_sess,
+                            ticker="SPX",
                             event_at_utc=ev_ts,
                             received_at_utc=now_dt.astimezone(timezone.utc).isoformat(),
                             payload=body,
@@ -1599,31 +1852,105 @@ class PulseDeskService:
                         )
                     if self.mode == "LIVE":
                         now_gex = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
-                        if tk == "SPX":
-                            self._forecast_gex_ring.append((now_gex, now_gex, dict(body)))
-                            self._maybe_capture_afternoon_forecast_v2(now_gex)
-                        if tk == "SPX" and self.tail_observer is not None:
+                        self._forecast_gex_ring.append((now_gex, now_gex, dict(body)))
+                        self._maybe_capture_afternoon_forecast_v2(now_gex)
+                        if self.tail_observer is not None:
                             try:
                                 self.tail_observer.ingest_gex_snapshot(
-                                    self.gex_live,
+                                    spx_gex,
                                     source="pulse_dealer_gex_live",
-                                    session_date_et=self.session_date_et,
+                                    session_date_et=live_sess,
                                     received_at=now_gex,
                                 )
                             except Exception:
                                 pass
-                        self._broadcast("state_patch", {
-                            "gex_live": self.gex_live,
-                            "gex_diag": compute_gex_diagnostics(self.gex_live, self.spot),
-                            "quota_remaining": self.quota_remaining,
-                        })
-                    return True
+                        if spx_active:
+                            self._broadcast("state_patch", {
+                                "gex_live": self.gex_live,
+                                "gex_diag": compute_gex_diagnostics(self.gex_live, self.spot),
+                                "quota_remaining": self.quota_remaining,
+                            })
+                    updated_any = True
         except Exception as exc:
             with self._lock:
                 self.ws_status["last_error"] = f"GEX poll: {str(exc)[:100]}"
-        return False
+
+        # 2) If UI is viewing a non-SPX ticker on today's live session, poll its GEX too.
+        with self._lock:
+            active_tk = self.ticker
+            poll_active = (active_tk != "SPX" and not self._manual_historical and self.session_date_et == latest_sess)
+            active_etag = self.gex_etag if poll_active else None
+        if poll_active:
+            try:
+                body_a, new_etag_a, _ = self._poll_single_gex(api_key, active_tk, latest_sess, active_etag)
+                with self._lock:
+                    if self.ticker == active_tk and not self._manual_historical:
+                        self.gex_etag = new_etag_a
+                        if isinstance(body_a, dict) and isinstance(body_a.get("data"), dict):
+                            self.gex_live = body_a["data"]
+                            if self.mode == "LIVE":
+                                self._broadcast("state_patch", {
+                                    "gex_live": self.gex_live,
+                                    "gex_diag": compute_gex_diagnostics(self.gex_live, self.spot),
+                                    "quota_remaining": self.quota_remaining,
+                                })
+                            updated_any = True
+            except Exception as exc:
+                with self._lock:
+                    self.ws_status["last_error"] = f"GEX poll ({active_tk}): {str(exc)[:80]}"
+        return updated_any
 
     # ---------- Real-time stream ingestion ----------
+
+    def _update_slot_bar_locked(
+        self,
+        slot: dict[str, Any],
+        price: float,
+        ts_dt: datetime,
+        ref_now: datetime,
+        *,
+        is_spx: bool,
+        live_sess: str,
+    ) -> bool:
+        t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
+        bars = slot["bars_1m"]
+        last_ts = slot["last_spot_ts"]
+        if (last_ts is not None and ts_dt < last_ts) or (bars and t1m < int(bars[-1]["time"])):
+            self._dropped_late_ticks += 1
+            return False
+        slot["prev_spot"] = slot["spot"]
+        slot["spot"] = float(price)
+        slot["last_spot_ts"] = ts_dt
+        if not bars or bars[-1]["time"] < t1m:
+            bars.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
+            if len(bars) > 420:
+                del bars[:-420]
+        else:
+            b = bars[-1]
+            b["high"] = max(b["high"], price)
+            b["low"] = min(b["low"], price)
+            b["close"] = price
+        if is_spx:
+            evidence = self._ws_minutes.setdefault(t1m, [price, price, price, price, set(), 0.0])
+            evidence[1] = max(price, evidence[1])
+            evidence[2] = min(price, evidence[2])
+            evidence[3] = price
+            evidence[4].add(ts_dt.second)
+            evidence[5] = max(evidence[5], (ref_now - ts_dt).total_seconds() * 1000)
+            if len(self._ws_minutes) > 5:
+                del self._ws_minutes[min(self._ws_minutes)]
+            if self.archive_tap is not None:
+                self.archive_tap.tap_record(
+                    record_key=f"pulse_index_tick:SPX:{ts_dt.astimezone(timezone.utc).isoformat()}:{slot['spot']}",
+                    dataset="pulse_index_tick",
+                    session_date_et=live_sess,
+                    ticker="SPX",
+                    event_at_utc=ts_dt.astimezone(timezone.utc).isoformat(),
+                    received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
+                    payload={"ticker": "SPX", "price": slot["spot"], "ts_utc": ts_dt.astimezone(timezone.utc).isoformat()},
+                    metadata={"source": "spx_pulse_desk.ingest_index_price"},
+                )
+        return True
 
     def ingest_index_price(
         self,
@@ -1648,16 +1975,18 @@ class PulseDeskService:
         with self._lock:
             if self.mode != "LIVE":
                 return
-            if ts_dt.astimezone(ET).date().isoformat() != self.session_date_et:
+            live_sess = self._live_session_date if self._manual_historical else self.session_date_et
+            if ts_dt.astimezone(ET).date().isoformat() != live_sess:
                 self._dropped_late_ticks += 1
                 return
-            if tk not in (self.ticker, "QQQ", "VIX"):
+            if tk not in ("SPX", "QQQ", "VIX", self.ticker) and tk not in self.watchlist and tk not in self._live_states:
                 return
             self._tick_latency_ms[tk] = round((ref_now - ts_dt).total_seconds() * 1000, 1)
             if tk == "VIX":
                 self.vix = round(price, 2)
                 return
-            if tk == "QQQ" and self.ticker == "SPX":
+            is_active = (tk == self.ticker and not self._manual_historical)
+            if tk == "QQQ":
                 t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
                 if (
                     (self._last_sibling_ts is not None and ts_dt < self._last_sibling_ts)
@@ -1667,14 +1996,24 @@ class PulseDeskService:
                     return
                 if not self.sibling_bars_1m or self.sibling_bars_1m[-1]["time"] < t1m:
                     self.sibling_bars_1m.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
+                    if len(self.sibling_bars_1m) > 420:
+                        del self.sibling_bars_1m[:-420]
                 else:
                     sb = self.sibling_bars_1m[-1]
                     sb["high"] = max(sb["high"], price)
                     sb["low"] = min(sb["low"], price)
                     sb["close"] = price
                 self._last_sibling_ts = ts_dt
-                return
-            if tk != self.ticker:
+                if not is_active:
+                    q_slot = self._get_or_create_live_slot_locked("QQQ", live_sess)
+                    q_slot["prev_spot"] = q_slot["spot"]
+                    q_slot["spot"] = float(price)
+                    q_slot["last_spot_ts"] = ts_dt
+                    q_slot["bars_1m"] = list(self.sibling_bars_1m[-420:])
+                    return
+            if not is_active:
+                slot = self._get_or_create_live_slot_locked(tk, live_sess)
+                self._update_slot_bar_locked(slot, price, ts_dt, ref_now, is_spx=(tk == "SPX"), live_sess=live_sess)
                 return
             t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
             if (
@@ -1698,12 +2037,14 @@ class PulseDeskService:
                     del self._ws_minutes[min(self._ws_minutes)]
             if not self.bars_1m or self.bars_1m[-1]["time"] < t1m:
                 self.bars_1m.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
+                if len(self.bars_1m) > 420:
+                    del self.bars_1m[:-420]
             else:
                 b = self.bars_1m[-1]
                 b["high"] = max(b["high"], price)
                 b["low"] = min(b["low"], price)
                 b["close"] = price
-            if self.archive_tap is not None:
+            if self.archive_tap is not None and tk == "SPX":
                 self.archive_tap.tap_record(
                     record_key=f"pulse_index_tick:{tk}:{ts_dt.astimezone(timezone.utc).isoformat()}:{self.spot}",
                     dataset="pulse_index_tick",
@@ -1728,17 +2069,19 @@ class PulseDeskService:
             occ_tk, exp, right, strike = parse_occ_symbol(sym)
         except ValueError:
             return
-        want_tks = ("SPX", "SPXW") if self.ticker == "SPX" else (self.ticker,)
-        if occ_tk not in want_tks:
+        is_spx_opt = occ_tk in ("SPX", "SPXW")
+        live_sess = self._live_session_date if self._manual_historical else self.session_date_et
+        ws_pinned = bool(self.ws_manager is not None and getattr(self.ws_manager, "keep_spx_pinned", False))
+        if not is_spx_opt and (ws_pinned or occ_tk != self.ticker):
             return
-        want_exp = nearest_option_expiration(self.session_date_et, self.ticker)
+        want_exp = nearest_option_expiration(live_sess, "SPX" if is_spx_opt else self.ticker)
         if exp != want_exp:
             return
         q_dt = _parse_ts(quote_row.get("quoted_at") or quote_row.get("as_of") or quote_row.get("timestamp"))
         if q_dt is None:
             return
         ref_now = now_utc or datetime.now(timezone.utc)
-        if q_dt > ref_now + timedelta(seconds=5) or q_dt.astimezone(ET).date().isoformat() != self.session_date_et:
+        if q_dt > ref_now + timedelta(seconds=5) or q_dt.astimezone(ET).date().isoformat() != live_sess:
             return
         bid = quote_row.get("bid_usd") if quote_row.get("bid_usd") is not None else quote_row.get("bid")
         ask = quote_row.get("ask_usd") if quote_row.get("ask_usd") is not None else quote_row.get("ask")
@@ -1756,7 +2099,7 @@ class PulseDeskService:
                 if prev_dt is not None and q_dt < prev_dt:
                     return
             self.quotes_by_symbol[sym] = {
-                "exit_live": (self.mode == "LIVE" and not self._manual_historical
+                "exit_live": (self.mode == "LIVE" and is_spx_opt
                               and not isinstance(bid, bool) and not isinstance(ask, bool)),
                 "symbol": sym,
                 "right": right,
@@ -1768,11 +2111,11 @@ class PulseDeskService:
                 "bid_size": int(bsz) if isinstance(bsz, (int, float)) and not isinstance(bsz, bool) else None,
                 "ask_size": int(asz) if isinstance(asz, (int, float)) and not isinstance(asz, bool) else None,
             }
-            if self.archive_tap is not None:
+            if self.archive_tap is not None and is_spx_opt:
                 self.archive_tap.tap_record(
                     record_key=f"pulse_option_quote:{sym}:{q_dt.astimezone(timezone.utc).isoformat()}",
                     dataset="pulse_option_quote",
-                    session_date_et=self.session_date_et,
+                    session_date_et=live_sess,
                     ticker=sym,
                     event_at_utc=q_dt.astimezone(timezone.utc).isoformat(),
                     received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
@@ -1780,9 +2123,9 @@ class PulseDeskService:
                     metadata={"source": "spx_pulse_desk.ingest_option_quote"},
                 )
 
-    def _replace_flow_head(self, key, rank, trade=None):
-        """Under _lock, reverse only contributions made by this WS session."""
-        prior = self._flow_heads.get(key)
+    @staticmethod
+    def _replace_flow_head_in(flow_heads, pending, cached_orders, recent_tape, key, rank, trade=None):
+        prior = flow_heads.get(key)
         if prior:
             old_rank, old, bar = prior
             if rank < old_rank or (rank == old_rank and (rank[1] >= 0 or rank[2])):
@@ -1790,9 +2133,9 @@ class PulseDeskService:
             if old:
                 if trade and all(old[k] == trade[k] for k in ("ts_utc", "contract_symbol", "side",
                                                                "premium_usd", "contracts", "has_sweep")):
-                    self._flow_heads[key] = (rank, old, bar)
+                    flow_heads[key] = (rank, old, bar)
                     return False
-                for collection in (self.pending_trades, self.cached_flow_orders, self.recent_tape):
+                for collection in (pending, cached_orders, recent_tape):
                     for i, item in enumerate(collection):
                         if item is old:
                             del collection[i]
@@ -1800,8 +2143,20 @@ class PulseDeskService:
                 if bar is not None:
                     field = "call_premium_usd" if old["right"] == "C" else "put_premium_usd"
                     bar[field] = max(0.0, bar[field] - old["premium_usd"])
-        self._flow_heads[key] = (rank, trade, None)
+        flow_heads[key] = (rank, trade, None)
         return True
+
+    def _replace_flow_head(self, key, rank, trade=None):
+        """Under _lock, reverse only contributions made by this WS session."""
+        return self._replace_flow_head_in(
+            self._flow_heads,
+            self.pending_trades,
+            self.cached_flow_orders,
+            self.recent_tape,
+            key,
+            rank,
+            trade,
+        )
 
     def ingest_flow_trade(
         self,
@@ -1818,33 +2173,50 @@ class PulseDeskService:
         if available is None or available > ref_now:
             return
         stamp = _parse_ts(row.get("occurred_at") or row.get("occurredAt") or row.get("timestamp"))
-        if stamp and (stamp > ref_now or stamp.astimezone(ET).date().isoformat() != self.session_date_et):
+        live_sess = self._live_session_date if self._manual_historical else self.session_date_et
+        if stamp and (stamp > ref_now or stamp.astimezone(ET).date().isoformat() != live_sess):
             return
-        if key and self.archive_tap is not None:
+        raw_sym = str(row.get("contract_symbol") or row.get("option_symbol") or "").strip().upper().split(":")[-1]
+        raw_tk = str(row.get("ticker") or "").strip().upper()
+        is_spx_hint = raw_tk in ("SPX", "SPXW") or raw_sym.startswith("SPX")
+        if key and self.archive_tap is not None and (is_spx_hint or (not raw_sym and self.ticker == "SPX" and not self._manual_historical)):
             self.archive_tap.tap_record(
-                record_key=f"flow_ws_revision:{self.session_date_et}:{key}",
-                dataset="flow_ws_revision", session_date_et=self.session_date_et,
-                ticker=self.ticker, event_at_utc=(stamp or ref_now).isoformat(),
+                record_key=f"flow_ws_revision:{live_sess}:{key}",
+                dataset="flow_ws_revision", session_date_et=live_sess,
+                ticker="SPX" if is_spx_hint else self.ticker, event_at_utc=(stamp or ref_now).isoformat(),
                 received_at_utc=ref_now.isoformat(), payload=dict(row),
                 metadata={"source": "spx_pulse_desk", "event_is_receipt": stamp is None},
             )
         if rank[2]:
             if key:
                 with self._lock:
-                    self._replace_flow_head(key, rank)
+                    if key in self._flow_heads:
+                        self._replace_flow_head(key, rank)
+                    for slot in self._live_states.values():
+                        if key in slot["flow_heads"]:
+                            self._replace_flow_head_in(
+                                slot["flow_heads"],
+                                slot["pending_trades"],
+                                slot["cached_flow_orders"],
+                                slot["recent_tape"],
+                                key,
+                                rank,
+                            )
             return
         if row.get("kind") not in (None, "order"):
             return
-        sym = str(row.get("contract_symbol") or row.get("option_symbol") or "").strip().upper().split(":")[-1]
+        sym = raw_sym
         if not sym:
             return
         try:
             occ_tk, exp, right, strike = parse_occ_symbol(sym)
         except ValueError:
             return
-        want_tks = ("SPX", "SPXW") if self.ticker == "SPX" else (self.ticker,)
-        if occ_tk not in want_tks:
-            return
+        flow_tk = "SPX" if occ_tk in ("SPX", "SPXW") else occ_tk
+        with self._lock:
+            if flow_tk != self.ticker and flow_tk not in self.watchlist and flow_tk not in self._live_states:
+                return
+            is_active = (flow_tk == self.ticker and not self._manual_historical)
         ts_dt = stamp
         if ts_dt is None:
             return
@@ -1864,10 +2236,14 @@ class PulseDeskService:
 
         # Identify whether strike is near GEX Top-3 wall
         near_wall = False
-        want_exp = nearest_option_expiration(self.session_date_et, self.ticker)
+        want_exp = nearest_option_expiration(live_sess, flow_tk)
         with self._lock:
-            wall_tol = 5.0 if self.ticker == "SPX" else max(0.5, (self.spot or strike) * 0.004)
-            for st in (self.gex_live.get("strikes") or [])[:3]:
+            is_active = (flow_tk == self.ticker and not self._manual_historical)
+            slot = None if is_active else self._get_or_create_live_slot_locked(flow_tk, live_sess)
+            gex_ref = self.gex_live if is_active else slot["gex_live"]
+            spot_ref = self.spot if is_active else slot["spot"]
+            wall_tol = 5.0 if flow_tk == "SPX" else max(0.5, (spot_ref or strike) * 0.004)
+            for st in (gex_ref.get("strikes") or [])[:3]:
                 if abs(float(st.get("strike_usd") or 0.0) - strike) <= wall_tol:
                     near_wall = True
                     break
@@ -1888,36 +2264,55 @@ class PulseDeskService:
                 "near_wall": near_wall,
                 "is_0dte": exp == want_exp,
             }
-            if key and not self._replace_flow_head(key, rank, trade):
+            if is_active:
+                flow_heads = self._flow_heads
+                pending_list = self.pending_trades
+                cached_orders = self.cached_flow_orders
+                recent_tape = self.recent_tape
+                flow_bars = self.flow_bars_1m
+            else:
+                flow_heads = slot["flow_heads"]
+                pending_list = slot["pending_trades"]
+                cached_orders = slot["cached_flow_orders"]
+                recent_tape = slot["recent_tape"]
+                flow_bars = slot["flow_bars_1m"]
+            if key and not self._replace_flow_head_in(flow_heads, pending_list, cached_orders, recent_tape, key, rank, trade):
                 return
             if trade["is_0dte"]:
-                self.pending_trades.append(trade)
-            self.cached_flow_orders.append(trade)
-            if len(self.cached_flow_orders) > 4500:
-                self.cached_flow_orders = self.cached_flow_orders[-4000:]
-            self.recent_tape.appendleft(trade)
+                pending_list.append(trade)
+            cached_orders.append(trade)
+            max_orders = 4500 if flow_tk == "SPX" else 1800
+            trim_orders = 4000 if flow_tk == "SPX" else 1500
+            if len(cached_orders) > max_orders:
+                if is_active:
+                    self.cached_flow_orders = cached_orders[-trim_orders:]
+                else:
+                    slot["cached_flow_orders"] = cached_orders[-trim_orders:]
+            recent_tape.appendleft(trade)
 
             # Update live 1m Flow Call/Put bar monotonically
             t1m = int(ts_dt.timestamp()) - (int(ts_dt.timestamp()) % 60)
-            if not self.flow_bars_1m or self.flow_bars_1m[-1]["time"] < t1m:
-                self.flow_bars_1m.append({"time": t1m, "call_premium_usd": 0.0, "put_premium_usd": 0.0})
-                fb = self.flow_bars_1m[-1]
-            elif self.flow_bars_1m[-1]["time"] == t1m:
-                fb = self.flow_bars_1m[-1]
+            if not flow_bars or flow_bars[-1]["time"] < t1m:
+                flow_bars.append({"time": t1m, "call_premium_usd": 0.0, "put_premium_usd": 0.0})
+                fb = flow_bars[-1]
+                if len(flow_bars) > 500:
+                    del flow_bars[:-500]
+            elif flow_bars[-1]["time"] == t1m:
+                fb = flow_bars[-1]
             else:
-                fb = next((b for b in reversed(self.flow_bars_1m) if b["time"] == t1m), None) if key else None
+                fb = next((b for b in reversed(flow_bars) if b["time"] == t1m), None) if key else None
             if key:
-                self._flow_heads[key] = (rank, trade, fb)
+                flow_heads[key] = (rank, trade, fb)
             if fb is not None:
                 if right == "C":
                     fb["call_premium_usd"] += prem
                 else:
                     fb["put_premium_usd"] += prem
-            if self.archive_tap is not None:
+            if self.archive_tap is not None and flow_tk == "SPX":
                 self.archive_tap.tap_record(
                     record_key=f"pulse_flow_ws:{sym}:{ts_dt.astimezone(timezone.utc).isoformat()}:{prem}",
                     dataset="pulse_flow_ws",
-                    session_date_et=self.session_date_et,
+                    session_date_et=live_sess,
                     ticker=sym,
                     event_at_utc=ts_dt.astimezone(timezone.utc).isoformat(),
                     received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
@@ -1941,30 +2336,149 @@ class PulseDeskService:
             )
 
     def _maybe_refresh_sibling_bars(self, now: datetime) -> None:
-        """Persist closed WS minutes outside the tick callback. No REST fallback."""
+        """Persist closed WS minutes and background multi-ticker 1m bars outside tick callbacks. No REST fallback."""
         with self._lock:
-            if self.mode != "LIVE" or self.ticker != "SPX" or self._manual_historical:
+            if self.mode != "LIVE":
                 return
-            sess = self.session_date_et
+            live_sess = self._live_session_date if self._manual_historical else self.session_date_et
+            cutoff_t = int(now.timestamp()) - 60
             closed = []
             for minute in list(self._ws_minutes):
                 if minute + 60 <= now.timestamp():
                     o, h, l, c, seconds, delay = self._ws_minutes.pop(minute)
                     closed.append((minute, o, h, l, c, len(seconds), delay, now.timestamp()))
             rows = [dict(b) for b in self.sibling_bars_1m
-                    if self._saved_sibling_minute < b["time"] <= now.timestamp() - 60]
+                    if self._saved_sibling_minute < b["time"] <= cutoff_t]
+            bg_saves: list[tuple[str, list[dict[str, Any]]]] = []
+            for btk, slot in self._live_states.items():
+                if slot.get("session_date_et") != live_sess:
+                    continue
+                if btk == self.ticker and not self._manual_historical:
+                    continue
+                if btk == "QQQ":
+                    # QQQ closed bars are persisted via `rows` from sibling_bars_1m below.
+                    continue
+                last_saved = int(slot.get("last_saved_bar_time") or 0)
+                to_save = [dict(b) for b in slot["bars_1m"] if last_saved < int(b["time"]) <= cutoff_t]
+                if to_save:
+                    slot["last_saved_bar_time"] = int(to_save[-1]["time"])
+                    bg_saves.append((btk, to_save))
         if closed:
             self.store.save_ws_minutes(closed)
         if rows:
-            self.store.save_bars_1m(sess, rows, ticker="QQQ", overwrite=False)
+            self.store.save_bars_1m(live_sess, rows, ticker="QQQ", overwrite=False)
             with self._lock:
-                if self.session_date_et == sess:
+                if self._live_session_date == live_sess:
                     self._saved_sibling_minute = rows[-1]["time"]
+                    q_slot = self._live_states.get("QQQ")
+                    if q_slot is not None and q_slot.get("session_date_et") == live_sess:
+                        q_slot["last_saved_bar_time"] = max(int(q_slot.get("last_saved_bar_time") or 0), int(rows[-1]["time"]))
+        for btk, to_save in bg_saves:
+            self.store.save_bars_1m(live_sess, to_save, ticker=btk, overwrite=True)
 
     def _fresh_sibling_locked(self, now):
         if self._last_sibling_ts is None or not 0 <= (now - self._last_sibling_ts).total_seconds() <= 15:
             return []
         return list(self.sibling_bars_1m[-390:])
+
+    def _spot_is_fresh_for_locked(self, spot: float | None, last_ts: datetime | None, sess: str, now: datetime, max_age_sec: float = 15.0) -> bool:
+        if spot is None or last_ts is None:
+            return False
+        if last_ts.astimezone(ET).date().isoformat() != sess:
+            return False
+        return 0 <= (now - last_ts).total_seconds() <= max_age_sec
+
+    def _step_spx_background_frame(self, now: datetime) -> list[dict[str, Any]]:
+        """Advance live SPX micro/pulse/resonance/ignition/T3 while the UI views another ticker."""
+        recorded = None
+        micro_snap: dict[str, Any] = {}
+        skew_to_save: tuple[str, str, str, dict[str, Any]] | None = None
+        with self._lock:
+            if self.mode != "LIVE" or (self.ticker == "SPX" and not self._manual_historical):
+                return []
+            live_sess = self._live_session_date
+            slot = self._live_states.get("SPX")
+            if slot is None or slot.get("session_date_et") != live_sess:
+                return []
+            spot_ok = self._spot_is_fresh_for_locked(slot["spot"], slot["last_spot_ts"], live_sess, now)
+            if spot_ok and self.quotes_by_symbol:
+                spot = float(slot["spot"])
+                fresh_contracts: list[dict[str, Any]] = []
+                for q in self.quotes_by_symbol.values():
+                    q_dt = _parse_ts(q.get("quoted_at"))
+                    if (
+                        q_dt is not None
+                        and q_dt.astimezone(ET).date().isoformat() == live_sess
+                        and (now - timedelta(seconds=25) <= q_dt <= now + timedelta(seconds=5))
+                    ):
+                        fresh_contracts.append(q)
+                trades_5s = list(slot["pending_trades"])
+                slot["pending_trades"].clear()
+                if self._spx_bg_micro is None:
+                    self._spx_bg_micro = MicrostructureEngine(is_index=True)
+                micro_snap = self._spx_bg_micro.update(spot, fresh_contracts, now, trades=trades_5s)
+                if self._spx_bg_nday_skew_baseline is not None:
+                    micro_snap["nday_skew_baseline"] = dict(self._spx_bg_nday_skew_baseline)
+                et_min = str(micro_snap.get("et_time") or "")[:5]
+                if micro_snap.get("available") and len(et_min) == 5 and et_min != self._spx_bg_last_skew_saved_minute:
+                    skew_to_save = ("SPX", live_sess, et_min, dict(micro_snap))
+                self._spx_bg_latest_micro_frame = micro_snap
+                self._spx_bg_latest_micro_at = now
+                self._spx_bg_latest_micro_session = live_sess
+                slot["generations"].append({
+                    "ts_utc": now.isoformat(),
+                    "ts_sec": now.timestamp(),
+                    "spot": spot,
+                    "full_tape_active": True,
+                    "trades": trades_5s,
+                })
+                gex = slot["gex_live"] or {}
+                summary = gex.get("summary") or {}
+                net_gex = float(summary.get("total_gex_usd") or 0.0)
+                top3 = [float(s["strike_usd"]) for s in (gex.get("strikes") or [])[:3] if s.get("strike_usd") is not None]
+                analytics = {
+                    "ticker": "SPX",
+                    "full_tape_active": True,
+                    "net_gex": net_gex,
+                    "short_gamma": net_gex < 0.0,
+                    "top3_nodes": top3,
+                }
+                pulse = calculate_flow_pulse(list(slot["generations"]), analytics, micro_state=self._spx_bg_micro)
+                slot["latest_pulse"] = pulse
+                recorded = slot["tracker"].record(pulse)
+            else:
+                spot_stale_flag = bool(slot["spot"] is not None and not spot_ok)
+                self._spx_bg_latest_micro_frame = {
+                    "available": False,
+                    "status": "现货停更/缺失，暂停微结构与新开仓" if spot_stale_flag else "等待新鲜行情帧",
+                    "spot_stale": spot_stale_flag,
+                    "liq_withdrawal_shock": False,
+                    "safety": SAFETY_TEXT,
+                }
+                self._spx_bg_latest_micro_at = now
+                self._spx_bg_latest_micro_session = live_sess
+
+        if skew_to_save is not None:
+            tk_s, sess_s, min_s, snap_s = skew_to_save
+            try:
+                self.store.save_skew_minute(ticker=tk_s, session_date_et=sess_s, et_minute=min_s, point=snap_s)
+                baseline = self.store.get_skew_nday_baseline(tk_s, min_s, exclude_session=sess_s)
+                if baseline.get("rr25_mean") is not None and baseline.get("rr25_sd") and snap_s.get("rr25") is not None:
+                    baseline["rr25_nday_z"] = round((float(snap_s["rr25"]) - float(baseline["rr25_mean"])) / float(baseline["rr25_sd"]), 2)
+                with self._lock:
+                    if self._live_session_date == sess_s:
+                        self._spx_bg_last_skew_saved_minute = min_s
+                        self._spx_bg_nday_skew_baseline = dict(baseline)
+                        self._spx_bg_latest_micro_frame["nday_skew_baseline"] = dict(baseline)
+            except Exception as exc:
+                with self._lock:
+                    self.ws_status["last_error"] = f"Skew DB: {str(exc)[:100]}"
+
+        if recorded is not None:
+            self.store.save_event(recorded["event_id"], recorded["session_date_et"], "PULSE", recorded["ts_ms"], recorded)
+        for sig in micro_snap.get("emitted_signals") or []:
+            self.store.save_event(f"micro-{sig['id']}-{sig['ts_ms']}", live_sess, "MICRO", sig["ts_ms"], sig)
+        return self._check_and_deliver_live_resonance(now, force_spx_bg=True)
 
     def step_5s_frame(self, ts_utc: datetime | None = None) -> dict[str, Any]:
         """Advance engines by one causal 5-second frame (LIVE mode)."""
@@ -1980,9 +2494,36 @@ class PulseDeskService:
         if ts_utc is None:
             now = datetime.now(timezone.utc)
 
+        if self.mode == "LIVE" and (self.ticker != "SPX" or self._manual_historical):
+            try:
+                self._step_spx_background_frame(now)
+            except Exception as exc:
+                with self._lock:
+                    self.ws_status["last_error"] = f"spx_bg_frame: {str(exc)[:100]}"
+
         with self._lock:
             spot_ok = self._spot_is_fresh_locked(now)
-            if self.mode != "LIVE" or not spot_ok or not self.quotes_by_symbol:
+            is_non_spx_live = (self.mode == "LIVE" and self.ticker != "SPX" and not self._manual_historical)
+            if is_non_spx_live and spot_ok and not self.quotes_by_symbol:
+                spot = float(self.spot)
+                trades_5s = list(self.pending_trades)
+                self.pending_trades.clear()
+                self.generations.append({
+                    "ts_utc": now.isoformat(),
+                    "ts_sec": now.timestamp(),
+                    "spot": spot,
+                    "full_tape_active": True,
+                    "trades": trades_5s,
+                })
+                analytics = self._build_analytics()
+                pulse = calculate_flow_pulse(list(self.generations), analytics, micro_state=None)
+                self.latest_pulse = pulse
+                recorded = self.tracker.record(pulse)
+                micro_snap = {"emitted_signals": []}
+                skew_to_save = None
+                skip_res = False
+                no_opt_live = True
+            elif self.mode != "LIVE" or not spot_ok or (not self.quotes_by_symbol and not is_non_spx_live):
                 spot_stale_flag = bool(self.spot is not None and not spot_ok)
                 if spot_stale_flag:
                     self.ws_status["last_error"] = "SPX spot stale or missing"
@@ -1996,8 +2537,30 @@ class PulseDeskService:
                 self._latest_micro_at = now
                 self._latest_micro_session = self.session_date_et
                 skip_res = True
+                no_opt_live = False
+            elif is_non_spx_live:
+                # Non-SPX ticker with shared SPXW quotes present: do NOT feed SPXW quotes into stock micro.
+                spot = float(self.spot)
+                trades_5s = list(self.pending_trades)
+                self.pending_trades.clear()
+                self.generations.append({
+                    "ts_utc": now.isoformat(),
+                    "ts_sec": now.timestamp(),
+                    "spot": spot,
+                    "full_tape_active": True,
+                    "trades": trades_5s,
+                })
+                analytics = self._build_analytics()
+                pulse = calculate_flow_pulse(list(self.generations), analytics, micro_state=None)
+                self.latest_pulse = pulse
+                recorded = self.tracker.record(pulse)
+                micro_snap = {"emitted_signals": []}
+                skew_to_save = None
+                skip_res = False
+                no_opt_live = True
             else:
                 skip_res = False
+                no_opt_live = False
                 spot = float(self.spot)
                 fresh_contracts: list[dict[str, Any]] = []
                 for q in self.quotes_by_symbol.values():
@@ -2037,7 +2600,7 @@ class PulseDeskService:
 
         if skip_res:
             emitted_res = self._check_and_deliver_live_resonance(now)
-            if emitted_res:
+            if emitted_res or (self.mode == "LIVE" and self.ticker != "SPX" and not self._manual_historical and self.bars_1m):
                 self._broadcast("tick", self.get_state())
             return {"skipped": True, "mode": self.mode, "resonance_emitted": emitted_res}
 
@@ -2072,30 +2635,48 @@ class PulseDeskService:
             "resonance_emitted": emitted_res,
         }
 
-    def _ignition_for_day(self):
-        if self.ignition is None or self.ignition.day != self.session_date_et:
-            self.ignition = pulse_ignition.Ignition(self.store, self.session_date_et)
+    def _ignition_for_day(self, day: str | None = None):
+        target_day = day or self.session_date_et
+        if self.ignition is None or self.ignition.day != target_day:
+            self.ignition = pulse_ignition.Ignition(self.store, target_day)
         return self.ignition
 
-    def _observe_ignition(self, now, bars, minute_side):
+    def _observe_ignition(
+        self,
+        now,
+        bars,
+        minute_side,
+        *,
+        sess: str | None = None,
+        gex_live: dict[str, Any] | None = None,
+        pulse: dict[str, Any] | None = None,
+        recent_tape: Any = None,
+        spot_ok: bool | None = None,
+        micro_ok: bool | None = None,
+    ):
         # Called under the frame lock. No historical, replay, or stale frame can send.
-        if (not self.enable_ignition or self.ticker != "SPX" or self.mode != "LIVE"
-                or self._manual_historical or not self._spot_is_fresh_locked(now)
-                or now.astimezone(ET).date().isoformat() != self.session_date_et):
+        eff_sess = sess or self.session_date_et
+        eff_spot_ok = self._spot_is_fresh_locked(now) if spot_ok is None else bool(spot_ok)
+        if (not self.enable_ignition or self.mode != "LIVE"
+                or (sess is None and (self.ticker != "SPX" or self._manual_historical))
+                or not eff_spot_ok
+                or now.astimezone(ET).date().isoformat() != eff_sess):
             return
         cutoff = int(now.timestamp()) // 60 * 60
-        source = _parse_ts(self.gex_live.get("snapshot_at"))
-        net = (self.gex_live.get("summary") or {}).get("total_gex_usd")
+        eff_gex = self.gex_live if gex_live is None else gex_live
+        source = _parse_ts(eff_gex.get("snapshot_at"))
+        net = (eff_gex.get("summary") or {}).get("total_gex_usd")
         if (source is None or not 0 <= (now - source).total_seconds() <= 300
-                or self.gex_live.get("ticker") != "SPX"
-                or source.astimezone(ET).date().isoformat() != self.session_date_et
+                or eff_gex.get("ticker") != "SPX"
+                or source.astimezone(ET).date().isoformat() != eff_sess
                 or net is None or not math.isfinite(float(net))
-                or not self.gex_live.get("strikes")
+                or not eff_gex.get("strikes")
                 or not all(bh.valid_bar(b) for b in bars[-7:])
                 or [b["time"] for b in bars[-7:]] != list(range(cutoff-420, cutoff, 60))):
             return
         # Backfilled orders have no WS receipt. Never use them as a heartbeat.
-        for tr in self.recent_tape:
+        tape = self.recent_tape if recent_tape is None else recent_tape
+        for tr in tape:
             stamp = _parse_ts(tr.get("ts_utc"))
             receipt = _parse_ts(tr.get("received_at"))
             if (tr.get("is_0dte") and stamp and receipt and stamp <= receipt <= now
@@ -2103,19 +2684,24 @@ class PulseDeskService:
                 break
         else:
             return
-        engine = self._ignition_for_day()
-        micro_ok = (self._latest_micro_at == now and self._latest_micro_session == self.session_date_et
-                    and self.latest_micro_frame.get("available"))
+        engine = self._ignition_for_day(eff_sess)
+        eff_micro_ok = (
+            (self._latest_micro_at == now and self._latest_micro_session == eff_sess
+             and self.latest_micro_frame.get("available"))
+            if micro_ok is None else bool(micro_ok)
+        )
+        eff_pulse = self.latest_pulse if pulse is None else pulse
         # Only consider a completed minute during the first 15 seconds after it closes.
-        event = engine.observe(now, self.latest_pulse, micro_ok, minute_side if now.second < 15 else None,
+        event = engine.observe(now, eff_pulse, eff_micro_ok, minute_side if now.second < 15 else None,
                                [b for b in bars if b["time"] >= engine.start.timestamp()])
         if event and self.ignition_discord:
             self.ignition_queue.put_nowait(event)
 
     def _send_ignition(self, event):
         now = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
-        if (not self.ignition_discord or self.mode != "LIVE" or self._manual_historical
-                or self.ticker != "SPX" or event["session_date_et"] != self.session_date_et
+        live_sess = self._live_session_date if self._manual_historical else self.session_date_et
+        if (not self.ignition_discord or self.mode != "LIVE"
+                or event["session_date_et"] != live_sess
                 or not 0 <= now.timestamp() - event["ts_ms"]/1000 <= 30):
             return
         return deliver_strict(pulse_ignition.message(event), channel="pulse",
@@ -2134,19 +2720,64 @@ class PulseDeskService:
             except Exception as exc:
                 print("Ignition delivery:", type(exc).__name__, file=sys.stderr)
 
-    def _check_and_deliver_live_resonance(self, now: datetime) -> list[dict[str, Any]]:
+    def _check_and_deliver_live_resonance(self, now: datetime, *, force_spx_bg: bool = False) -> list[dict[str, Any]]:
         """Detect newly completed live 1m multi-indicator resonance bars and send Discord alerts."""
         now_sec = int(now.timestamp())
         cutoff_t = (now_sec - (now_sec % 60)) - 60  # strictly completed 1m bars only
+        latest_sess = _latest_trading_date_et()
         with self._lock:
-            if self.mode != "LIVE" or not self.bars_1m or self.session_date_et != _latest_trading_date_et():
+            if self.mode != "LIVE":
                 return []
-            tk = self.ticker
-            sess = self.session_date_et
-            bars_done = [b for b in self.bars_1m if int(b["time"]) <= cutoff_t]
-            bars_to_save = [b for b in bars_done if int(b["time"]) > self._last_saved_bar_time]
-            if bars_to_save:
-                self._last_saved_bar_time = int(bars_to_save[-1]["time"])
+            if force_spx_bg:
+                sess = self._live_session_date
+                slot = self._live_states.get("SPX")
+                if slot is None or slot.get("session_date_et") != sess or sess != latest_sess or not slot["bars_1m"]:
+                    return []
+                tk = "SPX"
+                src_bars = slot["bars_1m"]
+                last_saved_t = int(slot.get("last_saved_bar_time") or 0)
+                bars_done = [b for b in src_bars if int(b["time"]) <= cutoff_t]
+                bars_to_save = [b for b in bars_done if int(b["time"]) > last_saved_t]
+                if bars_to_save:
+                    slot["last_saved_bar_time"] = int(bars_to_save[-1]["time"])
+                flow_1m = list(slot["flow_bars_1m"])
+                orders_for_res = list(slot["cached_flow_orders"])
+                if not orders_for_res and slot["generations"]:
+                    orders_for_res = [tr for g in slot["generations"] for tr in (g.get("trades") or [])]
+                gex_ref = slot["gex_live"]
+                spot_ref = slot["spot"]
+                spot_ts_ref = slot["last_spot_ts"]
+                tracker_markers = list(slot["tracker"].markers)
+                pulse_ref = slot["latest_pulse"]
+                tape_ref = list(slot["recent_tape"])
+                micro_ref = self._spx_bg_micro
+                micro_frame_ref = self._spx_bg_latest_micro_frame
+                micro_at_ref = self._spx_bg_latest_micro_at
+                micro_sess_ref = self._spx_bg_latest_micro_session
+            else:
+                if not self.bars_1m or self.session_date_et != latest_sess:
+                    return []
+                tk = self.ticker
+                sess = self.session_date_et
+                bars_done = [b for b in self.bars_1m if int(b["time"]) <= cutoff_t]
+                bars_to_save = [b for b in bars_done if int(b["time"]) > self._last_saved_bar_time]
+                if bars_to_save:
+                    self._last_saved_bar_time = int(bars_to_save[-1]["time"])
+                flow_1m = list(self.flow_bars_1m)
+                orders_for_res = list(self.cached_flow_orders)
+                if not orders_for_res and self.generations:
+                    orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
+                gex_ref = self.gex_live
+                spot_ref = self.spot
+                spot_ts_ref = self._last_spot_ts
+                tracker_markers = list(self.tracker.markers)
+                pulse_ref = self.latest_pulse
+                tape_ref = list(self.recent_tape)
+                micro_ref = self.micro if tk == "SPX" else None
+                micro_frame_ref = self.latest_micro_frame
+                micro_at_ref = self._latest_micro_at
+                micro_sess_ref = self._latest_micro_session
+
             if len(bars_done) < 7:
                 bars_pending_save = bars_to_save
                 signals = []
@@ -2154,28 +2785,39 @@ class PulseDeskService:
                 gex_diag = {}
             else:
                 bars_pending_save = bars_to_save
-                flow_1m = list(self.flow_bars_1m)
-                orders_for_res = list(self.cached_flow_orders)
-                if not orders_for_res and self.generations:
-                    orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
                 vwap = compute_vwap_bands(bars_done, flow_1m, is_index=(tk == "SPX"))
-                gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
-                micro_snap = self.micro.snapshot()
+                gex_diag = compute_gex_diagnostics(gex_ref, spot_ref)
+                micro_snap = micro_ref.snapshot() if micro_ref is not None else {"signals": []}
                 minute_ignition = {} if self.enable_ignition and tk == "SPX" else None
                 signals = compute_resonance_signals(
                     bars_done,
                     flow_orders=orders_for_res,
                     flow_bars_1m=flow_1m,
-                    pulse_markers=list(self.tracker.markers),
+                    pulse_markers=tracker_markers,
                     vwap_series=vwap.get("series"),
-                    gex_live=self.gex_live,
+                    gex_live=gex_ref,
                     micro_signals=micro_snap.get("signals"),
                     sibling_bars_1m=(self._fresh_sibling_locked(now) if tk == "SPX" else None),
                     minute_ignition=minute_ignition,
                 )
                 if minute_ignition is not None:
                     try:
-                        self._observe_ignition(now, bars_done, minute_ignition.get(cutoff_t))
+                        if force_spx_bg:
+                            bg_spot_ok = self._spot_is_fresh_for_locked(spot_ref, spot_ts_ref, sess, now)
+                            bg_micro_ok = bool(micro_at_ref == now and micro_sess_ref == sess and micro_frame_ref.get("available"))
+                            self._observe_ignition(
+                                now,
+                                bars_done,
+                                minute_ignition.get(cutoff_t),
+                                sess=sess,
+                                gex_live=gex_ref,
+                                pulse=pulse_ref,
+                                recent_tape=tape_ref,
+                                spot_ok=bg_spot_ok,
+                                micro_ok=bg_micro_ok,
+                            )
+                        else:
+                            self._observe_ignition(now, bars_done, minute_ignition.get(cutoff_t))
                     except Exception as exc:
                         self.ws_status["last_error"] = f"Ignition: {type(exc).__name__}"
                 min_tier = self.discord_min_tier
@@ -2185,14 +2827,15 @@ class PulseDeskService:
                     key = f"{tk}:{sess}:{t_bar}:{r['direction']}"
                     if int(r["tier"]) < min_tier:
                         continue
-                    if t_bar <= self._last_notified_res_time:
+                    if tk == "SPX" and t_bar <= self._last_notified_res_time:
                         continue
                     if (now_sec - t_bar) > 360:
                         continue
                     if key in self._notified_res_keys:
                         continue
                     self._notified_res_keys.add(key)
-                    self._last_notified_res_time = t_bar
+                    if tk == "SPX":
+                        self._last_notified_res_time = t_bar
                     pending.append(r)
 
         if bars_pending_save:
@@ -2201,23 +2844,32 @@ class PulseDeskService:
         for r in pending:
             ev_id = f"RES-{tk}-{sess}-{r['time']}-{r['direction']}"
             self.store.save_event(ev_id, sess, "RESONANCE", r["ts_ms"], r)
-            if self.enable_discord:
+            if self.enable_discord and tk == "SPX":
                 self._deliver_resonance_discord(r, ticker=tk, session_date_et=sess, gex_diag=gex_diag)
             if self.t3_book is not None and tk == "SPX" and int(r.get("tier") or 0) >= 3:
                 with self._lock:
-                    spot_fresh_now = self._spot_is_fresh_locked(now)
+                    if force_spx_bg:
+                        spot_fresh_now = self._spot_is_fresh_for_locked(spot_ref, spot_ts_ref, sess, now)
+                        cur_micro_frame = self._spx_bg_latest_micro_frame
+                        cur_micro_sess = self._spx_bg_latest_micro_session
+                        cur_micro_at = self._spx_bg_latest_micro_at
+                    else:
+                        spot_fresh_now = self._spot_is_fresh_locked(now)
+                        cur_micro_frame = self.latest_micro_frame
+                        cur_micro_sess = self._latest_micro_session
+                        cur_micro_at = self._latest_micro_at
                     latest_bar_ok = [int(b["time"]) for b in bars_done[-7:]] == list(
                         range(cutoff_t - 6 * 60, cutoff_t + 1, 60)
                     )
                     micro_ok = (
                         spot_fresh_now
                         and latest_bar_ok
-                        and bool(self.latest_micro_frame.get("available"))
-                        and self._latest_micro_session == sess
-                        and self._latest_micro_at is not None
-                        and (now - self._latest_micro_at).total_seconds() <= 15.0
+                        and bool(cur_micro_frame.get("available"))
+                        and cur_micro_sess == sess
+                        and cur_micro_at is not None
+                        and (now - cur_micro_at).total_seconds() <= 15.0
                     )
-                    liq_shock = bool(micro_ok and self.latest_micro_frame.get("liq_withdrawal_shock"))
+                    liq_shock = bool(micro_ok and cur_micro_frame.get("liq_withdrawal_shock"))
                 def audit_t3(reason):
                     if self.archive_tap is None:
                         return
@@ -2293,8 +2945,8 @@ class PulseDeskService:
                 }
         return self._fetch_single_option_quote(target)
 
-    def _current_atr_5m(self) -> float:
-        candles = aggregate_5m_candles(self.bars_1m)
+    def _current_atr_5m(self, bars_1m: list[dict[str, Any]] | None = None) -> float:
+        candles = aggregate_5m_candles(self.bars_1m if bars_1m is None else bars_1m)
         if not candles:
             return 0.0
         window = candles[-min(14, len(candles)):]
@@ -2453,14 +3105,21 @@ class PulseDeskService:
             mark_now = effective_now_fn() if effective_now_fn is not None else now
             self._last_t3_mark_at = mark_now
             with self._lock:
-                ctx_ok = (
-                    self.ticker == str(open_pos["ticker"]).strip().upper()
-                    and self.session_date_et == str(open_pos["session_date_et"]).strip()
-                )
-                spot_fresh = self._spot_is_fresh_locked(mark_now, max_age_sec=60.0)
-                spot_for_mark = self.spot if (ctx_ok and spot_fresh) else None
-                atr_for_mark = self._current_atr_5m() if (ctx_ok and spot_fresh) else 0.0
-                spot_ts_for_mark = self._last_spot_ts if (ctx_ok and spot_fresh) else None
+                pos_tk = str(open_pos["ticker"]).strip().upper()
+                pos_sess = str(open_pos["session_date_et"]).strip()
+                if pos_tk == "SPX":
+                    spx_sess, spx_spot, spx_last_ts, spx_bars = self._get_live_spx_context_locked()
+                    ctx_ok = (spx_sess == pos_sess)
+                    spot_fresh = self._spot_is_fresh_for_locked(spx_spot, spx_last_ts, spx_sess, mark_now, max_age_sec=60.0)
+                    spot_for_mark = spx_spot if (ctx_ok and spot_fresh) else None
+                    atr_for_mark = self._current_atr_5m(spx_bars) if (ctx_ok and spot_fresh) else 0.0
+                    spot_ts_for_mark = spx_last_ts if (ctx_ok and spot_fresh) else None
+                else:
+                    ctx_ok = (self.ticker == pos_tk and self.session_date_et == pos_sess)
+                    spot_fresh = self._spot_is_fresh_locked(mark_now, max_age_sec=60.0)
+                    spot_for_mark = self.spot if (ctx_ok and spot_fresh) else None
+                    atr_for_mark = self._current_atr_5m() if (ctx_ok and spot_fresh) else 0.0
+                    spot_ts_for_mark = self._last_spot_ts if (ctx_ok and spot_fresh) else None
             ev = self.t3_book.mark_open_position(
                 quote,
                 spot_for_mark,
@@ -2865,7 +3524,7 @@ class PulseDeskService:
             except Exception:
                 pass
         worker = self.radar
-        if worker and self.mode == "LIVE" and not self._manual_historical and self.ticker == "SPX":
+        if worker and self.mode == "LIVE":
             worker.ingest(event)
 
     def radar_now(self):
@@ -3059,11 +3718,13 @@ class PulseDeskService:
 
     def _maybe_capture_afternoon_forecast_v2(self, now_dt: datetime) -> None:
         """Passively archive completed afternoon V2 rolling frames from live Pulse SPX bars & GEX."""
-        if self.archive_tap is None or self.mode != "LIVE" or self.ticker != "SPX":
+        if self.archive_tap is None or self.mode != "LIVE":
             return
         try:
             now_et = now_dt.astimezone(ET)
-            ds = self.session_date_et
+            with self._lock:
+                ds, _, _, bars_1m = self._get_live_spx_context_locked()
+                ring = list(self._forecast_gex_ring)
             if now_et.date().isoformat() != ds:
                 return
             close_dt = spx_forecast_v2.session_close_dt(ds)
@@ -3076,12 +3737,8 @@ class PulseDeskService:
             if (now_et - anchor_et) >= spx_forecast_v2.GRACE:
                 return
             key = (ds, anchor_et.strftime("%H:%M"))
-            if key in self._forecast_v2_captured or not self._forecast_gex_ring:
+            if key in self._forecast_v2_captured or not ring:
                 return
-
-            with self._lock:
-                bars_1m = list(self.bars_1m)
-                ring = list(self._forecast_gex_ring)
 
             open_dt = spx_forecast_v2.session_open_dt(ds)
             open_sec = int(open_dt.timestamp())
@@ -3144,14 +3801,17 @@ class PulseDeskService:
     def get_forecast_v2_live_ticker(self) -> dict[str, Any] | None:
         """Read-only snapshot of live SPX spot + forming 5m candle for V2 UI display (0 REST calls)."""
         with self._lock:
-            if self.mode != "LIVE" or self.ticker != "SPX" or self.spot is None:
+            if self.mode != "LIVE":
+                return None
+            sess, spx_spot, _, bars_1m = self._get_live_spx_context_locked()
+            if spx_spot is None:
                 return None
             forming = None
-            if self.bars_1m:
-                last_t = int(self.bars_1m[-1]["time"])
+            if bars_1m:
+                last_t = int(bars_1m[-1]["time"])
                 b5_start = last_t - (last_t % 300)
                 b5_end = b5_start + 300
-                bucket_bars = [b for b in self.bars_1m if b5_start <= int(b["time"]) < b5_end]
+                bucket_bars = [b for b in bars_1m if b5_start <= int(b["time"]) < b5_end]
                 if bucket_bars:
                     end_et = datetime.fromtimestamp(b5_end, tz=timezone.utc).astimezone(ET)
                     forming = {
@@ -3166,8 +3826,8 @@ class PulseDeskService:
                         ],
                     }
             return {
-                "session_date_et": self.session_date_et,
-                "spot": round(float(self.spot), 2),
+                "session_date_et": sess,
+                "spot": round(float(spx_spot), 2),
                 "updated_at_utc": self.ws_status.get("last_index_at"),
                 "forming_bar_5m": forming,
                 "source": "pulse_ws_live",
@@ -3250,7 +3910,6 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 pair = []
                 with service._lock:
                     if (self.client_address[0] == "127.0.0.1" and service.mode == "LIVE"
-                            and service.ticker == "SPX" and not service._manual_historical
                             and len(set(symbols)) == len(symbols) == 2):
                         pair = [service.quotes_by_symbol.get(sym, {}) for sym in symbols]
                 if len(pair) == 2 and all(q.get("exit_live") for q in pair):
@@ -3380,9 +4039,12 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                     req_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
                     tk = req_obj.get("ticker") or service.ticker
                     sess = req_obj.get("session_date_et") or service.session_date_et
-                    c = service.client or NightwatchClient()
-                    service.client = c
-                    st = service.switch_context(c, tk, sess)
+                    if getattr(service, "offline_mode", False) and service.client is None:
+                        st = service.switch_context(None, tk, sess)
+                    else:
+                        c = service.client or NightwatchClient()
+                        service.client = c
+                        st = service.switch_context(c, tk, sess)
                     self._send_json(HTTPStatus.OK, {"ok": True, "ticker": st["ticker"], "session_date_et": st["session_date_et"], "bars_1m": len(st["bars_1m"]), "markers": len(st["pulse_markers"])})
                 except ValueError as exc:
                     code = HTTPStatus.CONFLICT if "open T3 shadow" in str(exc) else HTTPStatus.BAD_REQUEST
@@ -3469,6 +4131,7 @@ def main() -> int:
         archive_tap=research_tap,
     )
     service.forecast_root = Path(args.research_archive_dir)
+    service.offline_mode = bool(args.no_stream)
     if research_arch is not None:
         try:
             service.low_freq_cache = ra.LowFreqMetadataCache(research_arch.root_dir / "low_freq_cache.sqlite3")
@@ -3547,6 +4210,8 @@ def main() -> int:
                     archive_tap=research_tap,
                     position_contracts=open_strategy_contracts,
                     on_tail_event=service.tap_research if (tail_obs or service.radar) else None,
+                    watchlist=WATCHLIST,
+                    keep_spx_pinned=True,
                 )
                 service.ws_manager = ws_manager
                 ws_manager.start()
@@ -3662,6 +4327,12 @@ def main() -> int:
         json.dumps({"listening": f"http://{args.host}:{args.port}", "mode": service.mode, "safety": SAFETY_TEXT}, ensure_ascii=False),
         flush=True,
     )
+    if (args.discord and preflight_ok and not args.demo and not args.no_stream
+            and not args.no_research_archive and research_arch is not None):
+        import forecast_discord
+        threading.Thread(target=forecast_discord.watch, name="pulse-forecast-discord", daemon=True,
+                         args=(service.forecast_root, service.store.path.parent/"discord_events.sqlite3", stop_ev)).start()
+
     if args.discord and not args.no_stream and preflight_ok:
         _safe_deliver_ops(
             {

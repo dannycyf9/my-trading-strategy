@@ -1752,7 +1752,7 @@ function fmtUsd(v) {
 
 function renderWatchlist(state) {
   const bar = document.getElementById('watchlistBar');
-  const list = state.watchlist || ['SPX', 'SPY', 'QQQ', 'IWM', 'NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD'];
+  const list = state.watchlist || ['SPX', 'SPY', 'QQQ', 'IWM', 'NVDA', 'TSLA', 'AAPL', 'MSFT', 'META', 'AMD', 'GOOGL', 'AMZN', 'MU', 'SNDK'];
   bar.innerHTML = list.map((tk) =>
     `<button class="tk-btn ${tk === (state.ticker || 'SPX') ? 'active' : ''}" onclick="switchTicker('${tk}')">${tk}</button>`
   ).join('');
