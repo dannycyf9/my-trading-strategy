@@ -163,13 +163,15 @@ def quote_exit(reader, day, trade, trigger, closed):
         session_date_et=day, start_utc=trigger, end_utc=end, cutoff_utc=end
     ):
         return None
-    gap = reader.conn.execute(
-        """SELECT 1 FROM archive_gaps WHERE session_date_et=?
-        AND dataset IN ('ws_option_quote','pulse_option_quote','*')
-        AND window_start_utc<=? AND (window_end_utc IS NULL OR window_end_utc>=?) LIMIT 1""",
-        (day, end.isoformat(), trigger.isoformat()),
-    ).fetchone()
-    if gap:
+    gap = reader.has_archive_gap_in_window(
+        dataset="ws_option_quote",
+        datasets=("ws_option_quote", "pulse_option_quote", "*"),
+        session_date_et=day,
+        start_utc=trigger,
+        end_utc=end,
+        cutoff_utc=end,
+    )
+    if gap is None or gap:
         return None
     records = reader.query_records(
         dataset="ws_option_quote",

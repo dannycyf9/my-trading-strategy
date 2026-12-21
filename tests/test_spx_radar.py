@@ -322,6 +322,7 @@ class StoreTests(unittest.TestCase):
     def test_no_evidence_no_trade(self):
         reader = Mock()
         reader.conn.execute.return_value.fetchone.return_value = None
+        reader.has_archive_gap_in_window.return_value = False
         reader.query_stream_anomalies_window.return_value = []
         reader.shard_errors = []
         t = T + SECOND
@@ -485,6 +486,7 @@ class StoreTests(unittest.TestCase):
         }
         reader = Mock()
         reader.conn.execute.return_value.fetchone.return_value = None
+        reader.has_archive_gap_in_window.return_value = False
         reader.query_stream_anomalies_window.return_value = []
         reader.shard_errors = []
         t = (T + 63 * SECOND).isoformat()

@@ -33,6 +33,20 @@ from typing import Any, Iterable, Iterator
 import uuid
 from zoneinfo import ZoneInfo
 
+try:
+    from compression import zstd as _zstd
+    _ZSTD_ERRORS: tuple[type[BaseException], ...] = (_zstd.ZstdError,)
+except ImportError:
+    _zstd = None  # type: ignore[assignment]
+    _ZSTD_ERRORS = ()
+
+try:
+    import pyarrow as _pa
+    import pyarrow.parquet as _pq
+except ImportError:
+    _pa = None  # type: ignore[assignment]
+    _pq = None  # type: ignore[assignment]
+
 import market_calendar as mcal
 
 ET = ZoneInfo("America/New_York")
@@ -40,6 +54,39 @@ UTC = timezone.utc
 DEFAULT_RESEARCH_DIR = Path("state/research")
 
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_LOST_COUNT_RE = re.compile(r"lost_count=(\d+)")
+
+HIGH_FREQ_STREAM_DATASETS = frozenset({
+    "ws_option_quote",
+    "pulse_option_quote",
+    "flow_ws_revision",
+    "pulse_flow_ws",
+    "pulse_index_tick",
+    "flow_option_quote",
+    "flow_exit_observation",
+})
+SUPPORTED_CHUNK_FORMATS = ("jsonl.zst", "jsonl.gz", "parquet")
+DEFAULT_CHUNK_FORMAT = "jsonl.zst" if _zstd is not None else "jsonl.gz"
+
+_PARQUET_SCHEMA = (
+    _pa.schema([
+        ("record_uid", _pa.string()),
+        ("record_key", _pa.string()),
+        ("version", _pa.int64()),
+        ("revision_type", _pa.string()),
+        ("content_hash", _pa.string()),
+        ("dataset", _pa.string()),
+        ("session_date_et", _pa.string()),
+        ("ticker", _pa.string()),
+        ("event_at_utc", _pa.string()),
+        ("received_at_utc", _pa.string()),
+        ("metadata_json", _pa.string()),
+        ("payload_json", _pa.string()),
+        ("seq_index", _pa.int64()),
+    ])
+    if _pa is not None
+    else None
+)
 
 
 class ResearchArchiveError(RuntimeError):
@@ -109,15 +156,223 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-class ResearchArchive:
-    """Partitioned gzipped JSONL shard store backed by SQLite index."""
+def format_extension(storage_format: str) -> str:
+    fmt = str(storage_format or "jsonl.gz").strip().lower()
+    if fmt == "parquet":
+        return ".parquet"
+    if fmt == "jsonl.zst":
+        return ".jsonl.zst"
+    if fmt == "jsonl.gz":
+        return ".jsonl.gz"
+    raise ResearchArchiveError(f"Unsupported storage format: {storage_format!r}")
 
-    def __init__(self, root_dir: Path | str = DEFAULT_RESEARCH_DIR, *, read_only: bool = False) -> None:
+
+def _resolve_chunk_format(requested: str | None = None) -> str:
+    fmt = str(requested or DEFAULT_CHUNK_FORMAT).strip().lower()
+    if fmt not in SUPPORTED_CHUNK_FORMATS:
+        raise ResearchArchiveError(f"Unsupported chunk format: {fmt!r}")
+    if fmt == "jsonl.zst" and _zstd is None:
+        return "jsonl.gz"
+    if fmt == "parquet" and (_pa is None or _pq is None):
+        raise ResearchArchiveError("parquet format requires pyarrow to be installed")
+    return fmt
+
+
+def _open_chunk_text_write(path: Path, storage_format: str):
+    if storage_format == "jsonl.zst":
+        if _zstd is None:
+            raise ResearchArchiveError("jsonl.zst requires Python 3.14 compression.zstd")
+        return _zstd.open(path, "wt", encoding="utf-8", level=3)
+    if storage_format == "jsonl.gz":
+        return gzip.open(path, "wt", encoding="utf-8")
+    raise ResearchArchiveError(f"Text write unsupported for format: {storage_format!r}")
+
+
+def _open_chunk_text_read(path: Path, storage_format: str):
+    if storage_format == "jsonl.zst":
+        if _zstd is None:
+            raise ResearchArchiveError("jsonl.zst requires Python 3.14 compression.zstd")
+        return _zstd.open(path, "rt", encoding="utf-8")
+    if storage_format == "jsonl.gz":
+        return gzip.open(path, "rt", encoding="utf-8")
+    raise ResearchArchiveError(f"Text read unsupported for format: {storage_format!r}")
+
+
+def write_chunk_envelopes(path: Path, envelopes: list[dict[str, Any]], storage_format: str = "jsonl.zst") -> None:
+    """Write lossless archive envelopes to a chunk file in `jsonl.zst`, `jsonl.gz`, or `parquet`."""
+    fmt = _resolve_chunk_format(storage_format)
+    if fmt == "parquet":
+        indexed = list(enumerate(envelopes))
+        indexed.sort(key=lambda item: (
+            str(item[1].get("ticker") or ""),
+            str(item[1].get("event_at_utc") or ""),
+            str(item[1].get("received_at_utc") or ""),
+            item[0],
+        ))
+        cols: dict[str, list[Any]] = {
+            "record_uid": [],
+            "record_key": [],
+            "version": [],
+            "revision_type": [],
+            "content_hash": [],
+            "dataset": [],
+            "session_date_et": [],
+            "ticker": [],
+            "event_at_utc": [],
+            "received_at_utc": [],
+            "metadata_json": [],
+            "payload_json": [],
+            "seq_index": [],
+        }
+        for seq_idx, env in indexed:
+            cols["record_uid"].append(str(env.get("record_uid") or ""))
+            cols["record_key"].append(str(env.get("record_key") or ""))
+            cols["version"].append(int(env.get("version") or 1))
+            cols["revision_type"].append(str(env.get("revision_type") or "INITIAL"))
+            cols["content_hash"].append(str(env.get("content_hash") or ""))
+            cols["dataset"].append(str(env.get("dataset") or ""))
+            cols["session_date_et"].append(str(env.get("session_date_et") or ""))
+            cols["ticker"].append(str(env.get("ticker") or ""))
+            cols["event_at_utc"].append(str(env.get("event_at_utc") or ""))
+            cols["received_at_utc"].append(str(env.get("received_at_utc") or ""))
+            cols["metadata_json"].append(_canonical_json(env.get("metadata") or {}))
+            cols["payload_json"].append(_canonical_json(env.get("payload")))
+            cols["seq_index"].append(int(seq_idx))
+        table = _pa.table(cols, schema=_PARQUET_SCHEMA)
+        _pq.write_table(table, str(path), compression="zstd", use_dictionary=True)
+        return
+    with _open_chunk_text_write(path, fmt) as fh:
+        for env in envelopes:
+            fh.write(_canonical_json(env))
+            fh.write("\n")
+
+
+def read_chunk_envelopes(
+    path: Path,
+    storage_format: str = "jsonl.gz",
+    *,
+    ticker: str | None = None,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read lossless archive envelopes from a chunk file with optional exact filtering."""
+    fmt = str(storage_format or "jsonl.gz").strip().lower()
+    want_tk = ticker.upper() if ticker is not None else None
+    out: list[dict[str, Any]] = []
+    if fmt == "parquet":
+        if _pa is None or _pq is None:
+            raise ResearchArchiveError("parquet format requires pyarrow to be installed")
+        filters: list[tuple[str, str, Any]] = []
+        if want_tk is not None:
+            filters.append(("ticker", "=", want_tk))
+        if start_utc is not None:
+            filters.append(("event_at_utc", ">=", start_utc))
+        if end_utc is not None:
+            filters.append(("event_at_utc", "<=", end_utc))
+        table = _pq.read_table(str(path), filters=filters or None)
+        rows = table.to_pylist()
+        rows.sort(key=lambda r: (int(r.get("seq_index") or 0), str(r.get("event_at_utc") or ""), str(r.get("received_at_utc") or "")))
+        for r in rows:
+            out.append({
+                "record_uid": str(r["record_uid"]),
+                "record_key": str(r["record_key"]),
+                "version": int(r["version"]),
+                "revision_type": str(r["revision_type"]),
+                "content_hash": str(r["content_hash"]),
+                "dataset": str(r["dataset"]),
+                "session_date_et": str(r["session_date_et"]),
+                "ticker": str(r["ticker"]),
+                "event_at_utc": str(r["event_at_utc"]),
+                "received_at_utc": str(r["received_at_utc"]),
+                "metadata": json.loads(r["metadata_json"]) if r.get("metadata_json") else {},
+                "payload": json.loads(r["payload_json"]) if r.get("payload_json") is not None else None,
+            })
+        return out
+    try:
+        with _open_chunk_text_read(path, fmt) as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                env = json.loads(line)
+                if not isinstance(env, dict):
+                    continue
+                if want_tk is not None and str(env.get("ticker") or "").upper() != want_tk:
+                    continue
+                ev = str(env.get("event_at_utc") or "")
+                if start_utc is not None and ev < start_utc:
+                    continue
+                if end_utc is not None and ev > end_utc:
+                    continue
+                out.append(env)
+    except _ZSTD_ERRORS as exc:
+        raise ResearchArchiveError(f"Corrupt zstd chunk {path.name}: {exc}") from exc
+    return out
+
+
+def _extract_lost_count(notes: str, explicit: int = 0) -> int:
+    if explicit and explicit > 0:
+        return int(explicit)
+    m = _LOST_COUNT_RE.search(str(notes or ""))
+    if m:
+        try:
+            return max(0, int(m.group(1)))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _strip_tmp_shard_id(name: str) -> str:
+    for suffix in (".jsonl.gz.tmp", ".jsonl.zst.tmp", ".parquet.tmp"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return Path(name).stem
+
+
+def _summarize_shard_tickers(envs: list[dict[str, Any]]) -> list[tuple[str, int, str, str, str, str]]:
+    """Return per-ticker stats `(ticker, count, min_ev, max_ev, min_recv, max_recv)`."""
+    by_tk: dict[str, dict[str, Any]] = {}
+    for env in envs:
+        tk = str(env.get("ticker") or "UNKNOWN").upper()
+        ev = str(env.get("event_at_utc") or "")
+        rc = str(env.get("received_at_utc") or "")
+        st = by_tk.get(tk)
+        if st is None:
+            by_tk[tk] = {"count": 1, "min_ev": ev, "max_ev": ev, "min_rc": rc, "max_rc": rc}
+        else:
+            st["count"] += 1
+            if ev < st["min_ev"]:
+                st["min_ev"] = ev
+            if ev > st["max_ev"]:
+                st["max_ev"] = ev
+            if rc < st["min_rc"]:
+                st["min_rc"] = rc
+            if rc > st["max_rc"]:
+                st["max_rc"] = rc
+    return [
+        (tk, int(st["count"]), str(st["min_ev"]), str(st["max_ev"]), str(st["min_rc"]), str(st["max_rc"]))
+        for tk, st in sorted(by_tk.items())
+    ]
+
+
+class ResearchArchive:
+    """Two-tier archive: lossless chunked high-freq streams + versioned low-freq shards."""
+
+    def __init__(
+        self,
+        root_dir: Path | str = DEFAULT_RESEARCH_DIR,
+        *,
+        read_only: bool = False,
+        chunk_format: str | None = None,
+    ) -> None:
         self.root_dir = Path(root_dir)
         self.shards_dir = self.root_dir / "shards"
         self.quarantine_dir = self.root_dir / "quarantine"
         self.locks_dir = self.root_dir / "locks"
+        self.session_versions_dir = self.root_dir / "session_versions"
+        self.gap_chunks_dir = self.root_dir / "gap_chunks"
         self.index_path = self.root_dir / "index.sqlite3"
+        self.chunk_format = _resolve_chunk_format(chunk_format) if chunk_format is not None else DEFAULT_CHUNK_FORMAT
         if read_only:
             self._lock = threading.RLock()
             self.conn = sqlite3.connect(self.index_path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -127,6 +382,8 @@ class ResearchArchive:
         self.shards_dir.mkdir(parents=True, exist_ok=True)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self.locks_dir.mkdir(parents=True, exist_ok=True)
+        self.session_versions_dir.mkdir(parents=True, exist_ok=True)
+        self.gap_chunks_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.index_path), check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
@@ -145,15 +402,28 @@ class ResearchArchive:
             }
             required_tables = {
                 "shards",
+                "shard_tickers",
                 "records",
                 "daily_manifests",
                 "decision_audit",
                 "stream_health",
                 "archive_gaps",
+                "archive_gap_chunks",
             }
+            required_shard_cols = {
+                "owner_pid",
+                "lease_expires_at_utc",
+                "lock_rel_path",
+                "storage_format",
+                "index_mode",
+                "min_received_at_utc",
+                "max_received_at_utc",
+            }
+            required_gap_cols = {"lost_count"}
             if required_tables.issubset(existing_tables):
                 shard_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
-                if {"owner_pid", "lease_expires_at_utc", "lock_rel_path"}.issubset(shard_cols):
+                gap_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(archive_gaps)").fetchall()}
+                if required_shard_cols.issubset(shard_cols) and required_gap_cols.issubset(gap_cols):
                     return
             self.conn.executescript(
                 """
@@ -170,10 +440,29 @@ class ResearchArchive:
                     sha256 TEXT,
                     byte_size INTEGER NOT NULL DEFAULT 0,
                     created_at_utc TEXT NOT NULL,
-                    finalized_at_utc TEXT
+                    finalized_at_utc TEXT,
+                    storage_format TEXT NOT NULL DEFAULT 'jsonl.gz',
+                    index_mode TEXT NOT NULL DEFAULT 'record',
+                    min_received_at_utc TEXT,
+                    max_received_at_utc TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_shards_lookup
                     ON shards (dataset, session_date_et, ticker, state);
+
+                CREATE TABLE IF NOT EXISTS shard_tickers (
+                    shard_id TEXT NOT NULL,
+                    dataset TEXT NOT NULL,
+                    session_date_et TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    record_count INTEGER NOT NULL DEFAULT 0,
+                    min_event_at_utc TEXT,
+                    max_event_at_utc TEXT,
+                    min_received_at_utc TEXT,
+                    max_received_at_utc TEXT,
+                    PRIMARY KEY (shard_id, ticker)
+                );
+                CREATE INDEX IF NOT EXISTS idx_shard_tickers_lookup
+                    ON shard_tickers (dataset, session_date_et, ticker, min_event_at_utc, max_event_at_utc);
 
                 CREATE TABLE IF NOT EXISTS records (
                     record_uid TEXT PRIMARY KEY,
@@ -247,10 +536,31 @@ class ResearchArchive:
                     status TEXT NOT NULL,
                     notes TEXT NOT NULL DEFAULT '',
                     created_at_utc TEXT NOT NULL,
-                    updated_at_utc TEXT NOT NULL
+                    updated_at_utc TEXT NOT NULL,
+                    lost_count INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_archive_gaps_lookup
                     ON archive_gaps (session_date_et, dataset, ticker, status);
+                CREATE INDEX IF NOT EXISTS idx_archive_gaps_window
+                    ON archive_gaps (session_date_et, dataset, ticker, window_start_utc, window_end_utc);
+
+                CREATE TABLE IF NOT EXISTS archive_gap_chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    session_date_et TEXT NOT NULL,
+                    dataset TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    storage_format TEXT NOT NULL DEFAULT 'jsonl.zst',
+                    record_count INTEGER NOT NULL DEFAULT 0,
+                    min_window_start_utc TEXT,
+                    max_window_end_utc TEXT,
+                    min_created_at_utc TEXT,
+                    max_created_at_utc TEXT,
+                    sha256 TEXT,
+                    byte_size INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_archive_gap_chunks_lookup
+                    ON archive_gap_chunks (session_date_et, dataset, min_window_start_utc, max_window_end_utc);
                 """
             )
             shard_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
@@ -260,6 +570,17 @@ class ResearchArchive:
                 self.conn.execute("ALTER TABLE shards ADD COLUMN lease_expires_at_utc TEXT")
             if "lock_rel_path" not in shard_cols:
                 self.conn.execute("ALTER TABLE shards ADD COLUMN lock_rel_path TEXT")
+            if "storage_format" not in shard_cols:
+                self.conn.execute("ALTER TABLE shards ADD COLUMN storage_format TEXT NOT NULL DEFAULT 'jsonl.gz'")
+            if "index_mode" not in shard_cols:
+                self.conn.execute("ALTER TABLE shards ADD COLUMN index_mode TEXT NOT NULL DEFAULT 'record'")
+            if "min_received_at_utc" not in shard_cols:
+                self.conn.execute("ALTER TABLE shards ADD COLUMN min_received_at_utc TEXT")
+            if "max_received_at_utc" not in shard_cols:
+                self.conn.execute("ALTER TABLE shards ADD COLUMN max_received_at_utc TEXT")
+            gap_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(archive_gaps)").fetchall()}
+            if "lost_count" not in gap_cols:
+                self.conn.execute("ALTER TABLE archive_gaps ADD COLUMN lost_count INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:
@@ -267,6 +588,242 @@ class ResearchArchive:
 
     def _shard_lock_path(self, shard_id: str) -> Path:
         return self.locks_dir / f"{_sanitize_segment(shard_id)}.lock"
+
+    def _session_version_db_path(self, session_date_et: str) -> Path:
+        return self.session_versions_dir / f"{_sanitize_segment(session_date_et)}.sqlite3"
+
+    @contextmanager
+    def _hold_session_version_lock(self, session_date_et: str) -> Iterator[None]:
+        lock_path = self.locks_dir / f"session_ver_{_sanitize_segment(session_date_et)}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+    def _open_session_version_db(self, session_date_et: str) -> sqlite3.Connection:
+        self.session_versions_dir.mkdir(parents=True, exist_ok=True)
+        db_path = self._session_version_db_path(session_date_et)
+        vconn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
+        vconn.execute("PRAGMA busy_timeout=15000")
+        vconn.execute("PRAGMA synchronous=NORMAL")
+        cur_mode = str(vconn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+        if cur_mode != "wal":
+            vconn.execute("PRAGMA journal_mode=WAL")
+        vconn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS key_versions (
+                dataset TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                PRIMARY KEY (dataset, record_key)
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS seeded_legacy (
+                dataset TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS synced_shards (
+                shard_id TEXT PRIMARY KEY,
+                dataset TEXT NOT NULL
+            );
+            """
+        )
+        return vconn
+
+    def _recover_writing_chunk_shard_locked(
+        self,
+        row: dict[str, Any],
+        *,
+        now_dt: datetime | None = None,
+    ) -> str:
+        """Recover a single `WRITING` chunk shard. Caller holds `_lock` and session version lock.
+
+        Returns `'COMPLETE'`, `'ABORTED'`, or `'LOCKED'`. Raises `ResearchArchiveError` if target file is corrupt.
+        """
+        shard_id = str(row["shard_id"])
+        lease_exp = str(row["lease_expires_at_utc"]) if row.get("lease_expires_at_utc") else None
+        if self._is_shard_locked_by_other(shard_id, lease_exp, now=now_dt):
+            return "LOCKED"
+        ts = _utc_now(now_dt).isoformat()
+        target = self.root_dir / str(row["rel_path"])
+        storage_fmt = str(row.get("storage_format") or "jsonl.gz").lower()
+        if not target.is_file():
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE shards SET state = 'ABORTED', lease_expires_at_utc = NULL, finalized_at_utc = ? WHERE shard_id = ?",
+                    (ts, shard_id),
+                )
+                self.conn.execute("DELETE FROM shard_tickers WHERE shard_id = ?", (shard_id,))
+            return "ABORTED"
+        try:
+            envs = read_chunk_envelopes(target, storage_fmt)
+        except (OSError, EOFError, ValueError, gzip.BadGzipFile, ResearchArchiveError) as exc:
+            raise ResearchArchiveError(f"Corrupt WRITING chunk shard {shard_id}: {exc}") from exc
+        if not envs:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE shards SET state = 'ABORTED', lease_expires_at_utc = NULL, finalized_at_utc = ? WHERE shard_id = ?",
+                    (ts, shard_id),
+                )
+                self.conn.execute("DELETE FROM shard_tickers WHERE shard_id = ?", (shard_id,))
+            return "ABORTED"
+        min_ev = min(str(e.get("event_at_utc") or "") for e in envs)
+        max_ev = max(str(e.get("event_at_utc") or "") for e in envs)
+        min_rc = min(str(e.get("received_at_utc") or "") for e in envs)
+        max_rc = max(str(e.get("received_at_utc") or "") for e in envs)
+        tk_stats = _summarize_shard_tickers(envs)
+        shard_tk = tk_stats[0][0] if len(tk_stats) == 1 else "*"
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE shards
+                   SET state = 'COMPLETE',
+                       ticker = ?,
+                       record_count = ?,
+                       min_event_at_utc = ?,
+                       max_event_at_utc = ?,
+                       min_received_at_utc = ?,
+                       max_received_at_utc = ?,
+                       sha256 = ?,
+                       byte_size = ?,
+                       lease_expires_at_utc = NULL,
+                       finalized_at_utc = ?
+                 WHERE shard_id = ?
+                """,
+                (
+                    shard_tk, len(envs), min_ev, max_ev, min_rc, max_rc,
+                    _file_sha256(target), target.stat().st_size, ts, shard_id,
+                ),
+            )
+            self.conn.execute("DELETE FROM shard_tickers WHERE shard_id = ?", (shard_id,))
+            self.conn.executemany(
+                """
+                INSERT INTO shard_tickers (
+                    shard_id, dataset, session_date_et, ticker, record_count,
+                    min_event_at_utc, max_event_at_utc, min_received_at_utc, max_received_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (shard_id, str(row["dataset"]), str(row["session_date_et"]), tk, cnt, mn_e, mx_e, mn_r, mx_r)
+                    for tk, cnt, mn_e, mx_e, mn_r, mx_r in tk_stats
+                ],
+            )
+        return "COMPLETE"
+
+    def _sync_session_versions_locked(
+        self,
+        vconn: sqlite3.Connection,
+        dataset: str,
+        session_date_et: str,
+        *,
+        now_dt: datetime | None = None,
+    ) -> None:
+        """Seed or catch up per-session version sidecar from index.sqlite3 safely across out-of-order recovery.
+
+        Fails closed (`ResearchArchiveError`) if any unresolved WRITING chunk is locked/corrupt or any
+        COMPLETE chunk is missing/corrupt. Never advances past unverified shards.
+        """
+        # 1) Resolve any leftover WRITING chunk shards before allocating new versions
+        writing_rows = self.conn.execute(
+            """
+            SELECT * FROM shards
+             WHERE dataset = ? AND session_date_et = ?
+               AND COALESCE(index_mode, 'record') = 'chunk'
+               AND state = 'WRITING'
+             ORDER BY rowid ASC
+            """,
+            (dataset, session_date_et),
+        ).fetchall()
+        for wrow in writing_rows:
+            outcome = self._recover_writing_chunk_shard_locked(dict(wrow), now_dt=now_dt)
+            if outcome == "LOCKED":
+                raise ResearchArchiveError(
+                    f"Unresolved WRITING chunk shard locked by another writer: {wrow['shard_id']}"
+                )
+
+        # 2) One-time seed from legacy `records` table
+        seeded_row = vconn.execute(
+            "SELECT 1 FROM seeded_legacy WHERE dataset = ?",
+            (dataset,),
+        ).fetchone()
+        if seeded_row is None:
+            legacy_rows = self.conn.execute(
+                """
+                SELECT record_key, version, content_hash
+                  FROM records
+                 WHERE dataset = ? AND session_date_et = ?
+                 ORDER BY version ASC
+                """,
+                (dataset, session_date_et),
+            ).fetchall()
+            with vconn:
+                if legacy_rows:
+                    vconn.executemany(
+                        """
+                        INSERT INTO key_versions (dataset, record_key, version, content_hash)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(dataset, record_key) DO UPDATE SET
+                            version = CASE WHEN excluded.version >= key_versions.version THEN excluded.version ELSE key_versions.version END,
+                            content_hash = CASE WHEN excluded.version >= key_versions.version THEN excluded.content_hash ELSE key_versions.content_hash END
+                        """,
+                        [(dataset, str(r["record_key"]), int(r["version"]), str(r["content_hash"])) for r in legacy_rows],
+                    )
+                vconn.execute("INSERT OR IGNORE INTO seeded_legacy (dataset) VALUES (?)", (dataset,))
+
+        # 3) Sync EVERY unsynced COMPLETE/RECOVERED_COMPLETE chunk shard regardless of rowid order
+        already_synced = {
+            str(r[0])
+            for r in vconn.execute(
+                "SELECT shard_id FROM synced_shards WHERE dataset = ?",
+                (dataset,),
+            ).fetchall()
+        }
+        all_chunks = self.conn.execute(
+            """
+            SELECT shard_id, rel_path, COALESCE(storage_format, 'jsonl.gz') AS storage_format
+              FROM shards
+             WHERE dataset = ? AND session_date_et = ?
+               AND COALESCE(index_mode, 'record') = 'chunk'
+               AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+             ORDER BY rowid ASC
+            """,
+            (dataset, session_date_et),
+        ).fetchall()
+        for ch in all_chunks:
+            sid = str(ch["shard_id"])
+            if sid in already_synced:
+                continue
+            path = self.root_dir / str(ch["rel_path"])
+            if not path.is_file():
+                raise ResearchArchiveError(f"Missing COMPLETE chunk shard during version sync: {path}")
+            try:
+                envs = read_chunk_envelopes(path, str(ch["storage_format"]))
+            except (OSError, EOFError, ValueError, gzip.BadGzipFile, ResearchArchiveError) as exc:
+                raise ResearchArchiveError(f"Corrupt COMPLETE chunk shard during version sync ({sid}): {exc}") from exc
+            with vconn:
+                if envs:
+                    vconn.executemany(
+                        """
+                        INSERT INTO key_versions (dataset, record_key, version, content_hash)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(dataset, record_key) DO UPDATE SET
+                            version = CASE WHEN excluded.version >= key_versions.version THEN excluded.version ELSE key_versions.version END,
+                            content_hash = CASE WHEN excluded.version >= key_versions.version THEN excluded.content_hash ELSE key_versions.content_hash END
+                        """,
+                        [
+                            (dataset, str(e["record_key"]), int(e["version"]), str(e["content_hash"]))
+                            for e in envs
+                        ],
+                    )
+                vconn.execute(
+                    "INSERT OR IGNORE INTO synced_shards (shard_id, dataset) VALUES (?, ?)",
+                    (sid, dataset),
+                )
 
     @contextmanager
     def _hold_shard_lock(self, shard_id: str) -> Iterator[Path]:
@@ -328,7 +885,7 @@ class ResearchArchive:
 
             for tmp_path in sorted(self.shards_dir.rglob("*.tmp")):
                 name = tmp_path.name
-                shard_id = name[:-len(".jsonl.gz.tmp")] if name.endswith(".jsonl.gz.tmp") else tmp_path.stem
+                shard_id = _strip_tmp_shard_id(name)
                 w_row = writing_by_id.get(shard_id)
                 lease_exp = str(w_row["lease_expires_at_utc"]) if (w_row and w_row.get("lease_expires_at_utc")) else None
                 if self._is_shard_locked_by_other(shard_id, lease_exp, now=now_dt):
@@ -346,6 +903,39 @@ class ResearchArchive:
                         skipped_active_locks.append(shard_id)
                     continue
                 target = self.root_dir / str(row["rel_path"])
+                index_mode = str(row.get("index_mode") or "record").lower()
+                storage_fmt = str(row.get("storage_format") or "jsonl.gz").lower()
+
+                if index_mode == "chunk":
+                    sd = str(row["session_date_et"])
+                    ds = str(row["dataset"])
+                    with self._hold_session_version_lock(sd):
+                        try:
+                            outcome = self._recover_writing_chunk_shard_locked(row, now_dt=now_dt)
+                        except ResearchArchiveError:
+                            # Mark corrupt chunk ABORTED only if unreadable during explicit orphan recovery
+                            with self.conn:
+                                self.conn.execute(
+                                    "UPDATE shards SET state = 'ABORTED', lease_expires_at_utc = NULL, finalized_at_utc = ? WHERE shard_id = ?",
+                                    (ts, shard_id),
+                                )
+                                self.conn.execute("DELETE FROM shard_tickers WHERE shard_id = ?", (shard_id,))
+                            aborted_shards.append(shard_id)
+                            continue
+                        if outcome == "LOCKED":
+                            if shard_id not in skipped_active_locks:
+                                skipped_active_locks.append(shard_id)
+                        elif outcome == "COMPLETE":
+                            vconn = self._open_session_version_db(sd)
+                            try:
+                                self._sync_session_versions_locked(vconn, ds, sd, now_dt=now_dt)
+                            finally:
+                                vconn.close()
+                            recovered_complete.append(shard_id)
+                        else:
+                            aborted_shards.append(shard_id)
+                    continue
+
                 indexed_cnt = int(
                     self.conn.execute(
                         "SELECT COUNT(*) FROM records WHERE shard_id = ?",
@@ -422,10 +1012,181 @@ class ResearchArchive:
         now_dt = _utc_now(now)
         now_iso = now_dt.isoformat()
 
-        grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        tier1_items: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        tier2_items: list[dict[str, Any]] = []
+        for raw in items:
+            dataset = _sanitize_segment(str(raw["dataset"]))
+            if dataset in HIGH_FREQ_STREAM_DATASETS:
+                session_date_et = _sanitize_segment(str(raw["session_date_et"]))
+                tier1_items.setdefault((dataset, session_date_et), []).append(raw)
+            else:
+                tier2_items.append(raw)
+
+        # Tier 1: lossless chunked high-freq stream writes with per-session version sidecar (ZERO rows in `records`).
         with self._lock:
-            latest_cache: dict[str, tuple[int, str]] = {}
-            for raw in items:
+            for (dataset, session_date_et), raw_batch in tier1_items.items():
+                with self._hold_session_version_lock(session_date_et):
+                    vconn = self._open_session_version_db(session_date_et)
+                    try:
+                        self._sync_session_versions_locked(vconn, dataset, session_date_et)
+                        latest_cache: dict[str, tuple[int, str]] = {}
+                        envs: list[dict[str, Any]] = []
+                        version_updates: list[tuple[str, str, int, str]] = []
+                        for raw in raw_batch:
+                            record_key = str(raw["record_key"]).strip()
+                            if not record_key:
+                                raise ResearchArchiveError("record_key must be non-empty")
+                            ticker = _sanitize_segment(str(raw.get("ticker") or "UNKNOWN").upper())
+                            payload = raw["payload"]
+                            c_hash = _content_hash(payload)
+
+                            if record_key in latest_cache:
+                                prev_ver, prev_hash = latest_cache[record_key]
+                            else:
+                                vrow = vconn.execute(
+                                    "SELECT version, content_hash FROM key_versions WHERE dataset = ? AND record_key = ?",
+                                    (dataset, record_key),
+                                ).fetchone()
+                                prev_ver = int(vrow[0]) if vrow is not None else 0
+                                prev_hash = str(vrow[1]) if vrow is not None else ""
+
+                            if prev_ver > 0 and prev_hash == c_hash:
+                                stats["duplicates_skipped"] += 1
+                                latest_cache[record_key] = (prev_ver, prev_hash)
+                                continue
+
+                            version = prev_ver + 1
+                            revision_type = "INITIAL" if version == 1 else "REVISION"
+                            latest_cache[record_key] = (version, c_hash)
+                            version_updates.append((dataset, record_key, version, c_hash))
+
+                            event_dt = _parse_iso_dt(raw.get("event_at_utc")) or now_dt
+                            recv_dt = _parse_iso_dt(raw.get("received_at_utc")) or now_dt
+                            metadata = dict(raw.get("metadata") or {})
+                            record_uid = f"{uuid.uuid4().hex}"
+                            envs.append({
+                                "record_uid": record_uid,
+                                "record_key": record_key,
+                                "version": version,
+                                "revision_type": revision_type,
+                                "content_hash": c_hash,
+                                "dataset": dataset,
+                                "session_date_et": session_date_et,
+                                "ticker": ticker,
+                                "event_at_utc": event_dt.isoformat(),
+                                "received_at_utc": recv_dt.isoformat(),
+                                "metadata": metadata,
+                                "payload": payload,
+                            })
+
+                        if not envs:
+                            continue
+
+                        fmt = self.chunk_format
+                        ext = format_extension(fmt)
+                        shard_id = f"{dataset}_{session_date_et}_chunk_{now_dt.strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+                        rel_dir = Path("shards") / dataset / session_date_et / "_chunks"
+                        abs_dir = self.root_dir / rel_dir
+                        abs_dir.mkdir(parents=True, exist_ok=True)
+                        rel_path = rel_dir / f"{shard_id}{ext}"
+                        final_path = self.root_dir / rel_path
+                        tmp_path = abs_dir / f"{shard_id}{ext}.tmp"
+
+                        min_ev = min(e["event_at_utc"] for e in envs)
+                        max_ev = max(e["event_at_utc"] for e in envs)
+                        min_rc = min(e["received_at_utc"] for e in envs)
+                        max_rc = max(e["received_at_utc"] for e in envs)
+                        tk_stats = _summarize_shard_tickers(envs)
+                        shard_tk = tk_stats[0][0] if len(tk_stats) == 1 else "*"
+                        lease_exp = (now_dt + timedelta(minutes=5)).isoformat()
+                        lock_rel = str(Path("locks") / f"{_sanitize_segment(shard_id)}.lock")
+
+                        with self._hold_shard_lock(shard_id):
+                            with self.conn:
+                                self.conn.execute(
+                                    """
+                                    INSERT INTO shards (
+                                        shard_id, dataset, session_date_et, ticker, rel_path,
+                                        state, record_count, min_event_at_utc, max_event_at_utc,
+                                        sha256, byte_size, created_at_utc, finalized_at_utc,
+                                        owner_pid, lease_expires_at_utc, lock_rel_path,
+                                        storage_format, index_mode, min_received_at_utc, max_received_at_utc
+                                    ) VALUES (?, ?, ?, ?, ?, 'WRITING', 0, ?, ?, NULL, 0, ?, NULL, ?, ?, ?, ?, 'chunk', ?, ?)
+                                    """,
+                                    (
+                                        shard_id, dataset, session_date_et, shard_tk, str(rel_path),
+                                        min_ev, max_ev, now_iso, os.getpid(), lease_exp, lock_rel,
+                                        fmt, min_rc, max_rc,
+                                    ),
+                                )
+                            write_chunk_envelopes(tmp_path, envs, fmt)
+                            with tmp_path.open("rb") as fh:
+                                os.fsync(fh.fileno())
+                            os.replace(str(tmp_path), str(final_path))
+                            _fsync_dir(abs_dir)
+
+                            sha = _file_sha256(final_path)
+                            bsize = final_path.stat().st_size
+
+                            with self.conn:
+                                self.conn.executemany(
+                                    """
+                                    INSERT OR REPLACE INTO shard_tickers (
+                                        shard_id, dataset, session_date_et, ticker, record_count,
+                                        min_event_at_utc, max_event_at_utc, min_received_at_utc, max_received_at_utc
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    [
+                                        (shard_id, dataset, session_date_et, tk, cnt, mn_e, mx_e, mn_r, mx_r)
+                                        for tk, cnt, mn_e, mx_e, mn_r, mx_r in tk_stats
+                                    ],
+                                )
+                                self.conn.execute(
+                                    """
+                                    UPDATE shards
+                                       SET state = 'COMPLETE',
+                                           record_count = ?,
+                                           sha256 = ?,
+                                           byte_size = ?,
+                                           lease_expires_at_utc = NULL,
+                                           finalized_at_utc = ?
+                                     WHERE shard_id = ?
+                                    """,
+                                    (len(envs), sha, bsize, _iso_utc(now), shard_id),
+                                )
+
+                        # Commit sidecar versions strictly AFTER shard is COMPLETE (crash-safe)
+                        with vconn:
+                            vconn.executemany(
+                                """
+                                INSERT INTO key_versions (dataset, record_key, version, content_hash)
+                                VALUES (?, ?, ?, ?)
+                                ON CONFLICT(dataset, record_key) DO UPDATE SET
+                                    version = CASE WHEN excluded.version >= key_versions.version THEN excluded.version ELSE key_versions.version END,
+                                    content_hash = CASE WHEN excluded.version >= key_versions.version THEN excluded.content_hash ELSE key_versions.content_hash END
+                                """,
+                                version_updates,
+                            )
+                            vconn.execute(
+                                "INSERT OR IGNORE INTO synced_shards (shard_id, dataset) VALUES (?, ?)",
+                                (shard_id, dataset),
+                            )
+
+                        stats["shards_created"] += 1
+                        for env in envs:
+                            if env["revision_type"] == "INITIAL":
+                                stats["written_initial"] += 1
+                            else:
+                                stats["written_revision"] += 1
+                    finally:
+                        vconn.close()
+
+            if not tier2_items:
+                return stats
+
+            grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+            latest_cache = {}
+            for raw in tier2_items:
                 record_key = str(raw["record_key"]).strip()
                 if not record_key:
                     raise ResearchArchiveError("record_key must be non-empty")
@@ -584,7 +1345,7 @@ class ResearchArchive:
         ticker: str | None = None,
         latest_only: bool = True,
     ) -> list[dict[str, Any]]:
-        """Read archived envelopes ordered chronologically."""
+        """Read archived envelopes from both legacy record-indexed and Tier 1 chunk-indexed shards."""
         clauses = ["r.dataset = ?", "s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')"]
         params: list[Any] = [dataset]
         if session_date_et is not None:
@@ -594,30 +1355,14 @@ class ResearchArchive:
             clauses.append("r.ticker = ?")
             params.append(ticker.upper())
         where_sql = " AND ".join(clauses)
-        if latest_only:
-            sql = f"""
-                SELECT r.record_key, r.version, s.rel_path, r.line_index
-                  FROM records r
-                  JOIN shards s ON s.shard_id = r.shard_id
-                  JOIN (
-                      SELECT record_key, MAX(version) AS max_ver
-                        FROM records
-                       WHERE dataset = ?
-                       GROUP BY record_key
-                  ) m ON m.record_key = r.record_key AND m.max_ver = r.version
-                 WHERE {where_sql}
-                 ORDER BY r.event_at_utc ASC, r.record_key ASC
-            """
-            rows = self.conn.execute(sql, [dataset, *params]).fetchall()
-        else:
-            sql = f"""
-                SELECT r.record_key, r.version, s.rel_path, r.line_index
-                  FROM records r
-                  JOIN shards s ON s.shard_id = r.shard_id
-                 WHERE {where_sql}
-                 ORDER BY r.event_at_utc ASC, r.version ASC
-            """
-            rows = self.conn.execute(sql, params).fetchall()
+        sql = f"""
+            SELECT r.record_key, r.version, s.rel_path, r.line_index
+              FROM records r
+              JOIN shards s ON s.shard_id = r.shard_id
+             WHERE {where_sql}
+             ORDER BY r.event_at_utc ASC, r.received_at_utc ASC, r.version ASC
+        """
+        rows = self.conn.execute(sql, params).fetchall()
 
         shard_cache: dict[str, list[dict[str, Any]]] = {}
         out: list[dict[str, Any]] = []
@@ -636,6 +1381,77 @@ class ResearchArchive:
             idx = int(row["line_index"])
             if 0 <= idx < len(lines):
                 out.append(lines[idx])
+
+        # Also read any chunk-indexed shards (if migrated schema columns exist)
+        shard_cols = {str(r[1]) for r in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
+        if "index_mode" in shard_cols:
+            tbls = {str(r[0]) for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            want_tk = ticker.upper() if ticker is not None else None
+            if want_tk is not None and "shard_tickers" in tbls:
+                c_clauses = [
+                    "s.dataset = ?",
+                    "s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
+                    "COALESCE(s.index_mode, 'record') = 'chunk'",
+                    "st.ticker = ?",
+                ]
+                c_params: list[Any] = [dataset, want_tk]
+                if session_date_et is not None:
+                    c_clauses.append("s.session_date_et = ?")
+                    c_params.append(session_date_et)
+                chunk_rows = self.conn.execute(
+                    f"""
+                    SELECT DISTINCT s.rel_path, COALESCE(s.storage_format, 'jsonl.gz') AS storage_format
+                      FROM shards s
+                      JOIN shard_tickers st ON st.shard_id = s.shard_id
+                     WHERE {' AND '.join(c_clauses)}
+                     ORDER BY s.min_event_at_utc ASC, s.shard_id ASC
+                    """,
+                    c_params,
+                ).fetchall()
+            else:
+                c_clauses = [
+                    "dataset = ?",
+                    "state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
+                    "COALESCE(index_mode, 'record') = 'chunk'",
+                ]
+                c_params = [dataset]
+                if session_date_et is not None:
+                    c_clauses.append("session_date_et = ?")
+                    c_params.append(session_date_et)
+                if want_tk is not None:
+                    c_clauses.append("ticker IN (?, '*')")
+                    c_params.append(want_tk)
+                chunk_rows = self.conn.execute(
+                    f"""
+                    SELECT rel_path, COALESCE(storage_format, 'jsonl.gz') AS storage_format
+                      FROM shards
+                     WHERE {' AND '.join(c_clauses)}
+                     ORDER BY min_event_at_utc ASC, shard_id ASC
+                    """,
+                    c_params,
+                ).fetchall()
+            for crow in chunk_rows:
+                path = self.root_dir / str(crow["rel_path"])
+                if not path.is_file():
+                    continue
+                out.extend(read_chunk_envelopes(path, str(crow["storage_format"]), ticker=want_tk))
+
+        if latest_only:
+            by_key: dict[str, tuple[int, dict[str, Any]]] = {}
+            for env in out:
+                rk = str(env.get("record_key") or "")
+                ver = int(env.get("version") or 1)
+                if rk not in by_key or ver >= by_key[rk][0]:
+                    by_key[rk] = (ver, env)
+            out = [pair[1] for pair in by_key.values()]
+            out.sort(key=lambda e: (str(e.get("event_at_utc") or ""), str(e.get("record_key") or "")))
+        else:
+            out.sort(key=lambda e: (
+                str(e.get("event_at_utc") or ""),
+                str(e.get("received_at_utc") or ""),
+                str(e.get("record_key") or ""),
+                int(e.get("version") or 1),
+            ))
         return out
 
     def record_decision_audit(
@@ -748,36 +1564,75 @@ class ResearchArchive:
         window_end_utc: str,
         status: str = "OPEN",
         notes: str = "",
+        lost_count: int = 0,
+        accumulate: bool = False,
         now: datetime | None = None,
     ) -> None:
         ts = _iso_utc(now)
+        eff_lost = _extract_lost_count(notes, lost_count)
         with self._lock, self.conn:
-            self.conn.execute(
-                """
-                INSERT INTO archive_gaps (
-                    gap_id, session_date_et, dataset, ticker, gap_kind,
-                    window_start_utc, window_end_utc, status, notes,
-                    created_at_utc, updated_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(gap_id) DO UPDATE SET
-                    status = excluded.status,
-                    notes = excluded.notes,
-                    updated_at_utc = excluded.updated_at_utc
-                """,
-                (
-                    gap_id,
-                    session_date_et,
-                    dataset,
-                    ticker.upper(),
-                    gap_kind,
-                    window_start_utc,
-                    window_end_utc,
-                    status,
-                    notes,
-                    ts,
-                    ts,
-                ),
-            )
+            if accumulate:
+                self.conn.execute(
+                    """
+                    INSERT INTO archive_gaps (
+                        gap_id, session_date_et, dataset, ticker, gap_kind,
+                        window_start_utc, window_end_utc, status, notes,
+                        created_at_utc, updated_at_utc, lost_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(gap_id) DO UPDATE SET
+                        window_start_utc = MIN(archive_gaps.window_start_utc, excluded.window_start_utc),
+                        window_end_utc = MAX(archive_gaps.window_end_utc, excluded.window_end_utc),
+                        status = excluded.status,
+                        lost_count = archive_gaps.lost_count + excluded.lost_count,
+                        notes = 'lost_count=' || (archive_gaps.lost_count + excluded.lost_count),
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        gap_id,
+                        session_date_et,
+                        dataset,
+                        ticker.upper(),
+                        gap_kind,
+                        window_start_utc,
+                        window_end_utc,
+                        status,
+                        notes or (f"lost_count={eff_lost}" if eff_lost else ""),
+                        ts,
+                        ts,
+                        eff_lost,
+                    ),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    INSERT INTO archive_gaps (
+                        gap_id, session_date_et, dataset, ticker, gap_kind,
+                        window_start_utc, window_end_utc, status, notes,
+                        created_at_utc, updated_at_utc, lost_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(gap_id) DO UPDATE SET
+                        window_start_utc = MIN(archive_gaps.window_start_utc, excluded.window_start_utc),
+                        window_end_utc = MAX(archive_gaps.window_end_utc, excluded.window_end_utc),
+                        status = excluded.status,
+                        lost_count = CASE WHEN excluded.lost_count > 0 THEN excluded.lost_count ELSE archive_gaps.lost_count END,
+                        notes = excluded.notes,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (
+                        gap_id,
+                        session_date_et,
+                        dataset,
+                        ticker.upper(),
+                        gap_kind,
+                        window_start_utc,
+                        window_end_utc,
+                        status,
+                        notes,
+                        ts,
+                        ts,
+                        eff_lost,
+                    ),
+                )
 
 
 class AsyncArchiveTap:
@@ -790,12 +1645,15 @@ class AsyncArchiveTap:
         max_queue_size: int = 2048,
         flush_batch_size: int = 64,
         poll_interval_seconds: float = 0.2,
+        flush_interval_seconds: float = 5.0,
     ) -> None:
         self.archive = archive
         self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=max(16, int(max_queue_size)))
         self._flush_batch_size = max(1, int(flush_batch_size))
         self._poll_interval_seconds = max(0.01, float(poll_interval_seconds))
+        self._flush_interval_seconds = max(0.01, float(flush_interval_seconds))
         self._stop_event = threading.Event()
+        self._flush_event = threading.Event()
         self._idle_cond = threading.Condition()
         self._in_flight = 0
         self._drop_lock = threading.Lock()
@@ -858,6 +1716,8 @@ class AsyncArchiveTap:
                     window_end_utc=info["end_utc"],
                     status="OPEN",
                     notes=f"lost_count={info['count']}",
+                    lost_count=int(info["count"]),
+                    accumulate=True,
                 )
             except Exception as exc:
                 self._write_failure(exc)
@@ -942,19 +1802,25 @@ class AsyncArchiveTap:
 
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
-        with self._idle_cond:
-            while self._in_flight > 0:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    self._drain_drop_gaps()
-                    return False
-                self._idle_cond.wait(timeout=min(0.05, rem))
+        self._flush_event.set()
+        try:
+            with self._idle_cond:
+                while self._in_flight > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self._drain_drop_gaps()
+                        return False
+                    self._idle_cond.wait(timeout=min(0.05, rem))
+        finally:
+            self._flush_event.clear()
         self._drain_drop_gaps()
         return True
 
     def close(self, timeout: float = 5.0) -> None:
+        self._flush_event.set()
         self.flush(timeout=timeout)
         self._stop_event.set()
+        self._flush_event.set()
         try:
             self._queue.put_nowait(None)
         except queue.Full:
@@ -978,21 +1844,39 @@ class AsyncArchiveTap:
 
             batch_records: list[dict[str, Any]] = []
             other_events: list[tuple[str, dict[str, Any]]] = []
+            has_tier2 = False
 
             def _collect(item: tuple[str, dict[str, Any]]) -> None:
+                nonlocal has_tier2
                 kind, payload = item
                 if kind == "record":
                     batch_records.append(payload)
+                    if str(payload.get("dataset") or "") not in HIGH_FREQ_STREAM_DATASETS:
+                        has_tier2 = True
                 else:
                     other_events.append((kind, payload))
 
             _collect(first)
             stop_seen = False
+            deadline = time.monotonic() + self._flush_interval_seconds
             while len(batch_records) + len(other_events) < self._flush_batch_size:
                 try:
                     nxt = self._queue.get_nowait()
                 except queue.Empty:
-                    break
+                    if (
+                        has_tier2
+                        or other_events
+                        or self._flush_event.is_set()
+                        or self._stop_event.is_set()
+                    ):
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    try:
+                        nxt = self._queue.get(timeout=min(self._poll_interval_seconds, rem))
+                    except queue.Empty:
+                        continue
                 if nxt is None:
                     stop_seen = True
                     break
@@ -1180,7 +2064,10 @@ def create_engine_archive_tap(
     *,
     root_dir: Path | str = DEFAULT_RESEARCH_DIR,
     enabled: bool = True,
-    max_queue_size: int = 4096,
+    max_queue_size: int = 16384,
+    flush_batch_size: int = 10000,
+    flush_interval_seconds: float = 5.0,
+    chunk_format: str | None = None,
     recover_orphans: bool = False,
 ) -> tuple[ResearchArchive | None, AsyncArchiveTap | None]:
     """Instantiate archive & non-blocking tap for live engines (`--no-research-archive` opts out).
@@ -1192,10 +2079,15 @@ def create_engine_archive_tap(
         return None, None
     arch = None
     try:
-        arch = ResearchArchive(root_dir)
+        arch = ResearchArchive(root_dir, chunk_format=chunk_format)
         if recover_orphans:
             arch.recover_orphans()
-        return arch, AsyncArchiveTap(arch, max_queue_size=max_queue_size)
+        return arch, AsyncArchiveTap(
+            arch,
+            max_queue_size=max_queue_size,
+            flush_batch_size=flush_batch_size,
+            flush_interval_seconds=flush_interval_seconds,
+        )
     except Exception as exc:
         print(f"{engine_name} research archive disabled ({type(exc).__name__})", file=sys.stderr)
         if arch is not None:

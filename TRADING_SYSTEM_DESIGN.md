@@ -354,3 +354,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 - 首个收益实验类型是对原引擎已接受交易做入场过滤。每笔被略过的资金继续为基线保留，不替补新仓。两臂共享原引擎的成本、开平和风控路径。无法证明完整路径时只给描述性结果，不推导其他退出价格。独立前向记录从冻结后下一交易日开始，使用同一引擎版本的已封存输入，不回填过去。参数、评估器或正式版本改变须重新登记。
 - 首次正式评估固定在冻结后第 90 个交易日收盘，连续三段各 30 个交易日。执行 ADR-028 所有门禁，候选每段至少 10 个有效平仓日，总计至少 60 日。基准和候选须有相同完整观察窗口。共同合格日含核实的零交易日，比较成本后与压力后日均增量。使用固定种子、连续 5 日循环分块、2000 次重采样，95% 区间下界须大于零，压力增量为正，最大回撤和尾部亏损不得恶化。证据不足不得晋级，正式评估不按日重复试到通过。
 - 工程候选要求可复现、基线失败且修复通过、隔离回归验证和人工差异复核。通过后只提交审批。批准绑定编号、精确基线、变更和证据。正式合并、部署与回滚由人工在 Codex 对话中按授权执行。
+
+### 2026-12-21 ET · ADR-033 · 两层无损研究归档、分块索引与严格缺口/断线语义
+
+- **背景**：2026-12-14 至 12-21 的 6 个交易日内，旧版 `state/research/` 因逐合约微碎片（4,173 万 `.jsonl.gz` 文件、57.5% 仅 1 条记录、APFS 4KB 块放大）、逐条写入 `records` 4 索引（8,512 万行）、`QUEUE_DROP` 死循环（1.01 亿行 `archive_gaps`）与 `stream_health` 刷屏（116 万行）膨胀至约 280 GB（`index.sqlite3` 148 GB + `shards/` ~133 GB），导致磁盘告警。
+- **架构决策（采纳 Codex 独立评审 `review/storage-optimization-codex-review-2026-12-21.md`）**：
+  1. **保留全部逻辑来源独立与完整修订链**：禁止在未证明逐事件等价前合并 `pulse_option_quote` 与 `ws_option_quote` 或停写 `pulse_flow_ws`。所有高频行保留原始 `record_uid`、`record_key`、`version`、`revision_type`、`content_hash`、`event_at_utc`、`received_at_utc`、`metadata`、`payload` 及并列顺序。
+  2. **双层存储**：高频流（`HIGH_FREQ_STREAM_DATASETS`）写入 Tier 1 无损分块（默认 Python 3.14 内置 `compression.zstd` `.jsonl.zst`，兼容可选 `parquet` 与旧 `jsonl.gz`），仅在 `shards`（`index_mode='chunk'`、`storage_format`、`min/max_received_at_utc`）和 `shard_tickers`（精确合约级时间边界与计数）维护索引，零逐条写入 `records`；版本链由按日 `session_versions/<date>.sqlite3`（`flock` + WAL + `last_shard_rowid` 崩溃追平）保障跨批次、重启、多进程单调一致。低频数据集保持 Tier 2 `records` + `shards` 不变。
+  3. **缺口与连接健康加固**：`record_gap()` 增加显式 `lost_count`、窗口双向扩展（`MIN`/`MAX`）与累加语义，保留逐合约粒度；新增无损压缩 `archive_gap_chunks`（不桥接同分钟离散缺口）与无截断窗口重叠查询 `ResearchIndexReader.has_archive_gap_in_window()`（失败返回 `None` 强制 fail-closed）；`spx_pulse_desk.update_ws_status()` 改为状态变化立即记录 + 稳态 60 秒心跳；`query_stream_anomalies_window()` 增加窗口前最近状态继承（严格受 `cutoff_utc` 约束）。
+  4. **异步缓冲与恢复**：`AsyncArchiveTap` 对高频批启用 `flush_interval_seconds=5.0` / `flush_batch_size=10000`（`flush()`/`close()` 立即唤醒，Tier 2 与状态事件立即刷盘）；`recover_orphans()` 按格式识别 `.tmp` 并校验恢复 `index_mode='chunk'` 分片；`ZstdError` 统一封装为 `ResearchArchiveError`。
+  5. **迁移与部署红线**：当前磁盘余量不足（~3.5 GiB），禁止盘中删档或无恢复副本先删后验。须先释放非归档空间或挂载外置备份盘，并**先升级共享 `state/` 的独立部署实例（如 `work/optimization-release/`）**再切换主库。历史存量通过 `compact_research_archive.py --pilot-day` + `--verify-parity` 逐事件校验通过后再切换，旧文件标记 `SUPERSEDED` 延后清理。

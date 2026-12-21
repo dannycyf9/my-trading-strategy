@@ -268,8 +268,10 @@ def plan_backfill(
     if research_index_path.is_file():
         with ra._open_sqlite_ro(research_index_path) as iconn:
             if iconn is not None and {"records", "shards"} <= set(ra._safe_table_names(iconn)):
+                shard_cols = {str(r["name"]) for r in iconn.execute("PRAGMA table_info(shards)")}
+                has_mode = "index_mode" in shard_cols
                 for shard in iconn.execute(
-                    "SELECT rel_path, sha256 FROM shards WHERE state IN ('COMPLETE','RECOVERED_COMPLETE')"
+                    f"SELECT rel_path, sha256, {'index_mode' if has_mode else chr(39)+'record'+chr(39)} AS index_mode FROM shards WHERE state IN ('COMPLETE','RECOVERED_COMPLETE')"
                 ):
                     rel = shard["rel_path"]
                     try:

@@ -124,11 +124,18 @@ def archive_probe(root, engine, row, opened, closed):
         window = dict(session_date_et=day, start_utc=opened, end_utc=closed, cutoff_utc=closed)
         if engine == PULSE and reader.query_stream_anomalies_window(**window):
             return {"status": "STREAM_GAP"}
-        for gap in reader.query_archive_gaps(session_date_et=day, cutoff_utc=closed):
-            if gap["dataset"] == dataset and gap["ticker"] in (None, "", "*", row["contract_symbol"]):
-                if ((parse_ts_strict(gap["window_start_utc"]) or opened) <= closed
-                        and (parse_ts_strict(gap["window_end_utc"]) or closed) >= opened):
-                    return {"status": "ARCHIVE_GAP"}
+        gap_hit = reader.has_archive_gap_in_window(
+            dataset=dataset,
+            session_date_et=day,
+            ticker=row["contract_symbol"],
+            start_utc=opened,
+            end_utc=closed,
+            cutoff_utc=closed,
+        )
+        if gap_hit is None:
+            return {"status": "GAP_CHECK_UNAVAILABLE"}
+        if gap_hit:
+            return {"status": "ARCHIVE_GAP"}
         # Dense WS archives must never use the sampled timeline intended for the UI.
         events = []
         start = opened

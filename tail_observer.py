@@ -3259,6 +3259,7 @@ def _query_dataset_prefix(
     win_end_utc: str,
     query_plans: dict[str, str],
     plan_key: str,
+    research_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     eqp_gap = " ".join(
         str(r["detail"])
@@ -3295,16 +3296,58 @@ def _query_dataset_prefix(
                 lost_sum += int(notes.split("lost_count=")[1].split()[0].strip(",;"))
             except (ValueError, IndexError):
                 pass
+    gap_rows_cnt = len(sample_g_rows)
+    gap_kinds_set = {str(gr["gap_kind"]) for gr in sample_g_rows}
+
+    # Include compressed `archive_gap_chunks` so migrated archives never report zero gaps.
+    if research_dir is not None and not gaps_day_high_volume:
+        tbl_gc = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_gap_chunks'"
+        ).fetchone()
+        if tbl_gc is not None:
+            import research_archive as _ra
+            gc_rows = conn.execute(
+                """SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
+                     FROM archive_gap_chunks
+                    WHERE session_date_et = ? AND dataset = ?
+                      AND (min_window_start_utc IS NULL OR min_window_start_utc <= ?)
+                      AND (max_window_end_utc IS NULL OR max_window_end_utc >= ?)""",
+                (session_date_et, ds, win_end_utc, win_start_utc),
+            ).fetchall()
+            for gcr in gc_rows:
+                gp = research_dir / str(gcr["rel_path"])
+                if not gp.is_file():
+                    continue
+                try:
+                    with _ra._open_chunk_text_read(gp, str(gcr["storage_format"])) as fh:
+                        for raw_line in fh:
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            g = json.loads(line)
+                            if not isinstance(g, dict):
+                                continue
+                            if str(g.get("ticker") or "").upper() != tk.upper():
+                                continue
+                            gw_s = str(g.get("window_start_utc") or "")
+                            gw_e = str(g.get("window_end_utc") or "")
+                            if gw_s <= win_end_utc and (not gw_e or gw_e >= win_start_utc):
+                                gap_rows_cnt += 1
+                                gap_kinds_set.add(str(g.get("gap_kind") or ""))
+                                lost_sum += _ra._extract_lost_count(str(g.get("notes") or ""), int(g.get("lost_count") or 0))
+                except Exception:
+                    continue
+
     gap_out = {
         "verification": "UNVERIFIED",
         "tail_window_status": "UNKNOWN_HIGH_VOLUME" if gaps_day_high_volume else "EXACT_WINDOW_COUNT",
-        "gap_rows_count": None if gaps_day_high_volume else len(sample_g_rows),
+        "gap_rows_count": None if gaps_day_high_volume else gap_rows_cnt,
         "day_gaps_exceed_10000": gaps_day_high_volume,
-        "day_gap_rows_lower_bound": gap_probe_cnt if gaps_day_high_volume else len(sample_g_rows),
+        "day_gap_rows_lower_bound": gap_probe_cnt if gaps_day_high_volume else gap_rows_cnt,
         "reported_lost_count": None if gaps_day_high_volume else lost_sum,
         "day_sample_lost_count": lost_sum if gaps_day_high_volume else None,
         "reported_lost_is_sample_only": gaps_day_high_volume,
-        "gap_kinds": sorted({str(gr["gap_kind"]) for gr in sample_g_rows}),
+        "gap_kinds": sorted(gap_kinds_set),
     }
 
     eqp_sh = " ".join(
@@ -3340,6 +3383,29 @@ def _query_dataset_prefix(
         comp_cnt = len(comp_rows)
         incomp_cnt = len(incomp_rows)
         comp_rows_total = sum(int(r["record_count"] or 0) for r in comp_rows)
+
+        tbls = {str(t[0]) for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "shard_tickers" in tbls:
+            st_rows = conn.execute(
+                """
+                SELECT s.state, st.record_count, st.min_event_at_utc, st.max_event_at_utc
+                  FROM shard_tickers st
+                  JOIN shards s ON s.shard_id = st.shard_id
+                 WHERE st.dataset=? AND st.session_date_et=? AND st.ticker=?
+                   AND s.ticker != st.ticker
+                """,
+                (ds, session_date_et, tk),
+            ).fetchall()
+            st_in_win = [
+                r for r in st_rows
+                if (r["max_event_at_utc"] is None or str(r["max_event_at_utc"]) >= win_start_utc)
+                and (r["min_event_at_utc"] is None or str(r["min_event_at_utc"]) < win_end_utc)
+            ]
+            st_comp = [r for r in st_in_win if str(r["state"]) in ("COMPLETE", "RECOVERED_COMPLETE")]
+            st_incomp = [r for r in st_in_win if str(r["state"]) not in ("COMPLETE", "RECOVERED_COMPLETE")]
+            comp_cnt += len(st_comp)
+            incomp_cnt += len(st_incomp)
+            comp_rows_total += sum(int(r["record_count"] or 0) for r in st_comp)
 
     eqp_rec = " ".join(
         str(r["detail"])
@@ -3422,6 +3488,7 @@ def diagnose_legacy_archive(
                     win_end_utc=win_end_utc,
                     query_plans=query_plans,
                     plan_key=ds,
+                    research_dir=Path(research_dir),
                 )
                 gaps_by_ds[ds] = g_out
                 records_by_ds[ds] = r_out
@@ -3462,7 +3529,47 @@ def diagnose_legacy_archive(
                     (session_date_et, pfx_lo, pfx_hi, session_date_et, pfx_lo, pfx_hi, cap + 1, cap + 1),
                 ).fetchall()
             ]
-            occ_tickers = sorted(set(sh_tickers) | set(gap_tickers))
+            occ_tickers_set = set(sh_tickers) | set(gap_tickers)
+            tbls = {str(t[0]) for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "shard_tickers" in tbls:
+                st_tickers = [
+                    str(r[0])
+                    for r in conn.execute(
+                        """
+                        SELECT DISTINCT ticker FROM shard_tickers
+                         WHERE dataset='ws_option_quote' AND session_date_et=? AND ticker >= ? AND ticker < ?
+                         ORDER BY ticker ASC LIMIT ?
+                        """,
+                        (session_date_et, pfx_lo, pfx_hi, cap + 1),
+                    ).fetchall()
+                ]
+                occ_tickers_set.update(st_tickers)
+            if "archive_gap_chunks" in tbls:
+                import research_archive as _ra
+                for gcr in conn.execute(
+                    """SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
+                         FROM archive_gap_chunks
+                        WHERE session_date_et=? AND dataset='ws_option_quote'""",
+                    (session_date_et,),
+                ).fetchall():
+                    gp = Path(research_dir) / str(gcr["rel_path"])
+                    if not gp.is_file():
+                        continue
+                    try:
+                        with _ra._open_chunk_text_read(gp, str(gcr["storage_format"])) as fh:
+                            for raw_line in fh:
+                                line = raw_line.strip()
+                                if not line:
+                                    continue
+                                g = json.loads(line)
+                                gtk = str(g.get("ticker") or "").upper()
+                                if pfx_lo <= gtk < pfx_hi:
+                                    occ_tickers_set.add(gtk)
+                                    if len(occ_tickers_set) > cap + 1:
+                                        break
+                    except Exception:
+                        continue
+            occ_tickers = sorted(occ_tickers_set)
             partial_occ = len(occ_tickers) > cap
             occ_sample = occ_tickers[:cap]
 
@@ -3486,6 +3593,7 @@ def diagnose_legacy_archive(
                     win_end_utc=win_end_utc,
                     query_plans=query_plans,
                     plan_key=f"ws_option_quote[{idx_tk}]" if idx_tk < 3 else "ws_option_quote",
+                    research_dir=Path(research_dir),
                 )
                 if g_out["gap_rows_count"] is None or g_out["reported_lost_count"] is None:
                     opt_gap_unknown = True

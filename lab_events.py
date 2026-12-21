@@ -132,17 +132,46 @@ def post_bid(reader, row, closed, cutoff):
               end_utc=end.astimezone(timezone.utc), cutoff_utc=end.astimezone(timezone.utc))
     if pulse and reader.query_stream_anomalies_window(**kw):
         return {"status": "stream_gap"}
-    # Use the session/dataset/ticker index. A capped cross-dataset summary can
-    # miss a later gap for this contract and read millions of unrelated rows.
-    try:
-        gap = reader.conn.execute(
-            """SELECT 1 FROM archive_gaps
-               WHERE session_date_et=? AND dataset=? AND ticker IN ('', '*', ?)
-                 AND created_at_utc<=? LIMIT 1""",
-            (kw["session_date_et"], dataset, row["contract_symbol"], kw["cutoff_utc"].isoformat()),
-        ).fetchone()
-    except sqlite3.Error:
-        return {"status": "gap_check_unavailable"}
+    # Uncapped exact window overlap check across archive_gaps and compressed archive_gap_chunks.
+    if hasattr(reader, "has_archive_gap_in_window"):
+        gap = reader.has_archive_gap_in_window(
+            dataset=dataset,
+            session_date_et=kw["session_date_et"],
+            ticker=row["contract_symbol"],
+            start_utc=kw["start_utc"],
+            end_utc=kw["end_utc"],
+            cutoff_utc=kw["cutoff_utc"],
+        )
+        if gap is None:
+            return {"status": "gap_check_unavailable"}
+    else:
+        try:
+            gcols = {str(r[1]) for r in reader.conn.execute("PRAGMA table_info(archive_gaps)").fetchall()}
+            if {"window_start_utc", "window_end_utc"} <= gcols:
+                gap = reader.conn.execute(
+                    """SELECT 1 FROM archive_gaps
+                       WHERE session_date_et=? AND dataset=? AND ticker IN ('', '*', ?)
+                         AND created_at_utc<=?
+                         AND window_start_utc<=? AND (window_end_utc IS NULL OR window_end_utc>=?)
+                       LIMIT 1""",
+                    (
+                        kw["session_date_et"],
+                        dataset,
+                        row["contract_symbol"],
+                        kw["cutoff_utc"].isoformat(),
+                        kw["end_utc"].isoformat(),
+                        kw["start_utc"].isoformat(),
+                    ),
+                ).fetchone()
+            else:
+                gap = reader.conn.execute(
+                    """SELECT 1 FROM archive_gaps
+                       WHERE session_date_et=? AND dataset=? AND ticker IN ('', '*', ?)
+                         AND created_at_utc<=? LIMIT 1""",
+                    (kw["session_date_et"], dataset, row["contract_symbol"], kw["cutoff_utc"].isoformat()),
+                ).fetchone()
+        except sqlite3.Error:
+            return {"status": "gap_check_unavailable"}
     if gap:
         return {"status": "archive_gap"}
     records, meta = reader.query_records_sampled(dataset=dataset, ticker=row["contract_symbol"],

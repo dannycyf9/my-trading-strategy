@@ -283,8 +283,8 @@ class TradeInvestigationTests(unittest.TestCase):
                 "received_at_utc": t0.astimezone(UTC).isoformat(),
                 "payload": {"position_id": p1["position_id"]},
             })
-        for gz in rdir.rglob("*.jsonl.gz"):
-            gz.write_bytes(b"not a valid gzip shard")
+        for shard_file in (*rdir.rglob("*.jsonl.gz"), *rdir.rglob("*.jsonl.zst"), *rdir.rglob("*.parquet")):
+            shard_file.write_bytes(b"not a valid shard")
         rep_c = investigate_session_snapshot(
             collect_session_snapshot(state_dir=self.state_dir, session_date_et=sess, cutoff_utc=default_cutoff_for_session(sess)),
             state_dir=self.state_dir,

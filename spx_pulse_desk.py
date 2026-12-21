@@ -580,6 +580,8 @@ class PulseDeskService:
             "last_flow_at": None,
             "last_error": None,
         }
+        self._last_stream_health_key: tuple[str, str, str] | None = None
+        self._last_stream_health_ts: float | None = None
 
         self.bars_1m: list[dict[str, Any]] = []
         self.bars_1d: list[dict[str, Any]] = []
@@ -2324,14 +2326,27 @@ class PulseDeskService:
         self.ws_status = dict(status)
         if self.archive_tap is not None:
             now_dt = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
+            status_str = f"market={status.get('market_ws')}|flow={status.get('flow_ws')}"
+            active_tk = str(status.get("active_ticker") or self.ticker)
+            err_txt = str(status.get("last_error") or "")
+            key = (status_str, active_tk, err_txt)
+            now_ts = now_dt.timestamp()
+            if (
+                self._last_stream_health_key == key
+                and self._last_stream_health_ts is not None
+                and 0.0 <= (now_ts - self._last_stream_health_ts) < 60.0
+            ):
+                return
+            self._last_stream_health_key = key
+            self._last_stream_health_ts = now_ts
             self.archive_tap.tap_stream_health(
                 recorded_at_utc=now_dt.astimezone(timezone.utc).isoformat(),
                 session_date_et=self.session_date_et,
                 stream_kind="market_and_flow",
-                status=f"market={status.get('market_ws')}|flow={status.get('flow_ws')}",
-                active_ticker=str(status.get("active_ticker") or self.ticker),
+                status=status_str,
+                active_ticker=active_tk,
                 subscribed_contracts=[],
-                error_text=str(status.get("last_error") or ""),
+                error_text=err_txt,
                 metadata=dict(status),
             )
 

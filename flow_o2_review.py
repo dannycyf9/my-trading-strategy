@@ -203,7 +203,7 @@ def paired_report(
                             paths[pid].append(env)
                     except (ValueError, OverflowError):
                         invalid_paths.add(pid)
-        except (sqlite3.Error, OSError, EOFError, ValueError, KeyError, TypeError) as exc:
+        except (sqlite3.Error, OSError, EOFError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             archive_error = _classify_archive_exception(exc)
     pairs = []
     daily = defaultdict(Counter)

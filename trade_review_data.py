@@ -1155,10 +1155,11 @@ class ResearchIndexReader:
         end_utc: datetime | None = None,
         latest_only: bool = True,
         max_shards_edge_sample: int | None = None,
+        max_rows_edge_sample: int | None = None,
         edge_windows_utc: list[tuple[datetime, datetime]] | None = None,
         interior_bucket_seconds: int = 2,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Query `records` with optional deterministic edge-preserving interior sampling over dense shards."""
+        """Query `records` and chunk-indexed shards with optional deterministic edge-preserving interior sampling."""
         empty_meta = {
             "sampling_mode": "FULL",
             "total_indexed_rows": 0,
@@ -1168,11 +1169,14 @@ class ResearchIndexReader:
         }
         if self.conn is None:
             return [], empty_meta
+        import research_archive as _ra
+
         clauses = ["r.dataset = ?", "r.session_date_et = ?", "s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')"]
         params: list[Any] = [dataset, session_date_et]
-        if ticker is not None:
+        want_tk = ticker.upper() if ticker is not None else None
+        if want_tk is not None:
             clauses.append("r.ticker = ?")
-            params.append(ticker.upper())
+            params.append(want_tk)
         if start_utc is not None:
             clauses.append("r.event_at_utc >= ?")
             params.append(start_utc.astimezone(UTC).isoformat())
@@ -1200,10 +1204,96 @@ class ResearchIndexReader:
                 continue
             causal_rows.append((r, recv_dt, ev_dt))
 
-        total_shards = len({str(r["rel_path"]) for r, _, _ in causal_rows})
+        # Discover chunk-indexed shards (if migrated schema columns exist).
+        chunk_envelopes: list[tuple[dict[str, Any], datetime, datetime | None, str]] = []
+        chunk_shard_paths: set[str] = set()
+        shard_cols = {str(c[1]) for c in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
+        tbls = {str(t[0]) for t in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        eff_start_iso = start_utc.astimezone(UTC).isoformat() if start_utc is not None else None
+        eff_end_iso = eff_end.isoformat()
+        if "index_mode" in shard_cols:
+            if want_tk is not None and "shard_tickers" in tbls:
+                cc = [
+                    "s.dataset = ?",
+                    "s.session_date_et = ?",
+                    "s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
+                    "COALESCE(s.index_mode, 'record') = 'chunk'",
+                    "st.ticker = ?",
+                    "(st.min_event_at_utc IS NULL OR st.min_event_at_utc <= ?)",
+                ]
+                cp: list[Any] = [dataset, session_date_et, want_tk, eff_end_iso]
+                if eff_start_iso is not None:
+                    cc.append("(st.max_event_at_utc IS NULL OR st.max_event_at_utc >= ?)")
+                    cp.append(eff_start_iso)
+                chunk_meta_rows = self.conn.execute(
+                    f"""
+                    SELECT DISTINCT s.rel_path, COALESCE(s.storage_format, 'jsonl.gz') AS storage_format
+                      FROM shards s
+                      JOIN shard_tickers st ON st.shard_id = s.shard_id
+                     WHERE {' AND '.join(cc)}
+                     ORDER BY s.rel_path ASC
+                    """,
+                    cp,
+                ).fetchall()
+            else:
+                cc = [
+                    "dataset = ?",
+                    "session_date_et = ?",
+                    "state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
+                    "COALESCE(index_mode, 'record') = 'chunk'",
+                    "(min_event_at_utc IS NULL OR min_event_at_utc <= ?)",
+                ]
+                cp = [dataset, session_date_et, eff_end_iso]
+                if want_tk is not None:
+                    cc.append("ticker IN (?, '*')")
+                    cp.append(want_tk)
+                if eff_start_iso is not None:
+                    cc.append("(max_event_at_utc IS NULL OR max_event_at_utc >= ?)")
+                    cp.append(eff_start_iso)
+                chunk_meta_rows = self.conn.execute(
+                    f"""
+                    SELECT rel_path, COALESCE(storage_format, 'jsonl.gz') AS storage_format
+                      FROM shards
+                     WHERE {' AND '.join(cc)}
+                     ORDER BY rel_path ASC
+                    """,
+                    cp,
+                ).fetchall()
+            for crow in chunk_meta_rows:
+                rel = str(crow["rel_path"])
+                fmt = str(crow["storage_format"])
+                chunk_shard_paths.add(rel)
+                full = self.root_dir / rel
+                try:
+                    loaded = _ra.read_chunk_envelopes(
+                        full,
+                        fmt,
+                        ticker=want_tk,
+                        start_utc=eff_start_iso,
+                        end_utc=eff_end_iso,
+                    )
+                except (OSError, ValueError, EOFError, _ra.ResearchArchiveError) as exc:
+                    self.shard_errors.append(f"{rel}: {type(exc).__name__}: {str(exc)[:120]}")
+                    continue
+                for env in loaded:
+                    recv_dt = parse_ts_strict(env.get("received_at_utc"))
+                    ev_dt = parse_ts_strict(env.get("event_at_utc"))
+                    if recv_dt is None or recv_dt > cutoff_utc:
+                        continue
+                    if ev_dt is not None and ev_dt > cutoff_utc:
+                        continue
+                    chunk_envelopes.append((env, recv_dt, ev_dt, rel))
+
+        legacy_shards = {str(r["rel_path"]) for r, _, _ in causal_rows}
+        total_shards = len(legacy_shards | chunk_shard_paths)
+        total_causal_rows = len(causal_rows) + len(chunk_envelopes)
         sampling_mode = "FULL"
         selected_rows = causal_rows
-        if max_shards_edge_sample is not None and total_shards > max_shards_edge_sample:
+        selected_chunk_envs = chunk_envelopes
+        row_cap = max_rows_edge_sample
+        if row_cap is None and max_shards_edge_sample is not None and chunk_shard_paths:
+            row_cap = max_shards_edge_sample * 2
+        if max_shards_edge_sample is not None and len(legacy_shards) > max_shards_edge_sample:
             bucket_secs = max(1, int(interior_bucket_seconds))
             sampling_mode = f"EDGE_FULL_INTERIOR_{bucket_secs}S"
             windows = [(w0.astimezone(UTC), w1.astimezone(UTC)) for w0, w1 in (edge_windows_utc or [])]
@@ -1225,38 +1315,72 @@ class ResearchIndexReader:
                     chosen_pairs.append((r, recv_dt, ev_dt))
             chosen_pairs.sort(key=lambda item: (str(item[0]["rel_path"]), int(item[0]["line_index"])))
             selected_rows = chosen_pairs
+        elif row_cap is not None and len(chunk_envelopes) > row_cap:
+            bucket_secs = max(1, int(interior_bucket_seconds))
+            sampling_mode = f"EDGE_FULL_INTERIOR_{bucket_secs}S"
+            windows = [(w0.astimezone(UTC), w1.astimezone(UTC)) for w0, w1 in (edge_windows_utc or [])]
+            seen_buckets: set[int] = set()
+            chosen_envs: list[tuple[dict[str, Any], datetime, datetime | None, str]] = []
+            ordered_envs = sorted(
+                chunk_envelopes,
+                key=lambda item: (str(item[0].get("event_at_utc") or ""), str(item[0].get("received_at_utc") or ""), str(item[0].get("record_key") or "")),
+            )
+            for env, recv_dt, ev_dt, rp in ordered_envs:
+                ref_dt = ev_dt or recv_dt
+                if any(w0 <= ref_dt <= w1 for w0, w1 in windows):
+                    chosen_envs.append((env, recv_dt, ev_dt, rp))
+                    continue
+                b_idx = int(ref_dt.timestamp()) // bucket_secs
+                if b_idx not in seen_buckets:
+                    seen_buckets.add(b_idx)
+                    chosen_envs.append((env, recv_dt, ev_dt, rp))
+            selected_chunk_envs = chosen_envs
 
         chosen: list[dict[str, Any]] = []
         by_key: dict[str, tuple[int, dict[str, Any]]] = {}
-        for r, _recv_dt, _ev_dt in selected_rows:
-            env = self._read_shard_line(str(r["rel_path"]), int(r["line_index"]))
-            if not isinstance(env, dict):
-                continue
+
+        def _accept_env(env: dict[str, Any], rk: str, ver: int) -> None:
             payload = env.get("payload")
             if isinstance(payload, dict):
                 avail_raw = payload.get("available_at")
                 if avail_raw is not None:
                     avail_dt = parse_ts_strict(avail_raw)
                     if avail_dt is None or avail_dt > cutoff_utc:
-                        continue
+                        return
                 if payload.get("is_busted") or payload.get("revision_status") == "WITHDRAWN":
-                    continue
+                    return
             if latest_only:
-                rk = str(r["record_key"])
-                ver = int(r["version"])
-                if rk not in by_key or ver > by_key[rk][0]:
+                if rk not in by_key or ver >= by_key[rk][0]:
                     by_key[rk] = (ver, env)
             else:
                 chosen.append(env)
+
+        for r, _recv_dt, _ev_dt in selected_rows:
+            env = self._read_shard_line(str(r["rel_path"]), int(r["line_index"]))
+            if not isinstance(env, dict):
+                continue
+            _accept_env(env, str(r["record_key"]), int(r["version"]))
+        for env, _recv_dt, _ev_dt, _rp in selected_chunk_envs:
+            _accept_env(env, str(env.get("record_key") or ""), int(env.get("version") or 1))
+
         if latest_only:
             chosen = [pair[1] for pair in by_key.values()]
-        chosen.sort(key=lambda e: (str(e.get("event_at_utc") or ""), str(e.get("received_at_utc") or ""), str(e.get("record_key") or "")))
+        chosen.sort(key=lambda e: (
+            str(e.get("event_at_utc") or ""),
+            str(e.get("received_at_utc") or ""),
+            str(e.get("record_key") or ""),
+            int(e.get("version") or 1),
+        ))
+        inspected_shards = len(
+            {str(r["rel_path"]) for r, _, _ in selected_rows}
+            | {rp for _, _, _, rp in selected_chunk_envs}
+        )
         meta = {
             "sampling_mode": sampling_mode,
-            "total_indexed_rows": len(causal_rows),
-            "inspected_rows": len(selected_rows),
+            "total_indexed_rows": total_causal_rows,
+            "inspected_rows": len(selected_rows) + len(selected_chunk_envs),
             "total_shards": total_shards,
-            "inspected_shards": len({str(r["rel_path"]) for r, _, _ in selected_rows}),
+            "inspected_shards": inspected_shards,
         }
         return chosen, meta
 
@@ -1352,12 +1476,14 @@ class ResearchIndexReader:
         start_utc: datetime,
         end_utc: datetime,
         cutoff_utc: datetime,
+        max_heartbeat_gap_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
         if self.conn is None:
             return []
         eff_end = min(end_utc.astimezone(UTC), cutoff_utc.astimezone(UTC)).isoformat()
         eff_start = start_utc.astimezone(UTC).isoformat()
         out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str, str]] = set()
         try:
             for sk in self._discover_stream_kinds(session_date_et):
                 rows = self.conn.execute(
@@ -1365,15 +1491,153 @@ class ResearchIndexReader:
                          FROM stream_health
                         WHERE session_date_et = ? AND stream_kind = ?
                           AND recorded_at_utc >= ? AND recorded_at_utc <= ?
-                          AND status != 'market=CONNECTED|flow=CONNECTED'
+                          AND (status != 'market=CONNECTED|flow=CONNECTED' OR COALESCE(error_text, '') != '')
                         LIMIT 50""",
                     (session_date_et, sk, eff_start, eff_end),
                 ).fetchall()
-                out.extend(dict(r) for r in rows)
+                for r in rows:
+                    item = dict(r)
+                    k = (str(item.get("recorded_at_utc")), str(item.get("stream_kind")), str(item.get("status")), str(item.get("error_text")))
+                    if k not in seen:
+                        seen.add(k)
+                        out.append(item)
+                # Cross-window state carry-in: check latest state strictly prior to eff_start and within cutoff
+                cutoff_iso = cutoff_utc.astimezone(UTC).isoformat()
+                prev = self.conn.execute(
+                    """SELECT recorded_at_utc, stream_kind, status, active_ticker, error_text
+                         FROM stream_health
+                        WHERE session_date_et = ? AND stream_kind = ?
+                          AND recorded_at_utc < ? AND recorded_at_utc <= ?
+                        ORDER BY recorded_at_utc DESC
+                        LIMIT 1""",
+                    (session_date_et, sk, eff_start, cutoff_iso),
+                ).fetchone()
+                if prev is not None:
+                    p_item = dict(prev)
+                    p_status = str(p_item.get("status") or "")
+                    p_err = str(p_item.get("error_text") or "")
+                    if p_status != "market=CONNECTED|flow=CONNECTED" or p_err:
+                        k = (str(p_item.get("recorded_at_utc")), str(p_item.get("stream_kind")), p_status, p_err)
+                        if k not in seen:
+                            seen.add(k)
+                            out.append(p_item)
+                    elif max_heartbeat_gap_seconds is not None:
+                        prev_dt = parse_ts_strict(p_item.get("recorded_at_utc"))
+                        win_start_dt = parse_ts_strict(eff_start)
+                        if prev_dt and win_start_dt and (win_start_dt - prev_dt).total_seconds() > max_heartbeat_gap_seconds:
+                            out.append({
+                                "recorded_at_utc": eff_start,
+                                "stream_kind": sk,
+                                "status": "HEARTBEAT_STALE",
+                                "active_ticker": p_item.get("active_ticker") or "",
+                                "error_text": f"heartbeat_gap_s={(win_start_dt - prev_dt).total_seconds():.1f}",
+                            })
             out.sort(key=lambda d: str(d.get("recorded_at_utc") or ""))
             return out
         except sqlite3.Error:
             return []
+
+    def has_archive_gap_in_window(
+        self,
+        *,
+        dataset: str,
+        session_date_et: str,
+        start_utc: datetime,
+        end_utc: datetime,
+        cutoff_utc: datetime,
+        ticker: str | None = None,
+        datasets: tuple[str, ...] | None = None,
+    ) -> bool | None:
+        """Uncapped exact window overlap check across `archive_gaps` and compressed `archive_gap_chunks`.
+
+        Returns:
+            True  - at least one causally visible gap overlaps `[start_utc, min(end_utc, cutoff_utc)]`.
+            False - no overlapping gap found.
+            None  - check failed (DB/chunk error); strict callers must fail closed.
+        """
+        if self.conn is None:
+            return None
+        ds_list = tuple(datasets) if datasets else (dataset,)
+        ds_placeholders = ",".join("?" for _ in ds_list)
+        eff_start = start_utc.astimezone(UTC).isoformat()
+        eff_end = min(end_utc.astimezone(UTC), cutoff_utc.astimezone(UTC)).isoformat()
+        cutoff_iso = cutoff_utc.astimezone(UTC).isoformat()
+        want_tk = ticker.upper() if ticker is not None else None
+        try:
+            if want_tk is not None:
+                row = self.conn.execute(
+                    f"""SELECT 1 FROM archive_gaps
+                         WHERE session_date_et = ?
+                           AND dataset IN ({ds_placeholders})
+                           AND ticker IN ('', '*', ?)
+                           AND created_at_utc <= ?
+                           AND window_start_utc <= ?
+                           AND (window_end_utc IS NULL OR window_end_utc >= ?)
+                         LIMIT 1""",
+                    (session_date_et, *ds_list, want_tk, cutoff_iso, eff_end, eff_start),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    f"""SELECT 1 FROM archive_gaps
+                         WHERE session_date_et = ?
+                           AND dataset IN ({ds_placeholders})
+                           AND created_at_utc <= ?
+                           AND window_start_utc <= ?
+                           AND (window_end_utc IS NULL OR window_end_utc >= ?)
+                         LIMIT 1""",
+                    (session_date_et, *ds_list, cutoff_iso, eff_end, eff_start),
+                ).fetchone()
+            if row is not None:
+                return True
+
+            tbl = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_gap_chunks'"
+            ).fetchone()
+            if tbl is None:
+                return False
+            import research_archive as _ra
+
+            chunks = self.conn.execute(
+                f"""SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
+                      FROM archive_gap_chunks
+                     WHERE session_date_et = ?
+                       AND dataset IN ({ds_placeholders})
+                       AND (min_created_at_utc IS NULL OR min_created_at_utc <= ?)
+                       AND (min_window_start_utc IS NULL OR min_window_start_utc <= ?)
+                       AND (max_window_end_utc IS NULL OR max_window_end_utc >= ?)""",
+                (session_date_et, *ds_list, cutoff_iso, eff_end, eff_start),
+            ).fetchall()
+            for ch in chunks:
+                path = self.root_dir / str(ch["rel_path"])
+                fmt = str(ch["storage_format"])
+                if not path.is_file():
+                    return None
+                with _ra._open_chunk_text_read(path, fmt) as fh:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        g = json.loads(line)
+                        if not isinstance(g, dict):
+                            continue
+                        if str(g.get("dataset") or "") not in ds_list:
+                            continue
+                        if want_tk is not None and str(g.get("ticker") or "").upper() not in ("", "*", want_tk):
+                            continue
+                        g_created = str(g.get("created_at_utc") or "")
+                        if g_created and g_created > cutoff_iso:
+                            continue
+                        g_start = str(g.get("window_start_utc") or "")
+                        g_end = g.get("window_end_utc")
+                        if g_start <= eff_end and (g_end is None or str(g_end) >= eff_start):
+                            return True
+            return False
+        except Exception as exc:
+            if isinstance(exc, (sqlite3.Error, OSError, EOFError, ValueError, RuntimeError)):
+                return None
+            if type(exc).__name__ == "ZstdError":
+                return None
+            raise
 
     def query_archive_gaps(self, *, session_date_et: str, cutoff_utc: datetime) -> list[dict[str, Any]]:
         if self.conn is None:
@@ -1420,6 +1684,66 @@ class ResearchIndexReader:
                 if k not in seen:
                     seen.add(k)
                     out.append(item)
+
+            # Also read compressed `archive_gap_chunks` so migrated archives never report zero gaps.
+            tbl = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_gap_chunks'"
+            ).fetchone()
+            if tbl is not None:
+                import research_archive as _ra
+
+                chunks = self.conn.execute(
+                    """SELECT dataset, rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
+                         FROM archive_gap_chunks
+                        WHERE session_date_et = ?
+                          AND (min_created_at_utc IS NULL OR min_created_at_utc <= ?)""",
+                    (session_date_et, cutoff_iso),
+                ).fetchall()
+                per_ds_cnt: dict[str, int] = {}
+                total_chunk_kept = 0
+                for ch in chunks:
+                    ds_name = str(ch["dataset"])
+                    cap_for_ds = 20 if ds_name in core_datasets else 50
+                    if per_ds_cnt.get(ds_name, 0) >= cap_for_ds and total_chunk_kept >= 50:
+                        continue
+                    path = self.root_dir / str(ch["rel_path"])
+                    if not path.is_file():
+                        continue
+                    try:
+                        with _ra._open_chunk_text_read(path, str(ch["storage_format"])) as fh:
+                            for raw_line in fh:
+                                line = raw_line.strip()
+                                if not line:
+                                    continue
+                                g = json.loads(line)
+                                if not isinstance(g, dict):
+                                    continue
+                                g_cr = str(g.get("created_at_utc") or "")
+                                if g_cr and g_cr > cutoff_iso:
+                                    continue
+                                k = (
+                                    g.get("dataset"), g.get("ticker"), g.get("gap_kind"),
+                                    g.get("window_start_utc"), g.get("window_end_utc"), g.get("status"),
+                                )
+                                if k in seen:
+                                    continue
+                                g_ds = str(g.get("dataset") or "")
+                                if per_ds_cnt.get(g_ds, 0) < (20 if g_ds in core_datasets else 0) or total_chunk_kept < 50:
+                                    seen.add(k)
+                                    out.append({
+                                        "dataset": g.get("dataset"),
+                                        "ticker": g.get("ticker"),
+                                        "gap_kind": g.get("gap_kind"),
+                                        "window_start_utc": g.get("window_start_utc"),
+                                        "window_end_utc": g.get("window_end_utc"),
+                                        "status": g.get("status"),
+                                        "notes": g.get("notes") or "",
+                                        "created_at_utc": g_cr,
+                                    })
+                                    per_ds_cnt[g_ds] = per_ds_cnt.get(g_ds, 0) + 1
+                                    total_chunk_kept += 1
+                    except Exception:
+                        continue
             out.sort(key=lambda d: (str(d.pop("created_at_utc", "") or ""), str(d.get("dataset") or ""), str(d.get("window_start_utc") or "")))
             for item in out:
                 item.pop("created_at_utc", None)
@@ -1435,31 +1759,127 @@ class ResearchIndexReader:
         cutoff_utc: datetime,
         ticker: str | None = None,
     ) -> tuple[int, str | None]:
+        """Count causally visible records (both `event_at_utc <= cutoff` and `received_at_utc <= cutoff`)."""
         if self.conn is None:
             return 0, None
-        cutoff_iso = cutoff_utc.astimezone(UTC).isoformat()
-        clauses = [
-            "dataset = ?",
-            "session_date_et = ?",
-            "state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
-            "(min_event_at_utc IS NULL OR min_event_at_utc <= ?)",
-        ]
-        params: list[Any] = [cutoff_iso, dataset, session_date_et]
-        if ticker is not None:
-            clauses.insert(2, "ticker = ?")
-            params.insert(3, ticker.upper())
-        params.append(cutoff_iso)
+        import research_archive as _ra
+
+        cutoff_dt = cutoff_utc.astimezone(UTC)
+        cutoff_iso = cutoff_dt.isoformat()
+        want_tk = ticker.upper() if ticker is not None else None
+        total = 0
+        max_ev: str | None = None
+
+        def _bump_max(cand: str | None) -> None:
+            nonlocal max_ev
+            if cand and (max_ev is None or str(cand) > str(max_ev)):
+                max_ev = str(cand)
+
         try:
-            row = self.conn.execute(
-                f"""SELECT COALESCE(SUM(record_count), 0) AS total_records,
-                           MAX(CASE WHEN max_event_at_utc IS NOT NULL AND max_event_at_utc <= ? THEN max_event_at_utc ELSE NULL END) AS max_ev
+            shard_cols = {str(c[1]) for c in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
+            has_mode = "index_mode" in shard_cols
+            has_rc_bounds = "max_received_at_utc" in shard_cols
+
+            # 1) Legacy record-indexed shards
+            rec_clauses = [
+                "dataset = ?",
+                "session_date_et = ?",
+                "state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
+                "(min_event_at_utc IS NULL OR min_event_at_utc <= ?)",
+            ]
+            rec_params: list[Any] = [dataset, session_date_et, cutoff_iso]
+            if want_tk is not None:
+                rec_clauses.insert(2, "ticker = ?")
+                rec_params.insert(2, want_tk)
+            if has_mode:
+                rec_clauses.append("COALESCE(index_mode, 'record') = 'record'")
+            sel_rc = "min_received_at_utc, max_received_at_utc" if has_rc_bounds else "NULL AS min_received_at_utc, NULL AS max_received_at_utc"
+            legacy_shards = self.conn.execute(
+                f"""SELECT shard_id, record_count, max_event_at_utc, {sel_rc}
                       FROM shards
-                     WHERE {' AND '.join(clauses)}""",
-                params,
-            ).fetchone()
-            if row is None:
-                return 0, None
-            return int(row[0] or 0), row[1]
+                     WHERE {' AND '.join(rec_clauses)}""",
+                rec_params,
+            ).fetchall()
+            for ls in legacy_shards:
+                s_max_ev = ls["max_event_at_utc"]
+                s_min_rc = ls["min_received_at_utc"]
+                s_max_rc = ls["max_received_at_utc"]
+                if s_min_rc and str(s_min_rc) > cutoff_iso:
+                    continue
+                if s_max_ev and s_max_rc and str(s_max_ev) <= cutoff_iso and str(s_max_rc) <= cutoff_iso:
+                    total += int(ls["record_count"] or 0)
+                    _bump_max(str(s_max_ev))
+                else:
+                    rrow = self.conn.execute(
+                        """SELECT COUNT(*), MAX(event_at_utc)
+                             FROM records
+                            WHERE shard_id = ? AND event_at_utc <= ? AND received_at_utc <= ?""",
+                        (str(ls["shard_id"]), cutoff_iso, cutoff_iso),
+                    ).fetchone()
+                    if rrow and int(rrow[0] or 0) > 0:
+                        total += int(rrow[0])
+                        _bump_max(rrow[1])
+
+            # 2) Tier 1 chunk-indexed shards
+            if has_mode:
+                tbl = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shard_tickers'").fetchone()
+                if want_tk is not None and tbl is not None:
+                    chunk_rows = self.conn.execute(
+                        """SELECT s.rel_path, COALESCE(s.storage_format, 'jsonl.gz') AS storage_format,
+                                  st.record_count, st.max_event_at_utc, st.min_received_at_utc, st.max_received_at_utc
+                             FROM shard_tickers st
+                             JOIN shards s ON s.shard_id = st.shard_id
+                            WHERE s.dataset = ? AND s.session_date_et = ?
+                              AND s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                              AND COALESCE(s.index_mode, 'record') = 'chunk'
+                              AND st.ticker = ?
+                              AND (st.min_event_at_utc IS NULL OR st.min_event_at_utc <= ?)""",
+                        (dataset, session_date_et, want_tk, cutoff_iso),
+                    ).fetchall()
+                else:
+                    c_clauses = [
+                        "dataset = ?",
+                        "session_date_et = ?",
+                        "state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
+                        "COALESCE(index_mode, 'record') = 'chunk'",
+                        "(min_event_at_utc IS NULL OR min_event_at_utc <= ?)",
+                    ]
+                    c_params: list[Any] = [dataset, session_date_et, cutoff_iso]
+                    if want_tk is not None:
+                        c_clauses.insert(2, "ticker = ?")
+                        c_params.insert(2, want_tk)
+                    chunk_rows = self.conn.execute(
+                        f"""SELECT rel_path, COALESCE(storage_format, 'jsonl.gz') AS storage_format,
+                                   record_count, max_event_at_utc,
+                                   {sel_rc}
+                              FROM shards
+                             WHERE {' AND '.join(c_clauses)}""",
+                        c_params,
+                    ).fetchall()
+                for cr in chunk_rows:
+                    c_max_ev = cr["max_event_at_utc"]
+                    c_min_rc = cr["min_received_at_utc"]
+                    c_max_rc = cr["max_received_at_utc"]
+                    if c_min_rc and str(c_min_rc) > cutoff_iso:
+                        continue
+                    if c_max_ev and c_max_rc and str(c_max_ev) <= cutoff_iso and str(c_max_rc) <= cutoff_iso:
+                        total += int(cr["record_count"] or 0)
+                        _bump_max(str(c_max_ev))
+                    else:
+                        full = self.root_dir / str(cr["rel_path"])
+                        if not full.is_file():
+                            continue
+                        try:
+                            envs = _ra.read_chunk_envelopes(full, str(cr["storage_format"]), ticker=want_tk, end_utc=cutoff_iso)
+                        except (OSError, EOFError, ValueError, _ra.ResearchArchiveError):
+                            continue
+                        for env in envs:
+                            ev_dt = parse_ts_strict(env.get("event_at_utc"))
+                            rc_dt = parse_ts_strict(env.get("received_at_utc"))
+                            if ev_dt is not None and rc_dt is not None and ev_dt <= cutoff_dt and rc_dt <= cutoff_dt:
+                                total += 1
+                                _bump_max(ev_dt.isoformat())
+            return total, max_ev
         except sqlite3.Error:
             return 0, None
 
