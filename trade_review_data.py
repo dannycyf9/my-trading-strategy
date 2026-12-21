@@ -1079,6 +1079,17 @@ class ResearchIndexReader:
         self.conn: sqlite3.Connection | None = None
         self._shard_cache: dict[str, list[dict[str, Any]]] = {}
         self.shard_errors: list[str] = []
+        self.last_archive_gaps_summary: dict[str, Any] = {
+            "sample_count": 0,
+            "confirmed_total_gaps": 0,
+            "legacy_rows_total": 0,
+            "chunk_rows_total": 0,
+            "chunks_total": 0,
+            "chunks_scanned": 0,
+            "chunk_read_errors": 0,
+            "truncated": False,
+            "error": None,
+        }
 
         if not self.index_path.is_file():
             self.status = "MISSING_ARCHIVE"
@@ -1131,6 +1142,7 @@ class ResearchIndexReader:
         start_utc: datetime | None = None,
         end_utc: datetime | None = None,
         latest_only: bool = True,
+        include_withdrawn: bool = False,
     ) -> list[dict[str, Any]]:
         """Query `records` strictly via `idx_records_filter` with causal `received_at_utc <= cutoff_utc`."""
         rows, _meta = self.query_records_sampled(
@@ -1141,6 +1153,7 @@ class ResearchIndexReader:
             start_utc=start_utc,
             end_utc=end_utc,
             latest_only=latest_only,
+            include_withdrawn=include_withdrawn,
         )
         return rows
 
@@ -1154,6 +1167,7 @@ class ResearchIndexReader:
         start_utc: datetime | None = None,
         end_utc: datetime | None = None,
         latest_only: bool = True,
+        include_withdrawn: bool = False,
         max_shards_edge_sample: int | None = None,
         max_rows_edge_sample: int | None = None,
         edge_windows_utc: list[tuple[datetime, datetime]] | None = None,
@@ -1205,6 +1219,7 @@ class ResearchIndexReader:
             causal_rows.append((r, recv_dt, ev_dt))
 
         # Discover chunk-indexed shards (if migrated schema columns exist).
+        chunk_shard_errors: list[str] = []
         chunk_envelopes: list[tuple[dict[str, Any], datetime, datetime | None, str]] = []
         chunk_shard_paths: set[str] = set()
         shard_cols = {str(c[1]) for c in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
@@ -1273,7 +1288,9 @@ class ResearchIndexReader:
                         end_utc=eff_end_iso,
                     )
                 except (OSError, ValueError, EOFError, _ra.ResearchArchiveError) as exc:
-                    self.shard_errors.append(f"{rel}: {type(exc).__name__}: {str(exc)[:120]}")
+                    err_txt = f"{rel}: {type(exc).__name__}: {str(exc)[:120]}"
+                    self.shard_errors.append(err_txt)
+                    chunk_shard_errors.append(err_txt)
                     continue
                 for env in loaded:
                     recv_dt = parse_ts_strict(env.get("received_at_utc"))
@@ -1339,6 +1356,12 @@ class ResearchIndexReader:
         chosen: list[dict[str, Any]] = []
         by_key: dict[str, tuple[int, dict[str, Any]]] = {}
 
+        def _is_withdrawn(env: dict[str, Any]) -> bool:
+            payload = env.get("payload")
+            return isinstance(payload, dict) and bool(
+                payload.get("is_busted") or payload.get("revision_status") == "WITHDRAWN"
+            )
+
         def _accept_env(env: dict[str, Any], rk: str, ver: int) -> None:
             payload = env.get("payload")
             if isinstance(payload, dict):
@@ -1347,13 +1370,14 @@ class ResearchIndexReader:
                     avail_dt = parse_ts_strict(avail_raw)
                     if avail_dt is None or avail_dt > cutoff_utc:
                         return
-                if payload.get("is_busted") or payload.get("revision_status") == "WITHDRAWN":
-                    return
             if latest_only:
+                # Select the latest causally visible revision BEFORE interpreting WITHDRAWN/busted,
+                # so a withdrawn v4 hides v3 rather than resurrecting it as latest.
                 if rk not in by_key or ver >= by_key[rk][0]:
                     by_key[rk] = (ver, env)
             else:
-                chosen.append(env)
+                if include_withdrawn or not _is_withdrawn(env):
+                    chosen.append(env)
 
         for r, _recv_dt, _ev_dt in selected_rows:
             env = self._read_shard_line(str(r["rel_path"]), int(r["line_index"]))
@@ -1364,7 +1388,7 @@ class ResearchIndexReader:
             _accept_env(env, str(env.get("record_key") or ""), int(env.get("version") or 1))
 
         if latest_only:
-            chosen = [pair[1] for pair in by_key.values()]
+            chosen = [pair[1] for pair in by_key.values() if include_withdrawn or not _is_withdrawn(pair[1])]
         chosen.sort(key=lambda e: (
             str(e.get("event_at_utc") or ""),
             str(e.get("received_at_utc") or ""),
@@ -1381,6 +1405,7 @@ class ResearchIndexReader:
             "inspected_rows": len(selected_rows) + len(selected_chunk_envs),
             "total_shards": total_shards,
             "inspected_shards": inspected_shards,
+            "shard_errors": chunk_shard_errors,
         }
         return chosen, meta
 
@@ -1427,7 +1452,7 @@ class ResearchIndexReader:
             })
         return out
 
-    def _discover_stream_kinds(self, session_date_et: str) -> list[str]:
+    def _discover_stream_kinds(self, session_date_et: str, *, strict: bool = False) -> list[str]:
         if self.conn is None:
             return []
         kinds = ["market_and_flow"]
@@ -1447,7 +1472,8 @@ class ResearchIndexReader:
                 if sk and sk not in kinds:
                     kinds.append(sk)
         except sqlite3.Error:
-            pass
+            if strict:
+                raise
         return kinds
 
     def query_stream_anomalies(self, *, session_date_et: str, cutoff_utc: datetime) -> list[dict[str, Any]]:
@@ -1478,14 +1504,25 @@ class ResearchIndexReader:
         cutoff_utc: datetime,
         max_heartbeat_gap_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
+        eff_end_dt = min(end_utc.astimezone(UTC), cutoff_utc.astimezone(UTC))
+        eff_start_dt = start_utc.astimezone(UTC)
+        eff_end = eff_end_dt.isoformat()
+        eff_start = eff_start_dt.isoformat()
         if self.conn is None:
+            if self.status not in ("OK", "MISSING_ARCHIVE"):
+                return [{
+                    "recorded_at_utc": eff_start,
+                    "stream_kind": "stream_health",
+                    "status": "STREAM_HEALTH_UNKNOWN",
+                    "active_ticker": "",
+                    "error_text": f"archive_status:{self.status}",
+                }]
             return []
-        eff_end = min(end_utc.astimezone(UTC), cutoff_utc.astimezone(UTC)).isoformat()
-        eff_start = start_utc.astimezone(UTC).isoformat()
         out: list[dict[str, Any]] = []
         seen: set[tuple[str, str, str, str]] = set()
         try:
-            for sk in self._discover_stream_kinds(session_date_et):
+            cutoff_iso = cutoff_utc.astimezone(UTC).isoformat()
+            for sk in self._discover_stream_kinds(session_date_et, strict=True):
                 rows = self.conn.execute(
                     """SELECT recorded_at_utc, stream_kind, status, active_ticker, error_text
                          FROM stream_health
@@ -1502,7 +1539,6 @@ class ResearchIndexReader:
                         seen.add(k)
                         out.append(item)
                 # Cross-window state carry-in: check latest state strictly prior to eff_start and within cutoff
-                cutoff_iso = cutoff_utc.astimezone(UTC).isoformat()
                 prev = self.conn.execute(
                     """SELECT recorded_at_utc, stream_kind, status, active_ticker, error_text
                          FROM stream_health
@@ -1512,30 +1548,70 @@ class ResearchIndexReader:
                         LIMIT 1""",
                     (session_date_et, sk, eff_start, cutoff_iso),
                 ).fetchone()
+                prev_dt: datetime | None = None
+                prev_tk = ""
                 if prev is not None:
                     p_item = dict(prev)
                     p_status = str(p_item.get("status") or "")
                     p_err = str(p_item.get("error_text") or "")
+                    prev_tk = str(p_item.get("active_ticker") or "")
+                    prev_dt = parse_ts_strict(p_item.get("recorded_at_utc"))
                     if p_status != "market=CONNECTED|flow=CONNECTED" or p_err:
                         k = (str(p_item.get("recorded_at_utc")), str(p_item.get("stream_kind")), p_status, p_err)
                         if k not in seen:
                             seen.add(k)
                             out.append(p_item)
-                    elif max_heartbeat_gap_seconds is not None:
-                        prev_dt = parse_ts_strict(p_item.get("recorded_at_utc"))
-                        win_start_dt = parse_ts_strict(eff_start)
-                        if prev_dt and win_start_dt and (win_start_dt - prev_dt).total_seconds() > max_heartbeat_gap_seconds:
+                if max_heartbeat_gap_seconds is not None:
+                    hb_rows = self.conn.execute(
+                        """SELECT recorded_at_utc, active_ticker
+                             FROM stream_health
+                            WHERE session_date_et = ? AND stream_kind = ?
+                              AND recorded_at_utc >= ? AND recorded_at_utc <= ?
+                            ORDER BY recorded_at_utc ASC""",
+                        (session_date_et, sk, eff_start, eff_end),
+                    ).fetchall()
+                    checkpoints: list[tuple[datetime, str]] = []
+                    if prev_dt is not None:
+                        checkpoints.append((prev_dt, prev_tk))
+                    for hr in hb_rows:
+                        hdt = parse_ts_strict(hr[0])
+                        if hdt is not None:
+                            checkpoints.append((hdt, str(hr[1] or prev_tk)))
+                    if checkpoints:
+                        for i in range(len(checkpoints) - 1):
+                            t0, tk0 = checkpoints[i]
+                            t1, _ = checkpoints[i + 1]
+                            gap_s = (t1 - t0).total_seconds()
+                            if gap_s > max_heartbeat_gap_seconds and t1 >= eff_start_dt:
+                                marker_at = max(t0, eff_start_dt).isoformat()
+                                out.append({
+                                    "recorded_at_utc": marker_at,
+                                    "stream_kind": sk,
+                                    "status": "HEARTBEAT_STALE",
+                                    "active_ticker": tk0,
+                                    "error_text": f"heartbeat_gap_s={gap_s:.1f}",
+                                })
+                        last_dt, last_tk = checkpoints[-1]
+                        tail_gap_s = (eff_end_dt - last_dt).total_seconds()
+                        if tail_gap_s > max_heartbeat_gap_seconds and eff_end_dt > last_dt:
                             out.append({
-                                "recorded_at_utc": eff_start,
+                                "recorded_at_utc": eff_end,
                                 "stream_kind": sk,
                                 "status": "HEARTBEAT_STALE",
-                                "active_ticker": p_item.get("active_ticker") or "",
-                                "error_text": f"heartbeat_gap_s={(win_start_dt - prev_dt).total_seconds():.1f}",
+                                "active_ticker": last_tk,
+                                "error_text": f"heartbeat_gap_s={tail_gap_s:.1f}",
                             })
             out.sort(key=lambda d: str(d.get("recorded_at_utc") or ""))
             return out
-        except sqlite3.Error:
-            return []
+        except sqlite3.Error as exc:
+            self.shard_errors.append(f"stream_health_query_error:{type(exc).__name__}:{str(exc)[:120]}")
+            return [{
+                "recorded_at_utc": eff_start,
+                "stream_kind": "stream_health",
+                "status": "STREAM_HEALTH_UNKNOWN",
+                "active_ticker": "",
+                "error_text": f"sqlite_error:{type(exc).__name__}",
+            }]
 
     def has_archive_gap_in_window(
         self,
@@ -1685,12 +1761,35 @@ class ResearchIndexReader:
                     seen.add(k)
                     out.append(item)
 
+            # Confirmed totals from SQLite metadata (kept separate from bounded sample list).
+            legacy_rows_total = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM archive_gaps WHERE session_date_et = ? AND created_at_utc <= ?",
+                    (session_date_et, cutoff_iso),
+                ).fetchone()[0]
+                or 0
+            )
+            chunk_rows_total = 0
+            chunks_total = 0
+            chunks_scanned = 0
+            chunk_read_errors = 0
+
             # Also read compressed `archive_gap_chunks` so migrated archives never report zero gaps.
             tbl = self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_gap_chunks'"
             ).fetchone()
             if tbl is not None:
                 import research_archive as _ra
+
+                cnt_row = self.conn.execute(
+                    """SELECT COUNT(*), COALESCE(SUM(record_count), 0)
+                         FROM archive_gap_chunks
+                        WHERE session_date_et = ?
+                          AND (min_created_at_utc IS NULL OR min_created_at_utc <= ?)""",
+                    (session_date_et, cutoff_iso),
+                ).fetchone()
+                chunks_total = int(cnt_row[0] or 0)
+                chunk_rows_total = int(cnt_row[1] or 0)
 
                 chunks = self.conn.execute(
                     """SELECT dataset, rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
@@ -1703,15 +1802,25 @@ class ResearchIndexReader:
                 total_chunk_kept = 0
                 for ch in chunks:
                     ds_name = str(ch["dataset"])
-                    cap_for_ds = 20 if ds_name in core_datasets else 50
-                    if per_ds_cnt.get(ds_name, 0) >= cap_for_ds and total_chunk_kept >= 50:
+                    is_core = ds_name in core_datasets
+                    if (is_core and per_ds_cnt.get(ds_name, 0) >= 20 and total_chunk_kept >= 50) or (
+                        not is_core and total_chunk_kept >= 50
+                    ):
                         continue
-                    path = self.root_dir / str(ch["rel_path"])
+                    chunks_scanned += 1
+                    rel_p = str(ch["rel_path"])
+                    path = self.root_dir / rel_p
                     if not path.is_file():
+                        chunk_read_errors += 1
+                        self.shard_errors.append(f"gap_chunk_missing:{rel_p}")
                         continue
                     try:
                         with _ra._open_chunk_text_read(path, str(ch["storage_format"])) as fh:
                             for raw_line in fh:
+                                if (is_core and per_ds_cnt.get(ds_name, 0) >= 20 and total_chunk_kept >= 50) or (
+                                    not is_core and total_chunk_kept >= 50
+                                ):
+                                    break
                                 line = raw_line.strip()
                                 if not line:
                                     continue
@@ -1728,7 +1837,7 @@ class ResearchIndexReader:
                                 if k in seen:
                                     continue
                                 g_ds = str(g.get("dataset") or "")
-                                if per_ds_cnt.get(g_ds, 0) < (20 if g_ds in core_datasets else 0) or total_chunk_kept < 50:
+                                if (g_ds in core_datasets and per_ds_cnt.get(g_ds, 0) < 20) or total_chunk_kept < 50:
                                     seen.add(k)
                                     out.append({
                                         "dataset": g.get("dataset"),
@@ -1742,13 +1851,40 @@ class ResearchIndexReader:
                                     })
                                     per_ds_cnt[g_ds] = per_ds_cnt.get(g_ds, 0) + 1
                                     total_chunk_kept += 1
-                    except Exception:
+                    except Exception as exc:
+                        chunk_read_errors += 1
+                        self.shard_errors.append(f"gap_chunk_error:{rel_p}:{type(exc).__name__}")
                         continue
             out.sort(key=lambda d: (str(d.pop("created_at_utc", "") or ""), str(d.get("dataset") or ""), str(d.get("window_start_utc") or "")))
             for item in out:
                 item.pop("created_at_utc", None)
+            confirmed_total = legacy_rows_total + chunk_rows_total
+            self.last_archive_gaps_summary = {
+                "sample_count": len(out),
+                "confirmed_total_gaps": confirmed_total,
+                "legacy_rows_total": legacy_rows_total,
+                "chunk_rows_total": chunk_rows_total,
+                "chunks_total": chunks_total,
+                "chunks_scanned": chunks_scanned,
+                "chunk_read_errors": chunk_read_errors,
+                "truncated": confirmed_total > len(out) or chunk_read_errors > 0,
+                "error": None,
+            }
             return out
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            err_txt = f"archive_gaps_query_error:{type(exc).__name__}:{str(exc)[:120]}"
+            self.shard_errors.append(err_txt)
+            self.last_archive_gaps_summary = {
+                "sample_count": 0,
+                "confirmed_total_gaps": None,
+                "legacy_rows_total": None,
+                "chunk_rows_total": None,
+                "chunks_total": None,
+                "chunks_scanned": 0,
+                "chunk_read_errors": 0,
+                "truncated": True,
+                "error": err_txt,
+            }
             return []
 
     def _count_shards_indexed(
@@ -2144,6 +2280,7 @@ def collect_session_snapshot(
         scan_cov = reader.engine_scan_coverage(session_date_et=session_date_et, cutoff_utc=cutoff_utc)
         stream_anomalies = reader.query_stream_anomalies(session_date_et=session_date_et, cutoff_utc=cutoff_utc)
         archive_gaps = reader.query_archive_gaps(session_date_et=session_date_et, cutoff_utc=cutoff_utc)
+        archive_gaps_summary = dict(reader.last_archive_gaps_summary)
         shard_errors = list(reader.shard_errors)
     finally:
         reader.close()
@@ -2210,6 +2347,7 @@ def collect_session_snapshot(
         "engine_coverage": engine_meta,
         "stream_anomalies": stream_anomalies,
         "archive_gaps": archive_gaps,
+        "archive_gaps_summary": archive_gaps_summary,
         "trades": trades,
         "warnings": warnings,
     }

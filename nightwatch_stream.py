@@ -1187,24 +1187,10 @@ class NightwatchStreamManager:
                     continue
                 if ch == "stock-trades" and "stock_trade_keys" not in self._status:
                     self._set_status(stock_trade_keys=sorted(payload.keys()))
-                raw_ts = None
-                for tk_key in ("traded_at", "as_of", "timestamp", "occurred_at", "trade_time", "ts", "at", "t"):
-                    val = payload.get(tk_key)
-                    if val not in (None, ""):
-                        raw_ts = val
-                        break
-                if raw_ts is None:
-                    for tk_key in ("traded_at", "as_of", "timestamp"):
-                        val = msg.get(tk_key)
-                        if val not in (None, ""):
-                            raw_ts = val
-                            break
-                ts_val = (
-                    raw_ts
-                    if (isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool))
-                    else (str(raw_ts).strip() if raw_ts not in (None, "") else None)
-                )
                 eff_ch = ch or "index-price"
+                ts_val, at, ts_err = _extract_price_event_ts(eff_ch, payload)
+                if ts_err == "conflicting_ts":
+                    self._set_status(conflicting_ts_count=int(self._status.get("conflicting_ts_count") or 0) + 1)
                 emit_tail = tail_cb is not None and (not self.keep_spx_pinned or (tk == "SPX" and eff_ch == "index-price"))
                 if emit_tail:
                     self._emit_tail_event({
@@ -1212,7 +1198,7 @@ class NightwatchStreamManager:
                         "channel": eff_ch,
                         "ticker": tk,
                         "raw_price": raw_p,
-                        "raw_ts": raw_ts,
+                        "raw_ts": ts_val,
                         "outer_mode": outer_mode,
                         "outer_quote_mode": msg.get("quote_mode"),
                         "inner_mode": payload.get("mode"),
@@ -1230,14 +1216,13 @@ class NightwatchStreamManager:
                 except (TypeError, ValueError):
                     continue
                 if math.isfinite(px) and px > 0 and not isinstance(raw_p, bool):
-                    at = _parse_iso_dt_opt(ts_val)
                     last = _parse_iso_dt_opt(latest_idx_ts or self._status.get("last_index_at"))
                     recenter_tk = "SPX" if self.keep_spx_pinned else self.active_ticker
-                    if (tk == recenter_tk and at is not None and (last is None or at >= last)
+                    if (tk == recenter_tk and ts_err is None and at is not None and (last is None or at >= last)
                             and 0 <= (received_at - at).total_seconds() <= 15):
                         self.update_center_spot(px)
                         latest_idx_ts = ts_val if isinstance(ts_val, str) else at.isoformat()
-                    self.on_index_price(tk, px, ts_val)
+                    self.on_index_price(tk, px, ts_val if ts_err is None else None)
             elif ch == "option-quotes" or (kind == "market" and (payload.get("contract_symbol") or payload.get("bid_usd") is not None)):
                 saw_quote = True
                 sym = str(payload.get("contract_symbol") or payload.get("symbol") or "").strip().upper()
@@ -1363,6 +1348,60 @@ def _epoch_to_dt_utc(val: float) -> datetime | None:
         return datetime.fromtimestamp(val, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def _extract_price_event_ts(channel: str, payload: dict[str, Any]) -> tuple[Any, datetime | None, str | None]:
+    """Extract and validate an in-payload event timestamp separated by channel.
+
+    Never falls back to outer message envelope timestamps, and rejects conflicting
+    timestamp fields within the same payload (> 1.0s apart or unparseable).
+    """
+    if channel == "stock-trades":
+        primary_keys = ("traded_at", "as_of", "timestamp", "occurred_at", "trade_time", "ts", "at", "t")
+        conflict_keys: tuple[str, ...] = ()
+    else:
+        primary_keys = ("as_of", "timestamp", "occurred_at", "ts")
+        conflict_keys = ("traded_at", "trade_time")
+
+    primary_present: list[tuple[str, Any]] = []
+    for k in primary_keys:
+        val = payload.get(k)
+        if val not in (None, ""):
+            primary_present.append((k, val))
+    if not primary_present:
+        return None, None, "missing_ts"
+
+    parsed_dts: list[datetime] = []
+    first_raw: Any = None
+    first_dt: datetime | None = None
+    for idx, (_k, raw) in enumerate(primary_present):
+        dt = _parse_iso_dt_opt(raw)
+        if dt is None:
+            return None, None, "conflicting_ts" if idx > 0 else "missing_ts"
+        parsed_dts.append(dt)
+        if idx == 0:
+            first_raw = (
+                raw
+                if (isinstance(raw, (int, float)) and not isinstance(raw, bool))
+                else str(raw).strip()
+            )
+            first_dt = dt
+
+    for k in conflict_keys:
+        val = payload.get(k)
+        if val not in (None, ""):
+            dt = _parse_iso_dt_opt(val)
+            if dt is None:
+                return None, None, "conflicting_ts"
+            parsed_dts.append(dt)
+
+    if len(parsed_dts) > 1:
+        ref = parsed_dts[0]
+        for other in parsed_dts[1:]:
+            if abs((other - ref).total_seconds()) > 1.0:
+                return None, None, "conflicting_ts"
+
+    return first_raw, first_dt, None
 
 
 def _parse_iso_dt_opt(raw: Any) -> datetime | None:

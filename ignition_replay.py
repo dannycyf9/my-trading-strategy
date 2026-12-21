@@ -22,68 +22,72 @@ def archive_rows(root, day, counts):
     prefix = ("SPXW" + day[2:].replace("-", "")).encode()
     idx_path = Path(root) / "research" / "index.sqlite3"
     indexed_datasets: set[str] = set()
-    if idx_path.is_file():
+    index_present = idx_path.is_file()
+    if index_present:
         try:
             conn = sqlite3.connect(f"{idx_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
             try:
                 tbls = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                if "shards" in tbls:
-                    cols = {str(c[1]) for c in conn.execute("PRAGMA table_info(shards)").fetchall()}
-                    has_mode = "index_mode" in cols
-                    has_st = "shard_tickers" in tbls
-                    for dataset in STREAMS:
-                        if has_mode and has_st:
-                            rows = conn.execute(
-                                """
-                                SELECT DISTINCT s.rel_path, COALESCE(s.storage_format, 'jsonl.gz') AS storage_format,
-                                       COALESCE(s.index_mode, 'record') AS index_mode
-                                  FROM shards s
-                                  LEFT JOIN shard_tickers st ON st.shard_id = s.shard_id
-                                 WHERE s.dataset = ? AND s.session_date_et = ?
-                                   AND s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')
-                                   AND (s.ticker = 'SPX' OR st.ticker = 'SPX')
-                                 ORDER BY s.min_event_at_utc ASC, s.shard_id ASC
-                                """,
-                                (dataset, day),
-                            ).fetchall()
-                        else:
-                            rows = conn.execute(
-                                """
-                                SELECT rel_path, 'jsonl.gz' AS storage_format, 'record' AS index_mode
-                                  FROM shards
-                                 WHERE dataset = ? AND session_date_et = ? AND ticker = 'SPX'
-                                   AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
-                                 ORDER BY min_event_at_utc ASC, shard_id ASC
-                                """,
-                                (dataset, day),
-                            ).fetchall()
-                        if rows:
-                            indexed_datasets.add(dataset)
-                        for rel_path, storage_fmt, index_mode in rows:
-                            file_path = Path(root) / "research" / str(rel_path)
-                            try:
-                                if index_mode == "chunk" or storage_fmt != "jsonl.gz":
-                                    envs = ra.read_chunk_envelopes(file_path, str(storage_fmt), ticker="SPX")
-                                    for row in envs:
-                                        if row.get("session_date_et") == day and row.get("ticker") == "SPX" and row.get("dataset") == dataset:
-                                            yield row
-                                else:
-                                    with gzip.open(file_path, "rb") as fh:
-                                        lines = fh.readlines()
-                                    for line in lines:
-                                        if dataset == "flow_ws_revision" and prefix not in line and not any(
-                                            token in line for token in (b'"bust"', b'"cancel', b'"is_busted":true', b'WITHDRAWN')
-                                        ):
-                                            continue
-                                        row = json.loads(line)
-                                        if row["session_date_et"] == day and row["ticker"] == "SPX" and row["dataset"] == dataset:
-                                            yield row
-                            except (OSError, EOFError, ValueError, KeyError, ra.ResearchArchiveError):
-                                counts["unreadable"] += 1
+                if "shards" not in tbls:
+                    counts["unreadable"] += 1
+                    return
+                cols = {str(c[1]) for c in conn.execute("PRAGMA table_info(shards)").fetchall()}
+                has_mode = "index_mode" in cols
+                has_st = "shard_tickers" in tbls
+                for dataset in STREAMS:
+                    if has_mode and has_st:
+                        rows = conn.execute(
+                            """
+                            SELECT DISTINCT s.rel_path, COALESCE(s.storage_format, 'jsonl.gz') AS storage_format,
+                                   COALESCE(s.index_mode, 'record') AS index_mode
+                              FROM shards s
+                              LEFT JOIN shard_tickers st ON st.shard_id = s.shard_id
+                             WHERE s.dataset = ? AND s.session_date_et = ?
+                               AND s.state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                               AND (s.ticker = 'SPX' OR st.ticker = 'SPX')
+                             ORDER BY s.min_event_at_utc ASC, s.shard_id ASC
+                            """,
+                            (dataset, day),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            """
+                            SELECT rel_path, 'jsonl.gz' AS storage_format, 'record' AS index_mode
+                              FROM shards
+                             WHERE dataset = ? AND session_date_et = ? AND ticker = 'SPX'
+                               AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                             ORDER BY min_event_at_utc ASC, shard_id ASC
+                            """,
+                            (dataset, day),
+                        ).fetchall()
+                    if rows:
+                        indexed_datasets.add(dataset)
+                    for rel_path, storage_fmt, index_mode in rows:
+                        file_path = Path(root) / "research" / str(rel_path)
+                        try:
+                            if index_mode == "chunk" or storage_fmt != "jsonl.gz":
+                                envs = ra.read_chunk_envelopes(file_path, str(storage_fmt), ticker="SPX")
+                                for row in envs:
+                                    if row.get("session_date_et") == day and row.get("ticker") == "SPX" and row.get("dataset") == dataset:
+                                        yield row
+                            else:
+                                with gzip.open(file_path, "rb") as fh:
+                                    lines = fh.readlines()
+                                for line in lines:
+                                    if dataset == "flow_ws_revision" and prefix not in line and not any(
+                                        token in line for token in (b'"bust"', b'"cancel', b'"is_busted":true', b'WITHDRAWN')
+                                    ):
+                                        continue
+                                    row = json.loads(line)
+                                    if row["session_date_et"] == day and row["ticker"] == "SPX" and row["dataset"] == dataset:
+                                        yield row
+                        except (OSError, EOFError, ValueError, KeyError, ra.ResearchArchiveError):
+                            counts["unreadable"] += 1
             finally:
                 conn.close()
         except sqlite3.Error:
             counts["unreadable"] += 1
+            return
 
     for dataset in STREAMS:
         if dataset in indexed_datasets:

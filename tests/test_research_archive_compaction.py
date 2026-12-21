@@ -1008,5 +1008,303 @@ class TestCodexReReviewRegressions(unittest.TestCase):
             self.assertNotIn("SCAN records", plan)
 
 
+class TestPostUpgradeCodexReviewRegressions(unittest.TestCase):
+    """Regressions for review/post-upgrade-codex-review-2026-12-21.md (P1 #2, P1 #3, P2 #1-#3, replay)."""
+
+    def test_p1_2_sigterm_graceful_shutdown_drains_queued_record(self) -> None:
+        import signal
+        import subprocess
+        import sys
+        import time as pytime
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "research"
+            script = (
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "import research_archive as ra\n"
+                "arch, tap = ra.create_engine_archive_tap('test_eng', root_dir=Path(sys.argv[1]), flush_interval_seconds=5.0)\n"
+                "ok = True\n"
+                "with ra.install_graceful_shutdown_handlers() as st:\n"
+                "    try:\n"
+                "        tap.tap_record(record_key='obs:1', dataset='flow_exit_observation', session_date_et='2026-12-22', "
+                "ticker='NVDA', event_at_utc='2026-12-22T15:00:00+00:00', payload={'position_id': 'p1'})\n"
+                "        print('ENQUEUED', flush=True)\n"
+                "        time.sleep(10)\n"
+                "    except ra.GracefulShutdown:\n"
+                "        pass\n"
+                "    finally:\n"
+                "        st.begin_cleanup()\n"
+                "        ok = tap.close(timeout=10.0)\n"
+                "        arch.close()\n"
+                "raise SystemExit(0 if ok else 3)\n"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", script, str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=str(Path(__file__).resolve().parents[1]),
+            )
+            try:
+                line = proc.stdout.readline().strip() if proc.stdout else ""
+                err_txt = ""
+                if line != "ENQUEUED":
+                    proc.wait(timeout=5)
+                    err_txt = proc.stderr.read() if proc.stderr else ""
+                self.assertEqual(line, "ENQUEUED", msg=err_txt)
+                pytime.sleep(0.1)
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=10)
+                self.assertEqual(rc, 0, msg=proc.stderr.read() if proc.stderr else "")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            self.assertEqual(list((root / "locks").glob("tap_active_*.json")), [])
+            with closing(ra.ResearchArchive(root, read_only=True)) as arch:
+                recs = arch.read_latest_records(dataset="flow_exit_observation", session_date_et="2026-12-22")
+                self.assertEqual(len(recs), 1)
+                self.assertEqual(recs[0]["payload"]["position_id"], "p1")
+
+    def test_p1_2_tap_close_timeout_and_dead_marker_recovery(self) -> None:
+        import fcntl
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "research"
+            arch = ra.ResearchArchive(root)
+            tap = ra.AsyncArchiveTap(arch, flush_interval_seconds=0.05)
+            # Hold the per-day session_ver lock externally so the worker cannot complete append_records.
+            lock_path = arch.locks_dir / "session_ver_2026-12-22.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a+") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                tap.tap_record(
+                    record_key="obs:lock",
+                    dataset="flow_exit_observation",
+                    session_date_et="2026-12-22",
+                    ticker="NVDA",
+                    event_at_utc="2026-12-22T15:00:00+00:00",
+                    payload={"p": 1},
+                )
+                import time as pytime
+                pytime.sleep(0.12)
+                ok = tap.close(timeout=0.25)
+                self.assertFalse(ok)
+                self.assertTrue(tap.close_timed_out)
+                with self.assertRaises(ra.ResearchArchiveError):
+                    tap.close(timeout=0.05, raise_on_timeout=True)
+                markers = list((root / "locks").glob("tap_active_*.json"))
+                self.assertEqual(len(markers), 1)
+                meta = json.loads(markers[0].read_text(encoding="utf-8"))
+                self.assertEqual(meta["status"], "CLOSE_TIMEOUT")
+            # Wait briefly for worker to release cleanly, then verify dead-marker recovery writes UNCLEAN_SHUTDOWN gap
+            tap._worker.join(timeout=5.0)
+            rec = arch.recover_orphans()
+            self.assertGreaterEqual(rec["incomplete_taps"]["recovered_markers"], 1)
+            self.assertGreaterEqual(rec["incomplete_taps"]["gaps_recorded"], 1)
+            gap_row = arch.conn.execute(
+                "SELECT gap_kind, dataset, session_date_et FROM archive_gaps WHERE gap_kind='UNCLEAN_SHUTDOWN'"
+            ).fetchone()
+            self.assertIsNotNone(gap_row)
+            arch.close()
+
+            # Simulate hard-killed dead PID marker
+            arch2 = ra.ResearchArchive(root)
+            dead_mp = root / "locks" / "tap_active_999999_deadbeef.json"
+            dead_mp.write_text(
+                json.dumps({
+                    "pid": 999999,
+                    "status": "ACTIVE",
+                    "started_at_utc": "2026-12-22T14:30:00+00:00",
+                    "last_activity_utc": "2026-12-22T15:05:00+00:00",
+                    "sessions": {"2026-12-22": ["flow_exit_observation"]},
+                }),
+                encoding="utf-8",
+            )
+            res2 = arch2.recover_incomplete_taps()
+            self.assertEqual(res2["recovered_markers"], 1)
+            self.assertFalse(dead_mp.exists())
+            arch2.close()
+            _ = os.getpid()
+
+    def test_p1_3_missing_complete_chunk_fails_closed_and_withdrawn_hides_prior(self) -> None:
+        day = "2026-12-22"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "research"
+            with closing(ra.ResearchArchive(root)) as arch:
+                arch.append_records([{
+                    "record_key": "k:1", "dataset": "flow_exit_observation", "session_date_et": day,
+                    "ticker": "NVDA", "event_at_utc": f"{day}T15:00:00+00:00",
+                    "received_at_utc": f"{day}T15:00:00+00:00", "payload": {"v": 1},
+                }])
+                arch.append_records([{
+                    "record_key": "k:1", "dataset": "flow_exit_observation", "session_date_et": day,
+                    "ticker": "NVDA", "event_at_utc": f"{day}T15:00:01+00:00",
+                    "received_at_utc": f"{day}T15:00:01+00:00", "payload": {"v": 2},
+                }])
+                v2_rel = arch.conn.execute(
+                    "SELECT rel_path FROM shards WHERE dataset='flow_exit_observation' ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()[0]
+                (root / str(v2_rel)).unlink()
+
+                # read_latest_records must fail closed (NOT silently return v1)
+                with self.assertRaises(ra.ResearchArchiveError):
+                    arch.read_latest_records(dataset="flow_exit_observation", session_date_et=day, latest_only=True)
+
+                # Subsequent write must also fail closed even though v2 was already in synced_shards
+                with self.assertRaises(ra.ResearchArchiveError):
+                    arch.append_records([{
+                        "record_key": "k:1", "dataset": "flow_exit_observation", "session_date_et": day,
+                        "ticker": "NVDA", "event_at_utc": f"{day}T15:00:02+00:00",
+                        "received_at_utc": f"{day}T15:00:02+00:00", "payload": {"v": 3},
+                    }])
+
+            # WITHDRAWN ordering in ResearchIndexReader: v4 WITHDRAWN hides v3 when visible <= cutoff
+            wroot = Path(td) / "withdrawn"
+            with closing(ra.ResearchArchive(wroot)) as arch:
+                arch.append_records([{
+                    "record_key": "f:1", "dataset": "flow_ws_revision", "session_date_et": day,
+                    "ticker": "SPX", "event_at_utc": f"{day}T15:00:00+00:00",
+                    "received_at_utc": f"{day}T15:00:00+00:00",
+                    "payload": {"price": 1.0, "available_at": f"{day}T15:00:00+00:00"},
+                }])
+                arch.append_records([{
+                    "record_key": "f:1", "dataset": "flow_ws_revision", "session_date_et": day,
+                    "ticker": "SPX", "event_at_utc": f"{day}T15:00:05+00:00",
+                    "received_at_utc": f"{day}T15:00:05+00:00",
+                    "payload": {"price": 1.0, "revision_status": "WITHDRAWN", "available_at": f"{day}T15:00:05+00:00"},
+                }])
+            with closing(ResearchIndexReader(wroot)) as reader:
+                # Cutoff BEFORE withdrawal -> v3 visible
+                r_before = reader.query_records(
+                    dataset="flow_ws_revision", session_date_et=day,
+                    cutoff_utc=datetime(2026, 12, 22, 15, 0, 2, tzinfo=UTC), latest_only=True,
+                )
+                self.assertEqual(len(r_before), 1)
+                # Cutoff AFTER withdrawal -> latest_only hides v3!
+                r_after = reader.query_records(
+                    dataset="flow_ws_revision", session_date_et=day,
+                    cutoff_utc=datetime(2026, 12, 22, 15, 0, 10, tzinfo=UTC), latest_only=True,
+                )
+                self.assertEqual(r_after, [])
+                # Explicit full revision stream retains both revisions
+                r_all = reader.query_records(
+                    dataset="flow_ws_revision", session_date_et=day,
+                    cutoff_utc=datetime(2026, 12, 22, 15, 0, 10, tzinfo=UTC),
+                    latest_only=False, include_withdrawn=True,
+                )
+                self.assertEqual(len(r_all), 2)
+
+    def test_p2_stream_health_unknown_heartbeat_gaps_gap_summary_discrete_and_replay(self) -> None:
+        from collections import Counter
+        import ignition_replay
+
+        day = "2026-12-22"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "research"
+            with closing(ra.ResearchArchive(root)) as arch:
+                # Mid-window and tail heartbeat gaps
+                arch.record_stream_health(
+                    recorded_at_utc=f"{day}T15:00:00+00:00", session_date_et=day,
+                    stream_kind="market_and_flow", status="market=CONNECTED|flow=CONNECTED", active_ticker="SPX",
+                )
+                arch.record_stream_health(
+                    recorded_at_utc=f"{day}T15:03:00+00:00", session_date_et=day,
+                    stream_kind="market_and_flow", status="market=CONNECTED|flow=CONNECTED", active_ticker="SPX",
+                )
+            with closing(ResearchIndexReader(root)) as reader:
+                anoms = reader.query_stream_anomalies_window(
+                    session_date_et=day,
+                    start_utc=datetime(2026, 12, 22, 15, 0, 0, tzinfo=UTC),
+                    end_utc=datetime(2026, 12, 22, 15, 6, 0, tzinfo=UTC),
+                    cutoff_utc=datetime(2026, 12, 22, 16, 0, 0, tzinfo=UTC),
+                    max_heartbeat_gap_seconds=60.0,
+                )
+                stale = [a for a in anoms if a["status"] == "HEARTBEAT_STALE"]
+                self.assertGreaterEqual(len(stale), 2)
+
+            # Drop stream_health table -> must return STREAM_HEALTH_UNKNOWN, never []
+            with closing(sqlite3.connect(str(root / "index.sqlite3"))) as c:
+                c.execute("DROP TABLE stream_health")
+                c.commit()
+            with closing(ResearchIndexReader(root)) as reader:
+                anoms_err = reader.query_stream_anomalies_window(
+                    session_date_et=day,
+                    start_utc=datetime(2026, 12, 22, 15, 0, 0, tzinfo=UTC),
+                    end_utc=datetime(2026, 12, 22, 15, 5, 0, tzinfo=UTC),
+                    cutoff_utc=datetime(2026, 12, 22, 16, 0, 0, tzinfo=UTC),
+                )
+                self.assertTrue(any(a["status"] == "STREAM_HEALTH_UNKNOWN" for a in anoms_err))
+                self.assertTrue(reader.shard_errors)
+
+            # P2 #3: discrete drop intervals do NOT bridge :05 and :45 into :25
+            droot = Path(td) / "drops"
+            with closing(ra.ResearchArchive(droot)) as arch:
+                tap = ra.AsyncArchiveTap(arch, flush_interval_seconds=5.0)
+                tap._note_loss("ws_option_quote", {"dataset": "ws_option_quote", "session_date_et": day, "ticker": "SPXW1", "event_at_utc": f"{day}T15:00:05+00:00"}, "QUEUE_DROP")
+                tap._note_loss("ws_option_quote", {"dataset": "ws_option_quote", "session_date_et": day, "ticker": "SPXW1", "event_at_utc": f"{day}T15:00:06+00:00"}, "QUEUE_DROP")
+                tap._note_loss("ws_option_quote", {"dataset": "ws_option_quote", "session_date_et": day, "ticker": "SPXW1", "event_at_utc": f"{day}T15:00:45+00:00"}, "QUEUE_DROP")
+                tap.close(timeout=5.0)
+            with closing(ResearchIndexReader(droot)) as reader:
+                self.assertTrue(reader.has_archive_gap_in_window(
+                    dataset="ws_option_quote", session_date_et=day,
+                    start_utc=datetime(2026, 12, 22, 15, 0, 4, tzinfo=UTC),
+                    end_utc=datetime(2026, 12, 22, 15, 0, 7, tzinfo=UTC),
+                    cutoff_utc=datetime(2026, 12, 22, 16, 0, 0, tzinfo=UTC),
+                ))
+                self.assertFalse(reader.has_archive_gap_in_window(
+                    dataset="ws_option_quote", session_date_et=day,
+                    start_utc=datetime(2026, 12, 22, 15, 0, 20, tzinfo=UTC),
+                    end_utc=datetime(2026, 12, 22, 15, 0, 30, tzinfo=UTC),
+                    cutoff_utc=datetime(2026, 12, 22, 16, 0, 0, tzinfo=UTC),
+                ))
+
+            # P2 #2: query_archive_gaps reports confirmed totals separately and surfaces missing chunk errors
+            groot = Path(td) / "gaps"
+            with closing(ra.ResearchArchive(groot)) as arch:
+                arch.conn.execute(
+                    """INSERT INTO archive_gap_chunks (
+                        chunk_id, session_date_et, dataset, rel_path, storage_format, record_count,
+                        min_window_start_utc, max_window_end_utc, min_created_at_utc, max_created_at_utc,
+                        sha256, byte_size, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ("gc_missing", day, "ws_option_quote", "gap_chunks/missing.jsonl.zst", "jsonl.zst", 123,
+                     f"{day}T15:00:00+00:00", f"{day}T15:01:00+00:00",
+                     f"{day}T15:00:00+00:00", f"{day}T15:01:00+00:00", "deadbeef", 0, f"{day}T15:01:00+00:00"),
+                )
+                arch.conn.commit()
+            with closing(ResearchIndexReader(groot)) as reader:
+                gaps = reader.query_archive_gaps(session_date_et=day, cutoff_utc=datetime(2026, 12, 22, 16, 0, 0, tzinfo=UTC))
+                self.assertEqual(gaps, [])
+                summ = reader.last_archive_gaps_summary
+                self.assertEqual(summ["confirmed_total_gaps"], 123)
+                self.assertEqual(summ["sample_count"], 0)
+                self.assertEqual(summ["chunk_read_errors"], 1)
+                self.assertTrue(reader.shard_errors)
+
+            # ignition_replay: corrupt index.sqlite3 must increment unreadable and NOT fall back to legacy shards
+            iroot = Path(td) / "state_ign"
+            res_dir = iroot / "research"
+            legacy_dir = res_dir / "shards" / "pulse_index_tick" / day / "SPX"
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            with gzip.open(legacy_dir / "legacy.jsonl.gz", "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "session_date_et": day, "ticker": "SPX", "dataset": "pulse_index_tick",
+                    "event_at_utc": f"{day}T15:00:00+00:00", "received_at_utc": f"{day}T15:00:00+00:00",
+                    "payload": {"price": 7000.0},
+                }) + "\n")
+            (res_dir / "index.sqlite3").write_bytes(b"not a sqlite database")
+            cnts: Counter[str] = Counter()
+            rows = list(ignition_replay.archive_rows(iroot, day, cnts))
+            self.assertEqual(rows, [])
+            self.assertEqual(cnts["unreadable"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

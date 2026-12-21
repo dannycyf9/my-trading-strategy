@@ -2364,9 +2364,7 @@ class PulseDeskService:
                 and 0.0 <= (now_ts - self._last_stream_health_ts) < 60.0
             ):
                 return
-            self._last_stream_health_key = key
-            self._last_stream_health_ts = now_ts
-            self.archive_tap.tap_stream_health(
+            queued = self.archive_tap.tap_stream_health(
                 recorded_at_utc=now_dt.astimezone(timezone.utc).isoformat(),
                 session_date_et=self.session_date_et,
                 stream_kind="market_and_flow",
@@ -2376,6 +2374,9 @@ class PulseDeskService:
                 error_text=err_txt,
                 metadata=dict(status),
             )
+            if queued:
+                self._last_stream_health_key = key
+                self._last_stream_health_ts = now_ts
 
     def _maybe_refresh_sibling_bars(self, now: datetime) -> None:
         """Persist closed WS minutes and background multi-ticker 1m bars outside tick callbacks. No REST fallback."""
@@ -4415,11 +4416,12 @@ def main() -> int:
         service.store.close()
         if service.low_freq_cache is not None:
             service.low_freq_cache.close()
+        tap_ok = True
         if research_tap is not None:
-            research_tap.close()
+            tap_ok = research_tap.close(timeout=20.0)
         if research_arch is not None:
             research_arch.close()
-    return 0
+    return 0 if tap_ok else 3
 
 
 if __name__ == "__main__":

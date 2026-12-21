@@ -963,4 +963,7 @@ def investigate_session_snapshot(snapshot: dict[str, Any], *, state_dir: Path | 
         "warnings": all_warnings,
         "stream_anomalies_count": len(snapshot["stream_anomalies"]),
         "archive_gaps_count": len(snapshot["archive_gaps"]),
+        "archive_gaps_sample_count": (snapshot.get("archive_gaps_summary") or {}).get("sample_count", len(snapshot["archive_gaps"])),
+        "archive_gaps_confirmed_total": (snapshot.get("archive_gaps_summary") or {}).get("confirmed_total_gaps"),
+        "archive_gaps_read_errors": (snapshot.get("archive_gaps_summary") or {}).get("chunk_read_errors", 0),
     }

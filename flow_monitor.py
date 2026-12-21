@@ -1352,7 +1352,9 @@ def main() -> int:
         book = None
         research_arch = None
         research_tap = None
-        try:
+        tap_close_ok = True
+        with ra.install_graceful_shutdown_handlers() as shutdown_state:
+          try:
             client = NightwatchClient(min_interval_seconds=1.5)
             discover = client.discover()
             remaining = assert_discover(discover)
@@ -1545,9 +1547,12 @@ def main() -> int:
                     except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
                         print(json.dumps({"discord": "FAILED", "channel": "report", "reason": str(exc)}),
                               file=sys.stderr)
+            except ra.GracefulShutdown:
+                print(json.dumps({"status": "GRACEFUL_SHUTDOWN", "signal": shutdown_state.requested_signal}), flush=True)
             finally:
+                shutdown_state.begin_cleanup()
                 if research_tap is not None:
-                    research_tap.close()
+                    tap_close_ok = research_tap.close(timeout=20.0) and tap_close_ok
                     research_tap = None
                 if research_arch is not None:
                     research_arch.close()
@@ -1555,7 +1560,7 @@ def main() -> int:
                 if book is not None:
                     book.close()
                     book = None
-        except (NightwatchError, DataUnavailable, FlowBookError) as exc:
+          except (NightwatchError, DataUnavailable, FlowBookError) as exc:
             print(json.dumps({"status": "STARTUP_FAILURE", "reason": str(exc)}), file=sys.stderr)
             if args.discord:
                 _safe_deliver({
@@ -1566,9 +1571,12 @@ def main() -> int:
                     "reason": str(exc),
                 }, channel="ops")
             return 2
-        finally:
+          except ra.GracefulShutdown:
+            print(json.dumps({"status": "GRACEFUL_SHUTDOWN", "signal": shutdown_state.requested_signal}), flush=True)
+          finally:
+            shutdown_state.begin_cleanup()
             if research_tap is not None:
-                research_tap.close()
+                tap_close_ok = research_tap.close(timeout=20.0) and tap_close_ok
                 research_tap = None
             if research_arch is not None:
                 research_arch.close()
@@ -1576,7 +1584,7 @@ def main() -> int:
             if book is not None:
                 book.close()
                 book = None
-    return 0
+    return 0 if tap_close_ok else 3
 
 
 if __name__ == "__main__":

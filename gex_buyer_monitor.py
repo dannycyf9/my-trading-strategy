@@ -769,7 +769,9 @@ def main() -> int:
 
             _check_quota(remaining)
             miss_streaks: dict[str, int] = {}
-            try:
+            tap_close_ok = True
+            with ra.install_graceful_shutdown_handlers() as shutdown_state:
+              try:
                 while True:
                     now = datetime.now(timezone.utc)
                     et = now.astimezone(ET)
@@ -858,14 +860,19 @@ def main() -> int:
                     except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
                         print(json.dumps({"discord": "FAILED", "channel": "report", "reason": str(exc)}),
                               file=sys.stderr)
-            finally:
+              except ra.GracefulShutdown:
+                print(json.dumps({"status": "GRACEFUL_SHUTDOWN", "signal": shutdown_state.requested_signal}), flush=True)
+              finally:
+                shutdown_state.begin_cleanup()
                 if research_tap is not None:
-                    research_tap.close()
+                    tap_close_ok = research_tap.close(timeout=20.0)
                 if research_arch is not None:
                     research_arch.close()
                 store.close()
                 if book:
                     book.close()
+            if not tap_close_ok:
+                return 3
         except (NightwatchError, DataUnavailable, BuyerDataError) as exc:
             print(json.dumps({"status": "STARTUP_FAILURE", "reason": str(exc)}), file=sys.stderr)
             if args.discord:

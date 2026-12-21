@@ -25,6 +25,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 import threading
@@ -372,6 +373,7 @@ class ResearchArchive:
         self.session_versions_dir = self.root_dir / "session_versions"
         self.gap_chunks_dir = self.root_dir / "gap_chunks"
         self.index_path = self.root_dir / "index.sqlite3"
+        self.read_only = bool(read_only)
         self.chunk_format = _resolve_chunk_format(chunk_format) if chunk_format is not None else DEFAULT_CHUNK_FORMAT
         if read_only:
             self._lock = threading.RLock()
@@ -796,11 +798,12 @@ class ResearchArchive:
         ).fetchall()
         for ch in all_chunks:
             sid = str(ch["shard_id"])
-            if sid in already_synced:
-                continue
             path = self.root_dir / str(ch["rel_path"])
             if not path.is_file():
-                raise ResearchArchiveError(f"Missing COMPLETE chunk shard during version sync: {path}")
+                prefix = f"Missing COMPLETE chunk shard (synced={sid})" if sid in already_synced else "Missing COMPLETE chunk shard during version sync"
+                raise ResearchArchiveError(f"{prefix}: {path}")
+            if sid in already_synced:
+                continue
             try:
                 envs = read_chunk_envelopes(path, str(ch["storage_format"]))
             except (OSError, EOFError, ValueError, gzip.BadGzipFile, ResearchArchiveError) as exc:
@@ -980,14 +983,96 @@ class ResearchArchive:
                         if indexed_cnt > 0:
                             self.conn.execute("DELETE FROM records WHERE shard_id = ?", (shard_id,))
 
+        tap_recovery = self.recover_incomplete_taps(now=now)
         return {
             "quarantined_tmp": quarantined_tmp,
             "recovered_complete": recovered_complete,
             "aborted_shards": aborted_shards,
             "skipped_active_locks": skipped_active_locks,
+            "incomplete_taps": tap_recovery,
             "lease_grace_seconds": lease_grace_seconds,
             "checked_at_utc": ts,
         }
+
+    def recover_incomplete_taps(self, *, now: datetime | None = None) -> dict[str, int]:
+        """Convert dead/timed-out `tap_active_*.json` markers into explicit UNCLEAN_SHUTDOWN gaps."""
+        locks_dir = self.root_dir / "locks"
+        if self.read_only or not locks_dir.is_dir():
+            return {"recovered_markers": 0, "gaps_recorded": 0}
+        ts_now = _iso_utc(now)
+        recovered_markers = 0
+        gaps_recorded = 0
+        for marker_path in sorted(locks_dir.glob("tap_active_*.json")):
+            try:
+                meta = json.loads(marker_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            pid = meta.get("pid")
+            status = str(meta.get("status") or "ACTIVE")
+            is_dead = False
+            if isinstance(pid, int) and pid > 0:
+                if pid == os.getpid():
+                    is_dead = status == "CLOSE_TIMEOUT"
+                else:
+                    try:
+                        os.kill(pid, 0)
+                        is_dead = status == "CLOSE_TIMEOUT"
+                    except ProcessLookupError:
+                        is_dead = True
+                    except PermissionError:
+                        is_dead = False
+            else:
+                is_dead = True
+            if not is_dead:
+                continue
+
+            started = str(meta.get("started_at_utc") or ts_now)
+            ended = str(meta.get("closed_at_utc") or meta.get("last_activity_utc") or ts_now)
+            if ended < started:
+                ended = started
+            sessions = meta.get("sessions")
+            notes = f"unclean_tap_shutdown_unknown_tail_interval;status={status};pid={pid}"
+            if isinstance(sessions, dict) and sessions:
+                for sd, ds_list in sorted(sessions.items()):
+                    datasets = ds_list if isinstance(ds_list, list) and ds_list else ["*"]
+                    for ds in datasets:
+                        self.record_gap(
+                            gap_id=f"unclean_shutdown:{ds}:{sd}:{marker_path.stem}",
+                            session_date_et=str(sd),
+                            dataset=str(ds),
+                            ticker="*",
+                            gap_kind="UNCLEAN_SHUTDOWN",
+                            window_start_utc=started,
+                            window_end_utc=ended,
+                            status="OPEN",
+                            notes=notes,
+                            now=now,
+                        )
+                        gaps_recorded += 1
+            else:
+                started_dt = _parse_iso_dt(started)
+                sd = started_dt.astimezone(ET).date().isoformat() if started_dt else "UNKNOWN"
+                self.record_gap(
+                    gap_id=f"unclean_shutdown:*:{sd}:{marker_path.stem}",
+                    session_date_et=sd,
+                    dataset="*",
+                    ticker="*",
+                    gap_kind="UNCLEAN_SHUTDOWN",
+                    window_start_utc=started,
+                    window_end_utc=ended,
+                    status="OPEN",
+                    notes=notes,
+                    now=now,
+                )
+                gaps_recorded += 1
+            try:
+                marker_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            recovered_markers += 1
+        return {"recovered_markers": recovered_markers, "gaps_recorded": gaps_recorded}
 
     def append_records(
         self,
@@ -1433,7 +1518,7 @@ class ResearchArchive:
             for crow in chunk_rows:
                 path = self.root_dir / str(crow["rel_path"])
                 if not path.is_file():
-                    continue
+                    raise ResearchArchiveError(f"Missing COMPLETE chunk shard: {path}")
                 out.extend(read_chunk_envelopes(path, str(crow["storage_format"]), ticker=want_tk))
 
         if latest_only:
@@ -1635,8 +1720,53 @@ class ResearchArchive:
                 )
 
 
+class GracefulShutdown(BaseException):
+    """Raised on SIGTERM/SIGINT so monitor loops run finally cleanup and flush archive taps."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"received signal {signum}")
+        self.signum = signum
+
+
+class _GracefulShutdownState:
+    def __init__(self) -> None:
+        self.requested_signal: int | None = None
+        self._in_cleanup = False
+
+    def begin_cleanup(self) -> None:
+        self._in_cleanup = True
+
+
+@contextmanager
+def install_graceful_shutdown_handlers() -> Iterator[_GracefulShutdownState]:
+    """Install SIGTERM/SIGINT handlers on the main thread that raise GracefulShutdown once."""
+    state = _GracefulShutdownState()
+    if threading.current_thread() is not threading.main_thread():
+        yield state
+        return
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+
+    def _handler(signum: int, _frame: Any) -> None:
+        state.requested_signal = signum
+        if state._in_cleanup:
+            return
+        raise GracefulShutdown(signum)
+
+    signal.signal(signal.SIGTERM, _handler)
+    signal.signal(signal.SIGINT, _handler)
+    try:
+        yield state
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
 class AsyncArchiveTap:
     """Bounded non-blocking queue writer that taps live engine artifacts passively."""
+
+    _DROP_COALESCE_SECONDS = 5.0
+    _MAX_DISCRETE_DROP_INTERVALS = 64
 
     def __init__(
         self,
@@ -1657,7 +1787,20 @@ class AsyncArchiveTap:
         self._idle_cond = threading.Condition()
         self._in_flight = 0
         self._drop_lock = threading.Lock()
-        self._drop_agg: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self._drop_agg: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+        self._marker_lock = threading.Lock()
+        self._marker_sessions: dict[str, set[str]] = {}
+        self._marker_started_utc = _iso_utc()
+        self._marker_path: Path | None = None
+        if not getattr(archive, "read_only", False):
+            locks_dir = archive.root_dir / "locks"
+            try:
+                locks_dir.mkdir(parents=True, exist_ok=True)
+                self._marker_path = locks_dir / f"tap_active_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+                self._write_marker(status="ACTIVE")
+            except OSError:
+                self._marker_path = None
+        self.close_timed_out = False
         self.dropped_full_count = 0
         self.error_count = 0
         self.last_error: str | None = None
@@ -1665,11 +1808,50 @@ class AsyncArchiveTap:
         self._worker = threading.Thread(target=self._run, name="research-archive-tap", daemon=True)
         self._worker.start()
 
+    def _write_marker(self, *, status: str, extra: dict[str, Any] | None = None) -> None:
+        mp = self._marker_path
+        if mp is None:
+            return
+        doc: dict[str, Any] = {
+            "pid": os.getpid(),
+            "status": status,
+            "started_at_utc": self._marker_started_utc,
+            "last_activity_utc": _iso_utc(),
+            "sessions": {sd: sorted(dss) for sd, dss in sorted(self._marker_sessions.items())},
+        }
+        if extra:
+            doc.update(extra)
+        tmp = mp.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, mp)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _track_marker_session(self, kind: str, data: dict[str, Any]) -> None:
+        if self._marker_path is None:
+            return
+        sd = str(data.get("session_date_et") or "").strip()
+        ds = str(data.get("dataset") or kind).strip()
+        if not sd:
+            return
+        with self._marker_lock:
+            dss = self._marker_sessions.setdefault(sd, set())
+            if ds and ds not in dss:
+                dss.add(ds)
+                self._write_marker(status="ACTIVE")
+
     def _enqueue(self, kind: str, data: dict[str, Any]) -> bool:
         if self._stop_event.is_set():
             return False
+        self._track_marker_session(kind, data)
         try:
             with self._idle_cond:
+                if self._stop_event.is_set():
+                    return False
                 self._queue.put_nowait((kind, data))
                 self._in_flight += 1
             return True
@@ -1682,15 +1864,50 @@ class AsyncArchiveTap:
             self.last_error = str(exc)[:200]
             return False
 
-    def _note_loss(self, kind, data, reason, *, end=None, count=1):
+    def _note_loss(self, kind, data, reason, *, end=None, count=1, conservative=False):
         key = (str(data.get("dataset") or kind), str(data.get("session_date_et") or "UNKNOWN"),
                str(data.get("ticker") or "UNKNOWN").upper(), reason)
         stamp = str(data.get("event_at_utc") or data.get("decided_at_utc") or data.get("recorded_at_utc") or _iso_utc())
+        end_stamp = str(end or stamp)
+        if end_stamp < stamp:
+            end_stamp = stamp
+        s_dt = _parse_iso_dt(stamp)
+        e_dt = _parse_iso_dt(end_stamp)
         with self._drop_lock:
-            bucket = self._drop_agg.setdefault(key, {"count": 0, "start_utc": stamp, "end_utc": stamp})
-            bucket["count"] += count
-            bucket["start_utc"] = min(stamp, bucket["start_utc"])
-            bucket["end_utc"] = max(end or stamp, bucket["end_utc"])
+            buckets = self._drop_agg.setdefault(key, [])
+            merged = False
+            if not conservative and s_dt is not None and e_dt is not None:
+                for b in buckets:
+                    bs_dt = _parse_iso_dt(b["start_utc"])
+                    be_dt = _parse_iso_dt(b["end_utc"])
+                    if bs_dt is None or be_dt is None:
+                        continue
+                    # Merge only when within _DROP_COALESCE_SECONDS of an existing interval.
+                    if s_dt <= be_dt + timedelta(seconds=self._DROP_COALESCE_SECONDS) and e_dt >= bs_dt - timedelta(seconds=self._DROP_COALESCE_SECONDS):
+                        b["count"] += int(count)
+                        if stamp < b["start_utc"]:
+                            b["start_utc"] = stamp
+                        if end_stamp > b["end_utc"]:
+                            b["end_utc"] = end_stamp
+                        merged = True
+                        break
+            if not merged:
+                if len(buckets) < self._MAX_DISCRETE_DROP_INTERVALS:
+                    buckets.append({
+                        "count": int(count),
+                        "start_utc": stamp,
+                        "end_utc": end_stamp,
+                        "conservative": bool(conservative),
+                    })
+                else:
+                    # Coalesce overflow conservatively and flag explicitly.
+                    b = buckets[-1]
+                    b["count"] += int(count)
+                    if stamp < b["start_utc"]:
+                        b["start_utc"] = stamp
+                    if end_stamp > b["end_utc"]:
+                        b["end_utc"] = end_stamp
+                    b["conservative"] = True
 
     def _write_failure(self, exc):
         self.error_count += 1
@@ -1704,25 +1921,35 @@ class AsyncArchiveTap:
                 return
             items = list(self._drop_agg.items())
             self._drop_agg.clear()
-        for (ds, sd, tk, reason), info in items:
-            try:
-                self.archive.record_gap(
-                    gap_id=f"{reason.lower()}:{ds}:{sd}:{tk}:{info['start_utc']}",
-                    session_date_et=sd,
-                    dataset=ds,
-                    ticker=tk,
-                    gap_kind=reason,
-                    window_start_utc=info["start_utc"],
-                    window_end_utc=info["end_utc"],
-                    status="OPEN",
-                    notes=f"lost_count={info['count']}",
-                    lost_count=int(info["count"]),
-                    accumulate=True,
-                )
-            except Exception as exc:
-                self._write_failure(exc)
-                self._note_loss(ds, {"session_date_et": sd, "ticker": tk, "event_at_utc": info["start_utc"]},
-                                reason, end=info["end_utc"], count=info["count"])
+        for (ds, sd, tk, reason), intervals in items:
+            for info in intervals:
+                notes = f"lost_count={info['count']}"
+                if info.get("conservative"):
+                    notes += ";conservative_span=1"
+                try:
+                    self.archive.record_gap(
+                        gap_id=f"{reason.lower()}:{ds}:{sd}:{tk}:{info['start_utc']}",
+                        session_date_et=sd,
+                        dataset=ds,
+                        ticker=tk,
+                        gap_kind=reason,
+                        window_start_utc=info["start_utc"],
+                        window_end_utc=info["end_utc"],
+                        status="OPEN",
+                        notes=notes,
+                        lost_count=int(info["count"]),
+                        accumulate=True,
+                    )
+                except Exception as exc:
+                    self._write_failure(exc)
+                    self._note_loss(
+                        ds,
+                        {"session_date_et": sd, "ticker": tk, "event_at_utc": info["start_utc"]},
+                        reason,
+                        end=info["end_utc"],
+                        count=info["count"],
+                        conservative=bool(info.get("conservative")),
+                    )
 
     def tap_record(
         self,
@@ -1816,17 +2043,72 @@ class AsyncArchiveTap:
         self._drain_drop_gaps()
         return True
 
-    def close(self, timeout: float = 5.0) -> None:
-        self._flush_event.set()
-        self.flush(timeout=timeout)
+    def close(self, timeout: float = 20.0, *, raise_on_timeout: bool = False) -> bool:
+        """Stop accepting new items, drain queued writes, verify worker exit, and return clean status."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        # Stop accepting new items BEFORE draining so producers cannot extend shutdown indefinitely.
         self._stop_event.set()
         self._flush_event.set()
+        try:
+            with self._idle_cond:
+                while self._in_flight > 0 or not self._queue.empty():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._idle_cond.wait(timeout=min(0.05, rem))
+        finally:
+            pass
         try:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
-        self._worker.join(timeout=timeout)
+        join_rem = max(0.05, deadline - time.monotonic())
+        self._worker.join(timeout=join_rem)
         self._drain_drop_gaps()
+        with self._idle_cond:
+            unflushed = self._in_flight
+        with self._drop_lock:
+            pending_drops = bool(self._drop_agg)
+        worker_alive = self._worker.is_alive()
+        clean = (not worker_alive) and (unflushed == 0) and self._queue.empty() and (not pending_drops)
+        if clean:
+            if self._marker_path is not None:
+                try:
+                    self._marker_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return True
+        self.close_timed_out = True
+        self.error_count += 1
+        self.last_error = "CLOSE_TIMEOUT"
+        with self._marker_lock:
+            self._write_marker(
+                status="CLOSE_TIMEOUT",
+                extra={
+                    "closed_at_utc": _iso_utc(),
+                    "unflushed_in_flight": unflushed,
+                    "worker_alive": worker_alive,
+                    "pending_drop_gaps": pending_drops,
+                },
+            )
+        print(
+            json.dumps(
+                {
+                    "status": "ARCHIVE_TAP_CLOSE_TIMEOUT",
+                    "unflushed_in_flight": unflushed,
+                    "worker_alive": worker_alive,
+                    "pending_drop_gaps": pending_drops,
+                    "timeout_seconds": float(timeout),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        if raise_on_timeout:
+            raise ResearchArchiveError(
+                f"AsyncArchiveTap close timed out (unflushed={unflushed}, worker_alive={worker_alive}, pending_drops={pending_drops})"
+            )
+        return False
 
     def _run(self) -> None:
         while True:
@@ -2080,6 +2362,7 @@ def create_engine_archive_tap(
     arch = None
     try:
         arch = ResearchArchive(root_dir, chunk_format=chunk_format)
+        arch.recover_incomplete_taps()
         if recover_orphans:
             arch.recover_orphans()
         return arch, AsyncArchiveTap(

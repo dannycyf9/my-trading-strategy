@@ -1410,6 +1410,104 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_18_index_rejects_outer_ts_and_conflicting_fields_and_health_throttle_after_enqueue(self) -> None:
+        sess = "2026-12-22"
+        now_dt = datetime(2026, 12, 22, 15, 30, 0, tzinfo=timezone.utc)
+        now_iso = now_dt.isoformat().replace("+00:00", "Z")
+        stale_iso = (now_dt - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "idx_guard.sqlite3")
+            try:
+                svc.session_date_et = sess
+                svc._live_session_date = sess
+                svc.mode = "LIVE"
+                svc.ticker = "SPX"
+                svc.spot = 7000.0
+                recentered: list[float] = []
+
+                mgr = NightwatchStreamManager(
+                    api_key="dummy",
+                    session_date_et=sess,
+                    active_ticker="SPX",
+                    initial_spot=7000.0,
+                    on_index_price=lambda tk, px, ts: svc.ingest_index_price(tk, px, ts, now_utc=now_dt),
+                    on_option_quote=lambda _q: None,
+                    on_flow_trade=lambda _f: None,
+                    on_status=svc.update_ws_status,
+                    watchlist=("SPX", "QQQ"),
+                    keep_spx_pinned=True,
+                )
+                mgr.update_center_spot = lambda px: recentered.append(px)  # type: ignore[method-assign]
+
+                with patch("nightwatch_stream.datetime") as mock_ns_dt:
+                    mock_ns_dt.now.return_value = now_dt
+                    mock_ns_dt.fromisoformat.side_effect = datetime.fromisoformat
+                    mock_ns_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+
+                    # P1 #1 Case A: SPX with NO inner ts, only fresh outer msg["timestamp"]
+                    mgr._dispatch_message(
+                        "market",
+                        {
+                            "channel": "index-price",
+                            "timestamp": now_iso,
+                            "data": {"ticker": "SPX", "price_usd": 7100.0},
+                        },
+                    )
+                    self.assertEqual(svc.spot, 7000.0)
+                    self.assertEqual(recentered, [])
+                    self.assertEqual(svc._dropped_tick_reasons.get("missing_ts"), 1)
+
+                    # P1 #1 Case B: SPX with stale as_of (-20m) and fresh traded_at
+                    mgr._dispatch_message(
+                        "market",
+                        {
+                            "channel": "index-price",
+                            "data": {"ticker": "SPX", "price_usd": 7200.0, "as_of": stale_iso, "traded_at": now_iso},
+                        },
+                    )
+                    self.assertEqual(svc.spot, 7000.0)
+                    self.assertEqual(recentered, [])
+                    self.assertEqual(svc._dropped_tick_reasons.get("missing_ts"), 2)
+                    self.assertEqual(mgr._status.get("conflicting_ts_count"), 1)
+
+                    # P1 #1 Case C: SPX with valid inner as_of is accepted and recenters
+                    mgr._dispatch_message(
+                        "market",
+                        {
+                            "channel": "index-price",
+                            "data": {"ticker": "SPX", "price_usd": 7015.5, "as_of": now_iso},
+                        },
+                    )
+                    self.assertAlmostEqual(svc.spot, 7015.5)
+                    self.assertEqual(recentered, [7015.5])
+
+                    # P1 #1 Case D: stock-trades with conflicting traded_at vs as_of is rejected
+                    mgr._dispatch_message(
+                        "market",
+                        {
+                            "channel": "stock-trades",
+                            "data": {"ticker": "QQQ", "price_usd": 650.0, "traded_at": now_iso, "as_of": stale_iso},
+                        },
+                    )
+                    self.assertEqual(len(svc.sibling_bars_1m), 0)
+                    self.assertEqual(mgr._status.get("conflicting_ts_count"), 2)
+
+                # P2 #1: update_ws_status must NOT advance throttle window when enqueue returns False
+                calls: list[str] = []
+                fake_tap = MagicMock()
+                fake_tap.tap_stream_health.side_effect = [False, True, True]
+                svc.archive_tap = fake_tap
+                svc.now_fn = lambda: now_dt
+                status_disc = {"market_ws": "DISCONNECTED", "flow_ws": "CONNECTED", "active_ticker": "SPX", "last_error": "drop"}
+                svc.update_ws_status(status_disc)
+                svc.update_ws_status(status_disc)  # must retry immediately because first returned False
+                svc.update_ws_status(status_disc)  # must be throttled now that second returned True
+                self.assertEqual(fake_tap.tap_stream_health.call_count, 2)
+                _ = calls
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
