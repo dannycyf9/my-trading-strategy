@@ -1338,6 +1338,93 @@ function snapBarTime(tsSec) {
   return tsSec - (tsSec % step);
 }
 
+function ignitionBadgeMeta(e) {
+  const isBull = e && e.direction === 'BULL';
+  const dirCn = isBull ? '多头' : '空头';
+  const lv = Number(e && e.level) || 0;
+  let text = `${(e && e.label) || '点火'}·${isBull ? '多' : '空'}`;
+  if (lv === 1) text = `👀 ${dirCn}预热`;
+  else if (lv === 2) text = `⚡ ${dirCn}确认`;
+  else if (lv === 3) text = `🔥 ${dirCn}强势`;
+
+  if (lv === 1) {
+    return isBull
+      ? { text, bg: 'rgba(6, 42, 36, 0.90)', border: 'rgba(52, 211, 153, 0.80)', dash: [3, 2], lineW: 1, stripe: '#34d399', fg: '#a7f3d0', arrow: 'rgba(52, 211, 153, 0.80)' }
+      : { text, bg: 'rgba(56, 16, 26, 0.90)', border: 'rgba(251, 113, 133, 0.80)', dash: [3, 2], lineW: 1, stripe: '#fb7185', fg: '#fecdd3', arrow: 'rgba(251, 113, 133, 0.80)' };
+  }
+  if (lv === 3) {
+    return isBull
+      ? { text, bg: 'rgba(5, 102, 74, 0.96)', border: '#a7f3d0', dash: [], lineW: 1.6, stripe: '#fbbf24', fg: '#ffffff', arrow: '#34d399' }
+      : { text, bg: 'rgba(159, 18, 57, 0.96)', border: '#fecdd3', dash: [], lineW: 1.6, stripe: '#fbbf24', fg: '#ffffff', arrow: '#fb7185' };
+  }
+  return isBull
+    ? { text, bg: 'rgba(11, 20, 35, 0.95)', border: '#34d399', dash: [], lineW: 1.5, stripe: '#34d399', fg: '#ecfdf5', arrow: 'rgba(52, 211, 153, 0.92)' }
+    : { text, bg: 'rgba(11, 20, 35, 0.95)', border: '#fb7185', dash: [], lineW: 1.5, stripe: '#fb7185', fg: '#fff1f2', arrow: 'rgba(251, 113, 133, 0.92)' };
+}
+
+function rectsOverlap(a, b, padX = 5, padY = 4) {
+  return !(
+    a.right + padX <= b.left ||
+    b.right + padX <= a.left ||
+    a.bottom + padY <= b.top ||
+    b.bottom + padY <= a.top
+  );
+}
+
+function findNonOverlappingY(pxLeft, pillW, boxH, anchorY, isBull, plotH, occupiedRects, standoff = 22, maxTravel = 210) {
+  let topY = isBull ? (anchorY + standoff) : (anchorY - standoff - boxH);
+  const minY = 6;
+  const maxY = plotH - 6 - boxH;
+  if (maxY < minY) return null;
+  topY = Math.max(minY, Math.min(maxY, topY));
+
+  for (let iter = 0; iter < 20; iter++) {
+    if (topY < minY || topY > maxY) return null;
+    if (isBull ? topY < anchorY + 4 : topY + boxH > anchorY - 4) return null;
+    const travel = isBull ? (topY - anchorY) : (anchorY - (topY + boxH));
+    if (travel > maxTravel) return null;
+
+    const cand = { left: pxLeft, right: pxLeft + pillW, top: topY, bottom: topY + boxH };
+    const hits = occupiedRects.filter((r) => rectsOverlap(cand, r, 5, 4));
+    if (!hits.length) return topY;
+
+    if (isBull) {
+      topY = Math.max(...hits.map((r) => r.bottom)) + 4;
+    } else {
+      topY = Math.min(...hits.map((r) => r.top)) - 4 - boxH;
+    }
+  }
+  return null;
+}
+
+function drawCalloutPointer(ctx, anchorX, stemX, edgeY, tipY, isBull, color, drawStem = true) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.2;
+  if (drawStem && ((isBull && edgeY > tipY + 5) || (!isBull && edgeY < tipY - 5))) {
+    ctx.setLineDash([3, 2]);
+    ctx.beginPath();
+    ctx.moveTo(stemX, edgeY);
+    ctx.lineTo(anchorX, isBull ? (tipY + 5) : (tipY - 5));
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  ctx.beginPath();
+  if (isBull) {
+    ctx.moveTo(anchorX, tipY);
+    ctx.lineTo(anchorX - 3.5, tipY + 6);
+    ctx.lineTo(anchorX + 3.5, tipY + 6);
+  } else {
+    ctx.moveTo(anchorX, tipY);
+    ctx.lineTo(anchorX - 3.5, tipY - 6);
+    ctx.lineTo(anchorX + 3.5, tipY - 6);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
 function drawIctCanvas() {
   const canvas = document.getElementById('ictCanvas');
   const box = document.getElementById('mainChartBox');
@@ -1422,12 +1509,33 @@ function drawIctCanvas() {
     }
   }
 
-  // Multi-Indicator Resonance Light Columns & Stacked Rounded Pill Badges
+  const barByTime = new Map();
+  for (const c of candles) barByTime.set(c.time, c);
+  const occupiedRects = [];
+
+  // Reserve ICT sweep marker label boxes so V1/V2 pills do not cover them
+  if (opts.showIct && opts.showText) {
+    for (const sw of ((lastState.ict && lastState.ict.sweeps) || [])) {
+      const bt = snapBarTime(sw.time);
+      const sx = ts.timeToCoordinate(bt);
+      if (sx === null || sx < 6 || sx > plotW - 6) continue;
+      const bar = barByTime.get(bt);
+      const isBullSw = sw.kind === 'SSL_SWEEP';
+      const price = bar ? (isBullSw ? bar.low : bar.high) : sw.price;
+      if (price == null) continue;
+      const sy = candleSeries.priceToCoordinate(price);
+      if (sy === null) continue;
+      occupiedRects.push(isBullSw
+        ? { left: sx - 26, right: sx + 26, top: sy + 4, bottom: sy + 34, kind: 'sweep', bt, isBull: true }
+        : { left: sx - 26, right: sx + 26, top: sy - 34, bottom: sy - 4, kind: 'sweep', bt, isBull: false });
+    }
+  }
+
+  // Phase 1: Multi-Indicator Resonance (V1) light columns & layout
+  const v1DrawList = [];
   if (opts.resMode !== 'all') {
     const minTier = opts.resMode === 'res3' ? 3 : 2;
     const rawRes = (lastState.resonance_signals || []).filter((r) => (r.tier || 0) >= minTier);
-    const barByTime = new Map();
-    for (const c of candles) barByTime.set(c.time, c);
 
     const byBucket = new Map();
     for (const r of rawRes) {
@@ -1466,77 +1574,161 @@ function drawIctCanvas() {
       ctx.fillRect(it.x - colW / 2, 0, colW, plotH);
     }
 
-    // Draw crisp stacked pill badges directly anchored above/below candle high/low
+    // Compute collision-free stacked pill layouts for V1
     if (opts.showText) {
       const pillH = 16;
       const pillGap = 2;
       ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-
       for (const it of placed) {
         const tags = (it.tags || []).slice(0, 3).map(tag => resonanceLabel(lastState, tag));
         if (!tags.length) continue;
         const stackH = tags.length * pillH + (tags.length - 1) * pillGap;
         const clampedAnchor = Math.max(4, Math.min(plotH - 4, it.anchorY));
-        const standoff = 26;
-        let topY = it.isBull ? (clampedAnchor + standoff) : (clampedAnchor - standoff - stackH);
-        topY = Math.max(6, Math.min(plotH - 6 - stackH, topY));
-
         const maxTw = Math.max(...tags.map((tg) => ctx.measureText(tg).width));
         const pillW = Math.max(58, Math.ceil(maxTw + 12));
         const pxLeft = Math.max(4, Math.min(plotW - pillW - 4, it.x - pillW / 2));
-
-        // Callout dashed stem + crisp arrowhead pointing straight at candle extreme
+        let topY = findNonOverlappingY(pxLeft, pillW, stackH, clampedAnchor, it.isBull, plotH, occupiedRects, 26, Math.min(210, plotH * 0.55));
+        if (topY === null) {
+          topY = Math.max(6, Math.min(plotH - 6 - stackH, it.isBull ? (clampedAnchor + 26) : (clampedAnchor - 26 - stackH)));
+        }
         const tipY = it.isBull ? (clampedAnchor + 4) : (clampedAnchor - 4);
         const edgeY = it.isBull ? topY : (topY + stackH);
+        const stemX = Math.max(pxLeft + 6, Math.min(pxLeft + pillW - 6, it.x));
         const pointerCol = it.isBull ? 'rgba(45, 212, 191, 0.85)' : 'rgba(248, 113, 113, 0.85)';
-        if ((it.isBull && edgeY > tipY + 5) || (!it.isBull && edgeY < tipY - 5)) {
-          ctx.save();
-          ctx.strokeStyle = pointerCol;
-          ctx.fillStyle = pointerCol;
-          ctx.lineWidth = 1.2;
-          ctx.setLineDash([3, 2]);
-          ctx.beginPath();
-          ctx.moveTo(it.x, edgeY);
-          ctx.lineTo(it.x, it.isBull ? (tipY + 5) : (tipY - 5));
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          ctx.beginPath();
-          if (it.isBull) {
-            ctx.moveTo(it.x, tipY);
-            ctx.lineTo(it.x - 3.5, tipY + 6);
-            ctx.lineTo(it.x + 3.5, tipY + 6);
-          } else {
-            ctx.moveTo(it.x, tipY);
-            ctx.lineTo(it.x - 3.5, tipY - 6);
-            ctx.lineTo(it.x + 3.5, tipY - 6);
-          }
-          ctx.closePath();
-          ctx.fill();
-          ctx.restore();
-        }
-
-        for (let k = 0; k < tags.length; k++) {
-          const py = topY + k * (pillH + pillGap);
-          ctx.fillStyle = it.isBull ? 'rgba(13, 110, 95, 0.94)' : 'rgba(153, 27, 27, 0.94)';
-          ctx.strokeStyle = it.isBull ? 'rgba(45, 212, 191, 0.85)' : 'rgba(248, 113, 113, 0.85)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          if (ctx.roundRect) ctx.roundRect(pxLeft, py, pillW, pillH, 4);
-          else ctx.rect(pxLeft, py, pillW, pillH);
-          ctx.fill();
-          ctx.stroke();
-
-          ctx.fillStyle = '#f8fafc';
-          ctx.fillText(tags[k], pxLeft + pillW / 2, py + pillH / 2 + 0.5);
-        }
+        occupiedRects.push({ left: pxLeft, right: pxLeft + pillW, top: topY, bottom: topY + stackH, kind: 'v1', bt: it.bt, isBull: it.isBull });
+        v1DrawList.push({ it, tags, pxLeft, topY, pillW, pillH, pillGap, stackH, tipY, edgeY, stemX, pointerCol });
       }
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
     }
   }
+
+  // Phase 2: V2 Ignition signals (always rendered outside resMode !== 'all')
+  const v2DrawList = [];
+  const rawIgnitions = lastState.ignitions || [];
+  if (rawIgnitions.length) {
+    const folded = new Map();
+    for (const e of rawIgnitions) {
+      const key = opts.foldSame ? e.wave : e.event_id;
+      const prev = folded.get(key);
+      if (!prev || (e.level || 0) > (prev.level || 0) || ((e.level || 0) === (prev.level || 0) && (e.ts_ms || 0) >= (prev.ts_ms || 0))) {
+        folded.set(key, e);
+      }
+    }
+    const byBucketDir = new Map();
+    for (const e of folded.values()) {
+      const bt = snapBarTime(Math.floor(e.ts_ms / 1000));
+      const key = `${bt}:${e.direction}`;
+      const prev = byBucketDir.get(key);
+      if (!prev || (e.level || 0) > (prev.level || 0) || ((e.level || 0) === (prev.level || 0) && (e.ts_ms || 0) >= (prev.ts_ms || 0))) {
+        byBucketDir.set(key, { ...e, bt });
+      }
+    }
+    const v2Items = Array.from(byBucketDir.values())
+      .map((it) => {
+        const isBull = it.direction === 'BULL';
+        const x = ts.timeToCoordinate(it.bt);
+        if (x === null || x < 6 || x > plotW - 6) return null;
+        const bar = barByTime.get(it.bt) || { high: it.spot, low: it.spot };
+        const price = isBull ? bar.low : bar.high;
+        if (price == null) return null;
+        const anchorY = candleSeries.priceToCoordinate(price);
+        if (anchorY === null) return null;
+        return { ...it, isBull, x, anchorY };
+      })
+      .filter(Boolean)
+      .sort((a, b) => ((b.level || 0) - (a.level || 0)) || ((b.ts_ms || 0) - (a.ts_ms || 0)));
+
+    ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    const maxTravelV2 = Math.min(210, plotH * 0.55);
+    for (const it of v2Items) {
+      const meta = ignitionBadgeMeta(it);
+      const clampedAnchor = Math.max(4, Math.min(plotH - 4, it.anchorY));
+      const tipY = it.isBull ? (clampedAnchor + 4) : (clampedAnchor - 4);
+      if (!opts.showText) {
+        v2DrawList.push({ it, meta, pill: null, tipY });
+        continue;
+      }
+      const pillH = 18;
+      const pillW = Math.max(66, Math.ceil(ctx.measureText(meta.text).width + 16));
+      const pxLeft = Math.max(4, Math.min(plotW - pillW - 4, it.x - pillW / 2));
+      const topY = findNonOverlappingY(pxLeft, pillW, pillH, clampedAnchor, it.isBull, plotH, occupiedRects, 22, maxTravelV2);
+      if (topY === null) {
+        v2DrawList.push({ it, meta, pill: null, tipY });
+        continue;
+      }
+      occupiedRects.push({ left: pxLeft, right: pxLeft + pillW, top: topY, bottom: topY + pillH, kind: 'v2', bt: it.bt, isBull: it.isBull });
+      const edgeY = it.isBull ? topY : (topY + pillH);
+      const stemX = Math.max(pxLeft + 6, Math.min(pxLeft + pillW - 6, it.x));
+      v2DrawList.push({ it, meta, pill: { pxLeft, topY, pillW, pillH, edgeY, stemX }, tipY });
+    }
+  }
+
+  // Phase 3: Draw ALL callout stems & arrowheads first (V1 then V2) so lines never cross pill text
+  for (const d of v1DrawList) {
+    drawCalloutPointer(ctx, d.it.x, d.stemX, d.edgeY, d.tipY, d.it.isBull, d.pointerCol, true);
+  }
+  for (const d of v2DrawList) {
+    if (d.pill) {
+      drawCalloutPointer(ctx, d.it.x, d.pill.stemX, d.pill.edgeY, d.tipY, d.it.isBull, d.meta.arrow, true);
+    } else {
+      drawCalloutPointer(ctx, d.it.x, d.it.x, d.tipY, d.tipY, d.it.isBull, d.meta.arrow, false);
+    }
+  }
+
+  // Phase 4: Draw ALL pill boxes & text on top (V1 then V2)
+  ctx.font = 'bold 10px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  for (const d of v1DrawList) {
+    for (let k = 0; k < d.tags.length; k++) {
+      const py = d.topY + k * (d.pillH + d.pillGap);
+      ctx.fillStyle = d.it.isBull ? 'rgba(13, 110, 95, 0.94)' : 'rgba(153, 27, 27, 0.94)';
+      ctx.strokeStyle = d.it.isBull ? 'rgba(45, 212, 191, 0.85)' : 'rgba(248, 113, 113, 0.85)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(d.pxLeft, py, d.pillW, d.pillH, 4);
+      else ctx.rect(d.pxLeft, py, d.pillW, d.pillH);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillText(d.tags[k], d.pxLeft + d.pillW / 2, py + d.pillH / 2 + 0.5);
+    }
+  }
+
+  for (const d of v2DrawList) {
+    if (!d.pill) continue;
+    const { pxLeft, topY, pillW, pillH } = d.pill;
+    const { meta } = d;
+    ctx.save();
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(pxLeft, topY, pillW, pillH, 4);
+    else ctx.rect(pxLeft, topY, pillW, pillH);
+    ctx.fillStyle = meta.bg;
+    ctx.fill();
+
+    // Clipped 3px left directional accent bar
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = meta.stripe;
+    ctx.fillRect(pxLeft, topY, 3, pillH);
+    ctx.restore();
+
+    ctx.strokeStyle = meta.border;
+    ctx.lineWidth = meta.lineW;
+    ctx.setLineDash(meta.dash);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = meta.fg;
+    ctx.fillText(meta.text, pxLeft + pillW / 2 + 1.5, topY + pillH / 2 + 0.5);
+    ctx.restore();
+  }
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.setLineDash([]);
   ctx.restore();
 }
 
@@ -1576,19 +1768,6 @@ function buildMarkers(state) {
   const sweeps = opts.showIct ? [...((state.ict && state.ict.sweeps) || [])] : [];
   const out = [];
 
-  const stages = new Map();
-  for (const e of state.ignitions || []) {
-    const time = snapBarTime(Math.floor(e.ts_ms / 1000));
-    const key = opts.foldSame ? e.wave : e.event_id;
-    stages.set(key, {e, time});
-  }
-  for (const {e, time} of stages.values()) {
-    const bull = e.direction === 'BULL';
-    out.push({time, position: bull ? 'belowBar' : 'aboveBar',
-      color: e.level === 1 ? '#fbbf24' : bull ? '#34d399' : '#fb7185',
-      shape: e.level === 1 ? 'circle' : bull ? 'arrowUp' : 'arrowDown',
-      text: opts.showText ? e.label + ' ' + e.et_time : '', size: e.level === 3 ? 2 : 1});
-  }
   if (opts.resMode === 'all') {
     const pulseMarkers = [...(state.pulse_markers || [])];
     const microSigs = [...((state.micro && state.micro.signals) || [])].filter((s) => s.verified);

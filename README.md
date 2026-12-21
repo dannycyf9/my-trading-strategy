@@ -505,13 +505,14 @@ SPX 三级点火图表和本地记录默认开启。工具栏「三级点火演�
 
 `pulse_ignition.py` 记录同一波行情各级首次可见时间。直接跳级只发当前最高级，同级反复出现不重发。反向新信号、确认反转或连续 60 秒有效帧无点火条件可结束上一波。超过 15 秒的断流不累计静默时间。SPX 现货、已完成分钟线、实时订单和 GEX 缺失或过期时暂停新提醒。仅观察台当前交易日实时信号进入发送队列，历史、演示和无流模式不推送。发送结果不明确时不自动重发。
 
-启用后，图表会显示新增点火标记。右侧列表保留各级时间、方向、原因和定位入口，原图表共振标签改用「◇」区分。只回看实际保存过的 `IGNITION` 事件，不倒填旧信号。既有 Pulse 共振通知如同时打开，仍会独立发送。
+启用后，图表直接以带方向的 V2 胶囊（`👀 多头预热` / `⚡ 空头确认` / `🔥 多头强势`，不带时间戳）和细虚线箭头指向对应 K 线，并与 V1 共振标签及扫流动性标记统一避让防重叠。缩放过密时优先保留高等级及最新信号，其余回落为方向箭头。右侧列表仍保留各级精确时间、方向、原因和定位入口，原图表共振标签改用「◇」区分。只回看实际保存过的 `IGNITION` 事件，不倒填旧信号。既有 Pulse 共振通知如同时打开，仍会独立发送。
 
 离线检查示例（全程读取本地数据，输出 JSON 到标准输出）：
 
 ```sh
 python3 -B ignition_study.py --start 2026-12-03 --split 2026-12-14 --end 2026-12-18 --floor 5 --factor 2
 python3 -B -m unittest tests.test_pulse_ignition tests.test_desk_overlays tests.test_spx_flow_pulse tests.test_spx_microstructure tests.test_spx_pulse_desk tests.test_pulse_t3_paper tests.test_strategy_lab tests.test_strategy_eval_gate
+node tests/test_ignition_ui.cjs
 ```
 
 重复附加 `--replay-day YYYY-MM-DD` 可由 `ignition_replay.py` 逐日读取本地 SPX 原始归档，比较缓冲区与固定 5 分钟价格位移、全量与采样评分参数的四种组合。大型归档耗时较长。`--root` 默认为 `state`。缺失的原始帧不以收盘后补录 K 线替代。旧图表只知道分钟标签，旧 Pulse 按原观察台标的归属规则推断，历史微结构匹配只作关联分析。只有新记录能计算预热至确认的实际间隔。
