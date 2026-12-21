@@ -1185,8 +1185,25 @@ class NightwatchStreamManager:
                 tk = str(payload.get("ticker") or "").strip().upper()
                 if not tk or (ch == "stock-trades" and tk in ("SPX", "VIX")):
                     continue
-                raw_ts = payload.get("as_of") or payload.get("timestamp") or payload.get("occurred_at") or payload.get("ts")
-                ts_str = str(raw_ts).strip() if raw_ts not in (None, "") else None
+                if ch == "stock-trades" and "stock_trade_keys" not in self._status:
+                    self._set_status(stock_trade_keys=sorted(payload.keys()))
+                raw_ts = None
+                for tk_key in ("traded_at", "as_of", "timestamp", "occurred_at", "trade_time", "ts", "at", "t"):
+                    val = payload.get(tk_key)
+                    if val not in (None, ""):
+                        raw_ts = val
+                        break
+                if raw_ts is None:
+                    for tk_key in ("traded_at", "as_of", "timestamp"):
+                        val = msg.get(tk_key)
+                        if val not in (None, ""):
+                            raw_ts = val
+                            break
+                ts_val = (
+                    raw_ts
+                    if (isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool))
+                    else (str(raw_ts).strip() if raw_ts not in (None, "") else None)
+                )
                 eff_ch = ch or "index-price"
                 emit_tail = tail_cb is not None and (not self.keep_spx_pinned or (tk == "SPX" and eff_ch == "index-price"))
                 if emit_tail:
@@ -1213,14 +1230,14 @@ class NightwatchStreamManager:
                 except (TypeError, ValueError):
                     continue
                 if math.isfinite(px) and px > 0 and not isinstance(raw_p, bool):
-                    at = _parse_iso_dt_opt(ts_str)
+                    at = _parse_iso_dt_opt(ts_val)
                     last = _parse_iso_dt_opt(latest_idx_ts or self._status.get("last_index_at"))
                     recenter_tk = "SPX" if self.keep_spx_pinned else self.active_ticker
                     if (tk == recenter_tk and at is not None and (last is None or at >= last)
                             and 0 <= (received_at - at).total_seconds() <= 15):
                         self.update_center_spot(px)
-                        latest_idx_ts = ts_str
-                    self.on_index_price(tk, px, ts_str)
+                        latest_idx_ts = ts_val if isinstance(ts_val, str) else at.isoformat()
+                    self.on_index_price(tk, px, ts_val)
             elif ch == "option-quotes" or (kind == "market" and (payload.get("contract_symbol") or payload.get("bid_usd") is not None)):
                 saw_quote = True
                 sym = str(payload.get("contract_symbol") or payload.get("symbol") or "").strip().upper()
@@ -1333,10 +1350,33 @@ class NightwatchStreamManager:
             self._set_status(**status_updates)
 
 
+def _epoch_to_dt_utc(val: float) -> datetime | None:
+    if not math.isfinite(val) or val <= 0:
+        return None
+    if val > 1e17:
+        val /= 1e9
+    elif val > 1e14:
+        val /= 1e6
+    elif val > 1e11:
+        val /= 1e3
+    try:
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _parse_iso_dt_opt(raw: Any) -> datetime | None:
-    if not raw or not isinstance(raw, str):
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return _epoch_to_dt_utc(float(raw))
+    if not isinstance(raw, str):
         return None
     s = raw.strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return _epoch_to_dt_utc(float(s))
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
     try:

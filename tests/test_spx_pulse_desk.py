@@ -1306,6 +1306,110 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_17_stock_trades_traded_at_numeric_ts_and_drop_reasons(self) -> None:
+        from spx_pulse_desk import _parse_ts
+
+        sess = "2026-12-21"
+        base_dt = datetime(2026, 12, 21, 10, 30, 0, tzinfo=ET).astimezone(timezone.utc)
+        base_iso = base_dt.isoformat().replace("+00:00", "Z")
+        base_sec = int(base_dt.timestamp())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            svc = PulseDeskService(db_path=Path(tmpdir) / "stk_ts.sqlite3")
+            try:
+                svc.session_date_et = sess
+                svc._live_session_date = sess
+                svc.mode = "LIVE"
+                svc.ticker = "SPX"
+
+                mgr = NightwatchStreamManager(
+                    api_key="dummy",
+                    session_date_et=sess,
+                    active_ticker="SPX",
+                    initial_spot=6950.0,
+                    on_index_price=lambda tk, px, ts: svc.ingest_index_price(tk, px, ts, now_utc=base_dt + timedelta(seconds=1)),
+                    on_option_quote=lambda _q: None,
+                    on_flow_trade=lambda _f: None,
+                    on_status=svc.update_ws_status,
+                    watchlist=("SPX", "QQQ", "NVDA"),
+                    keep_spx_pinned=True,
+                )
+
+                # 1) Live Nightwatch stock-trades schema uses `traded_at`
+                mgr._dispatch_message(
+                    "market",
+                    {
+                        "channel": "stock-trades",
+                        "data": {
+                            "ticker": "QQQ",
+                            "price_usd": 676.15,
+                            "size_shares": 100,
+                            "condition": 115,
+                            "traded_at": base_iso,
+                        },
+                    },
+                )
+                self.assertEqual(
+                    mgr._status.get("stock_trade_keys"),
+                    ["condition", "price_usd", "size_shares", "ticker", "traded_at"],
+                )
+                self.assertEqual(len(svc.sibling_bars_1m), 1)
+                self.assertAlmostEqual(svc.sibling_bars_1m[0]["close"], 676.15)
+                self.assertEqual(len(svc._live_states["QQQ"]["bars_1m"]), 1)
+                self.assertIn("QQQ", svc._tick_latency_ms)
+
+                # 2) Numeric epoch timestamps (s, ms, us, ns) as int & numeric str
+                for raw_val in (
+                    base_sec,
+                    base_sec * 1000,
+                    base_sec * 1_000_000,
+                    base_sec * 1_000_000_000,
+                    str(base_sec),
+                    str(base_sec * 1000),
+                    str(base_sec * 1_000_000),
+                    str(base_sec * 1_000_000_000),
+                ):
+                    self.assertEqual(_parse_ts(raw_val), base_dt, f"Failed _parse_ts for {raw_val!r}")
+
+                mgr._dispatch_message(
+                    "market",
+                    {
+                        "channel": "stock-trades",
+                        "data": {
+                            "ticker": "NVDA",
+                            "price_usd": 142.50,
+                            "traded_at": base_sec * 1000,
+                        },
+                    },
+                )
+                self.assertEqual(len(svc._live_states["NVDA"]["bars_1m"]), 1)
+                self.assertAlmostEqual(svc._live_states["NVDA"]["bars_1m"][0]["close"], 142.50)
+
+                # 3) Rejected timestamps populate drop reason diagnostics without relaxing guards
+                now_ref = base_dt + timedelta(seconds=1)
+                svc.ingest_index_price("NVDA", 142.6, None, now_utc=now_ref)
+                svc.ingest_index_price("NVDA", 142.6, "2026-12-21T10:30:00", now_utc=now_ref)
+                midnight_ref = datetime(2026, 12, 21, 0, 0, 2, tzinfo=ET).astimezone(timezone.utc)
+                svc.ingest_index_price("NVDA", 142.6, (midnight_ref - timedelta(seconds=5)).isoformat(), now_utc=midnight_ref)
+                svc.ingest_index_price("NVDA", 142.6, (base_dt - timedelta(seconds=20)).isoformat(), now_utc=now_ref)
+                svc.ingest_index_price("NVDA", 142.6, (base_dt + timedelta(seconds=20)).isoformat(), now_utc=now_ref)
+                svc.ingest_index_price("NVDA", -1.0, base_iso, now_utc=now_ref)
+
+                with patch("spx_pulse_desk.datetime") as mock_dt:
+                    mock_dt.now.return_value = now_ref
+                    mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+                    st = svc.get_state()
+                bh = st["bar_health"]
+                self.assertEqual(bh["dropped_tick_reasons"].get("missing_ts"), 2)
+                self.assertEqual(bh["dropped_tick_reasons"].get("wrong_session"), 1)
+                self.assertEqual(bh["dropped_tick_reasons"].get("stale_or_future"), 2)
+                self.assertEqual(bh["dropped_tick_reasons"].get("invalid_price"), 1)
+                self.assertEqual(bh["last_dropped_tick"]["ticker"], "NVDA")
+                self.assertEqual(bh["last_dropped_tick"]["reason"], "invalid_price")
+                self.assertEqual(st["ws_status"]["stock_trade_keys"], ["condition", "price_usd", "size_shares", "ticker", "traded_at"])
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

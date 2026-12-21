@@ -97,21 +97,33 @@ def _latest_trading_date_et(now_utc: datetime | None = None) -> str:
     return d.isoformat()
 
 
+def _epoch_to_utc(v: float) -> datetime | None:
+    if not math.isfinite(v) or v <= 0:
+        return None
+    if v > 1e17:
+        v /= 1e9
+    elif v > 1e14:
+        v /= 1e6
+    elif v > 1e11:
+        v /= 1e3
+    try:
+        return datetime.fromtimestamp(v, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _parse_ts(raw: Any) -> datetime | None:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, datetime):
         return raw.astimezone(timezone.utc) if raw.tzinfo is not None else None
     if isinstance(raw, (int, float)):
-        v = float(raw)
-        if not math.isfinite(v):
-            return None
-        if v > 1e12:
-            v /= 1000.0
-        return datetime.fromtimestamp(v, tz=timezone.utc)
+        return _epoch_to_utc(float(raw))
     s = str(raw).strip()
     if not s:
         return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return _epoch_to_utc(float(s))
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
@@ -639,8 +651,19 @@ class PulseDeskService:
         self._latest_micro_at: datetime | None = None
         self._latest_micro_session: str = ""
         self._dropped_late_ticks: int = 0
+        self._dropped_tick_reasons: dict[str, int] = {}
+        self._last_dropped_tick: dict[str, Any] | None = None
         self.entries_allowed_by_quota: bool = True
         self.startup_quota_error: str | None = None
+
+    def _record_dropped_tick_locked(self, ticker: str, reason: str, delay_sec: float | None = None) -> None:
+        self._dropped_late_ticks += 1
+        self._dropped_tick_reasons[reason] = int(self._dropped_tick_reasons.get(reason, 0)) + 1
+        self._last_dropped_tick = {
+            "ticker": str(ticker or "").strip().upper(),
+            "reason": reason,
+            "delay_sec": round(float(delay_sec), 3) if delay_sec is not None else None,
+        }
 
     def _spot_is_fresh_locked(self, now: datetime, max_age_sec: float = 15.0) -> bool:
         if self.spot is None or self._last_spot_ts is None:
@@ -1918,7 +1941,7 @@ class PulseDeskService:
         bars = slot["bars_1m"]
         last_ts = slot["last_spot_ts"]
         if (last_ts is not None and ts_dt < last_ts) or (bars and t1m < int(bars[-1]["time"])):
-            self._dropped_late_ticks += 1
+            self._record_dropped_tick_locked("SPX" if is_spx else "", "out_of_order")
             return False
         slot["prev_spot"] = slot["spot"]
         slot["spot"] = float(price)
@@ -1962,28 +1985,32 @@ class PulseDeskService:
         *,
         now_utc: datetime | None = None,
     ) -> None:
+        tk = str(ticker or "").strip().upper()
         ts_dt = _parse_ts(ts_raw)
         if ts_dt is None:
             with self._lock:
-                self._dropped_late_ticks += 1
+                self._record_dropped_tick_locked(tk, "missing_ts")
             return
         ref_now = now_utc or datetime.now(timezone.utc)
-        if (not 0 <= (ref_now - ts_dt).total_seconds() <= 15
-                or type(price) not in (int, float) or not math.isfinite(price) or price <= 0):
+        if type(price) not in (int, float) or not math.isfinite(price) or price <= 0:
             with self._lock:
-                self._dropped_late_ticks += 1
+                self._record_dropped_tick_locked(tk, "invalid_price")
             return
-        tk = str(ticker or "").strip().upper()
+        delay_sec = (ref_now - ts_dt).total_seconds()
+        if not 0 <= delay_sec <= 15:
+            with self._lock:
+                self._record_dropped_tick_locked(tk, "stale_or_future", delay_sec)
+            return
         with self._lock:
             if self.mode != "LIVE":
                 return
             live_sess = self._live_session_date if self._manual_historical else self.session_date_et
             if ts_dt.astimezone(ET).date().isoformat() != live_sess:
-                self._dropped_late_ticks += 1
+                self._record_dropped_tick_locked(tk, "wrong_session", delay_sec)
                 return
             if tk not in ("SPX", "QQQ", "VIX", self.ticker) and tk not in self.watchlist and tk not in self._live_states:
                 return
-            self._tick_latency_ms[tk] = round((ref_now - ts_dt).total_seconds() * 1000, 1)
+            self._tick_latency_ms[tk] = round(delay_sec * 1000, 1)
             if tk == "VIX":
                 self.vix = round(price, 2)
                 return
@@ -1994,7 +2021,7 @@ class PulseDeskService:
                     (self._last_sibling_ts is not None and ts_dt < self._last_sibling_ts)
                     or (self.sibling_bars_1m and t1m < int(self.sibling_bars_1m[-1]["time"]))
                 ):
-                    self._dropped_late_ticks += 1
+                    self._record_dropped_tick_locked(tk, "out_of_order", delay_sec)
                     return
                 if not self.sibling_bars_1m or self.sibling_bars_1m[-1]["time"] < t1m:
                     self.sibling_bars_1m.append({"time": t1m, "open": price, "high": price, "low": price, "close": price, "volume": 0.0})
@@ -2022,7 +2049,7 @@ class PulseDeskService:
                 (self._last_spot_ts is not None and ts_dt < self._last_spot_ts)
                 or (self.bars_1m and t1m < int(self.bars_1m[-1]["time"]))
             ):
-                self._dropped_late_ticks += 1
+                self._record_dropped_tick_locked(tk, "out_of_order", delay_sec)
                 return
             self.prev_spot = self.spot
             self.spot = float(price)
@@ -3617,8 +3644,14 @@ class PulseDeskService:
                 "quota_remaining": self.quota_remaining,
                 "ws_status": dict(self.ws_status),
                 "radar": self.radar_now(),
-                "bar_health": {**self._bar_health, "last_tick_delay_ms": dict(self._tick_latency_ms),
-                               "qqq_fresh": bool(sib_bars), "dropped_ticks": self._dropped_late_ticks},
+                "bar_health": {
+                    **self._bar_health,
+                    "last_tick_delay_ms": dict(self._tick_latency_ms),
+                    "qqq_fresh": bool(sib_bars),
+                    "dropped_ticks": self._dropped_late_ticks,
+                    "dropped_tick_reasons": dict(self._dropped_tick_reasons),
+                    "last_dropped_tick": dict(self._last_dropped_tick) if self._last_dropped_tick else None,
+                },
                 "bars_1m": bars_1m,
                 "bars_5m": bars_5m,
                 "bars_15m": bars_15m,
