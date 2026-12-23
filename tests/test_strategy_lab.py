@@ -32,6 +32,21 @@ class ResearchTests(unittest.TestCase):
         lab.measure(event,grid,end)
         self.assertEqual(event["windows"]["5"]["missing"],"outside_session")
 
+    def test_identical_returns_rank_at_midpoint(self):
+        day = "2026-12-01"
+        opening, close = lab.session_bounds(day)
+        start = int(opening.timestamp())
+        grid = {start + 60*i: dict(open=100, high=101, low=100, close=101) for i in range(45)}
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                event = dict(day=day, decision=opening.isoformat(), sign=sign, key="synthetic-tie")
+                lab.measure(event, grid, close)
+                for width in ("5", "15"):
+                    row = event["windows"][width]
+                    self.assertEqual(row["bp"], row["control_bp"])
+                    self.assertEqual(row["excess_bp"], 0.0)
+                    self.assertEqual(row["percentile"], 50.0)
+
     def test_costs(self):
         self.assertEqual(report.costs("spx_vertical",1,10,4)["stress"],-10)
         with self.assertRaises(ValueError):
