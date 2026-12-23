@@ -86,7 +86,7 @@ def measure(event, grid, cutoff):
             vals = [event["sign"] * (grid[t+(h-1)*60]["close"]/grid[t]["open"]-1)*10000 for t in candidates]
             sample = rng(event["key"]+":"+str(h)).choices(vals, k=N)
             result.update(control_bp=round(fmean(sample), 4), excess_bp=round(result["bp"]-fmean(sample), 4),
-                          percentile=round(100*fmean((v < result["bp"]) + .5*(v == result["bp"]) for v in sample), 2))
+                          percentile=round(100*fmean((round(v, 4) < result["bp"]) + .5*(round(v, 4) == result["bp"]) for v in sample), 2))
         windows[str(h)] = result
     event["windows"] = windows
 
