@@ -982,6 +982,8 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         lines.extend(["## 策略研究", "", report["strategy_lab"]["markdown"], ""])
     if report.get("s_tier"):
         lines.extend(["## 六、GEX 入场与止损、Flow 方向、Pulse 锁利", "", report["s_tier"]["markdown"]])
+    if report.get("flow_spread"):
+        lines.extend(["", "## 七、Flow 价差、结构与资金对照", "", report["flow_spread"]["markdown"]])
     return "\n".join(lines)
 
 
@@ -1093,6 +1095,14 @@ def run_daily_rsi_review(
     except Exception as exc:
         report["strategy_lab"] = dict(status="UNAVAILABLE", promotion_ready=False,
                                       markdown=f"策略研究不可用（{type(exc).__name__}）。")
+
+    try:
+        import flow_spread_review
+        spread = flow_spread_review.build_report(st_dir, target_date, now=health_at)
+        report["flow_spread"] = dict(spread, markdown=flow_spread_review.render(spread))
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, OverflowError) as exc:
+        report["flow_spread"] = dict(status="UNAVAILABLE", promotion_ready=False,
+                                     markdown=f"Flow 价差对照不可用（{type(exc).__name__}）。")
 
     reviews_dir = hub / "rsi_reviews"
     reviews_dir.mkdir(parents=True, exist_ok=True)

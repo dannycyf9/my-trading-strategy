@@ -333,10 +333,41 @@ def run(state_dir, hub_dir, day, *, report=None):
     return dict(status="DIAGNOSTIC",markdown=md,promotion_ready=False)
 
 
+def exit_coverage(state_dir, day, *, now=None):
+    """Offline counts for fixed WS marks only. Never interpolate or infer an exit."""
+    now = now or datetime.now(UTC)
+    start, close = session_bounds(day)
+    if now.utcoffset() is None or now < start:
+        raise ValueError("invalid coverage cutoff")
+    cutoff = min(close, now)
+    warnings = []
+    events, raw = load_books(state_dir, cutoff, warnings)
+    counts = {engine: {str(n): Counter() for n in (1,5,15,30)} for engine in ("gex_buyer","pulse_t3")}
+    with closing(ResearchIndexReader(state_dir/"research")) as reader:
+        for e in events:
+            engine = e["engine"]
+            if engine not in counts or e["closed_day"] != day:
+                continue
+            row = dict(raw[e["key"]], engine=engine)
+            for horizon, tally in counts[engine].items():
+                if not row.get("contract_symbol") or e["day"] != day:
+                    tally["unsupported"] += 1
+                    continue
+                mark = study.post_bid(reader, row, datetime.fromisoformat(e["exit"]), cutoff,
+                                      minutes=int(horizon), ws=True)
+                tally[mark["status"]] += 1
+    return dict(date_et=day, cutoff=cutoff.isoformat(), dataset="ws_option_quote",
+                minutes=counts, warnings=dict(Counter(warnings)), promotion_ready=False)
+
+
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date",required=True)
     parser.add_argument("--state-dir",type=Path,default=ROOT/"state")
     parser.add_argument("--hub-dir",type=Path,default=ROOT/"knowledge_hub")
+    parser.add_argument("--exit-coverage",action="store_true",help="Only print GEX/T3 post-exit WS coverage JSON")
     args=parser.parse_args()
-    print(run(args.state_dir,args.hub_dir,args.date)["markdown"])
+    if args.exit_coverage:
+        print(json.dumps(exit_coverage(args.state_dir,args.date),ensure_ascii=False))
+    else:
+        print(run(args.state_dir,args.hub_dir,args.date)["markdown"])

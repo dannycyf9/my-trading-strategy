@@ -6,6 +6,9 @@ import json
 import math
 import operator
 import random
+from collections import defaultdict
+from itertools import combinations
+from math import comb
 from statistics import fmean
 
 from bar_history import ET, is_nyse_trading_day, session_bounds
@@ -16,6 +19,12 @@ FIELDS = {"minute", "sign", "quantity"}
 OPS = {ast.Eq:operator.eq, ast.NotEq:operator.ne, ast.Gt:operator.gt, ast.GtE:operator.ge,
        ast.Lt:operator.lt, ast.LtE:operator.le}
 HORIZON = 90
+# Research scenario only. Never increase the deployment limits of a strategy.
+SLEEVE = 5000
+RESERVE = 1000
+MAX_MATCHES = 10000
+MIN_MATCH_DAYS = 10
+CONTROL_DRAWS = 9999
 
 
 def encode(obj):
@@ -77,16 +86,26 @@ def observation(event, raw, cutoff):
         raise ValueError("cost_evidence")
     if trade["net_usd"]!=event["costs"]["original"] or trade["costs"]["fees_usd"] is None:
         raise ValueError("unverified_costs")
+    symbol = str(raw.get("contract_symbol") or "").strip().upper()
+    if eng in ("flow", "gex_buyer") and not symbol:
+        raise ValueError("missing_contract")
+    # Reconcile the original ledger before substituting the Lab round-trip fee once.
+    from strategy_lab import costs
+    fees = trade["costs"]["fees_usd"]
+    money = costs(eng, event["qty"], trade["net_usd"], fees, symbol.startswith("SPXW"))
+    standard_fee = round(fees + trade["net_usd"] - money["standard"], 2)
     return dict(source_version=event["version"],id=event["key"],ledger=eng,session_date_et=day,opened_at=raw["opened_at"],
-                closed_at=raw["closed_at"],fees_usd=trade["costs"]["fees_usd"],
-                pnl_usd=event["costs"]["original"],quantity=event["qty"],inputs=entry_inputs(event),
+                closed_at=raw["closed_at"],fees_usd=standard_fee,ledger_fees_usd=fees,
+                ledger_net_usd=trade["net_usd"],pnl_usd=money["standard"],quantity=event["qty"],inputs=entry_inputs(event),
                 risk=event["risk"],origin=fingerprint(raw))
 
 
-def project(rows, rule, version, params, engine):
+def project(rows, rule, version, params, engine, *, equity=SLEEVE):
     keep = predicate(rule)
     kept = []
-    cash = gate.LEDGER_SPECS[engine]["capital_usd"] - (1000 if engine=="spx_vertical" else 0)
+    cap = min(SLEEVE, gate.LEDGER_SPECS[engine]["capital_usd"])
+    if not math.isfinite(equity) or equity < RESERVE:
+        raise ValueError("capital_path")
     reserved = {}
     out = []
     seen = set()
@@ -109,18 +128,22 @@ def project(rows, rule, version, params, engine):
         out.extend([(opened,1,r),(closed,2 if closed==opened else 0,r)])
     for _,op,row in sorted(out,key=lambda item:(item[0], item[1])):
         if op==1:
-            if sum(reserved.values())+row["risk"]>cash+.001:
+            occupied = round(row["risk"] + row["fees_usd"]/2, 2)
+            if sum(reserved.values())+occupied>min(equity, cap)-RESERVE+.001:
                 raise ValueError("capital_path")
-            reserved[row["id"]] = row["risk"]
+            reserved[row["id"]] = occupied
             if keep(row["inputs"]):
                 kept.append(dict(row,strategy_version=version,params_hash=fingerprint(params)))
         else:
             reserved.pop(row["id"])
             if keep(row["inputs"]):
-                cash += min(0,row["pnl_usd"])
+                equity = round(equity + row["pnl_usd"], 2)
+                if equity < RESERVE:
+                    raise ValueError("capital_path")
     kept.sort(key=lambda r:(parse_ts_strict(r["closed_at"]),r["id"]))
     net = round(sum(t["pnl_usd"] for t in kept),2)
-    return dict(trades=kept,net=net,stress=round(net-stress*sum(t["quantity"] for t in kept),2))
+    return dict(trades=kept,net=net,stress=round(net-stress*sum(t["quantity"] for t in kept),2),
+                ending_equity=equity)
 
 
 def interval(deltas):
@@ -137,6 +160,55 @@ def interval(deltas):
     return [means[49], means[1949]]
 
 
+def matched_control(rows, selected, days):
+    """Exact daily subset means, conditioning on count, contracts and risk within 10%.
+
+    The conditional control is a diagnostic of selection, not a simulated fill path.
+    The observed allocation is included. No alternative means no evidence.
+    """
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["session_date_et"]].append(r)
+    daily = []
+    alternatives = []
+    observed = 0
+    for day in days:
+        pool = groups[day]
+        chosen = [r for r in pool if r["id"] in selected]
+        k = len(chosen)
+        if k == 0 or k == len(pool):
+            daily.append(0.0)
+            continue
+        if comb(len(pool), k) > MAX_MATCHES:
+            return dict(status="INSUFFICIENT", reason="匹配组合过多")
+        def exposure(subset):
+            return sum(r["quantity"] for r in subset), sum(round(r["risk"]*100) for r in subset)
+        qty, risk = exposure(chosen)
+        nets = []
+        for subset in combinations(pool, k):
+            q, amount = exposure(subset)
+            if q == qty and 10*abs(amount-risk) <= risk:
+                nets.append(sum(round(r["pnl_usd"]*100) for r in subset))
+        actual = sum(round(r["pnl_usd"]*100) for r in chosen)
+        if len(nets) > 1:
+            alternatives.append(nets)
+            observed += actual
+        daily.append((actual-fmean(nets))/100)
+    # Never infer an advantage from a handful of interchangeable sessions.
+    enough = len(alternatives) >= MIN_MATCH_DAYS
+    ci = interval(daily) if enough else None
+    p = None
+    if enough:
+        # One-sided conditional randomization. Include ties and the observed draw.
+        rng = random.Random(3401)
+        hits = sum(sum(rng.choice(pool) for pool in alternatives) >= observed
+                   for _ in range(CONTROL_DRAWS))
+        p = (hits+1)/(CONTROL_DRAWS+1)
+    return dict(status="INSUFFICIENT" if not enough else "PASS" if ci[0] > 0 and p <= .05 else "FAIL",
+                informative_days=len(alternatives), p_one_sided=p, ci95=ci, excess_usd=round(sum(daily), 2),
+                daily_excess_usd=round(fmean(daily), 4) if daily else None)
+
+
 def evaluate(engine, version, params, frozen, observations, trials_db):
     """Called only once at the registered endpoint. Never import model-generated returns."""
     days = dates_after(frozen)
@@ -146,12 +218,19 @@ def evaluate(engine, version, params, frozen, observations, trials_db):
     if len(versions)!=1 or "unknown" in versions or versions!={params.get("engine_version")}:
         return {"status":"INSUFFICIENT","reason":"缺少一致的引擎版本证据"}
     baseline, candidate, differences, stressed = [], [], [], []
+    equity_a = equity_b = SLEEVE
     for day in days:
         rows = observations[day]
         if any(r["session_date_et"]!=day for r in rows):
             raise ValueError("wrong day")
-        a = project(rows,"minute >= 0","control",params,engine)
-        b = project(rows,params["rule"],version,params,engine)
+        try:
+            a = project(rows,"minute >= 0","control",params,engine,equity=equity_a)
+            b = project(rows,params["rule"],version,params,engine,equity=equity_b)
+        except ValueError as exc:
+            if str(exc) != "capital_path":
+                raise
+            return dict(status="INSUFFICIENT", reason="资金路径超出研究上限", day=day)
+        equity_a, equity_b = a["ending_equity"], b["ending_equity"]
         baseline.extend(a["trades"])
         candidate.extend(b["trades"])
         differences.append(round(b["net"]-a["net"],2))
@@ -165,7 +244,8 @@ def evaluate(engine, version, params, frozen, observations, trials_db):
                           test_trades=[r for r in candidate if lo<=r["session_date_et"]<=hi]))
     if len({r["id"] for r in baseline})!=len(baseline):
         raise ValueError("duplicate_id")
-    result = gate.evaluate_promotion_gate(engine,candidate,capital_usd=gate.LEDGER_SPECS[engine]["capital_usd"],
+    control = matched_control(baseline, {r["id"] for r in candidate}, days)
+    result = gate.evaluate_promotion_gate(engine,candidate,capital_usd=SLEEVE,
                                           oos_fold_results=folds, trials_db=trials_db,
                                           extra_slippage_per_contract_usd=20 if engine=="spx_vertical" else 10)
     def risk(rows):
@@ -176,8 +256,10 @@ def evaluate(engine, version, params, frozen, observations, trials_db):
                                                  "G8_TRIAL_HISTORY","G9_FROZEN_COHORT"))
     improved = (ci[0]>0 and fmean(stressed)>0 and b["max_drawdown_usd"]<=a["max_drawdown_usd"]
                 and (b["cvar_95_usd"] or 0)>=(a["cvar_95_usd"] or 0))
-    passed = improved and result["verdict"]=="PROMOTE_READY" and all(result["gates"].values())
+    evidence = evidence and control["status"] != "INSUFFICIENT"
+    passed = (improved and control["status"] == "PASS" and result["verdict"]=="PROMOTE_READY"
+              and all(result["gates"].values()))
     return dict(trials=result["trial_registry"],status="REVIEW" if passed else "REJECTED" if evidence else "INSUFFICIENT",
-                baseline=a,candidate=b,ci95=ci,delta=fmean(differences),stress_delta=fmean(stressed),
+                baseline=a,candidate=b,matched_control=control,ci95=ci,delta=fmean(differences),stress_delta=fmean(stressed),
                 gates=result["gates"],oos_error=(result.get("true_oos") or {}).get("error"),
                 provenance=result.get("provenance_error"))

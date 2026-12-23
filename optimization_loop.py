@@ -15,7 +15,7 @@ from bar_history import ET, session_bounds, is_nyse_trading_day
 from daily_trade_review import _atomic_write_text
 import discord_notifier
 import optimization_data as data
-from optimization_eval import encode, fingerprint, observation, dates_after, project, evaluate, HORIZON
+from optimization_eval import encode, fingerprint, observation, dates_after, project, evaluate, HORIZON, SLEEVE, RESERVE
 import optimization_worker as worker
 import strategy_lab as lab
 
@@ -163,7 +163,7 @@ def plan(db, day, base, report, gaps, issues):
             continue
         if n:
             enqueue(db,day,eng,"repair",1000+min(999,n),dict(inputs,diagnostics=summary["gaps"]["status"]),base)
-        if v["paired_days"]>=5 and m["days"]>=5 and not issues and not n:
+        if eng != "pulse_t3" and v["paired_days"]>=5 and m["days"]>=5 and not issues and not n:
             enqueue(db,day,eng,"strategy",min(999,v["paired_days"]),inputs,base)
     return summary
 
@@ -184,7 +184,7 @@ def develop(db, now, base, day, summary, state):
             continue
         if task["kind"]=="repair" and json.loads(task["inputs"]).get("diagnostics")!=summary.get("gaps",{}).get("status"):
             continue
-        if task["kind"]=="strategy" and summary["issues"]:
+        if task["kind"]=="strategy" and (summary["issues"] or engine=="pulse_t3"):
             continue
         b=budget(db,now)
         if (b["weekend"]>=1 if weekend else b["weekday"]>=2):
@@ -212,8 +212,9 @@ def develop(db, now, base, day, summary, state):
                 params=dict(rule=result["rule"],training_start=args["inputs"]["training_start"],
                             engine_version=args["inputs"]["engine_version"],
                             hypothesis_id=fingerprint(result["reason"]),metric="paired_daily_net_lower95_gt_zero",
-                            cost="ledger_plus_10_per_leg",stop="fixed_endpoint_or_invalid_evidence",
-                            evaluator="ADR-032",source=base["source"],horizon=HORIZON)
+                            cost="lab_standard_plus_10_per_leg",stop="fixed_endpoint_or_invalid_evidence",
+                            sleeve=SLEEVE,reserve=RESERVE,control="same_day_count_qty_risk10",
+                            evaluator="ADR-034",source=base["source"],horizon=HORIZON)
                 with db:
                     db.execute("INSERT INTO trials VALUES(?,?,?,?,?)",(opt(num),engine,frozen,encode(params),num))
                     db.execute("UPDATE tasks SET result=? WHERE id=?",(encode(result),num))
@@ -253,13 +254,30 @@ def day_rows(state,engine,day,events,raw,cutoff):
         raise ValueError("unsettled_or_incomplete")
     if not selected:
         # The absence of ledger rows alone never proves a zero-trade session.
-        index=state/"research/index.sqlite3"
-        with closing(sqlite3.connect(index.resolve().as_uri()+"?mode=ro",uri=True)) as arch:
-            evidence=arch.execute("""SELECT decided_at_utc FROM decision_audit WHERE engine=? AND session_date_et=?
-                AND status IN ('NO_TRADE','SCAN_5M','T3_ENTRY_CHECK')""",(engine,day)).fetchall()
         start,end=session_bounds(day)
-        buckets={int(t.timestamp())//300 for (stamp,) in evidence
-                 if (t:=lab.parse_ts_strict(stamp)) and start<=t<end and t<=cutoff}
+        buckets=set()
+        with closing(lab.ResearchIndexReader(state/"research")) as reader:
+            if reader.has_archive_gap_in_window(dataset="decision", session_date_et=day,
+                    ticker="MULTI" if engine=="flow" else None,
+                    start_utc=start,end_utc=end,cutoff_utc=cutoff) is not False:
+                raise ValueError("decision_gap")
+            audit_engine = "flow_monitor" if engine=="flow" else engine
+            evidence=reader.conn.execute("""SELECT decided_at_utc,status,payload_json FROM decision_audit
+                WHERE engine=? AND session_date_et=?""",(audit_engine,day))
+            for stamp,status,payload in evidence:
+                t=lab.parse_ts_strict(stamp)
+                if not t or not start<=t<end or t>cutoff:
+                    continue
+                if engine=="flow":
+                    if status!="FLOW_SCAN":
+                        continue
+                    scan=json.loads(payload)
+                    if (not isinstance(scan,dict) or type(scan.get("opened_main")) is not int
+                            or scan["opened_main"]!=0):
+                        raise ValueError("unverified_zero")
+                elif status not in ("NO_TRADE","SCAN_5M","T3_ENTRY_CHECK"):
+                    continue
+                buckets.add(int(t.timestamp())//300)
         if len(buckets)!=int((end-start).total_seconds())//300:
             raise ValueError("no_session_evidence")
     return sorted((observation(e,raw[e["key"]],cutoff) for e in selected),key=lambda r:r["id"])
@@ -279,28 +297,43 @@ def forward(db, folder, state, now, base, events, raw, summary):
         if params["source"]!=base["source"] or json.loads(job["base"])!=base or not worker.clean():
             finish(db,num,"STALE",dict(result,reason="版本变化，冻结实验停止"),day)
             continue
-        if day in schedule:
-            try:
-                if summary["engines"][eng]["blocked"]:
-                    raise ValueError("ledger")
-                rows=day_rows(state,eng,day,events,raw,now)
-                if any(r["source_version"]!=params["engine_version"] for r in rows):
-                    raise ValueError("version")
-                body=dict(rows=rows,base=project(rows,"minute >= 0","control",params,eng),
-                          candidate=project(rows,params["rule"],opt(num),params,eng))
-            except (ValueError,KeyError,TypeError,sqlite3.Error,OverflowError):
-                body=dict(error="缺报价、对账、持仓路径或交易日证据")
-            with db:
-                db.execute("INSERT OR IGNORE INTO sessions VALUES(?,?,?,?)",(num,day,encode(body),fingerprint(body)))
         sealed={}
         for row in db.execute("SELECT * FROM sessions WHERE task=? ORDER BY day",(num,)):
             body=json.loads(row["body"])
             if "error" not in body and fingerprint(body)==row["digest"]:
                 sealed[row["day"]]=body
+        failure="missing_or_invalid_session"
+        if day in schedule and day not in sealed:
+            try:
+                if summary["engines"][eng]["blocked"]:
+                    raise ValueError("ledger")
+                prior = schedule[:schedule.index(day)]
+                if any(d not in sealed for d in prior):
+                    raise ValueError("missing_prior_equity")
+                previous = sealed[prior[-1]] if prior else None
+                rows=day_rows(state,eng,day,events,raw,now)
+                if any(r["source_version"]!=params["engine_version"] for r in rows):
+                    raise ValueError("version")
+                body=dict(rows=rows,base=project(rows,"minute >= 0","control",params,eng,
+                              equity=previous["base"]["ending_equity"] if previous else SLEEVE),
+                          candidate=project(rows,params["rule"],opt(num),params,eng,
+                              equity=previous["candidate"]["ending_equity"] if previous else SLEEVE))
+            except (ValueError,KeyError,TypeError,sqlite3.Error,OverflowError) as exc:
+                failure = str(exc) if re.fullmatch("[a-z_]{2,45}",str(exc)) else type(exc).__name__
+                body=dict(error=failure)
+            with db:
+                inserted=db.execute("INSERT OR IGNORE INTO sessions VALUES(?,?,?,?)",(num,day,encode(body),fingerprint(body)))
+            if inserted.rowcount and "error" not in body:
+                sealed[day]=body
         result.update(observed=len(sealed),elapsed=sum(x<=day for x in schedule),
                       kept=sum(len(v["candidate"]["trades"]) for v in sealed.values()),
                       original=sum(len(v["rows"]) for v in sealed.values()),
                       candidate_days=sum(bool(v["candidate"]["trades"]) for v in sealed.values()))
+        missing = next((d for d in schedule if d<=day and d not in sealed), None)
+        if missing:
+            # A missing immutable day cannot be replaced with a fresh starting balance.
+            finish(db,num,"INSUFFICIENT",dict(result,reason=f"{missing} 无有效封存证据，停止结转 ({failure})"),day)
+            continue
         if day<schedule[-1]:
             finish(db,num,"FORWARD",result,day)
             continue

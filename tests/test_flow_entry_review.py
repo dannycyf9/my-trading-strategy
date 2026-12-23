@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import daily_rsi_review as daily
 import flow_entry_review as f
+import flow_spread_review as spread
 
 HISTORY = "2026-12-16"
 FIRST = "2026-12-17"
@@ -189,6 +190,68 @@ class FlowEntryTests(unittest.TestCase):
             f.build_report(self.root / "absent", HISTORY, now=NOW)
         self.assertFalse((self.root / "absent").exists())
 
+    def spread_fields(self):
+        with self.db:
+            self.db.execute("ALTER TABLE positions ADD COLUMN entry_bid_usd REAL DEFAULT 4.9")
+            self.db.execute("ALTER TABLE positions ADD COLUMN contract_symbol TEXT DEFAULT 'XYZ'")
+            self.db.execute("ALTER TABLE positions ADD COLUMN gex_structure TEXT DEFAULT '无序'")
+
+    def test_midpoint_boundary_and_invalid_books(self):
+        self.assertTrue(spread.classify(10.175,9.825,"跳板")["D"])
+        self.assertFalse(spread.classify(10.1751,9.825,"悬崖")["B"])
+        for a,b,g in ((5,5.1,"跳板"),(5,0,"无序"),(5,4.9,None),(5,float("nan"),"悬崖")):
+            with self.assertRaises(ValueError):
+                spread.classify(a,b,g)
+
+    def test_spread_arms_and_cutoff(self):
+        self.add("a",bid=6)
+        self.add("b",clock="10:00:00")
+        self.add("c",clock="11:00:00",bid=7)
+        self.add("d",clock="12:00:00",bid=4)
+        self.add("future",day="2026-12-18",status="OPEN",closed_at=None)
+        self.spread_fields()
+        with self.db:
+            self.db.execute("UPDATE positions SET entry_bid_usd=4.5 WHERE position_id IN ('b','d')")
+            self.db.execute("UPDATE positions SET gex_structure='跳板' WHERE position_id IN ('c','d')")
+        original=self.path.read_bytes()
+        with patch("socket.socket",side_effect=AssertionError("network forbidden")):
+            r=spread.build_report(self.root,FIRST,now=NOW)
+        self.assertEqual(original,self.path.read_bytes())
+        self.assertFalse(r["promotion_ready"])
+        self.assertEqual(r["status"],"EXPLORATORY")
+        a,b,c,d=r["groups"].values()
+        self.assertEqual([v["n"] for v in (a,b,c,d)],[4,2,2,1])
+        self.assertEqual((a["net"],b["stress"],c["net"],d["net"]),(94.80,277.4,97.4,198.7))
+        self.assertEqual(b["avoided_loss"],202.6)
+        self.assertEqual(d["missed_profit"],98.7)
+        self.assertEqual(d["comparison"]["base"],"B")
+        self.assertIn("随机对照样本不足",spread.render(r))
+        bad=spread.build_report(self.root,"2026-12-18",now=NOW)
+        self.assertEqual(bad["blocked"],{"unsettled_or_invalid":1})
+        self.assertNotIn("groups",bad)
+
+    def test_spread_locked_skip_and_overnight_equity(self):
+        self.add("a",qty=5,bid=4)
+        self.add("b",clock="09:41:00",qty=3,bid=7)
+        self.add("c",day="2026-12-18",qty=7,bid=6)
+        self.spread_fields()
+        with self.db:
+            self.db.execute("UPDATE positions SET entry_bid_usd=4.5 WHERE position_id='a'")
+        r=spread.build_report(self.root,"2026-12-18",now=NOW)
+        self.assertEqual(r["limited"],{"capital":2})
+        self.assertEqual(r["peak_reserved"],2503.25)
+        self.assertEqual(r["groups"]["B"]["n"],0)
+        self.assertEqual(r["groups"]["A"]["realized_daily_drawdown"],506.5)
+
+    def test_spread_rejects_bad_evidence(self):
+        self.add("a",strategy_version="unverified")
+        self.add("b",open_quote_at=FIRST+"T09:40:01-05:00")
+        self.add("c",net_pnl_usd=300)
+        self.spread_fields()
+        r=spread.build_report(self.root,FIRST,now=NOW)
+        self.assertEqual(r["blocked"],dict(unverified_version=1,open_quote_future=1,net_mismatch=1))
+        self.assertNotIn("groups",r)
+
     def test_daily_integration_and_isolation(self):
         self.add("one", day=HISTORY)
         def run():
@@ -196,6 +259,8 @@ class FlowEntryTests(unittest.TestCase):
         report = run()
         self.assertIn(f.EXPERIMENT, Path(report["md_path"]).read_text())
         self.assertNotIn("trades", report["flow_entry_abcd"])
+        self.assertIn(spread.VERSION, Path(report["md_path"]).read_text())
+        self.assertFalse(report["flow_spread"]["promotion_ready"])
         self.assertFalse((self.hub / "rsi_proposals.json").exists())
         with patch.object(f, "write_report", side_effect=OSError("unwritable")):
             failed = run()

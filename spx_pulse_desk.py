@@ -514,6 +514,36 @@ class DeskStore:
             self.conn.close()
 
 
+def recent_exit_contracts(state_dir: Path = Path("state"), *, now=None) -> set[str]:
+    """Reconstruct the optional exit watch from local GEX and T3 closes, including after restart."""
+    now = now or datetime.now(ET)
+    if now.utcoffset() is None:
+        raise ValueError("timestamp required")
+    day = now.astimezone(ET).date()
+    if not is_nyse_trading_day(day):
+        return set()
+    start, end = bh.session_bounds(day.isoformat())
+    if not start <= now < end:
+        return set()
+    contracts = set()
+    for name in ("gex_buyer_book", "pulse_t3_book"):
+        db = state_dir / f"{name}.sqlite3"
+        if not db.is_file():
+            continue
+        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+        try:
+            for symbol, stamp in conn.execute("""SELECT contract_symbol,closed_at FROM positions
+                    WHERE session_date_et=? AND status='CLOSED'""", (day.isoformat(),)):
+                closed = _parse_ts(stamp)
+                symbol = str(symbol or "").strip().upper()
+                if (closed and start <= closed <= now <= closed + timedelta(minutes=30, seconds=15)
+                        and re.fullmatch(r"[A-Z0-9.]{1,6}\d{6}[CP]\d{8}", symbol)):
+                    contracts.add(symbol)
+        finally:
+            conn.close()
+    return contracts
+
+
 def open_strategy_contracts(state_dir: Path = Path("state")) -> set[str]:
     """Read only the open positions of the four independent local books."""
     contracts = set()
@@ -4140,6 +4170,8 @@ def main() -> int:
     parser.add_argument("--t3-shadow", action="store_true", help="Simulate buying 1 ATM 0DTE SPXW Call/Put on T3+ SPX signals with GEX-0DTE ratchet exits")
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
     parser.add_argument("--no-research-archive", action="store_true", help="Disable automatic passive research archive tap")
+    parser.add_argument("--observe-exits", action="store_true",
+                        help="Archive GEX/T3 quotes for 30 minutes after exit in spare WS slots (default OFF)")
     parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="Research archive root directory")
     parser.add_argument("--tail-observe", action="store_true", help="Enable isolated Stage-A/B/C SPX tail observer bypass (default OFF)")
     parser.add_argument("--tail-observer-db", default=str(ra.DEFAULT_RESEARCH_DIR / "spx_tail_observer.sqlite3"), help="Isolated SQLite path for --tail-observe")
@@ -4258,6 +4290,7 @@ def main() -> int:
                     coordinator=getattr(client, "_coordinator", None),
                     archive_tap=research_tap,
                     position_contracts=open_strategy_contracts,
+                    exit_contracts=recent_exit_contracts if args.observe_exits and research_tap is not None else None,
                     on_tail_event=service.tap_research if (tail_obs or service.radar) else None,
                     watchlist=WATCHLIST,
                     keep_spx_pinned=True,

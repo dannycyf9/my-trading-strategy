@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from functools import partial
 from datetime import datetime, timedelta, timezone
 import gzip
 import json
@@ -1246,6 +1247,8 @@ class TestPostUpgradeCodexReviewRegressions(unittest.TestCase):
             # P2 #3: discrete drop intervals do NOT bridge :05 and :45 into :25
             droot = Path(td) / "drops"
             with closing(ra.ResearchArchive(droot)) as arch:
+                # Record the synthetic gap before the fixture's as-of cutoff on every test date.
+                arch.record_gap = partial(arch.record_gap, now=datetime(2026, 12, 22, 15, 1, tzinfo=UTC))
                 tap = ra.AsyncArchiveTap(arch, flush_interval_seconds=5.0)
                 tap._note_loss("ws_option_quote", {"dataset": "ws_option_quote", "session_date_et": day, "ticker": "SPXW1", "event_at_utc": f"{day}T15:00:05+00:00"}, "QUEUE_DROP")
                 tap._note_loss("ws_option_quote", {"dataset": "ws_option_quote", "session_date_et": day, "ticker": "SPXW1", "event_at_utc": f"{day}T15:00:06+00:00"}, "QUEUE_DROP")

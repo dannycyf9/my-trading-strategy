@@ -117,20 +117,32 @@ def stats(events, width):
     return out
 
 
-def post_bid(reader, row, closed, cutoff):
-    """First visible exit+5m Bid. A mark, never a simulated fill."""
-    target = closed + timedelta(minutes=5)
+def post_bid(reader, row, closed, cutoff, *, minutes=5, ws=False):
+    """First visible post-exit Bid. A mark, never a simulated fill."""
+    if minutes not in (1, 5, 15, 30):
+        raise ValueError("invalid horizon")
+    target = closed + timedelta(minutes=minutes)
     if target > min(session_bounds(closed.astimezone(ET).date().isoformat())[1], cutoff):
         return {"status": "outside_window"}
     if reader is None or reader.conn is None or row.get("partial_harvested"):
         return {"status": "no_complete_source"}
     pulse = row["engine"] == "pulse_t3"
-    dataset = "pulse_option_quote" if pulse else "gex_option_quote"
-    end = min(target + timedelta(seconds=15 if pulse else 90), cutoff,
+    dataset = "ws_option_quote" if ws else "pulse_option_quote" if pulse else "gex_option_quote"
+    end = min(target + timedelta(seconds=15 if pulse or ws else 90), cutoff,
               session_bounds(closed.astimezone(ET).date().isoformat())[1])
     kw = dict(session_date_et=closed.astimezone(ET).date().isoformat(), start_utc=target.astimezone(timezone.utc),
               end_utc=end.astimezone(timezone.utc), cutoff_utc=end.astimezone(timezone.utc))
-    if pulse and reader.query_stream_anomalies_window(**kw):
+    if ws:
+        try:
+            heartbeat = reader.conn.execute("""SELECT 1 FROM stream_health
+                WHERE session_date_et=? AND stream_kind='market_and_flow'
+                AND recorded_at_utc BETWEEN ? AND ? LIMIT 1""", (kw["session_date_et"],
+                (kw["start_utc"]-timedelta(seconds=90)).isoformat(), kw["start_utc"].isoformat())).fetchone()
+        except sqlite3.Error:
+            return {"status": "unknown_health"}
+        if not heartbeat:
+            return {"status": "unknown_health"}
+    if (pulse or ws) and reader.query_stream_anomalies_window(**kw):
         return {"status": "stream_gap"}
     # Uncapped exact window overlap check across archive_gaps and compressed archive_gap_chunks.
     if hasattr(reader, "has_archive_gap_in_window"):
@@ -174,6 +186,8 @@ def post_bid(reader, row, closed, cutoff):
             return {"status": "gap_check_unavailable"}
     if gap:
         return {"status": "archive_gap"}
+    if ws:
+        kw["include_withdrawn"] = True
     records, meta = reader.query_records_sampled(dataset=dataset, ticker=row["contract_symbol"],
                                                  latest_only=False, **kw)
     reader._shard_cache.clear()
@@ -184,12 +198,27 @@ def post_bid(reader, row, closed, cutoff):
     if any(e.get("version") != 1 for e in records):
         return {"status": "revision"}
     first = min(records, key=lambda e: e["received_at_utc"])
+    if ws:
+        data = first.get("payload") or {}
+        if (data.get("confirmed") is not True or data.get("quote_mode") != "live"
+                or data.get("contract_symbol") != row["contract_symbol"]):
+            return {"status": "unconfirmed_or_delayed"}
+        if any((r.get("payload") or {}).get(k) for r in records
+               for k in ("revision_at","revised_at","is_busted","revision_status")):
+            return {"status": "revision"}
+        if data.get("available_at") is not None:
+            available = parse_ts_strict(data["available_at"])
+            received = parse_ts_strict(first["received_at_utc"])
+            if not available or not received or available > received:
+                return {"status": "invalid_visibility"}
     ok, q, reason = _valid_pulse_quote(first, end)
     if not ok:
         return {"status": reason}
     stamp = parse_ts_strict(q["quoted_at_utc"])
     if stamp < target or not target <= parse_ts_strict(q["received_at_utc"]) <= end:
         return {"status": "wrong_window"}
+    if ws:
+        return dict(status="observed", bid=q["bid"], at=q["received_at_utc"])
     return dict(status="observed", bid=q["bid"], at=q["received_at_utc"],
                 change=round(q["bid"]-row["exit_option_price"], 4))
 

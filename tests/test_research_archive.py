@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -496,6 +497,52 @@ class ResearchArchiveTests(unittest.TestCase):
                 keys = {r["record_key"] for r in rows}
                 self.assertEqual(keys, {"k_child_1", "k_parent_1"})
             finally:
+                arch.close()
+
+    def test_saturation_reserves_positions_then_audits(self):
+        with tempfile.TemporaryDirectory() as td:
+            arch = ra.ResearchArchive(Path(td))
+            tap = ra.AsyncArchiveTap(arch, max_queue_size=16, flush_batch_size=1)
+            day = "2026-12-22"
+            stamp = day + "T15:00:00+00:00"
+            stream = nightwatch_stream.NightwatchStreamManager(
+                "", day, None, None, None, archive_tap=tap, position_contracts=lambda: {"HELD"})
+            stream.refresh_position_contracts()
+            started, release = threading.Event(), threading.Event()
+            append = arch.append_records
+
+            def block(items):
+                started.set()
+                release.wait(5)
+                return append(items)
+
+            def quote(i, symbol):
+                return tap.tap_record(record_key=str(i), dataset="ws_option_quote", session_date_et=day,
+                                      ticker=symbol, event_at_utc=stamp, payload={"i": i})
+            try:
+                with patch.object(arch, "append_records", side_effect=block):
+                    self.assertTrue(quote(0, "OTHER"))
+                    self.assertTrue(started.wait(2))
+                    for i in range(1, 17):
+                        self.assertTrue(quote(i, "OTHER"))
+                    self.assertFalse(quote(17, "OTHER"))
+                    for i in range(18, 34):
+                        self.assertTrue(quote(i, "HELD"))
+                    self.assertFalse(quote(34, "HELD"))
+                    self.assertTrue(tap.tap_decision(audit_id="d", engine="pulse_t3", session_date_et=day,
+                                                     ticker="SPX", decided_at_utc=stamp, status="NO_TRADE", payload={}))
+                    self.assertTrue(tap.tap_stream_health(recorded_at_utc=stamp, session_date_et=day,
+                                                          stream_kind="market", status="OK", active_ticker="SPX"))
+                    release.set()
+                    self.assertTrue(tap.flush())
+                self.assertEqual(tap.dropped_full_count, 2)
+                self.assertEqual(tap.written_count, 33)
+                self.assertEqual(arch.conn.execute("SELECT count(*) FROM decision_audit").fetchone()[0], 1)
+                self.assertEqual(arch.conn.execute("SELECT count(*) FROM stream_health").fetchone()[0], 1)
+                self.assertEqual(arch.conn.execute("SELECT sum(lost_count) FROM archive_gaps").fetchone()[0], 2)
+            finally:
+                release.set()
+                tap.close()
                 arch.close()
 
     def test_async_archive_tap_queue_full_records_archive_gaps(self) -> None:

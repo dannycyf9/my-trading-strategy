@@ -1762,6 +1762,31 @@ def install_graceful_shutdown_handlers() -> Iterator[_GracefulShutdownState]:
         signal.signal(signal.SIGINT, prev_int)
 
 
+class _ArchiveQueue(queue.Queue):
+    """One FIFO with bounded reserved capacity. Never evict or reorder a revision."""
+
+    def __init__(self, capacity: int):
+        self.normal_limit = max(16, int(capacity))
+        self.position_limit = self.normal_limit + max(16, self.normal_limit // 8)
+        self.positions: frozenset[str] = frozenset()
+        super().__init__(maxsize=self.position_limit + max(16, self.normal_limit // 16))
+
+    def _put(self, item):
+        # Queue.put holds its mutex here. Avoid a racy qsize()/put_nowait() pair.
+        if item is not None and self._qsize() >= self.normal_limit:
+            kind, data = item
+            if kind == "record":
+                dataset = data["dataset"]
+                held = dataset in ("ws_option_quote", "pulse_option_quote") and data["ticker"] in self.positions
+                if not held and dataset not in ("flow_option_quote", "flow_exit_observation",
+                                                "gex_option_quote", "spx_spot_1m_live",
+                                                "pulse_index_tick", "pulse_gex_live", "ws_control_event"):
+                    raise queue.Full
+                if self._qsize() >= self.position_limit:
+                    raise queue.Full
+        super()._put(item)
+
+
 class AsyncArchiveTap:
     """Bounded non-blocking queue writer that taps live engine artifacts passively."""
 
@@ -1778,7 +1803,7 @@ class AsyncArchiveTap:
         flush_interval_seconds: float = 5.0,
     ) -> None:
         self.archive = archive
-        self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=max(16, int(max_queue_size)))
+        self._queue = _ArchiveQueue(max_queue_size)
         self._flush_batch_size = max(1, int(flush_batch_size))
         self._poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self._flush_interval_seconds = max(0.01, float(flush_interval_seconds))
@@ -1843,6 +1868,10 @@ class AsyncArchiveTap:
             if ds and ds not in dss:
                 dss.add(ds)
                 self._write_marker(status="ACTIVE")
+
+    def set_position_contracts(self, contracts) -> None:
+        """Use the last successful position refresh. Does not alter subscriptions."""
+        self._queue.positions = frozenset(contracts)
 
     def _enqueue(self, kind: str, data: dict[str, Any]) -> bool:
         if self._stop_event.is_set():

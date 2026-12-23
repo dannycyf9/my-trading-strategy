@@ -12,7 +12,7 @@ from nightwatch_stream import NightwatchStreamManager, compute_ws_dual_leg_fresh
 import research_archive as ra
 import research_backfill as rb
 import spx_backtest as sb
-from spx_pulse_desk import open_strategy_contracts
+from spx_pulse_desk import open_strategy_contracts, recent_exit_contracts
 from tests.test_spx_backtest import _build_call_candidate_session
 
 DAY = "2026-12-04"
@@ -206,6 +206,81 @@ class ResearchSafetyTests(unittest.TestCase):
             self.assertEqual(self.arch.conn.execute("SELECT audit_id FROM decision_audit").fetchone()[0], "ok")
         finally:
             tap.close()
+
+    def test_exit_watch_from_local_books_expires(self):
+        db = sqlite3.connect(self.root / "gex_buyer_book.sqlite3")
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE positions(session_date_et,status,contract_symbol,closed_at)")
+            for symbol, stamp in ((SHORT,T.isoformat()),(LONG,(T+timedelta(hours=1)).isoformat()),
+                                  ("invalid",T.isoformat()),(LONG,T.replace(tzinfo=None).isoformat())):
+                db.execute("INSERT INTO positions VALUES(?,?,?,?)",(DAY,"CLOSED",symbol,stamp))
+        self.assertEqual(recent_exit_contracts(self.root,now=T),{SHORT})
+        self.assertEqual(recent_exit_contracts(self.root,now=T+timedelta(seconds=1815)),{SHORT})
+        self.assertFalse(recent_exit_contracts(self.root,now=T+timedelta(seconds=1816)))
+        self.assertFalse(recent_exit_contracts(self.root,now=T.replace(hour=21)))
+
+    def test_exit_quotes_only_use_spare_slots_and_never_feed_signals(self):
+        watch = {SHORT}
+        held = set()
+        tap = Mock()
+        mgr = NightwatchStreamManager(api_key="fixture", session_date_et=DAY, on_index_price=Mock(),
+              on_option_quote=Mock(), on_flow_trade=Mock(), on_tail_event=Mock(), archive_tap=tap,
+              position_contracts=lambda: set(held), exit_contracts=lambda: set(watch))
+        mgr._market_ws = Mock()
+        mgr.refresh_position_contracts(reconnect=True)
+        full = [str(i) for i in range(50)]
+        mgr._sync_contracts(mgr._market_ws,full)
+        self.assertEqual(mgr._subscribed_contracts,full)
+        mgr._sync_contracts(mgr._market_ws,full[:-1])
+        self.assertEqual(mgr._subscribed_contracts[-1],SHORT)
+        mgr.pin_strategy_contracts([LONG])
+        self.assertIn(LONG,mgr._subscribed_contracts)
+        self.assertNotIn(SHORT,mgr._subscribed_contracts)
+        mgr._sync_contracts(mgr._market_ws,[])
+        for rid in list(mgr._pending):
+            mgr._dispatch_message("market", {"type": "subscribed", "id": rid})
+        msg = {"channel":"option-quotes","data":dict(quote(SHORT),quote_mode="live")}
+        tap.reset_mock()
+        mgr.on_tail_event.reset_mock()
+        mgr._dispatch_message("market",msg,received_at=T)
+        self.assertTrue(tap.tap_record.call_args.kwargs["metadata"]["exit_observation"])
+        self.assertTrue(tap.tap_record.call_args.kwargs["payload"]["confirmed"])
+        mgr.on_option_quote.assert_not_called()
+        mgr.on_tail_event.assert_not_called()
+        watch.clear()
+        mgr.refresh_position_contracts()
+        self.assertNotIn(SHORT,mgr._subscribed_contracts)
+        mgr._dispatch_message("market",msg,received_at=T)
+        mgr.on_option_quote.assert_not_called()
+        held.add(SHORT)
+        mgr.refresh_position_contracts()
+        tap.set_position_contracts.assert_called_with({SHORT})
+        mgr._dispatch_message("market",msg,received_at=T)
+        mgr.on_option_quote.assert_called_once()
+
+    def test_exit_coverage_requires_heartbeat_and_confirmed_live_bid(self):
+        import strategy_lab as lab
+        engine="gex_buyer"
+        event=dict(engine=engine,day=DAY,closed_day=DAY,exit=T.isoformat(),key="g")
+        row=dict(contract_symbol=SHORT)
+        def coverage():
+            with patch.object(lab,"load_books",return_value=([event],{"g":row})):
+                return lab.exit_coverage(self.root/"state",DAY,now=T+timedelta(hours=1))["minutes"][engine]
+        self.assertEqual(coverage()["1"],{"unknown_health":1})
+        for n in (1,5,15,30):
+            target=T+timedelta(minutes=n)
+            self.arch.record_stream_health(recorded_at_utc=target.isoformat(),session_date_et=DAY,
+                stream_kind="market_and_flow",status="market=CONNECTED|flow=CONNECTED",active_ticker="SPX")
+            received=target+timedelta(seconds=1)
+            payload=dict(quote(SHORT,received),confirmed=n!=5,quote_mode="live",is_busted=n==15)
+            if n==30:
+                payload["available_at"]=(received+timedelta(seconds=1)).isoformat()
+            self.arch.append_record(dict(record_key=str(n),dataset="ws_option_quote",ticker=SHORT,
+                session_date_et=DAY,event_at_utc=payload["quoted_at"],received_at_utc=received.isoformat(),
+                payload=payload))
+        self.assertEqual(coverage(),{"1":{"observed":1},"5":{"unconfirmed_or_delayed":1},
+                                    "15":{"revision":1},"30":{"invalid_visibility":1}})
 
     def test_open_book_ws_switch_reconnect_close_and_invalid_quotes(self):
         db = sqlite3.connect(self.root / "shadow_book.sqlite3")

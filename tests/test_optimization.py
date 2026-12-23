@@ -208,6 +208,67 @@ assert result==[]
             days[day]=[item(10,90 if i%4 else -35),item(12,-40)]
         return frozen,params,days
 
+    def test_matching_conditions_and_null(self):
+        _,_,days=self.sample()
+        rows=[r for pair in days.values() for r in pair]
+        chosen={a["id"] for a,b in days.values()}
+        def check():
+            return ev.matched_control(rows,chosen,days)
+        result=check()
+        self.assertEqual(result["status"],"PASS")
+        self.assertEqual(result["informative_days"],90)
+        self.assertLessEqual(result["p_one_sided"],.05)
+        for a,b in days.values():
+            b.update(risk=110,pnl_usd=a["pnl_usd"])
+        self.assertEqual(check()["p_one_sided"],1)
+        self.assertEqual(check()["status"],"FAIL")
+        for i,(a,b) in enumerate(days.values()):
+            b.update(risk=110.01 if i%2 else 100,quantity=1 if i%2 else 2)
+        result=check()
+        self.assertEqual(result["status"],"INSUFFICIENT")
+        self.assertEqual(result["informative_days"],0)
+        self.assertIsNone(result["p_one_sided"])
+
+    def test_standardize_reconciled_gex_fee_once(self):
+        start=DAY+"T11:00:00-05:00"
+        end=DAY+"T11:05:00-05:00"
+        event=dict(engine="gex_buyer",day=DAY,closed_day=DAY,partial=False,sign=1,qty=2,
+                   risk=200,version="A",key="g",decision=start,costs={"original":19.84})
+        raw=dict(opened_at=start,open_quote_at=start,closed_at=end,close_quote_at=end)
+        trade=dict(net_usd=19.84,costs=dict(fees_usd=.16),reconciliation=dict(status="RECONCILED"))
+        with patch.object(ev,"_normalize_single_trade",return_value=(trade,None)):
+            for sym,fee in (("XYZ",2.60),("SPXW261222P07305000",4)):
+                row=ev.observation(event,dict(raw,contract_symbol=sym),NOW)
+                self.assertEqual((row["ledger_net_usd"],row["ledger_fees_usd"]),(19.84,.16))
+                self.assertEqual((row["pnl_usd"],row["fees_usd"]),(20-fee,fee))
+                arm=ev.project([row],"minute >= 0","v",{},"gex_buyer")
+                self.assertEqual(arm["stress"],-fee)
+            event["costs"]["original"]=20
+            with self.assertRaisesRegex(ValueError,"unverified_costs"):
+                ev.observation(event,raw,NOW)
+
+    def test_rolling_equity_and_reserved_skips(self):
+        frozen,params,days=self.sample()
+        first,second=list(days)[:2]
+        a,b=days[first]
+        self.assertEqual(ev.project([a,b],params["rule"],"opt",params,ENGINE)["ending_equity"],4965)
+        with self.assertRaisesRegex(ValueError,"capital_path"):
+            ev.project([dict(a,risk=3999,ledger="flow")],"minute > 0","v",{},"flow",equity=7000)
+        with self.assertRaisesRegex(ValueError,"capital_path"):
+            ev.project([dict(a,risk=3000,closed_at=b["closed_at"]),dict(b,risk=1000)],
+                       "minute >= 720","v",{},ENGINE)
+        days[second][0]["risk"]=3990
+        result=ev.evaluate(ENGINE,"OPT-0001",params,frozen,days,self.folder/"loop.sqlite3")
+        self.assertEqual((result["status"],result["day"]),("INSUFFICIENT",second))
+
+    def test_pause_pulse_strategy_before_budget(self):
+        self.enqueue("pulse_t3","strategy")
+        summary=dict(base=BASE,issues=[],engines={"pulse_t3":dict(blocked=False)})
+        with patch.object(worker,"clean",return_value=True),patch.object(worker,"baseline",return_value=BASE), \
+                patch.object(worker,"preflight") as pre:
+            self.assertEqual(loop.develop(self.db,NOW,BASE,DAY,summary,self.folder),"无新增合格任务")
+            pre.assert_not_called()
+
     def test_frozen_full_gate(self):
         frozen,params,days=self.sample()
         def check():
@@ -220,6 +281,9 @@ assert result==[]
             result=check()
             self.assertEqual(result["status"],"REVIEW",result)
             self.assertTrue(all(result["gates"].values()))
+            for a,b in days.values():
+                b["risk"]=200
+            self.assertEqual(check()["status"],"INSUFFICIENT")
             day=next(iter(days))
             days[day][0]["source_version"]="other"
             self.assertEqual(check()["status"],"INSUFFICIENT")
@@ -299,6 +363,51 @@ assert result==[]
                 self.assertEqual(prior,self.db.execute("SELECT body FROM sessions").fetchone()[0])
             loop.forward(self.db,self.folder,self.folder,end,dict(BASE,source="changed"),[],{},summary)
             self.assertEqual(self.db.execute("SELECT status FROM tasks").fetchone()[0],"STALE")
+
+    def test_missing_day_ends_frozen_experiment(self):
+        frozen,params,days=self.sample()
+        params["source"]=BASE["source"]
+        with self.db:
+            self.db.execute("UPDATE trials SET params=?",(ev.encode(params),))
+        loop.finish(self.db,1,"FORWARD",{},DAY)
+        summary=dict(engines={ENGINE:dict(blocked=False)})
+        with patch.object(worker,"clean",return_value=True),patch.object(loop,"day_rows") as get:
+            loop.forward(self.db,self.folder,self.folder,bars.session_bounds(list(days)[1])[1],
+                         BASE,[],{},summary)
+            get.assert_not_called()
+            row=self.db.execute("SELECT status,result FROM tasks").fetchone()
+            self.assertEqual(row["status"],"INSUFFICIENT")
+            self.assertIn(next(iter(days)),row["result"])
+
+    def test_flow_zero_needs_complete_scans_and_no_audit_gap(self):
+        import research_archive as archive
+        with closing(sqlite3.connect(self.folder/"flow_book.sqlite3")) as conn:
+            conn.execute("CREATE TABLE positions(position_id,session_date_et,ledger)")
+        start,end=bars.session_bounds(DAY)
+        def check():
+            return loop.day_rows(self.folder,"flow",DAY,[],{},NOW)
+        with closing(archive.ResearchArchive(self.folder/"research")) as arch:
+            def record(t,n):
+                stamp=t.astimezone(loop.UTC).isoformat()
+                arch.record_decision_audit(audit_id=stamp,engine="flow_monitor",session_date_et=DAY,
+                                           ticker="MULTI",decided_at_utc=stamp,status="FLOW_SCAN",
+                                           payload=dict(opened_main=n))
+            t=start+timedelta(minutes=5)
+            while t<end:
+                record(t,0)
+                t+=timedelta(minutes=5)
+            with self.assertRaisesRegex(ValueError,"no_session_evidence"):
+                check()
+            record(start,1)
+            with self.assertRaisesRegex(ValueError,"unverified_zero"):
+                check()
+            record(start,0)
+            self.assertEqual(check(),[])
+            stamp=start.astimezone(loop.UTC).isoformat()
+            arch.record_gap(gap_id="gap",dataset="decision",session_date_et=DAY,ticker="MULTI",
+                            gap_kind="QUEUE_DROP",window_start_utc=stamp,window_end_utc=stamp,now=end)
+            with self.assertRaisesRegex(ValueError,"decision_gap"):
+                check()
 
     def test_dropped_ledger_loss_cannot_be_zero(self):
         path=self.folder/Path(loop.lab.gate.LEDGER_SPECS[ENGINE]["db_path"]).name
