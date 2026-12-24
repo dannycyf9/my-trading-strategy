@@ -193,7 +193,11 @@ class FlowEntryTests(unittest.TestCase):
     def spread_fields(self):
         with self.db:
             self.db.execute("ALTER TABLE positions ADD COLUMN entry_bid_usd REAL DEFAULT 4.9")
-            self.db.execute("ALTER TABLE positions ADD COLUMN contract_symbol TEXT DEFAULT 'XYZ'")
+            self.db.execute("ALTER TABLE positions ADD COLUMN contract_symbol TEXT")
+            self.db.execute("ALTER TABLE positions ADD COLUMN right TEXT DEFAULT 'C'")
+            self.db.execute("ALTER TABLE positions ADD COLUMN strike_usd REAL DEFAULT 102")
+            self.db.execute("UPDATE positions SET contract_symbol="
+                            "ticker || substr(replace(expiration,'-',''),3) || 'C00102000'")
             self.db.execute("ALTER TABLE positions ADD COLUMN gex_structure TEXT DEFAULT '无序'")
 
     def test_midpoint_boundary_and_invalid_books(self):
@@ -242,6 +246,34 @@ class FlowEntryTests(unittest.TestCase):
         self.assertEqual(r["peak_reserved"],2503.25)
         self.assertEqual(r["groups"]["B"]["n"],0)
         self.assertEqual(r["groups"]["A"]["realized_daily_drawdown"],506.5)
+
+    def test_reserve_boundary_and_independent_candidate_equity(self):
+        start = datetime.fromisoformat(FIRST+"T09:40:00-05:00")
+        def trade(key, minute, pnl, occupied, narrow):
+            opened = start + timedelta(minutes=minute)
+            return dict(id=key, opened=opened, closed=opened+timedelta(minutes=5),
+                        occupied=occupied, risk=occupied-.65, session_date_et=FIRST,
+                        quantity=1, pnl_usd=pnl, keep=dict(A=True, B=narrow))
+        # Prior winner is skipped by B. Two concurrent positions close last.
+        rows = [trade("1", 0, 100, 500, False), trade("2", 5, -2000, 2000, True),
+                trade("3", 5, -2000, 2000, True)]
+        def replay():
+            return spread.compare_arms(rows, ("A","B"), "A", (("B","A"),))[0]
+        self.assertEqual(replay()["invalid_paths"], [])
+        self.assertEqual(replay()["peak_reserved"], 4000)
+        rows[2]["pnl_usd"] = -2000.01
+        self.assertEqual(replay()["invalid_paths"], ["B"])
+
+    def test_overnight_reservation_and_daily_loss_on_exit_day(self):
+        self.add("carry", qty=5, bid=4, closed_at="2026-12-18T09:45:00-05:00",
+                 close_quote_at="2026-12-18T09:45:00-05:00")
+        self.add("before", day="2026-12-18", clock="09:40:00", qty=3)
+        self.add("at_exit", day="2026-12-18", clock="09:45:00", qty=3)
+        self.spread_fields()
+        result = spread.build_report(self.root, "2026-12-18", now=NOW)
+        self.assertEqual(result["overnight"], 1)
+        self.assertEqual(result["limited"], {"capital": 1, "daily_loss": 1})
+        self.assertEqual(result["daily"]["2026-12-18"]["A"], -506.50)
 
     def test_spread_rejects_bad_evidence(self):
         self.add("a",strategy_version="unverified")

@@ -12,6 +12,7 @@ import sqlite3
 from bar_history import session_bounds
 import flow_entry_review as entry
 from flow_paper import DAILY_LOSS_LIMIT_USD, MAX_DAILY_MAIN, MAX_OPEN_MAIN
+from flow_strategy import parse_occ_symbol
 from optimization_eval import SLEEVE, RESERVE, matched_control
 from strategy_lab import costs
 
@@ -19,40 +20,71 @@ ARMS = {"A": "原入场", "B": "价差 ≤3.5%", "C": "排除无序", "D": "价�
 VERSION = "flow-spread-v1"
 
 
-def classify(ask, bid, structure):
+def is_narrow(ask, bid):
     """Only entry features. Compare against the unrounded midpoint spread."""
     if not all(type(v) in (int, float) and math.isfinite(v) for v in (ask, bid)) or not 0 < bid <= ask:
         raise ValueError("invalid_book")
+    a, b = Decimal(str(ask)), Decimal(str(bid))
+    return 2000 * (a - b) <= 35 * (a + b)
+
+
+def classify(ask, bid, structure):
+    narrow = is_narrow(ask, bid)
     if structure not in ("无序", "跳板", "悬崖"):
         raise ValueError("unknown_structure")
-    a, b = Decimal(str(ask)), Decimal(str(bid))
-    narrow = 2000 * (a - b) <= 35 * (a + b)
     known = structure != "无序"
     return dict(A=True, B=narrow, C=known, D=narrow and known)
 
 
-def _row(raw, cutoff):
+def _verified_contract(raw):
+    """Bind ledger fields to the priced OCC contract before using them as features."""
+    symbol = str(raw.get("contract_symbol") or "").strip().upper()
+    if not symbol:
+        raise ValueError("missing_contract")
+    core = symbol.removeprefix("O:")
+    if ":" in core:
+        raise ValueError("invalid_contract_symbol")
+    try:
+        ticker, expiry, right, strike = parse_occ_symbol(core)
+    except ValueError:
+        raise ValueError("invalid_contract_symbol") from None
+    # OCC strikes encode exact thousandths. Never round a conflicting ledger value.
+    if (ticker != str(raw.get("ticker") or "").strip().upper()
+            or expiry != raw.get("expiration")
+            or right != str(raw.get("right") or "").strip().upper()
+            or type(raw.get("strike_usd")) not in (int, float)
+            or raw["strike_usd"] != strike):
+        raise ValueError("contract_identity_mismatch")
+    return core
+
+
+def review_row(raw, cutoff):
+    """Validate and price a single observed Flow trade for offline comparisons."""
     opened = entry._instant(raw["opened_at"])
     closed = entry._instant(raw["closed_at"])
     if not opened or not closed or opened >= closed or closed > cutoff or raw["status"] != "CLOSED":
         raise ValueError("unsettled_or_invalid")
+    if not str(raw.get("position_id") or "").strip():
+        raise ValueError("missing_id")
     normal = entry._validate(raw, opened, closed)
     if isinstance(normal, str):
         raise ValueError(normal)
     if normal["quote_flags"]:
         raise ValueError(normal["quote_flags"][0])
+    if normal["exit_bid_usd"] <= 0:
+        raise ValueError("nonpositive_exit_bid")
     lo, hi = session_bounds(closed.date().isoformat())
     if not lo <= closed <= hi:
         raise ValueError("close_outside_session")
     qty = normal["quantity"]
     ask = normal["entry_ask_usd"]
-    symbol = str(raw.get("contract_symbol") or "").strip().upper()
-    if not symbol:
-        raise ValueError("missing_contract")
+    symbol = _verified_contract(raw)
     flags = classify(ask, raw["entry_bid_usd"], raw["gex_structure"])
     fee = normal["fees_usd"]
     money = costs("flow", qty, normal["pnl_usd"], fee, symbol.startswith("SPXW"))
     open_fee = round((money["original"] + fee - money["standard"])/2, 2)
+    if not all(math.isfinite(n) for n in (ask*100*qty, money["standard"], open_fee)):
+        raise ValueError("invalid_amount")
     slow = any((at-entry._instant(raw[field])).total_seconds() > 5
                for at, field in ((opened,"open_quote_at"), (closed,"close_quote_at")))
     return dict(id=normal["position_id"], opened=opened, closed=closed, keep=flags, quantity=qty,
@@ -60,7 +92,7 @@ def _row(raw, cutoff):
                 occupied=round(ask*100*qty+open_fee, 2), pnl_usd=money["standard"], slow=slow)
 
 
-def compare(rows):
+def compare_arms(rows, arms, baseline, comparisons):
     """Reserve every baseline slot to its observed exit. No substituted trades."""
     timeline = []
     for r in rows:
@@ -71,7 +103,7 @@ def compare(rows):
     accepted = []
     limits = Counter()
     entries = Counter()
-    equity = dict.fromkeys(ARMS, SLEEVE)
+    equity = dict.fromkeys(arms, SLEEVE)
     realized = defaultdict(Counter)
     invalid = set()
     peak = 0
@@ -80,23 +112,25 @@ def compare(rows):
         today = realized[instant.date()]
         if not opening:
             if active.pop(key, None) is not None:
-                for arm in ARMS:
+                for arm in arms:
                     if r["keep"][arm]:
                         today[arm] = round(today[arm] + r["pnl_usd"], 2)
                         equity[arm] = round(equity[arm] + r["pnl_usd"], 2)
+                        if equity[arm] < RESERVE:
+                            invalid.add(arm)
             continue
         need = round(sum(active.values()) + r["occupied"], 2)
         if len(active) >= MAX_OPEN_MAIN:
             limits["slots"] += 1
         elif entries[instant.date()] >= MAX_DAILY_MAIN:
             limits["daily_entries"] += 1
-        elif today["A"] <= DAILY_LOSS_LIMIT_USD:
+        elif today[baseline] <= DAILY_LOSS_LIMIT_USD:
             limits["daily_loss"] += 1
-        elif need > min(SLEEVE, equity["A"]) - RESERVE + .001:
+        elif need > min(SLEEVE, equity[baseline]) - RESERVE + .001:
             limits["capital"] += 1
         else:
             # Never remove a losing trade selectively to rescue a candidate.
-            for arm in ARMS:
+            for arm in arms:
                 if (need > min(SLEEVE, equity[arm]) - RESERVE + .001
                         or (r["keep"][arm] and today[arm] <= DAILY_LOSS_LIMIT_USD)):
                     invalid.add(arm)
@@ -106,7 +140,7 @@ def compare(rows):
             peak = max(peak, need)
     groups = {}
     days = sorted({r["session_date_et"] for r in accepted})
-    for arm in ARMS:
+    for arm in arms:
         kept = [r for r in accepted if r["keep"][arm]]
         skipped = [r["pnl_usd"] for r in accepted if not r["keep"][arm]]
         net = round(sum(r["pnl_usd"] for r in kept), 2)
@@ -115,16 +149,16 @@ def compare(rows):
                            stress=round(net-10*sum(r["quantity"] for r in kept), 2),
                            avoided_loss=round(-sum(v for v in skipped if v < 0), 2),
                            missed_profit=round(sum(v for v in skipped if v > 0), 2))
-        groups[arm]["vs_a"] = round(net - groups["A"]["net"], 2)
-    for arm, base in (("B", "A"), ("D", "B")):
+
+    for arm, base in comparisons:
         pool = [r for r in accepted if r["keep"][base]]
         matched = matched_control(pool, {r["id"] for r in pool if r["keep"][arm]}, days)
         groups[arm]["comparison"] = dict(base=base, matched=matched,
             net_delta=round(groups[arm]["net"]-groups[base]["net"], 2),
             stress_delta=round(groups[arm]["stress"]-groups[base]["stress"], 2))
-    daily = {d.isoformat(): {arm: round(realized[d][arm], 2) for arm in ARMS}
+    daily = {d.isoformat(): {arm: round(realized[d][arm], 2) for arm in arms}
              for d in sorted({r["closed"].date() for r in accepted})}
-    for arm in ARMS:
+    for arm in arms:
         balance = high = drawdown = 0
         for amounts in daily.values():
             balance += amounts[arm]
@@ -132,7 +166,15 @@ def compare(rows):
             drawdown = max(drawdown, high-balance)
         groups[arm]["realized_daily_drawdown"] = round(drawdown, 2)
     return dict(groups=groups, daily=daily, zero_trade_net=0, limited=dict(limits), peak_reserved=peak,
-                entry_days=len(days), invalid_paths=sorted(invalid))
+                entry_days=len(days), invalid_paths=sorted(invalid)), accepted
+
+
+def compare(rows):
+    result, _ = compare_arms(rows, ARMS, "A", (("B", "A"), ("D", "B")))
+    groups = result["groups"]
+    for group in groups.values():
+        group["vs_a"] = round(group["net"] - groups["A"]["net"], 2)
+    return result
 
 
 def build_report(state_dir, date_et, *, now=None):
@@ -166,7 +208,7 @@ def build_report(state_dir, date_et, *, now=None):
                 blocked["missing_id"] += 1
                 continue
             try:
-                rows.append(_row(raw, cutoff))
+                rows.append(review_row(raw, cutoff))
             except ValueError as exc:
                 blocked[str(exc)] += 1
     report = dict(experiment=VERSION, date_et=date_et, strategy_version=entry.STRATEGY_VERSION,

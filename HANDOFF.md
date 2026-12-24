@@ -1,3 +1,23 @@
+## 2026-12-24 ET · Flow Contour Stage 1 离线修正
+
+- `flow_contour_review.py` v2.1 收紧来源和归档凭证，缺索引时排除 GEX 候选。与 `flow_spread_review.py` 共用 OCC 身份、正平仓 Bid 校验及资金重放。52 项测试通过，12/23 严格 JSON、逐日 A0/B 及 F1 隔离对账通过。五臂金额与 v2 一致，C2 标准/压力为 −153.20/−493.20 美元。见 ADR-035 和本地忽略文件 `review/flow-contour-experiment-plan-2026-12-23.md`。
+- 仍为推断匹配，19 笔入选中 9 笔缺开仓前同内容归档。Stage 2 未启动。后续仅在另行授权后处理决策快照绑定、报价时序和正式评估器。未改线上策略、账本或部署。
+
+## 2026-12-23 ET · 盈利研究第一批（ADR-034，代码已推送）
+
+- `optimization_eval.py`、`optimization_loop.py` 统一研究手续费、$5,000 本金含 $1,000 储备、跨日结转、同日匹配随机对照和 Flow 零交易日审计。保持 90 日门禁，新版本暂停 Pulse 策略开发。未切换独立服务，原账与策略不变。
+- `flow_spread_review.py` 接入每日 RSI。12/17–22 已见样本 27 笔，资金排除 11 笔。B 对 A 只有 1 个可替换入场日，禁止据此晋级。严格冻结评估仍会阻断跨日、超时和超额原路径。
+- 归档增加 FIFO 预留容量，合成阻塞时决策落盘 0/16 → 16/16，普通报价仍丢 512/1024。保留两条逻辑流。可选 `--observe-exits` 未开启。12/22 `strategy_lab.py --exit-coverage` 的 6 笔 × 4 个时点无合格 WS Bid。下一步按 ADR-033 处理部署前置条件并验证盘中证据，再做退出否证、四引擎 REST 计量和 Pulse 降频对照。
+- 临时副本 581 项通过，隔离复现测试另跑通过，共 582 项。已固定旧归档缺口测试的模拟写入时间，未更改正式回放截止规则。14 个源码与测试文件已扫描，GitHub main 核实为 `a03632f`。按要求仅推送代码，相关文档保留在本地。
+- 12/24 ET 半日市预检通过。四个 launchd 作业均指向主工作区，09:20 起每隔 2 分钟启动一个，四本模拟账本 quick_check 通过且无未平仓。经授权只查了一次 discover，启动权限和额度门禁通过，未拉行情、发通知、切换服务或重启。开盘前仍须重新核实当时权限与行情，特别是 Pulse WS。独立优化服务仍用 `139ea51`，新门禁和暂停新 Pulse 研发尚未在该服务生效。
+
+## 2026-12-22 ET · 复盘数据覆盖核查
+
+- Pro+ 切换前需检查不限额账户兼容性。按夜航社官方配额文档合成月额度字段均为 null 的 discover 响应，离线复现 `market_monitor.assert_discover`（SPX、Flow、GEX 共用）和 `PulseDeskService.verify_startup_quota` 拒绝启动校验。后续需区分已明确授权不限额、余额不足和字段异常，覆盖 preflight、补录预算和启动回归，保留权限与速率保护。未改运行代码。
+
+- 离线核对 `knowledge_hub/rsi_reviews/strategy_lab/2026-12-22.json`，12/18、21、22 开仓的 37 笔均有 15 分钟标的路径。12/21–22 的 GEX 和 Pulse 平仓样本中，`lab_events.post_bid` 返回 10/10 missing_bid，无法据此估计延后退出收益。
+- `state/research/index.sqlite3` 中 12/22 的 pulse_option_quote 记录 22,234,281 次 QUEUE_DROP 消息损失，不能推断实时策略漏信号率。下一步核查 `research_archive.py` 写入吞吐，优先验证持仓合约及退出后 5/15/30 分钟报价连续性，再评估是否需加订阅。
+
 ## 2026-12-22 ET · OPT-0026
 
 - 已登记 APPROVED。提交 `1ad13cf` 的 `lab_events.py` 修复分位数平局，源文件指纹与审批一致。后续提交增加 `tests/test_strategy_lab.py` 回归测试，测试也计入指纹。独立服务仍在 `139ea51`，未部署。若另获上线授权，按 `1ad13cf` 核验。OPT-0027 仍待审，涉及同一问题。

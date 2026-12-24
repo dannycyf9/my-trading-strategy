@@ -12,6 +12,7 @@
 - Discord delivery is opt-in through `DISCORD_SPX_WEBHOOK_URL` and `discord_notifier.py --send`. Never label a signal as a fill without a broker order ID. Keep the ignored `state/discord_events.sqlite3` when running to prevent duplicate messages.
 - On any code, CLI, endpoint, UI, or workflow update, review `README.md` and update it in the same change whenever user-facing behavior, commands, modules, or tests change.
 - Read `TRADING_SYSTEM_DESIGN.md` before performing strategy design, post-trade review, or RSI optimization. Evaluate changes by positive after-cost expectancy and `strategy_eval_gate.py` anti-overfitting gates (never single-day curve fitting), and append an ADR entry to `TRADING_SYSTEM_DESIGN.md` whenever strategy, risk, or RSI architecture changes.
+- Daily and weekly reviews prioritize improving sustainable net P&L after fees and slippage within existing risk limits. Lead daily reviews with profit and loss attribution and weekly reviews with paired net P&L changes versus the baseline. Treat win rate, signal accuracy and engineering progress as diagnostics. Separate simulated results, hypotheses and validated improvements.
 
 ## Token and context efficiency
 
