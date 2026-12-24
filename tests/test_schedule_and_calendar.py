@@ -164,6 +164,41 @@ class ScheduleAndCalendarTests(unittest.TestCase):
         xml_text = plistlib.dumps(plist_data).decode("utf-8")
         self.assertNotIn("DISCORD_REPORT_WEBHOOK_URL", xml_text)
 
+    def test_build_discord_relay_keep_alive_plist(self):
+        hour, minute = default_local_start_hm(service="discord-relay")
+        self.assertEqual((hour, minute), (0, 0))
+        plist_data = build_plist_dict(
+            Path("/tmp/repo"),
+            "/usr/bin/python3",
+            hour,
+            minute,
+            service="discord-relay",
+        )
+        xml_bytes = plistlib.dumps(plist_data)
+        parsed = plistlib.loads(xml_bytes)
+        self.assertEqual(parsed["Label"], "com.mytradingstrategy.discord-relay")
+        self.assertEqual(
+            parsed["ProgramArguments"],
+            [
+                "/usr/bin/python3",
+                "/tmp/repo/discord_relay_extension/local_receiver.py",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8787",
+                "--path",
+                "/discord-message",
+            ],
+        )
+        self.assertTrue(parsed["RunAtLoad"])
+        self.assertTrue(parsed["KeepAlive"])
+        self.assertEqual(parsed["ThrottleInterval"], 10)
+        self.assertNotIn("StartCalendarInterval", parsed)
+        self.assertTrue(parsed["StandardOutPath"].endswith("/logs/discord_relay.stdout.log"))
+        self.assertTrue(parsed["StandardErrorPath"].endswith("/logs/discord_relay.stderr.log"))
+        xml_text = xml_bytes.decode("utf-8")
+        self.assertNotIn("DISCORD_RELAY_WEBHOOK_URL", xml_text)
+
 
 if __name__ == "__main__":
     unittest.main()

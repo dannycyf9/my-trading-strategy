@@ -83,6 +83,14 @@ SERVICES = {
         "stdout": "daily_trade_review.stdout.log",
         "stderr": "daily_trade_review.stderr.log",
     },
+    "discord-relay": {
+        "label": "com.mytradingstrategy.discord-relay",
+        "script": "discord_relay_extension/local_receiver.py",
+        "args": ["--host", "127.0.0.1", "--port", "8787", "--path", "/discord-message"],
+        "keep_alive": True,
+        "stdout": "discord_relay.stdout.log",
+        "stderr": "discord_relay.stderr.log",
+    },
 }
 
 
@@ -93,6 +101,8 @@ def plist_path(service: str = "spx") -> Path:
 
 def default_local_start_hm(now: datetime | None = None, service: str = "spx") -> tuple[int, int]:
     spec = SERVICES[service]
+    if spec.get("keep_alive"):
+        return 0, 0
     local_tz = (now or datetime.now().astimezone()).tzinfo
     today_et = (now.astimezone(ET) if now else datetime.now(ET)).date()
     target_et = datetime(
@@ -118,6 +128,25 @@ def build_plist_dict(
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("hour must be 0..23 and minute must be 0..59")
     spec = SERVICES[service]
+    if spec.get("keep_alive"):
+        return {
+            "Label": spec["label"],
+            "ProgramArguments": [
+                python_bin,
+                str(repo_dir / spec["script"]),
+                *spec.get("args", []),
+            ],
+            "WorkingDirectory": str(repo_dir),
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "ThrottleInterval": 10,
+            "StandardOutPath": str(repo_dir / "logs" / spec["stdout"]),
+            "StandardErrorPath": str(repo_dir / "logs" / spec["stderr"]),
+            "EnvironmentVariables": {
+                "PYTHONUNBUFFERED": "1",
+                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            },
+        }
     et_times = spec.get("et_times")
     if et_times:
         delta_min = (hour * 60 + minute) - (int(spec["et_hour"]) * 60 + int(spec["et_minute"]))
@@ -266,14 +295,18 @@ def main() -> int:
         }, ensure_ascii=False), file=sys.stderr)
         return 2
 
-    print(json.dumps({
+    summary = {
         "status": "INSTALLED",
         "service": args.service,
         "label": label,
         "plist_path": str(target_plist),
-        "local_start_time": f"{hour:02d}:{minute:02d}",
         "note": "Keep Mac mini AC sleep disabled: System Settings -> Energy -> Prevent automatic sleeping when display is off",
-    }, ensure_ascii=False, indent=2))
+    }
+    if SERVICES[args.service].get("keep_alive"):
+        summary["mode"] = "keep_alive"
+    else:
+        summary["local_start_time"] = f"{hour:02d}:{minute:02d}"
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 
 

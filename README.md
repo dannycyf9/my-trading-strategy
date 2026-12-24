@@ -62,10 +62,11 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
    - **四引擎共享本地 Heatmap 缓存 (`shared_heatmap_cache.py` → `state/shared_heatmap_cache.sqlite3`)**：在 `market_monitor.py`、`gex_buyer_monitor.py`、`flow_monitor.py` 与 `spx_pulse_desk.py`（含 Web UI）之间实现 5m 已完成快照双向写穿与只读互用，严格隔离 `/snapshot` 已完成桶与 `/live` 矩阵并校验完成因果性（禁止未来或未完成桶）；同日同一标的同 5m 桶任一引擎或 UI 拉取一次后，其余所有组件零额外 REST 配额直接复用本地缓存。
 
 ```bash
-# 管理无人值守 LaunchAgent（--service spx | gex-buyer | flow | pulse | distiller | trade-review）
+# 管理无人值守 LaunchAgent（--service spx | gex-buyer | flow | pulse | distiller | trade-review | discord-relay）
 python3 manage_schedule.py --service flow --install
 python3 manage_schedule.py --service pulse --install
 python3 manage_schedule.py --service distiller --install
+python3 manage_schedule.py --service discord-relay --install   # 常驻 KeepAlive 守护（127.0.0.1:8787 Discord 转发与 knowledge_hub/raw/ 归档）
 python3 manage_schedule.py --service trade-review --preview   # 预览盘后逐笔复盘定时配置（13:20 & 16:20 ET，自动附带 --enabled-since 当日 ET 防补发启用前日期）
 python3 manage_schedule.py --service trade-review --enabled-since 2026-12-14 --preview
 python3 manage_schedule.py --service pulse --status
@@ -265,6 +266,7 @@ python3 manage_schedule.py --preview                 # 预览生成的 launchd X
 python3 manage_schedule.py --service pulse --preview # 预览 Pulse 观察台（09:26 ET 自启 + ≥2柱共振推Discord + 收盘后5分钟自动退出）
 python3 manage_schedule.py --service pulse --install
 python3 manage_schedule.py --service distiller --install # 安装并启用观察台工作日自动任务
+python3 manage_schedule.py --service discord-relay --install # 安装 24/7 KeepAlive Discord 本地接收转发常驻守护（127.0.0.1:8787）
 python3 manage_schedule.py --status                  # 查看运行与加载状态
 python3 manage_schedule.py --uninstall               # 停用并移除自动任务
 ```
