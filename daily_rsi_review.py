@@ -984,6 +984,8 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         lines.extend(["## 六、GEX 入场与止损、Flow 方向、Pulse 锁利", "", report["s_tier"]["markdown"]])
     if report.get("flow_spread"):
         lines.extend(["", "## 七、Flow 价差、结构与资金对照", "", report["flow_spread"]["markdown"]])
+    if report.get("flow_contour"):
+        lines.extend(["", "## 八、Flow Contour Stage 1 离线对照", "", report["flow_contour"]["markdown"]])
     return "\n".join(lines)
 
 
@@ -1103,6 +1105,16 @@ def run_daily_rsi_review(
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, OverflowError) as exc:
         report["flow_spread"] = dict(status="UNAVAILABLE", promotion_ready=False,
                                      markdown=f"Flow 价差对照不可用（{type(exc).__name__}）。")
+
+    # Only enrich the local review after proposal generation. Never publish or promote these arms.
+    try:
+        import flow_contour_review as contour
+        observation = contour.build_report(st_dir, target_date, now=health_at, include_f1_shadow=True)
+        json.dumps(observation, allow_nan=False)
+        report["flow_contour"] = dict(observation, markdown=contour.render(observation))
+    except Exception as exc:
+        report["flow_contour"] = dict(status="UNAVAILABLE", promotion_ready=False,
+                                      markdown=f"Contour 观察不可用（{type(exc).__name__}），本日无对照结论。")
 
     reviews_dir = hub / "rsi_reviews"
     reviews_dir.mkdir(parents=True, exist_ok=True)

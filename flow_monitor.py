@@ -27,6 +27,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from quote_health import QuoteHealth
+import flow_evidence as evidence
 import research_archive as ra
 import shared_heatmap_cache as shc
 from discord_notifier import DeliveryError, deliver
@@ -239,6 +240,8 @@ class HeatmapCache:
             # Explicit custom shared_db keeps isolated unit-test behavior unless shared_cache_db is provided
             self.shared_cache_db = None
         self._mem: dict[str, tuple[datetime, dict[str, Any]]] = {}
+        self._receipts = {}
+        self.last_receipt = None
 
     def get(
         self,
@@ -250,6 +253,7 @@ class HeatmapCache:
         max_lag_min: float = 13.0,
     ) -> dict[str, Any] | None:
         tk = ticker.upper()
+        self.last_receipt = None
         cached = self._mem.get(tk)
         if cached is not None:
             fetched_at, payload = cached
@@ -261,9 +265,13 @@ class HeatmapCache:
                 max_lag_min=max_lag_min,
             )
             if ok_mem and (now_et - fetched_at).total_seconds() <= self.ttl_seconds:
+                if tk in self._receipts:
+                    self.last_receipt = (*self._receipts[tk], True)
                 return payload
             self._mem.pop(tk, None)
+            self._receipts.pop(tk, None)
 
+        source = "gex_buyer"
         shared = read_shared_heatmap_snapshot(
             tk,
             session_date_et,
@@ -293,12 +301,16 @@ class HeatmapCache:
                 )
                 if ok_shared:
                     shared = cand_payload
+                    source = latest[2]
         if shared is not None:
+            self._receipts[tk] = (source, evidence.utc_now())
+            self.last_receipt = (*self._receipts[tk], False)
             self._mem[tk] = (now_et, shared)
             return shared
 
         try:
             payload = client.heatmap_snapshot_for(tk)
+            received_at = evidence.utc_now()
         except NightwatchError:
             return None
         ok_rest, _why, _ts = validate_completed_heatmap_payload(
@@ -309,11 +321,20 @@ class HeatmapCache:
             max_lag_min=max_lag_min,
         )
         if ok_rest and isinstance(payload, dict):
+            self._receipts[tk] = ("flow_monitor", received_at)
+            self.last_receipt = (*self._receipts[tk], False)
             self._mem[tk] = (now_et, payload)
             if self.shared_cache_db is not None:
                 shc.put_completed_snapshot(tk, payload, now_et, source="flow_monitor", db_path=self.shared_cache_db)
             return payload
         return None
+
+
+class _QuoteMap(dict):
+    """Preserve per-response receipt times across batches and the existing retry."""
+    def __init__(self):
+        super().__init__()
+        self.receipts = {}
 
 
 def _fetch_quotes_map(
@@ -325,10 +346,11 @@ def _fetch_quotes_map(
     sleep_fn: Callable[[float], None] = wall_time.sleep,
 ) -> dict[str, dict[str, Any]]:
     unique = list(dict.fromkeys(str(s).strip().upper().split(":")[-1] for s in symbols if s))
-    out: dict[str, dict[str, Any]] = {}
+    out = _QuoteMap()
     for idx in range(0, len(unique), 50):
         chunk = unique[idx : idx + 50]
         resp = client.option_quotes_batch(chunk)
+        received_at = evidence.utc_now()
         if not isinstance(resp, dict) or not isinstance(resp.get("_meta", {}), dict) or resp.get("_meta", {}).get("stale"):
             raise NightwatchError("option quotes response stale or invalid")
         data = resp.get("data")
@@ -338,6 +360,7 @@ def _fetch_quotes_map(
             if isinstance(quote, dict) and quote.get("contract_symbol"):
                 sym = str(quote["contract_symbol"]).strip().upper().split(":")[-1]
                 out[sym] = quote
+                out.receipts[sym] = received_at
         missing = [s for s in chunk if s not in out]
         # Spend the existing retry on MAIN first. F1-only misses must not delay MAIN.
         if priority:
@@ -346,6 +369,7 @@ def _fetch_quotes_map(
             if retry_delay_sec > 0:
                 sleep_fn(retry_delay_sec)
             retry_resp = client.option_quotes_batch(missing)
+            retry_received = evidence.utc_now()
             if (isinstance(retry_resp, dict) and isinstance(retry_resp.get("_meta", {}), dict)
                     and not retry_resp.get("_meta", {}).get("stale")):
                 retry_data = retry_resp.get("data")
@@ -355,6 +379,7 @@ def _fetch_quotes_map(
                             sym = str(quote["contract_symbol"]).strip().upper().split(":")[-1]
                             if sym in missing:
                                 out[sym] = quote
+                                out.receipts[sym] = retry_received
     return out
 
 
@@ -474,6 +499,7 @@ def run_flow_scan_cycle(
             )
 
     cutoff_hm = entry_cutoff_hm(et.date())
+    evidence_ids = []
     shadow_events: list[dict[str, Any]] = []
     counts = {
         "polled": len(raw_rows),
@@ -587,6 +613,10 @@ def run_flow_scan_cycle(
             expected_ticker=alert.ticker,
             session_date_et=session,
         )
+        ref = evidence.snapshot(archive_tap, alert.ticker, session, hm_payload,
+                                getattr(hm_cache, "last_receipt", None), evidence.utc_now())
+        if archive_tap is not None:
+            base_log["flow_snapshot"] = ref
         base_log["gex"] = {
             "ok": gex.ok,
             "label": gex.label,
@@ -706,6 +736,10 @@ def run_flow_scan_cycle(
                 )
                 continue
             counts["opened_main"] += 1
+            evidence_ids.append(pos["position_id"])
+            if archive_tap is not None:
+                base_log["entry_decision_at_utc"] = quote_now.astimezone(timezone.utc).isoformat()
+                base_log["entry_evidence_queued"] = evidence.trade(archive_tap, pos, "entry", quotes, ref)
             shadow_events.append({**pos, "status": "SHADOW_OPEN"})
             append_decision_log(
                 {
@@ -730,6 +764,10 @@ def run_flow_scan_cycle(
                     reject_reason=cap_why,
                 )
                 counts["opened_f1_shadow"] += 1
+                evidence_ids.append(f1_pos["position_id"])
+                if archive_tap is not None:
+                    base_log["entry_decision_at_utc"] = quote_now.astimezone(timezone.utc).isoformat()
+                    base_log["entry_evidence_queued"] = evidence.trade(archive_tap, f1_pos, "entry", quotes, ref)
                 append_decision_log(
                     {
                         **base_log,
@@ -766,7 +804,7 @@ def run_flow_scan_cycle(
             ticker="MULTI",
             decided_at_utc=et.astimezone(timezone.utc).isoformat(),
             status="FLOW_SCAN",
-            payload=result_payload,
+            payload=dict(result_payload, flow_evidence_ids=evidence_ids) if evidence_ids else result_payload,
         )
     return result_payload
 
@@ -1004,6 +1042,7 @@ def run_flow_mark_cycle(
                 now_et=quote_now,
                 close_quote_at=q_et.isoformat(),
             )
+            evidence.trade(archive_tap, closed, "exit", quotes)
             if row["ledger"] == "MAIN":
                 shadow_events.append({**closed, "status": "SHADOW_CLOSE"})
         if archive_tap is not None and row["ledger"] == "MAIN":
@@ -1526,6 +1565,12 @@ def main() -> int:
                         print(json.dumps(scan_out, ensure_ascii=False), flush=True)
                         if args.discord and scan_out.get("shadow_events"):
                             publish_shadow_events(scan_out["shadow_events"], et)
+                    elif research_tap is not None and args.watch:
+                        reason = ("flat_cutoff" if et.time() >= flat_cutoff else
+                                  "entry_cutoff" if not before_entry_cutoff else
+                                  "quota" if not allow_new else
+                                  "capacity" if not can_poll_entries else "cadence")
+                        evidence.skipped_scan(research_tap, et, reason)
 
                     if stock_feed and main_open and research_tap is not None:
                         try:

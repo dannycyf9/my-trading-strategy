@@ -23,12 +23,13 @@ from statistics import median
 from typing import Any, Literal
 
 import flow_entry_review as entry
+import flow_evidence
 import flow_spread_review as spread
 from flow_strategy import FlowConfig, classify_gex_3d, validate_completed_heatmap_payload
 from optimization_eval import RESERVE, SLEEVE
 from research_archive import _content_hash
 
-VERSION = "flow-contour-v2.1"
+VERSION = "flow-contour-v2.2"
 CACHE_SOURCES = frozenset({"gex_buyer", "flow_monitor", "pulse_ui", "spx_monitor"})
 ARMS = {
     "A0": "原入场",
@@ -513,8 +514,8 @@ def _classification(a, score):
             _path_reason(a), _moneyness(a), _dominant_wall_bucket(a), score)
 
 
-def _resolve_causal_snapshot(cache_db, raw, opened_et, cfg, archive=None, audit=None):
-    """Infer the historical input. Cache scan stamps are only provisional evidence."""
+def _resolve_causal_snapshot(cache_db, raw, opened_et, cfg, archive=None, audit=None, reader=None):
+    """Use the exact archived input when bound. Only legacy rows use cache inference."""
     opened_utc = opened_et.astimezone(timezone.utc)
     ticker = str(raw.get("ticker") or "").strip().upper()
     session = raw["session_date_et"]
@@ -526,6 +527,41 @@ def _resolve_causal_snapshot(cache_db, raw, opened_et, cfg, archive=None, audit=
     if raw.get("gex_ok") != 1:
         raise ValueError("invalid_ledger_gex")
 
+    bound = reader.resolve(raw) if reader else None
+    if bound:
+        payload, ref = bound
+        source = ref["source"]
+        origin = source.removeprefix("shared:")
+        if (origin not in CACHE_SOURCES | {"market_monitor"}
+                or (origin in {"spx_monitor", "market_monitor"} and ticker != "SPX")):
+            raise ValueError("unknown_snapshot_source")
+        bucket = _utc(ref["bucket_at"])
+        received = _utc(ref["received_at_utc"])
+        ok, _, ts = validate_completed_heatmap_payload(
+            payload, expected_ticker=ticker, session_date_et=session,
+            now_et=received, max_lag_min=cfg.max_heatmap_lag_min)
+        if (not ok or _utc(ts) != bucket or bucket.minute % 5 or bucket.second or bucket.microsecond
+                or opened_utc - bucket > timedelta(minutes=cfg.max_heatmap_lag_min)):
+            raise ValueError("invalid_bound_snapshot")
+        if audit is not None:
+            audit[source, "bound"] += 1
+        gex = classify_gex_3d(payload, right=right, strike=strike, expiration=raw["expiration"],
+                              dte=raw["dte_at_open"], now_et=opened_et, cfg=cfg,
+                              expected_ticker=ticker, session_date_et=session)
+        if not _parity_match(gex, raw):
+            raise ValueError("snapshot_parity_mismatch")
+        # Flow accepts a payload without a session label when its explicit bucket
+        # proves the ET date. Supply that verified day to Contour on a copy only.
+        data = payload.get("data", payload)
+        if "session_date_et" not in data:
+            payload = {"data": dict(data, session_date_et=session)}
+        analysis = analyze_heatmap(payload, direction=direction, strike=strike, expiration=raw["expiration"])
+        return analysis, assess_structure(analysis), dict(
+            bucket_at=ref["bucket_at"], source=source, archive_evidence="bound",
+            cache_lag_fallback=False, candidate_count=1, match_count=1)
+
+    if cache_db is None:
+        raise ValueError("snapshot_cache_missing")
     candidates = []
     for c in cache_db.execute(
         "SELECT bucket_at, fetched_at_utc, source, payload_json FROM completed_snapshots "
@@ -664,11 +700,11 @@ def classify_arms(
     }
 
 
-def _row(raw, cutoff, cache_db, cfg, archive=None, audit=None):
+def _row(raw, cutoff, cache_db, cfg, archive=None, audit=None, reader=None):
     row = spread.review_row(raw, cutoff)
     evidence = Counter()
     try:
-        a, score, meta = _resolve_causal_snapshot(cache_db, raw, row["opened"], cfg, archive, evidence)
+        a, score, meta = _resolve_causal_snapshot(cache_db, raw, row["opened"], cfg, archive, evidence, reader)
     finally:
         if audit is not None:
             audit.update(evidence)
@@ -689,6 +725,8 @@ def _row(raw, cutoff, cache_db, cfg, archive=None, audit=None):
 
 def _quality(rows, audit=None):
     snapshots = [r["snapshot"] for r in rows]
+    bound = sum(s["archive_evidence"] == "bound" for s in snapshots)
+    unconfirmed = Counter(s["source"] for s in snapshots if s["archive_evidence"] not in ("received", "bound"))
     # Ledger-level candidate counts include failed rows. In the accepted subset
     # only count rejections encountered while resolving those accepted entries.
     candidates = defaultdict(dict)
@@ -703,16 +741,15 @@ def _quality(rows, audit=None):
         overnight=sum(r["opened"].date() != r["closed"].date() for r in rows),
         cache_lag_fallback=sum(s["cache_lag_fallback"] for s in snapshots),
         snapshot_audit=dict(
-            binding="inferred",
+            binding="inferred" if not bound else "exact" if bound == len(rows) else "mixed",
+            exact=bound, inferred=len(rows) - bound,
             candidate_counts=dict(Counter(str(s["candidate_count"]) for s in snapshots)),
             match_counts=dict(Counter(str(s["match_count"]) for s in snapshots)),
             multiple_matches=sum(s["match_count"] > 1 for s in snapshots),
             late_rejected=audit["gex_buyer", "late"],
             candidate_evidence_by_source=dict(candidates),
             archive_evidence=dict(Counter(s["archive_evidence"] for s in snapshots)),
-            unconfirmed=sum(s["archive_evidence"] != "received" for s in snapshots),
-            unconfirmed_by_source=dict(Counter(s["source"] for s in snapshots
-                                               if s["archive_evidence"] != "received")),
+            unconfirmed=sum(unconfirmed.values()), unconfirmed_by_source=dict(unconfirmed),
         ),
     )
 
@@ -802,7 +839,7 @@ def _build_slices(items: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def compare(rows):
+def compare(rows, day=None):
     comparisons = (("B", "A0"), ("C1", "A0"), ("C2", "A0"), ("BC2", "B"))
     result, accepted = spread.compare_arms(rows, ARMS, "A0", comparisons)
     groups = result["groups"]
@@ -814,10 +851,17 @@ def compare(rows):
         )
     result.update(accepted_count=len(accepted), accepted_quality=_quality(accepted),
                   slices=_build_slices(accepted))
+    if day:
+        result["today"] = {
+            arm: dict(opened=sum(r["session_date_et"] == day and r["keep"][arm] for r in accepted),
+                      closed=_summarize_bucket([r for r in accepted if r["keep"][arm]
+                                               and r["closed"].date().isoformat() == day]))
+            for arm in ARMS
+        }
     return result
 
 
-def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg):
+def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg, reader=None):
     rows, blocked, seen = [], Counter(), set()
     audit = Counter()
     outside = 0
@@ -843,7 +887,7 @@ def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg):
             if raw["position_id"] in seen:
                 raise ValueError("duplicate_position")
             seen.add(raw["position_id"])
-            rows.append(_row(raw, cutoff, cache_db, cfg, archive, audit))
+            rows.append(_row(raw, cutoff, cache_db, cfg, archive, audit, reader))
         except ValueError as exc:
             blocked[str(exc)] += 1
         except (OverflowError, RecursionError):
@@ -851,9 +895,9 @@ def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg):
     return rows, dict(blocked), outside, audit
 
 
-def _shadow_report(flow_db, cache_db, archive, cutoff, cfg):
+def _shadow_report(flow_db, cache_db, archive, cutoff, cfg, reader=None):
     try:
-        rows, blocked, _, audit = _read_ledger(flow_db, "F1_SHADOW", cache_db, archive, cutoff, cfg)
+        rows, blocked, _, audit = _read_ledger(flow_db, "F1_SHADOW", cache_db, archive, cutoff, cfg, reader)
     except (sqlite3.Error, KeyError):
         rows, blocked, audit = [], {"shadow_read_error": 1}, Counter()
     return dict(
@@ -888,26 +932,29 @@ def build_report(state_dir: Path | str, date_et: str, *, now: datetime | None = 
         promotion_ready=False, status="INSUFFICIENT", blocked={}, from_et=entry.FORWARD.isoformat(),
         before_window=0, archive_index_present=archive_path.is_file(), **_quality([]),
     )
-    for path, reason in ((cache_path, "snapshot_cache_missing"), (flow_path, "flow_book_missing")):
-        if not path.is_file():
-            report["blocked"] = {reason: 1}
-            return report
+    if not flow_path.is_file():
+        report["blocked"] = {"flow_book_missing" if cache_path.is_file() else "snapshot_cache_missing": 1}
+        return report
 
     cfg = FlowConfig()
     try:
         with ExitStack() as stack:
             flow_db = _open_readonly(stack, flow_path)
-            cache_db = _open_readonly(stack, cache_path)
+            cache_db = _open_readonly(stack, cache_path) if cache_path.is_file() else None
             archive = _open_readonly(stack, archive_path) if report["archive_index_present"] else None
-            rows, blocked, outside, audit = _read_ledger(flow_db, "MAIN", cache_db, archive, cutoff, cfg)
+            log = root.parent / "logs/flow_decisions.jsonl" if root.name == "state" else None
+            reader = flow_evidence.Reader(archive, archive_path.parent, cutoff, log)
+            report["scan_coverage"] = reader.coverage(date_et)
+            rows, blocked, outside, audit = _read_ledger(flow_db, "MAIN", cache_db, archive, cutoff, cfg, reader)
+            report["today_quality"] = _quality([r for r in rows if r["session_date_et"] == date_et])
             if include_f1_shadow:
-                report["f1_shadow_diagnostic"] = _shadow_report(flow_db, cache_db, archive, cutoff, cfg)
-    except (sqlite3.Error, OSError, KeyError):
+                report["f1_shadow_diagnostic"] = _shadow_report(flow_db, cache_db, archive, cutoff, cfg, reader)
+    except (sqlite3.Error, OSError, KeyError, TypeError, ValueError):
         report["blocked"] = {"database_or_schema_error": 1}
         return report
     report.update(blocked=blocked, before_window=outside, **_quality(rows, audit))
     if rows and not blocked:
-        result = compare(rows)
+        result = compare(rows, date_et)
         if result["invalid_paths"]:
             report["invalid_paths"] = result["invalid_paths"]
         elif result["entry_days"]:
@@ -956,7 +1003,7 @@ def _quality_text(label, quality):
     gex = audit["candidate_evidence_by_source"].get("gex_buyer", {})
     return (
         f"{label} {quality['checked']} 笔，报价 >5s {quality['over_5s']} 笔，跨日 {quality['overnight']} 笔。"
-        f"快照为推断匹配，回退 {quality['cache_lag_fallback']} 笔，多解同分类 {audit['multiple_matches']} 笔，"
+        f"精确绑定 {audit['exact']} 笔，推断 {audit['inferred']} 笔，回退 {quality['cache_lag_fallback']} 笔，多解同分类 {audit['multiple_matches']} 笔，"
         f"排除 GEX 候选中晚到 {audit['late_rejected']} 次、无索引 {gex.get('no_index', 0)} 次、"
         f"缺接收凭证 {gex.get('missing', 0)} 次。"
         f"选中快照缺少开仓前同内容归档 {audit['unconfirmed']} 笔，按来源 {audit['unconfirmed_by_source']}。"
@@ -968,8 +1015,16 @@ def render(report: dict[str, Any]) -> str:
         f"{VERSION} · {report['strategy_version']} · 仅 Stage 1 历史诊断，不参与晋级（promotion_ready=False）。",
         f"窗口自 {report['from_et']} ET 至 {report['date_et']} ET。研究本金 ${SLEEVE:,}，保留 ${RESERVE:,}。"
         + _quality_text("MAIN 核验", report),
-        "缓存时间可能是扫描时刻。归档接收和七字段一致均不能证明 Flow 当时实际使用的快照。",
+        "精确绑定要求开平仓报价凭证及原始快照可恢复。历史缓存推断不能证明实际输入。Stage 2 未启动。",
     ]
+    if "today_quality" in report:
+        lines.append(_quality_text("当日 MAIN 开仓核验", report["today_quality"]))
+    scans = report.get("scan_coverage", {})
+    if "expected" in scans:
+        lines.append(f"当日真实 FLOW_SCAN 覆盖 {scans.get('observed', '未知')}/{scans['expected']} 个五分钟桶，"
+                     f"{scans['status']}。扫描覆盖不能单独证明零交易日。")
+        if scans.get("skipped_cycles"):
+            lines.append(f"另记未轮询周期（按次数）{scans['skipped_cycles']}。")
     if not report["archive_index_present"]:
         lines.append("缺少归档索引，所有 gex_buyer 候选均排除。")
     if report["status"] != "EXPLORATORY":
@@ -979,6 +1034,12 @@ def render(report: dict[str, Any]) -> str:
         if "f1_shadow_diagnostic" in report:
             lines.append(_quality_text("F1_SHADOW 核验", report["f1_shadow_diagnostic"]))
         return "\n\n".join(lines)
+
+    lines.extend(["", "### 当日入选开仓与平仓贡献（美元）",
+                  "| 组别 | 新开 | 平仓 | 已实现净额 | 压力净额 |", "|---|---:|---:|---:|---:|"])
+    for arm, stats in report["today"].items():
+        closed = stats["closed"]
+        lines.append(f"| {arm} | {stats['opened']} | {closed['n']} | {closed['net']:+.2f} | {closed['stress']:+.2f} |")
 
     lines.extend(
         [

@@ -1779,6 +1779,7 @@ class _ArchiveQueue(queue.Queue):
                 dataset = data["dataset"]
                 held = dataset in ("ws_option_quote", "pulse_option_quote") and data["ticker"] in self.positions
                 if not held and dataset not in ("flow_option_quote", "flow_exit_observation",
+                                                "flow_heatmap_5m", "flow_entry_evidence", "flow_exit_evidence",
                                                 "gex_option_quote", "spx_spot_1m_live",
                                                 "pulse_index_tick", "pulse_gex_live", "ws_control_event"):
                     raise queue.Full
