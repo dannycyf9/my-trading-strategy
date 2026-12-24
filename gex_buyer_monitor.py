@@ -27,6 +27,7 @@ from gex_buyer_strategy import (
     BuyerDataError,
     DEFAULT_WATCHLIST,
     HeatmapFrame,
+    STRATEGY_VERSION,
     evaluate_gex_buyer,
     parse_heatmap_frame,
     parse_ts,
@@ -156,13 +157,8 @@ def next_mark_tick(now: datetime) -> datetime:
     start = et.replace(hour=9, minute=35, second=25, microsecond=0)
     if et < start:
         return start
-    cand_min = et.replace(second=0, microsecond=0)
-    while True:
-        sec = 25 if (cand_min.minute % 5 == 0) else 35
-        cand = cand_min.replace(second=sec)
-        if cand > et:
-            return cand
-        cand_min = cand_min + timedelta(minutes=1)
+    elapsed = (et - start).total_seconds()
+    return start + timedelta(seconds=30 * (math.floor(elapsed / 30) + 1))
 
 
 def _fetch_quotes_map(client: NightwatchClient, symbols: list[str]) -> dict[str, dict]:
@@ -787,6 +783,7 @@ def main() -> int:
                     )
                     entry_end_t = time(bounds["entry_end_hm"][0], bounds["entry_end_hm"][1], 25)
                     loop_end_t = time(bounds["loop_end_hm"][0], bounds["loop_end_hm"][1], 25)
+                    due: datetime | None = None
                     if args.watch:
                         if et.time() >= loop_end_t:
                             break
@@ -806,7 +803,8 @@ def main() -> int:
                         (client.monthly_remaining is None or client.monthly_remaining >= QUOTA_PAUSE_ENTRIES_THRESHOLD)
                         and et.time() < entry_end_t
                     )
-                    if args.watch and open_count > 0 and (et.minute % 5 != 0 or et.time() >= entry_end_t):
+                    is_5m_scan_slot = (due is None) or (due.minute % 5 == 0 and due.second == 25)
+                    if args.watch and open_count > 0 and (not is_5m_scan_slot or et.time() >= entry_end_t):
                         assert book is not None
                         out = run_mark_cycle(
                             client,

@@ -21,6 +21,7 @@ from gex_buyer_strategy import (
     EW,
     ExitWeights,
     PositionState,
+    STRATEGY_VERSION,
     contracts_for,
     evaluate_exit_tick,
     spot_stop_crossed,
@@ -93,7 +94,8 @@ class GexBuyerBook:
             exit_option_price REAL,
             realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
             fees_usd REAL NOT NULL DEFAULT 0.0,
-            close_reason TEXT
+            close_reason TEXT,
+            strategy_version TEXT
         )""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "stop_confirm_hits" not in cols:
@@ -108,6 +110,8 @@ class GexBuyerBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_spot_at TEXT")
         if "last_mark_option_price" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN last_mark_option_price REAL")
+        if "strategy_version" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN strategy_version TEXT")
         self.db.commit()
 
     def close(self) -> None:
@@ -167,8 +171,9 @@ class GexBuyerBook:
                     contract_symbol, parity_symbol, initial_qty, remaining_qty,
                     entry_spot, entry_option_price, initial_stop_loss_spot,
                     stop_loss_spot, target_spot, opened_at, open_quote_at,
-                    peak_spot, peak_option_price, soft_stop_level_pct, fees_usd
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    peak_spot, peak_option_price, soft_stop_level_pct, fees_usd,
+                    strategy_version
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     sim_id, session, "OPEN", candidate.ticker, candidate.direction,
                     candidate.right, candidate.structure_type, candidate.score,
@@ -178,6 +183,7 @@ class GexBuyerBook:
                     candidate.stop_loss_spot, candidate.target_spot,
                     now.isoformat(), str(clean_q["quoted_at"]),
                     candidate.spot_usd, ask, self.ew.initial_stop_loss_roi_pct, open_fee,
+                    STRATEGY_VERSION,
                 ),
             )
             self.db.commit()
@@ -210,6 +216,7 @@ class GexBuyerBook:
             "wall_migration": candidate.wall_migration,
             "is_0dte": candidate.is_0dte,
             "notes": candidate.notes,
+            "strategy_version": STRATEGY_VERSION,
             "note": "local hypothetical buy at real ask; no broker order",
         }
 

@@ -19,6 +19,7 @@ from market_calendar import spx_vertical_entry_cutoff_hm
 from spread_exit import checked_close_debit
 
 ET = ZoneInfo("America/New_York")
+STRATEGY_VERSION = "spx-vertical-2.4"
 OPEN_SLIPPAGE_POINTS = 0.10
 CLOSE_SLIPPAGE_POINTS = 0.10
 ROUND_TRIP_FEE_USD = 4.0

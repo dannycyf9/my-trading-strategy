@@ -29,7 +29,7 @@ from market_calendar import nyse_close_hm, nyse_flat_by_hm
 
 ET = ZoneInfo("America/New_York")
 LEGACY_STRATEGY_VERSION = "flow-gex-1.0"
-STRATEGY_VERSION = "flow-gex-ict-1.2"
+STRATEGY_VERSION = "flow-gex-ict-1.3"
 OCC_RE = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})\Z")
 ASK_SIDES = {"A", "AA", "AT_ASK", "ABOVE_ASK", "ASK"}
 EXCLUDED_OPRA_CONDITIONS = frozenset({

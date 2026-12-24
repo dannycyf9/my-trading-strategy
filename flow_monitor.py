@@ -105,7 +105,7 @@ class FlowStockFeed:
         if end != self.end:
             self.end, self.windows, self.status = end, {}, {}
         # The next mark, not the current one, can use this response.
-        next_mark = _next_tick(now, interval_minutes=1)
+        next_mark = _next_tick(now, interval_seconds=30)
         if (not self.enabled or not is_nyse_trading_day(now.date())
                 or (now.hour, now.minute) < (9, 55) or next_mark > end + SIGNAL_TTL
                 or next_mark.time() >= flat_cutoff):
@@ -1317,13 +1317,20 @@ def publish_daily_report(
     return deliver_fn(event, channel="report")
 
 
-def _next_tick(now_et: datetime, *, interval_minutes: int) -> datetime:
+def _next_tick(
+    now_et: datetime,
+    *,
+    interval_minutes: int | None = None,
+    interval_seconds: int | None = None,
+) -> datetime:
     et = now_et.astimezone(ET)
     start = et.replace(hour=9, minute=35, second=25, microsecond=0)
     if et < start:
         return start
+    step = interval_seconds if interval_seconds is not None else (interval_minutes or 1) * 60
+    if step <= 0:
+        raise ValueError("tick interval must be positive")
     elapsed = (et - start).total_seconds()
-    step = interval_minutes * 60
     return start + timedelta(seconds=step * (math.floor(elapsed / step) + 1))
 
 
@@ -1458,6 +1465,7 @@ def main() -> int:
             _check_quota(remaining)
             last_f1_mark_at: datetime | None = None
             health = QuoteHealth("Flow")
+            last_flow_scan_at: datetime | None = None
             try:
                 while True:
                     et = datetime.now(ET)
@@ -1500,7 +1508,7 @@ def main() -> int:
                                     flush=True,
                                 )
                             break
-                        due = _next_tick(et, interval_minutes=1 if main_open > 0 else 2)
+                        due = _next_tick(et, interval_seconds=30 if main_open > 0 else 60)
                         if due.time() > flat_cutoff:
                             due = et.replace(hour=flat_h, minute=flat_m, second=25, microsecond=0)
                         wall_time.sleep(max(0.0, (due - et).total_seconds()))
@@ -1543,7 +1551,12 @@ def main() -> int:
                         _publish_marks(mark_out, open_all, health, datetime.now(ET), args.discord,
                                        not args.watch or et.time() >= flat_cutoff)
 
-                    should_poll_flow = (not args.watch) or (et.minute % 2 == 1) or (main_open == 0)
+                    should_poll_flow = (
+                        (not args.watch)
+                        or (main_open == 0)
+                        or (last_flow_scan_at is None)
+                        or ((et - last_flow_scan_at).total_seconds() >= 55.0)
+                    )
                     cutoff_h, cutoff_m = entry_cutoff_hm(et.date())
                     before_entry_cutoff = (et.hour, et.minute) < (cutoff_h, cutoff_m)
                     can_poll_entries = (not args.watch) or (
@@ -1562,6 +1575,7 @@ def main() -> int:
                             now_fn=lambda: datetime.now(ET),
                             archive_tap=research_tap,
                         )
+                        last_flow_scan_at = et
                         print(json.dumps(scan_out, ensure_ascii=False), flush=True)
                         if args.discord and scan_out.get("shadow_events"):
                             publish_shadow_events(scan_out["shadow_events"], et)

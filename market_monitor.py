@@ -1196,7 +1196,7 @@ def next_mark_tick(now: datetime) -> datetime:
     if et < start:
         return start
     elapsed = (et - start).total_seconds()
-    return start + timedelta(minutes=math.floor(elapsed / 60) + 1)
+    return start + timedelta(seconds=30 * (math.floor(elapsed / 30) + 1))
 
 
 def fetch_spx_spot_record_now(
@@ -1477,7 +1477,7 @@ def main() -> int:
                         client.monthly_remaining is None
                         or client.monthly_remaining >= QUOTA_PAUSE_ENTRIES_THRESHOLD
                     )
-                    is_1m_mark_only = args.watch and had_open and due is not None and (due.minute % 5 != 0)
+                    is_1m_mark_only = args.watch and had_open and due is not None and (due.minute % 5 != 0 or due.second != 25)
                     shadow_result = None
                     spot_for_obs: float | None = None
                     if is_1m_mark_only and book is not None:

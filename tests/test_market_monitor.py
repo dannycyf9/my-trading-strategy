@@ -204,7 +204,9 @@ class MonitorTests(unittest.TestCase):
 
     def test_next_mark_tick_cadence(self):
         t = datetime(2026, 11, 11, 10, 45, 25, tzinfo=ET)
-        self.assertEqual(next_mark_tick(t), datetime(2026, 11, 11, 10, 46, 25, tzinfo=ET))
+        self.assertEqual(next_mark_tick(t), datetime(2026, 11, 11, 10, 45, 55, tzinfo=ET))
+        t_mid = datetime(2026, 11, 11, 10, 45, 55, tzinfo=ET)
+        self.assertEqual(next_mark_tick(t_mid), datetime(2026, 11, 11, 10, 46, 25, tzinfo=ET))
         self.assertEqual(next_tick(t), datetime(2026, 11, 11, 10, 50, 25, tzinfo=ET))
         before_open = datetime(2026, 11, 11, 9, 25, 0, tzinfo=ET)
         self.assertEqual(next_mark_tick(before_open), datetime(2026, 11, 11, 9, 35, 25, tzinfo=ET))
@@ -1013,6 +1015,58 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(alerts_ok, [])
             finally:
                 book_lock.close()
+
+    def test_shadow_book_records_strategy_version_without_backfilling_legacy(self):
+        import sqlite3
+        from spx_vertical import STRATEGY_VERSION
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "shadow.sqlite3"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("""CREATE TABLE positions (
+                    id TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, status TEXT NOT NULL,
+                    side TEXT NOT NULL DEFAULT 'PUT_CREDIT',
+                    short_symbol TEXT NOT NULL, long_symbol TEXT NOT NULL,
+                    short_strike REAL NOT NULL, long_strike REAL NOT NULL,
+                    credit_points REAL NOT NULL, width_points REAL NOT NULL,
+                    invalidation_spot REAL NOT NULL, opened_at TEXT NOT NULL,
+                    open_quote_at TEXT NOT NULL, closed_at TEXT, close_quote_at TEXT,
+                    debit_points REAL, realized_pnl_usd REAL, close_reason TEXT)""")
+                conn.execute("""INSERT INTO positions (
+                    id, session_date_et, status, side, short_symbol, long_symbol,
+                    short_strike, long_strike, credit_points, width_points,
+                    invalidation_spot, opened_at, open_quote_at, closed_at, close_quote_at,
+                    debit_points, realized_pnl_usd, close_reason
+                ) VALUES ('legacy-1', '2026-11-10', 'CLOSED', 'PUT_CREDIT', 'S1', 'L1',
+                          5980, 5975, 1.2, 5.0, 5990.0, '2026-11-10T15:00:00+00:00',
+                          '2026-11-10T15:00:00+00:00', '2026-11-10T16:00:00+00:00',
+                          '2026-11-10T16:00:00+00:00', 0.4, 76.0, 'TIME_EXIT_13_ET')""")
+                conn.commit()
+            finally:
+                conn.close()
+
+            book = ShadowBook(db_path)
+            try:
+                candidate = {
+                    "status": "RESEARCH_CANDIDATE",
+                    "new_observation": True,
+                    "bucket_at": (self.now - timedelta(minutes=5)).isoformat(),
+                    "side": "PUT_CREDIT",
+                    "invalidation_spot": 6000.0,
+                    "quote": {
+                        "short_strike": 5980.0, "long_strike": 5975.0,
+                        "short_bid": 2.5, "short_ask": 2.6, "long_bid": 1.3, "long_ask": 1.4,
+                        "quoted_at": self.now.isoformat(),
+                    },
+                }
+                opened = book.open_from_candidate(candidate, self.now)
+                self.assertEqual(opened["strategy_version"], STRATEGY_VERSION)
+                rows = dict(book.db.execute("SELECT id, strategy_version FROM positions").fetchall())
+                self.assertIsNone(rows["legacy-1"])
+                self.assertEqual(rows[candidate["bucket_at"]], STRATEGY_VERSION)
+            finally:
+                book.close()
 
 
 if __name__ == "__main__":

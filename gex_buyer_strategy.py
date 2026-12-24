@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 from market_calendar import nyse_flat_by_hm, nyse_session_boundaries
 
 ET = ZoneInfo("America/New_York")
+STRATEGY_VERSION = "gex-buyer-1.1"
 
 DEFAULT_WATCHLIST = (
     "SPY", "QQQ", "IWM", "NVDA", "TSLA",

@@ -392,3 +392,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 - 现有 RSI 流程在生成提案后调用 Stage 1，结果只进入本地按日 Markdown 和 JSON。逐日区分开仓、平仓贡献、主账与副表。异常隔离，不改变主流程、候选、风控、费用或资金路径。
 - Flow 复用现有请求和异步 FIFO，原始快照、入场和退出凭证使用独立的低频归档数据集，沿用持仓证据预留容量。按标的、桶、Flow 实际取得时间及内容指纹标识一次快照。内存复用同一凭证。交易凭证按账本仓位 ID 关联快照、版本、合约及原报价，分开保存交易所报价、批次接收、GEX 判断及账本决策时间。不新增行情读取、重试或等待。归档失败只影响研究证据。
 - 只读验证分片完整性、版本、原始载荷、时序及账本一致性。已有绑定痕迹时禁止回退到历史推断。旧样本继续单列。保留 ADR-032 至 ADR-035 的前向要求。实际轮询和未轮询周期分开归档，缺失桶不造证，不自动确认零交易日。当前未启动 Stage 2，未登记或冻结任何试验。
+
+### 2026-12-24 ET · ADR-037 · REST 引擎轮询提速与小版本分群
+
+- **背景**：月末 API 额度充足，用户要求提高 REST 引擎的数据采集与持仓盯盘频率。保持 `Pulse T3`/WS、`order` 边界、风控上限、费用口径和历史数据只读语义不变。
+- **轮询频率变更**：
+  1. **Flow (`flow_monitor.py`)**：空仓每 `60s`（1 分钟）轮询 `/v1/flow/trades`；持仓每 `30s` 盯盘退出并维持每 `60s` 轮询 `/v1/flow/trades`（`last_flow_scan_at` 节流 `>=55s`）。`IctStockFeed.refresh` 同步按 `30s` 计算下次盯盘时刻。
+  2. **GEX Buyer (`gex_buyer_monitor.py`)**：空仓保持 5 分钟已完成 Heatmap 桶扫描；持仓切至每 `30s`（`:25`/`:55`，对齐 `09:35:25 ET`）盯盘退出，且仅在 `due.minute % 5 == 0 and due.second == 25` 槽位执行 5 分钟扫描（避免 `:55` 重复扫描）。
+  3. **SPX Vertical (`market_monitor.py`)**：空仓保持 5 分钟已完成 Heatmap 桶扫描；持仓切至每 `30s`（`:25`/`:55`）盯盘退出，且仅在 `due.minute % 5 == 0 and due.second == 25` 槽位执行 5 分钟完整评估。保持 `MARK_1M` / `MARK_1M_SPOT_DEGRADED` 审计状态字符串兼容下游解析。
+- **确认窗口与小版本分群**：三套引擎均保留 `confirm_ticks = 2` 不变（确认窗口由约 2 分钟缩至约 1 分钟），为防止混入旧频率样本，分别升小版本：`flow-gex-ict-1.3`（原 `flow-gex-ict-1.2`）、`gex-buyer-1.1`、`spx-vertical-2.4`。`gex_buyer_paper.py` 与 `local_paper.py` 新增幂等 `strategy_version TEXT` 列，仅写入新开仓记录，**不倒填历史 NULL 行**。
+- **边界**：不改动 `spx_pulse_desk.py` / `nightwatch_stream.py`，不新增自动下单路径，不改变现有 ADR-032 至 ADR-036 的门禁与样本外要求。

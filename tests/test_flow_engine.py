@@ -1154,6 +1154,29 @@ class FlowEngineTests(unittest.TestCase):
             self.assertEqual(got["data"]["spot_usd"], 600.0)
             self.assertEqual(client.calls, [])
 
+    def test_next_tick_seconds_and_strategy_version(self):
+        from flow_strategy import STRATEGY_VERSION
+
+        self.assertEqual(STRATEGY_VERSION, "flow-gex-ict-1.3")
+        t = datetime(2026, 12, 24, 10, 45, 25, tzinfo=ET)
+        self.assertEqual(
+            flow_monitor._next_tick(t, interval_seconds=60),
+            datetime(2026, 12, 24, 10, 46, 25, tzinfo=ET),
+        )
+        self.assertEqual(
+            flow_monitor._next_tick(t, interval_seconds=30),
+            datetime(2026, 12, 24, 10, 45, 55, tzinfo=ET),
+        )
+        self.assertEqual(
+            flow_monitor._next_tick(t, interval_minutes=2),
+            datetime(2026, 12, 24, 10, 47, 25, tzinfo=ET),
+        )
+        before_open = datetime(2026, 12, 24, 9, 24, 0, tzinfo=ET)
+        self.assertEqual(
+            flow_monitor._next_tick(before_open, interval_seconds=30),
+            datetime(2026, 12, 24, 9, 35, 25, tzinfo=ET),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ from spx_vertical import (
     InvalidData,
     OPEN_SLIPPAGE_POINTS,
     ROUND_TRIP_FEE_USD,
+    STRATEGY_VERSION,
     compute_vertical_economics,
     ts,
     validate_vertical_open_quote,
@@ -105,7 +106,8 @@ class ShadowBook:
             decision_cot_json TEXT, loss_reflection TEXT,
             last_mark_quote_key TEXT, last_mark_short_quote_at TEXT, last_mark_long_quote_at TEXT,
             last_mark_spot_at TEXT, last_seen_short_quote_at TEXT, last_seen_long_quote_at TEXT,
-            exit_diagnostics_json TEXT)""")
+            exit_diagnostics_json TEXT,
+            strategy_version TEXT)""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         if "side" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN side TEXT NOT NULL DEFAULT 'PUT_CREDIT'")
@@ -135,6 +137,8 @@ class ShadowBook:
             self.db.execute("ALTER TABLE positions ADD COLUMN last_seen_long_quote_at TEXT")
         if "exit_diagnostics_json" not in cols:
             self.db.execute("ALTER TABLE positions ADD COLUMN exit_diagnostics_json TEXT")
+        if "strategy_version" not in cols:
+            self.db.execute("ALTER TABLE positions ADD COLUMN strategy_version TEXT")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_open_shadow ON positions(status) WHERE status = 'OPEN'")
         self.db.commit()
 
@@ -227,13 +231,15 @@ class ShadowBook:
             self.db.execute("""INSERT INTO positions
                 (id,session_date_et,status,side,short_symbol,long_symbol,short_strike,long_strike,
                  credit_points,width_points,invalidation_spot,opened_at,open_quote_at,trailing_armed,fees_usd,decision_cot_json,
-                 last_mark_short_quote_at,last_mark_long_quote_at,last_seen_short_quote_at,last_seen_long_quote_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 last_mark_short_quote_at,last_mark_long_quote_at,last_seen_short_quote_at,last_seen_long_quote_at,
+                 strategy_version)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (signal_id, session, "OPEN", side, short_symbol, long_symbol,
                  float(q["short_strike"]), float(q["long_strike"]), credit, width,
                  float(observation["invalidation_spot"]), now.isoformat(), stamp.isoformat(), 0, OPEN_FEE_USD, cot_json,
                  entry_legs[0].isoformat(), entry_legs[1].isoformat(),
-                 entry_legs[0].isoformat(), entry_legs[1].isoformat()))
+                 entry_legs[0].isoformat(), entry_legs[1].isoformat(),
+                 STRATEGY_VERSION))
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -243,6 +249,7 @@ class ShadowBook:
                 "credit_points": credit, "max_loss_usd": max_loss,
                 "open_fee_usd": OPEN_FEE_USD,
                 "short_symbol": short_symbol, "long_symbol": long_symbol,
+                "strategy_version": STRATEGY_VERSION,
                 "short_strike": float(q["short_strike"]),
                 "long_strike": float(q["long_strike"]),
                 "invalidation_spot": float(observation["invalidation_spot"]),

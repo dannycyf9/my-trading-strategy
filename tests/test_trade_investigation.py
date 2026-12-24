@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from flow_monitor import FlowStockFeed, run_flow_mark_cycle
 from flow_paper import FlowBook
-from flow_strategy import FlowConfig, classify_gex_3d, execution_gate, normalize_flow_trade
+from flow_strategy import FlowConfig, STRATEGY_VERSION, classify_gex_3d, execution_gate, normalize_flow_trade
 from research_archive import AsyncArchiveTap, ResearchArchive
 from tests.test_daily_trade_review import _create_empty_books
 from tests.test_flow_engine import FakeFlowClient, _sample_flow_row, _sample_heatmap
@@ -72,7 +72,7 @@ class TradeInvestigationTests(unittest.TestCase):
         snap = collect_session_snapshot(state_dir=self.state_dir, session_date_et=sess, cutoff_utc=cutoff)
         rep = investigate_session_snapshot(snap, state_dir=self.state_dir)
 
-        fs = rep["counterfactuals"]["flow_o2_by_version"]["flow-gex-ict-1.2"]
+        fs = rep["counterfactuals"]["flow_o2_by_version"][STRATEGY_VERSION]
         self.assertEqual(fs["eligible_closed"], 3)
         self.assertEqual(fs["paired_count"], 2)
         self.assertEqual(fs["winners_paired"], 1)

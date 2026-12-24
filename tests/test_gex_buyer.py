@@ -515,10 +515,16 @@ class GexBuyerTests(unittest.TestCase):
 
     def test_next_mark_tick_staggers_intermediate_minutes(self):
         t_46 = datetime(2026, 12, 1, 10, 46, 10, tzinfo=ET)
-        self.assertEqual(next_mark_tick(t_46), datetime(2026, 12, 1, 10, 46, 35, tzinfo=ET))
+        self.assertEqual(next_mark_tick(t_46), datetime(2026, 12, 1, 10, 46, 25, tzinfo=ET))
+        self.assertEqual(next_mark_tick(datetime(2026, 12, 1, 10, 46, 25, tzinfo=ET)),
+                         datetime(2026, 12, 1, 10, 46, 55, tzinfo=ET))
 
         t_49 = datetime(2026, 12, 1, 10, 49, 40, tzinfo=ET)
-        self.assertEqual(next_mark_tick(t_49), datetime(2026, 12, 1, 10, 50, 25, tzinfo=ET))
+        self.assertEqual(next_mark_tick(t_49), datetime(2026, 12, 1, 10, 49, 55, tzinfo=ET))
+        self.assertEqual(next_mark_tick(datetime(2026, 12, 1, 10, 49, 55, tzinfo=ET)),
+                         datetime(2026, 12, 1, 10, 50, 25, tzinfo=ET))
+        self.assertEqual(next_mark_tick(datetime(2026, 12, 1, 10, 50, 25, tzinfo=ET)),
+                         datetime(2026, 12, 1, 10, 50, 55, tzinfo=ET))
 
         t_eod = datetime(2026, 12, 1, 15, 50, 10, tzinfo=ET)
         self.assertEqual(next_mark_tick(t_eod), datetime(2026, 12, 1, 15, 50, 25, tzinfo=ET))
@@ -1044,6 +1050,60 @@ class GexBuyerTests(unittest.TestCase):
                 book = GexBuyerBook(path)
                 self.assertEqual(mark(130, (3.1, 3.2), None, 120)["status"], "SHADOW_URGENT_REVIEW")
                 self.assertEqual(mark(140, (3.1, 3.2), 137., 120)["reason"], "SPOT_STOP")
+            finally:
+                book.close()
+
+    def test_gex_book_records_strategy_version_without_backfilling_legacy(self):
+        import sqlite3
+        from gex_buyer_strategy import STRATEGY_VERSION
+
+        cand, _ = evaluate_gex_buyer("NVDA", _springboard_history(self.now), self.now)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gex.sqlite3"
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute("""CREATE TABLE positions (
+                    id TEXT PRIMARY KEY, session_date_et TEXT NOT NULL, status TEXT NOT NULL,
+                    ticker TEXT NOT NULL, direction TEXT NOT NULL, right TEXT NOT NULL,
+                    structure_type TEXT NOT NULL, score REAL NOT NULL, expiration TEXT NOT NULL,
+                    is_0dte INTEGER NOT NULL, strike_usd REAL NOT NULL, contract_symbol TEXT NOT NULL,
+                    parity_symbol TEXT NOT NULL, initial_qty INTEGER NOT NULL, remaining_qty INTEGER NOT NULL,
+                    entry_spot REAL NOT NULL, entry_option_price REAL NOT NULL,
+                    initial_stop_loss_spot REAL NOT NULL, stop_loss_spot REAL NOT NULL,
+                    target_spot REAL NOT NULL, opened_at TEXT NOT NULL, open_quote_at TEXT NOT NULL,
+                    peak_spot REAL NOT NULL DEFAULT 0.0, peak_option_price REAL NOT NULL DEFAULT 0.0,
+                    peak_roi_pct REAL NOT NULL DEFAULT 0.0, soft_stop_level_pct REAL NOT NULL DEFAULT -22.0,
+                    trailing_stop_level_pct REAL NOT NULL DEFAULT -999.0,
+                    breakeven_locked INTEGER NOT NULL DEFAULT 0, trailing_active INTEGER NOT NULL DEFAULT 0,
+                    partial_harvested INTEGER NOT NULL DEFAULT 0,
+                    closed_at TEXT, close_quote_at TEXT, exit_option_price REAL,
+                    realized_pnl_usd REAL NOT NULL DEFAULT 0.0, fees_usd REAL NOT NULL DEFAULT 0.0,
+                    close_reason TEXT)""")
+                conn.execute("""INSERT INTO positions (
+                    id, session_date_et, status, ticker, direction, right,
+                    structure_type, score, expiration, is_0dte, strike_usd, contract_symbol,
+                    parity_symbol, initial_qty, remaining_qty, entry_spot, entry_option_price,
+                    initial_stop_loss_spot, stop_loss_spot, target_spot, opened_at, open_quote_at
+                ) VALUES (
+                    'legacy-1', '2026-12-01', 'CLOSED', 'NVDA', 'BULLISH', 'C',
+                    'SPRINGBOARD_STRUCTURE', 85.0, '2026-12-04', 0, 140.0, 'NVDA261204C00140000',
+                    'NVDA261204P00140000', 1, 0, 140.0, 3.2, 137.0, 137.0, 145.0,
+                    '2026-12-01T15:00:00+00:00', '2026-12-01T15:00:00+00:00')""")
+                conn.commit()
+            finally:
+                conn.close()
+
+            book = GexBuyerBook(path)
+            try:
+                opened = book.open_from_candidate(
+                    cand,
+                    dict(bid_usd=3.05, ask_usd=3.2, quoted_at=self.now.isoformat()),
+                    self.now,
+                )
+                self.assertEqual(opened["strategy_version"], STRATEGY_VERSION)
+                rows = dict(book.db.execute("SELECT id, strategy_version FROM positions").fetchall())
+                self.assertIsNone(rows["legacy-1"])
+                self.assertEqual(rows[opened["simulation_id"]], STRATEGY_VERSION)
             finally:
                 book.close()
 
