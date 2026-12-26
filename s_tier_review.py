@@ -54,9 +54,12 @@ def replay(engine, row, opened, closed, events):
         rx = parse_ts_strict(env.get("received_at_utc"))
         if rx and (rx <= opened or rx >= closed):
             continue
+        from trade_review_data import envelope_coalescing_overlaps_window
+        if envelope_coalescing_overlaps_window(env, opened, closed):
+            return {"status": "COALESCED_STREAM"}
         if env.get("ticker") != row["contract_symbol"] or payload.get("symbol", env["ticker"]) != env["ticker"]:
             return {"status": "WRONG_CONTRACT"}
-        if payload.get("is_busted") or payload.get("revision_status") == "WITHDRAWN":
+        if payload.get("is_busted") or str(payload.get("revision_status") or "").upper() == "WITHDRAWN":
             return {"status": "REVISION"}
         if not pulse and not payload.get("quoted_at"):
             return {"status": "MISSING_SOURCE_TIME"}
@@ -124,18 +127,42 @@ def archive_probe(root, engine, row, opened, closed):
         window = dict(session_date_et=day, start_utc=opened, end_utc=closed, cutoff_utc=closed)
         if engine == PULSE and reader.query_stream_anomalies_window(**window):
             return {"status": "STREAM_GAP"}
-        gap_hit = reader.has_archive_gap_in_window(
-            dataset=dataset,
-            session_date_et=day,
-            ticker=row["contract_symbol"],
-            start_utc=opened,
-            end_utc=closed,
-            cutoff_utc=closed,
-        )
+        try:
+            gap_hit = reader.has_archive_gap_in_window(
+                dataset=dataset,
+                session_date_et=day,
+                ticker=row["contract_symbol"],
+                start_utc=opened,
+                end_utc=closed,
+                cutoff_utc=closed,
+                include_post_cutoff_audit=True,
+            )
+        except TypeError:
+            gap_hit = reader.has_archive_gap_in_window(
+                dataset=dataset,
+                session_date_et=day,
+                ticker=row["contract_symbol"],
+                start_utc=opened,
+                end_utc=closed,
+                cutoff_utc=closed,
+            )
         if gap_hit is None:
             return {"status": "GAP_CHECK_UNAVAILABLE"}
         if gap_hit:
             return {"status": "ARCHIVE_GAP"}
+        if hasattr(reader, "has_sampling_interval_in_window"):
+            sampled = reader.has_sampling_interval_in_window(
+                dataset=dataset,
+                session_date_et=day,
+                ticker=row["contract_symbol"],
+                start_utc=opened,
+                end_utc=closed,
+                cutoff_utc=closed,
+            )
+            if sampled is None:
+                return {"status": "SAMPLING_CHECK_UNAVAILABLE"}
+            if sampled is True:
+                return {"status": "COALESCED_STREAM"}
         # Dense WS archives must never use the sampled timeline intended for the UI.
         events = []
         start = opened
@@ -143,6 +170,7 @@ def archive_probe(root, engine, row, opened, closed):
             end = min(closed, start + timedelta(seconds=30))
             chunk, meta = reader.query_records_sampled(
                 dataset=dataset, ticker=row["contract_symbol"], latest_only=False,
+                include_withdrawn=True,
                 session_date_et=day, cutoff_utc=closed, start_utc=start, end_utc=end)
             reader._shard_cache.clear()  # release other symbols between windows
             if reader.shard_errors or len(chunk) != meta["total_indexed_rows"]:

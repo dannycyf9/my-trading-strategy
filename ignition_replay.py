@@ -184,7 +184,67 @@ def trade_revision(payload, day, recv):
                            has_sweep=bool(payload.get("has_sweep")))
 
 
-def frames(rows, day, counts):
+def archive_gaps(root, day):
+    """Read overlapping gap windows for ignition replay datasets strictly read-only."""
+    import sqlite3
+    import research_archive as ra
+
+    idx_path = Path(root) / "research" / "index.sqlite3"
+    if not idx_path.is_file():
+        return []
+    out = []
+    ds_scope = ("flow_ws_revision", "pulse_index_tick", "pulse_gex_live", "*")
+    ph = ",".join("?" for _ in ds_scope)
+    try:
+        conn = sqlite3.connect(f"{idx_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+        try:
+            tbls = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "archive_gaps" in tbls:
+                for ds, ws, we in conn.execute(
+                    f"""SELECT dataset, window_start_utc, window_end_utc
+                          FROM archive_gaps
+                         WHERE session_date_et = ? AND dataset IN ({ph})""",
+                    (day, *ds_scope),
+                ).fetchall():
+                    s_dt = parse_ts_strict(ws)
+                    e_dt = parse_ts_strict(we) if we else s_dt
+                    if s_dt is None or e_dt is None:
+                        return [("__CHECK_ERROR__", float("-inf"), float("inf"))]
+                    out.append((str(ds), s_dt.timestamp(), e_dt.timestamp()))
+            if "archive_gap_chunks" in tbls:
+                for rel_path, fmt in conn.execute(
+                    f"""SELECT rel_path, COALESCE(storage_format, 'jsonl.zst')
+                          FROM archive_gap_chunks
+                         WHERE session_date_et = ? AND dataset IN ({ph})""",
+                    (day, *ds_scope),
+                ).fetchall():
+                    gp = Path(root) / "research" / str(rel_path)
+                    if not gp.is_file():
+                        return [("__CHECK_ERROR__", float("-inf"), float("inf"))]
+                    with ra._open_chunk_text_read(gp, str(fmt)) as fh:
+                        for raw_line in fh:
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            g = json.loads(line)
+                            if not isinstance(g, dict):
+                                return [("__CHECK_ERROR__", float("-inf"), float("inf"))]
+                            ds = str(g.get("dataset") or "")
+                            if ds not in ds_scope:
+                                continue
+                            s_dt = parse_ts_strict(g.get("window_start_utc"))
+                            e_dt = parse_ts_strict(g.get("window_end_utc")) if g.get("window_end_utc") else s_dt
+                            if s_dt is None or e_dt is None:
+                                return [("__CHECK_ERROR__", float("-inf"), float("inf"))]
+                            out.append((ds, s_dt.timestamp(), e_dt.timestamp()))
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, EOFError, ValueError, ra.ResearchArchiveError):
+        return [("__CHECK_ERROR__", float("-inf"), float("inf"))]
+    return out
+
+
+def frames(rows, day, counts, *, gaps=()):
     """Thirty-second decisions, frozen minute closes, no interpolation across missing ticks."""
     opening, close = session_bounds(day)
     index = 0
@@ -216,6 +276,26 @@ def frames(rows, day, counts):
         trades = {k: v for k, v in trades.items() if v["ts_utc"] >= t-600}
         while history and history[0]["ts_sec"] <= t-2100:
             history.popleft()
+        if gaps:
+            hit_ds = None
+            for g_ds, g_s, g_e in gaps:
+                if g_ds == "__CHECK_ERROR__":
+                    hit_ds = "check_error"
+                    break
+                # pulse_index_tick feeds both 6-min closes and the 35-min (2100s) history anchor (R2-06).
+                if g_ds in ("pulse_index_tick", "*"):
+                    win_lo = t - 2100
+                elif g_ds == "flow_ws_revision":
+                    win_lo = t - 600
+                else:
+                    win_lo = t - 300
+                if g_s <= t and g_e >= win_lo:
+                    hit_ds = g_ds
+                    break
+            if hit_ds is not None:
+                counts["archive_gap"] += 1
+                counts[f"gap_{hit_ds}"] += 1
+                continue
         if not latest or t - latest[0] > 15:
             counts["spot_gap"] += 1
             continue
@@ -256,8 +336,9 @@ def candidates(frame):
 def replay(root, day):
     counts = Counter()
     rows = visible_rows(archive_rows(root, day, counts), day, counts)
+    gaps = archive_gaps(root, day)
     events, seen = [], set()
-    for frame in frames(rows, day, counts):
+    for frame in frames(rows, day, counts, gaps=gaps):
         for name, pulse in candidates(frame):
             if pulse["state"] != "TREND_IGNITION":
                 continue

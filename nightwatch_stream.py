@@ -507,6 +507,15 @@ class SimpleWebSocketClient:
                 pass
 
 
+@dataclass(frozen=True)
+class _DispatchSnapshot:
+    archive_only: frozenset[str]
+    protected: frozenset[str]
+    confirmed: frozenset[str]
+    market_epoch: int
+    session_date_et: str
+
+
 @dataclass
 class NightwatchStreamManager:
     """Manages persistent `url` (index/quotes) and `flow_url` (SPX flow) WS streams."""
@@ -528,12 +537,18 @@ class NightwatchStreamManager:
     keep_spx_pinned: bool = False
     exit_contracts: Callable[[], set[str]] | None = None
     quote_archive_heartbeat_seconds: float = 1.0
+    position_refresh_interval_seconds: float = 1.0
     _quote_archive_filter: Any = field(default=None, init=False)
     _exit_watch: set[str] = field(default_factory=set, init=False)
     _archive_only: frozenset[str] = field(default_factory=frozenset, init=False)
     _position_pins: set[str] = field(default_factory=set, init=False)
+    _immediate_protected: dict[str, float] = field(default_factory=dict, init=False)
     _confirmed: set[str] = field(default_factory=set, init=False)
     _confirmed_snapshot: frozenset[str] = field(default_factory=frozenset, init=False)
+    _dispatch_snapshot: _DispatchSnapshot = field(
+        default_factory=lambda: _DispatchSnapshot(frozenset(), frozenset(), frozenset(), 0, ""),
+        init=False,
+    )
     _market_epoch: int = field(default=0, init=False)
     _flow_epoch: int = field(default=0, init=False)
     _pending: dict[str, tuple[str, list[str]]] = field(default_factory=dict, init=False)
@@ -564,6 +579,7 @@ class NightwatchStreamManager:
         self.watchlist = tuple(dict.fromkeys(str(t).strip().upper() for t in self.watchlist if str(t).strip()))
         self._view_ticker = self.active_ticker
         self._quote_archive_filter = ra.OptionQuoteArchiveFilter(heartbeat_seconds=self.quote_archive_heartbeat_seconds)
+        self._publish_dispatch_snapshot_locked()
         self._center_spot = self.initial_spot
         self._spx_center_spot = self.initial_spot if self.active_ticker == "SPX" else 7400.0
         if self.keep_spx_pinned:
@@ -608,6 +624,61 @@ class NightwatchStreamManager:
         for t in self._threads:
             t.join(timeout=2.0)
 
+    def _publish_dispatch_snapshot_locked(self) -> frozenset[str]:
+        """Publish one immutable snapshot for dispatch threads. Must hold `_sub_lock` (or `__post_init__`)."""
+        now_mono = time.monotonic()
+        if self._immediate_protected:
+            self._immediate_protected = {
+                sym: exp for sym, exp in self._immediate_protected.items() if exp > now_mono
+            }
+        confirmed = frozenset(self._confirmed)
+        self._confirmed_snapshot = confirmed
+        protected = frozenset(
+            self._position_pins
+            | self._protected_contracts
+            | self._exit_watch
+            | self._archive_only
+            | set(self._immediate_protected.keys())
+        )
+        self._dispatch_snapshot = _DispatchSnapshot(
+            archive_only=self._archive_only,
+            protected=protected,
+            confirmed=confirmed,
+            market_epoch=self._market_epoch,
+            session_date_et=self.session_date_et,
+        )
+        return protected
+
+    @property
+    def archive_protected_contracts(self) -> frozenset[str]:
+        return self._dispatch_snapshot.protected
+
+    @property
+    def market_epoch(self) -> int:
+        return self._dispatch_snapshot.market_epoch
+
+    def protect_contracts_immediately(
+        self,
+        contracts: Iterable[str],
+        *,
+        ttl_seconds: float = 60.0,
+    ) -> frozenset[str]:
+        """Synchronously protect contracts before async position refresh completes."""
+        cleaned = [str(c or "").strip().upper() for c in contracts if str(c or "").strip()]
+        if not cleaned:
+            return self._dispatch_snapshot.protected
+        expiry = time.monotonic() + max(1.0, float(ttl_seconds))
+        with self._sub_lock:
+            for sym in cleaned:
+                cur = self._immediate_protected.get(sym, 0.0)
+                if expiry > cur:
+                    self._immediate_protected[sym] = expiry
+            protected_snap = self._publish_dispatch_snapshot_locked()
+            push_prot = getattr(self.archive_tap, "set_protected_contracts", None)
+            if callable(push_prot):
+                push_prot(protected_snap)
+        return protected_snap
+
     def _merged_contracts(self, dashboard_contracts: list[str]) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
@@ -647,13 +718,20 @@ class NightwatchStreamManager:
                     else:
                         del self._pending[previous]
                 self._confirmed.difference_update(changed)
-                self._confirmed_snapshot = frozenset(self._confirmed)
+                self._publish_dispatch_snapshot_locked()
                 self._pending[rid] = (op, chunk)
                 self._record_ws_control(op, {"id": rid, "contracts": chunk})
         self._subscribed_contracts = target
-        self._set_status(contracts_count=len(target), confirmed_contracts_count=len(self._confirmed),
-                         exit_watch_count=len(self._archive_only.intersection(target)),
-                         protected_count=len(self._position_pins | self._protected_contracts))
+        protected_snap = self._publish_dispatch_snapshot_locked()
+        push_prot = getattr(self.archive_tap, "set_protected_contracts", None)
+        if callable(push_prot):
+            push_prot(protected_snap)
+        return self._update_status_locked(
+            contracts_count=len(target),
+            confirmed_contracts_count=len(self._confirmed),
+            exit_watch_count=len(self._archive_only.intersection(target)),
+            protected_count=len(protected_snap),
+        )
 
     def refresh_position_contracts(self, *, reconnect=False):
         if self.position_contracts is None:
@@ -663,23 +741,33 @@ class NightwatchStreamManager:
         except Exception as exc:
             self._set_status(last_error=f"Position subscriptions retained ({type(exc).__name__})")
             return
-        watch = set()
+        watch: set[str] | None = None
         if self.exit_contracts is not None and self.archive_tap is not None:
             try:
-                watch = self.exit_contracts()
+                watch = set(self.exit_contracts())
             except Exception as exc:
                 self._set_status(last_error=f"Exit observation unavailable ({type(exc).__name__})")
+                watch = None
+        status_snap: dict[str, Any] | None = None
         with self._sub_lock:
-            if self._position_pins == current and self._exit_watch == watch:
+            new_watch = self._exit_watch if watch is None else watch
+            # Clear expired immediate protections once they are reflected or expired
+            if self._position_pins == current and self._exit_watch == new_watch and not self._immediate_protected:
                 return
-            self._position_pins = current
-            self._exit_watch = watch
+            self._position_pins = set(current)
+            self._exit_watch = set(new_watch)
+            protected_snap = self._publish_dispatch_snapshot_locked()
             protect = getattr(self.archive_tap, "set_position_contracts", None)
             if protect is not None:
                 protect(current)
+            push_prot = getattr(self.archive_tap, "set_protected_contracts", None)
+            if callable(push_prot):
+                push_prot(protected_snap)
             if self._market_ws is not None and not reconnect:
                 _, raw = build_nearest_contracts(self.active_ticker, self.session_date_et, self._center_spot)
-                self._sync_contracts(self._market_ws, raw)
+                status_snap = self._sync_contracts(self._market_ws, raw)
+        if status_snap is not None:
+            self._notify_status(status_snap)
 
     def _record_ws_control(self, event_kind: str, payload: dict[str, Any]) -> None:
         if self.archive_tap is None:
@@ -699,24 +787,40 @@ class NightwatchStreamManager:
     def pin_strategy_contracts(self, contracts: Iterable[str]) -> list[str]:
         """Protect strategy/open/candidate OCC contracts across ticker switches & spot re-centering."""
         cleaned = [str(c or "").strip().upper() for c in contracts if str(c or "").strip()]
+        status_snap: dict[str, Any] | None = None
         with self._sub_lock:
             for c in cleaned:
                 self._protected_contracts.add(c)
+            protected_snap = self._publish_dispatch_snapshot_locked()
+            push_prot = getattr(self.archive_tap, "set_protected_contracts", None)
+            if callable(push_prot):
+                push_prot(protected_snap)
             if self._market_ws is not None:
-                self._sync_contracts(self._market_ws, [s for s in self._subscribed_contracts
-                                                       if s not in self._archive_only])
+                status_snap = self._sync_contracts(self._market_ws, [s for s in self._subscribed_contracts
+                                                                      if s not in self._archive_only])
             else:
-                self._set_status(protected_count=len(self._protected_contracts | self._position_pins))
-            return sorted(self._protected_contracts)
+                status_snap = self._update_status_locked(protected_count=len(protected_snap))
+            res = sorted(self._protected_contracts)
+        if status_snap is not None:
+            self._notify_status(status_snap)
+        return res
 
     def unpin_strategy_contracts(self, contracts: Iterable[str]) -> list[str]:
         cleaned = {str(c or "").strip().upper() for c in contracts if str(c or "").strip()}
+        status_snap: dict[str, Any] | None = None
         with self._sub_lock:
             self._protected_contracts.difference_update(cleaned)
+            protected_snap = self._publish_dispatch_snapshot_locked()
+            push_prot = getattr(self.archive_tap, "set_protected_contracts", None)
+            if callable(push_prot):
+                push_prot(protected_snap)
             if self._market_ws is not None:
                 _, raw = build_nearest_contracts(self.active_ticker, self.session_date_et, self._center_spot)
-                self._sync_contracts(self._market_ws, raw)
-            return sorted(self._protected_contracts)
+                status_snap = self._sync_contracts(self._market_ws, raw)
+            res = sorted(self._protected_contracts)
+        if status_snap is not None:
+            self._notify_status(status_snap)
+        return res
 
     def _emit_tail_event(self, event: dict[str, Any]) -> None:
         cb = self.on_tail_event
@@ -837,11 +941,17 @@ class NightwatchStreamManager:
             if ws is None:
                 return
             _, raw_contracts = build_nearest_contracts("SPX", self.session_date_et, spot)
+            status_snap: dict[str, Any] | None = None
+            err_snap: dict[str, Any] | None = None
             with self._sub_lock:
                 try:
-                    self._sync_contracts(ws, raw_contracts)
+                    status_snap = self._sync_contracts(ws, raw_contracts)
                 except Exception:
-                    self._set_status(last_error="Option subscription refresh failed")
+                    err_snap = self._update_status_locked(last_error="Option subscription refresh failed")
+            if status_snap is not None:
+                self._notify_status(status_snap)
+            if err_snap is not None:
+                self._notify_status(err_snap)
             return
         thresh = 15.0 if self.active_ticker == "SPX" else max(0.5, self._center_spot * 0.005)
         if spot <= 0 or abs(spot - self._center_spot) < thresh:
@@ -851,11 +961,17 @@ class NightwatchStreamManager:
         if ws is None:
             return
         _, raw_contracts = build_nearest_contracts(self.active_ticker, self.session_date_et, spot)
+        status_snap2: dict[str, Any] | None = None
+        err_snap2: dict[str, Any] | None = None
         with self._sub_lock:
             try:
-                self._sync_contracts(ws, raw_contracts)
+                status_snap2 = self._sync_contracts(ws, raw_contracts)
             except Exception:
-                self._set_status(last_error="Option subscription refresh failed")
+                err_snap2 = self._update_status_locked(last_error="Option subscription refresh failed")
+        if status_snap2 is not None:
+            self._notify_status(status_snap2)
+        if err_snap2 is not None:
+            self._notify_status(err_snap2)
 
     def _get_fresh_token(self) -> dict[str, Any]:
         with self._token_lock:
@@ -874,13 +990,19 @@ class NightwatchStreamManager:
             self._token_exp_ts = exp_ts
             return tok
 
-    def _set_status(self, **updates: Any) -> None:
+    def _update_status_locked(self, **updates: Any) -> dict[str, Any]:
         self._status.update(updates)
+        return dict(self._status)
+
+    def _notify_status(self, snapshot: dict[str, Any]) -> None:
         if self.on_status is not None:
             try:
-                self.on_status(dict(self._status))
+                self.on_status(snapshot)
             except Exception:
                 pass
+
+    def _set_status(self, **updates: Any) -> None:
+        self._notify_status(self._update_status_locked(**updates))
 
     def _run_loop(self, kind: str) -> None:
         backoff = 2.0
@@ -1047,7 +1169,7 @@ class NightwatchStreamManager:
                         break  # preemptively rotate token cleanly
                     if kind == "market" and time.monotonic() >= refresh_at:
                         self.refresh_position_contracts()
-                        refresh_at = time.monotonic() + 5
+                        refresh_at = time.monotonic() + max(0.5, float(self.position_refresh_interval_seconds))
                     if time.monotonic() - last_ping >= 20.0:
                         ws.send_ping()
                         last_ping = time.monotonic()
@@ -1079,11 +1201,12 @@ class NightwatchStreamManager:
                     with self._sub_lock:
                         self._market_ws = None
                         self._confirmed.clear()
-                        self._confirmed_snapshot = frozenset()
                         self._pending.clear()
                         self._subscribed_contracts = []
                         self._market_epoch += 1
                         mkt_ep = self._market_epoch
+                        self._publish_dispatch_snapshot_locked()
+                    self._quote_archive_filter.reset(reason="market_disconnect")
                     self._emit_tail_event({
                         "domain": "control",
                         "event_kind": "disconnected",
@@ -1128,6 +1251,8 @@ class NightwatchStreamManager:
                 raise ConnectionError("Option subscription rejected")
             return
         if mtype in ("hello", "subscribed", "unsubscribed", "pong"):
+            ack_event: dict[str, Any] | None = None
+            status_snap: dict[str, Any] | None = None
             if kind == "market" and mtype in ("subscribed", "unsubscribed"):
                 with self._sub_lock:
                     rid = str(msg.get("id"))
@@ -1150,9 +1275,9 @@ class NightwatchStreamManager:
                             self._confirmed.update(accepted.intersection(self._subscribed_contracts))
                         else:
                             self._confirmed.difference_update(accepted)
-                        self._confirmed_snapshot = frozenset(self._confirmed)
-                        self._set_status(confirmed_contracts_count=len(self._confirmed))
-                        self._emit_tail_event({
+                        self._publish_dispatch_snapshot_locked()
+                        status_snap = self._update_status_locked(confirmed_contracts_count=len(self._confirmed))
+                        ack_event = {
                             "domain": "control",
                             "event_kind": "sub_ack",
                             "ack_type": mtype,
@@ -1162,7 +1287,12 @@ class NightwatchStreamManager:
                             "session_date_et": self.session_date_et,
                             "epoch": self._market_epoch,
                             "received_at": received_at or datetime.now(timezone.utc),
-                        })
+                        }
+            # Invoke status & tail callbacks strictly outside _sub_lock to prevent deadlocks.
+            if status_snap is not None:
+                self._notify_status(status_snap)
+            if ack_event is not None:
+                self._emit_tail_event(ack_event)
             if mtype in ("subscribed", "unsubscribed") and self.archive_tap is not None:
                 self._record_ws_control(
                     f"{mtype}_ack",
@@ -1191,9 +1321,13 @@ class NightwatchStreamManager:
         saw_flow = False
         tail_cb = self.on_tail_event
         outer_mode = msg.get("mode")
-        cur_mkt_epoch = self._market_epoch
+        snap = self._dispatch_snapshot
+        cur_mkt_epoch = snap.market_epoch
         cur_flow_epoch = self._flow_epoch
-        cur_confirmed = self._confirmed_snapshot
+        cur_confirmed = snap.confirmed
+        snap_archive_only = snap.archive_only
+        snap_protected = snap.protected
+        snap_session_date = snap.session_date_et or self.session_date_et
 
         for payload in rows:
             if not isinstance(payload, dict):
@@ -1249,7 +1383,7 @@ class NightwatchStreamManager:
                     self.on_index_price(tk, px, ts_val if ts_err is None else None)
             elif ch == "option-quotes" or (kind == "market" and (payload.get("contract_symbol") or payload.get("bid_usd") is not None)):
                 sym = str(payload.get("contract_symbol") or payload.get("symbol") or "").strip().upper()
-                archive_only = sym in self._archive_only
+                archive_only = sym in snap_archive_only
                 if tail_cb is not None and not archive_only:
                     self._emit_tail_event({
                         "domain": "option_quote",
@@ -1277,7 +1411,19 @@ class NightwatchStreamManager:
                     q_ts = str(payload.get("quoted_at") or "")
                     q_mode = str(payload.get("quote_mode") or payload.get("mode") or msg.get("mode") or "unknown").strip().lower()
                     q_dt = _parse_iso_dt_opt(q_ts)
-                    if sym and q_dt is not None:
+                    if not sym or q_dt is None:
+                        note_anom = getattr(self.archive_tap, "note_quote_quality_anomaly", None)
+                        if callable(note_anom):
+                            note_anom(
+                                dataset="ws_option_quote",
+                                session_date_et=snap_session_date,
+                                ticker=sym or "UNKNOWN",
+                                gap_kind="INVALID_QUOTE_SKIPPED",
+                                event_at_utc=now_iso,
+                                received_at_utc=now_iso,
+                                note="missing_symbol_or_quoted_at",
+                            )
+                    else:
                         bid_v = payload.get("bid_usd") if payload.get("bid_usd") is not None else payload.get("bid")
                         ask_v = payload.get("ask_usd") if payload.get("ask_usd") is not None else payload.get("ask")
                         state_sig = (
@@ -1289,29 +1435,54 @@ class NightwatchStreamManager:
                             payload.get("revised_at"),
                             payload.get("available_at"),
                         )
-                        tap_pos_raw = getattr(self.archive_tap, "position_contracts", frozenset())
-                        tap_pos = tap_pos_raw if isinstance(tap_pos_raw, (set, frozenset, list, tuple)) else frozenset()
-                        bypass = (
-                            bool(archive_only)
-                            or sym in tap_pos
-                            or sym in self._position_pins
-                            or sym in self._protected_contracts
-                        )
-                        if self._quote_archive_filter.should_archive(
+                        tap_prot_raw = getattr(self.archive_tap, "protected_contracts", None)
+                        if not isinstance(tap_prot_raw, (set, frozenset, list, tuple)):
+                            tap_prot_raw = getattr(self.archive_tap, "position_contracts", frozenset())
+                        tap_prot = tap_prot_raw if isinstance(tap_prot_raw, (set, frozenset, list, tuple)) else frozenset()
+                        bypass = bool(archive_only) or (sym in snap_protected) or (sym in tap_prot)
+                        decision = self._quote_archive_filter.evaluate(
                             dataset="ws_option_quote",
                             symbol=sym,
                             bid=bid_v,
                             ask=ask_v,
+                            bid_size=payload.get("bid_size"),
+                            ask_size=payload.get("ask_size"),
                             state_sig=state_sig,
                             event_dt=q_dt,
+                            received_dt=received_at,
+                            epoch=(snap_session_date, cur_mkt_epoch),
                             bypass=bypass,
-                        ):
+                        )
+                        if decision["archive"]:
+                            if bypass and decision.get("transition_from_coalesced"):
+                                close_ep = getattr(self.archive_tap, "close_coalesced_episode", None)
+                                if callable(close_ep):
+                                    close_ep("ws_option_quote", snap_session_date, sym)
+                            q_ev_utc = q_dt.astimezone(timezone.utc).isoformat()
+                            meta: dict[str, Any] = {
+                                "source": "nightwatch_stream.ws_option_quote",
+                                "quote_mode": q_mode,
+                                "archive_completeness": decision["completeness"],
+                                "coalescing_policy": decision["coalescing_policy"],
+                                "archive_protected": bool(bypass),
+                            }
+                            if decision["completeness"] == "COALESCED":
+                                meta["coalesce_heartbeat_s"] = decision["heartbeat_seconds"]
+                            if decision.get("coalesced_prior_count"):
+                                meta["coalesced_prior_count"] = decision["coalesced_prior_count"]
+                                meta["coalesced_prior_start_utc"] = decision["coalesced_prior_start_utc"]
+                                meta["coalesced_prior_end_utc"] = decision["coalesced_prior_end_utc"]
+                                if decision.get("coalesced_prior_rx_start_utc"):
+                                    meta["coalesced_prior_rx_start_utc"] = decision["coalesced_prior_rx_start_utc"]
+                                    meta["coalesced_prior_rx_end_utc"] = decision["coalesced_prior_rx_end_utc"]
+                            if archive_only:
+                                meta["exit_observation"] = True
                             self.archive_tap.tap_record(
-                                record_key=f"ws_option_quote:{sym}:{q_ts}:{now_iso}",
+                                record_key=f"ws_option_quote:{sym}:{q_ev_utc}:{now_iso}",
                                 dataset="ws_option_quote",
-                                session_date_et=self.session_date_et,
+                                session_date_et=snap_session_date,
                                 ticker=sym,
-                                event_at_utc=q_ts,
+                                event_at_utc=q_ev_utc,
                                 received_at_utc=now_iso,
                                 payload={
                                     "contract_symbol": sym,
@@ -1319,16 +1490,26 @@ class NightwatchStreamManager:
                                     "ask_usd": ask_v,
                                     "bid_size": payload.get("bid_size"),
                                     "ask_size": payload.get("ask_size"),
-                                    "quoted_at": q_ts,
+                                    "quoted_at": q_ev_utc,
                                     "received_at_utc": now_iso,
                                     "quote_mode": q_mode,
                                     "confirmed": sym in cur_confirmed,
                                     **{k: payload[k] for k in ("available_at", "revision_at", "revised_at", "is_busted", "revision_status")
                                        if payload.get(k) is not None},
                                 },
-                                metadata={"source": "nightwatch_stream.ws_option_quote", "quote_mode": q_mode,
-                                          **({"exit_observation": True} if archive_only else {})},
+                                metadata=meta,
                             )
+                        else:
+                            note_coal = getattr(self.archive_tap, "note_coalesced_quote", None)
+                            if callable(note_coal):
+                                note_coal(
+                                    dataset="ws_option_quote",
+                                    session_date_et=snap_session_date,
+                                    ticker=sym,
+                                    event_at_utc=q_dt.astimezone(timezone.utc).isoformat(),
+                                    received_at_utc=now_iso,
+                                    heartbeat_seconds=decision["heartbeat_seconds"],
+                                )
                 if not archive_only:
                     saw_quote = True
                     self.on_option_quote(payload)

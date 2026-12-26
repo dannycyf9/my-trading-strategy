@@ -1068,6 +1068,48 @@ def cot_structure_code(cot: dict[str, Any] | None) -> str | None:
     return None
 
 
+def envelope_coalescing_overlaps_window(
+    env: dict[str, Any],
+    window_start_utc: datetime,
+    window_end_utc: datetime,
+) -> bool:
+    """Return True iff coalescing recorded on `env.metadata` overlaps `[window_start_utc, window_end_utc]`.
+
+    Distinguishes pre-position/pre-window coalescing from in-window suppression (R2-03).
+    """
+    meta = env.get("metadata")
+    if not isinstance(meta, dict):
+        return False
+    completeness = str(meta.get("archive_completeness") or "").upper()
+    prior_cnt = int(meta.get("coalesced_prior_count") or 0)
+    if completeness != "COALESCED" and prior_cnt <= 0:
+        return False
+    ws = window_start_utc.astimezone(UTC)
+    we = window_end_utc.astimezone(UTC)
+    # Check both event-time and receive-time coalesced spans when recorded.
+    checked_any = False
+    for sk, ek in (
+        ("coalesced_prior_start_utc", "coalesced_prior_end_utc"),
+        ("coalesced_prior_rx_start_utc", "coalesced_prior_rx_end_utc"),
+    ):
+        s_dt = parse_ts_strict(meta.get(sk))
+        e_dt = parse_ts_strict(meta.get(ek))
+        if s_dt is not None and e_dt is not None:
+            checked_any = True
+            if s_dt <= we and e_dt >= ws:
+                return True
+    if checked_any:
+        return False
+    # Legacy/unbounded COALESCED envelope without prior bounds: fail closed if envelope time touches window.
+    ev_dt = parse_ts_strict(env.get("event_at_utc"))
+    rx_dt = parse_ts_strict(env.get("received_at_utc"))
+    if ev_dt is not None and ws <= ev_dt <= we:
+        return True
+    if rx_dt is not None and ws <= rx_dt <= we:
+        return True
+    return False
+
+
 class ResearchIndexReader:
     """Fast indexed read-only query interface to `state/research/index.sqlite3`."""
 
@@ -1623,11 +1665,12 @@ class ResearchIndexReader:
         cutoff_utc: datetime,
         ticker: str | None = None,
         datasets: tuple[str, ...] | None = None,
+        include_post_cutoff_audit: bool = False,
     ) -> bool | None:
         """Uncapped exact window overlap check across `archive_gaps` and compressed `archive_gap_chunks`.
 
         Returns:
-            True  - at least one causally visible gap overlaps `[start_utc, min(end_utc, cutoff_utc)]`.
+            True  - at least one overlapping gap exists in `[start_utc, min(end_utc, cutoff_utc)]`.
             False - no overlapping gap found.
             None  - check failed (DB/chunk error); strict callers must fail closed.
         """
@@ -1640,28 +1683,41 @@ class ResearchIndexReader:
         cutoff_iso = cutoff_utc.astimezone(UTC).isoformat()
         want_tk = ticker.upper() if ticker is not None else None
         try:
+            gap_cols = {
+                str(r[1]) for r in self.conn.execute("PRAGMA table_info(archive_gaps)").fetchall()
+            }
+            if include_post_cutoff_audit:
+                vis_clause = ""
+                vis_params: tuple[Any, ...] = ()
+            elif "first_observed_utc" in gap_cols:
+                vis_clause = "AND COALESCE(first_observed_utc, created_at_utc) <= ?"
+                vis_params = (cutoff_iso,)
+            else:
+                vis_clause = "AND created_at_utc <= ?"
+                vis_params = (cutoff_iso,)
+
             if want_tk is not None:
                 row = self.conn.execute(
                     f"""SELECT 1 FROM archive_gaps
                          WHERE session_date_et = ?
                            AND dataset IN ({ds_placeholders})
                            AND ticker IN ('', '*', ?)
-                           AND created_at_utc <= ?
+                           {vis_clause}
                            AND window_start_utc <= ?
                            AND (window_end_utc IS NULL OR window_end_utc >= ?)
                          LIMIT 1""",
-                    (session_date_et, *ds_list, want_tk, cutoff_iso, eff_end, eff_start),
+                    (session_date_et, *ds_list, want_tk, *vis_params, eff_end, eff_start),
                 ).fetchone()
             else:
                 row = self.conn.execute(
                     f"""SELECT 1 FROM archive_gaps
                          WHERE session_date_et = ?
                            AND dataset IN ({ds_placeholders})
-                           AND created_at_utc <= ?
+                           {vis_clause}
                            AND window_start_utc <= ?
                            AND (window_end_utc IS NULL OR window_end_utc >= ?)
                          LIMIT 1""",
-                    (session_date_et, *ds_list, cutoff_iso, eff_end, eff_start),
+                    (session_date_et, *ds_list, *vis_params, eff_end, eff_start),
                 ).fetchone()
             if row is not None:
                 return True
@@ -1673,16 +1729,26 @@ class ResearchIndexReader:
                 return False
             import research_archive as _ra
 
-            chunks = self.conn.execute(
-                f"""SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
-                      FROM archive_gap_chunks
-                     WHERE session_date_et = ?
-                       AND dataset IN ({ds_placeholders})
-                       AND (min_created_at_utc IS NULL OR min_created_at_utc <= ?)
-                       AND (min_window_start_utc IS NULL OR min_window_start_utc <= ?)
-                       AND (max_window_end_utc IS NULL OR max_window_end_utc >= ?)""",
-                (session_date_et, *ds_list, cutoff_iso, eff_end, eff_start),
-            ).fetchall()
+            if include_post_cutoff_audit:
+                chunks = self.conn.execute(
+                    f"""SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
+                          FROM archive_gap_chunks
+                         WHERE session_date_et = ?
+                           AND dataset IN ({ds_placeholders})
+                           AND (min_window_start_utc IS NULL OR min_window_start_utc <= ?)
+                           AND (max_window_end_utc IS NULL OR max_window_end_utc >= ?)""",
+                    (session_date_et, *ds_list, eff_end, eff_start),
+                ).fetchall()
+            else:
+                chunks = self.conn.execute(
+                    f"""SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
+                          FROM archive_gap_chunks
+                         WHERE session_date_et = ?
+                           AND dataset IN ({ds_placeholders})
+                           AND (min_window_start_utc IS NULL OR min_window_start_utc <= ?)
+                           AND (max_window_end_utc IS NULL OR max_window_end_utc >= ?)""",
+                    (session_date_et, *ds_list, eff_end, eff_start),
+                ).fetchall()
             for ch in chunks:
                 path = self.root_dir / str(ch["rel_path"])
                 fmt = str(ch["storage_format"])
@@ -1700,9 +1766,10 @@ class ResearchIndexReader:
                             continue
                         if want_tk is not None and str(g.get("ticker") or "").upper() not in ("", "*", want_tk):
                             continue
-                        g_created = str(g.get("created_at_utc") or "")
-                        if g_created and g_created > cutoff_iso:
-                            continue
+                        if not include_post_cutoff_audit:
+                            g_vis = str(g.get("first_observed_utc") or g.get("created_at_utc") or "")
+                            if g_vis and g_vis > cutoff_iso:
+                                continue
                         g_start = str(g.get("window_start_utc") or "")
                         g_end = g.get("window_end_utc")
                         if g_start <= eff_end and (g_end is None or str(g_end) >= eff_start):
@@ -1714,6 +1781,63 @@ class ResearchIndexReader:
             if type(exc).__name__ == "ZstdError":
                 return None
             raise
+
+    def has_sampling_interval_in_window(
+        self,
+        *,
+        dataset: str,
+        session_date_et: str,
+        start_utc: datetime,
+        end_utc: datetime,
+        cutoff_utc: datetime | None = None,
+        ticker: str | None = None,
+        datasets: tuple[str, ...] | None = None,
+    ) -> bool | None:
+        """Check whether quote coalescing/sampling overlaps `[start_utc, min(end_utc, cutoff_utc)]`.
+
+        Returns:
+            True  - coalescing interval overlaps window (tick completeness NOT guaranteed).
+            False - no overlapping coalescing interval (or legacy archive without table).
+            None  - check failed; strict callers must fail closed.
+        """
+        if self.conn is None:
+            return None
+        ds_list = tuple(datasets) if datasets else (dataset,)
+        ds_placeholders = ",".join("?" for _ in ds_list)
+        eff_start = start_utc.astimezone(UTC).isoformat()
+        eff_end_dt = min(end_utc.astimezone(UTC), cutoff_utc.astimezone(UTC)) if cutoff_utc is not None else end_utc.astimezone(UTC)
+        eff_end = eff_end_dt.isoformat()
+        want_tk = ticker.upper() if ticker is not None else None
+        try:
+            tbl = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_sampling_intervals'"
+            ).fetchone()
+            if tbl is None:
+                return False
+            if want_tk is not None:
+                row = self.conn.execute(
+                    f"""SELECT 1 FROM archive_sampling_intervals
+                         WHERE session_date_et = ?
+                           AND dataset IN ({ds_placeholders})
+                           AND ticker IN ('', '*', ?)
+                           AND window_start_utc <= ?
+                           AND window_end_utc >= ?
+                         LIMIT 1""",
+                    (session_date_et, *ds_list, want_tk, eff_end, eff_start),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    f"""SELECT 1 FROM archive_sampling_intervals
+                         WHERE session_date_et = ?
+                           AND dataset IN ({ds_placeholders})
+                           AND window_start_utc <= ?
+                           AND window_end_utc >= ?
+                         LIMIT 1""",
+                    (session_date_et, *ds_list, eff_end, eff_start),
+                ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return None
 
     def query_archive_gaps(self, *, session_date_et: str, cutoff_utc: datetime) -> list[dict[str, Any]]:
         if self.conn is None:

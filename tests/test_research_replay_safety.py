@@ -200,7 +200,7 @@ class ResearchSafetyTests(unittest.TestCase):
                                ticker="SPX", event_at_utc=T.isoformat(), payload={})
                 tap.tap_decision(audit_id="ok", engine="spx", session_date_et=DAY,
                                  ticker="SPX", decided_at_utc=T.isoformat(), status="OK", payload={})
-                self.assertTrue(tap.flush())
+                self.assertFalse(tap.flush())
             self.assertTrue(tap.flush())
             self.assertEqual(self.arch.conn.execute("SELECT gap_kind FROM archive_gaps").fetchone()[0], "WRITE_FAILED")
             self.assertEqual(self.arch.conn.execute("SELECT audit_id FROM decision_audit").fetchone()[0], "ok")

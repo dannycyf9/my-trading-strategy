@@ -216,6 +216,34 @@ class OfflineQuoteStore:
     """In-memory deterministic PIT option quote store with strict causality & freshness."""
 
     quotes_by_symbol: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    coalesced_windows_by_symbol: dict[str, list[tuple[datetime, datetime, float]]] = field(default_factory=dict)
+    archive_gaps_by_symbol: dict[str, list[tuple[datetime, datetime]]] = field(default_factory=dict)
+    sampling_check_error: str | None = None
+
+    def add_coalesced_window(
+        self,
+        *,
+        contract_symbol: str,
+        start_utc: str | datetime,
+        end_utc: str | datetime,
+        heartbeat_seconds: float = 1.0,
+    ) -> None:
+        sym = str(contract_symbol).strip().upper()
+        self.coalesced_windows_by_symbol.setdefault(sym, []).append(
+            (_to_utc(start_utc), _to_utc(end_utc), max(0.0, float(heartbeat_seconds)))
+        )
+
+    def add_archive_gap_window(
+        self,
+        *,
+        contract_symbol: str,
+        start_utc: str | datetime,
+        end_utc: str | datetime,
+    ) -> None:
+        sym = str(contract_symbol or "*").strip().upper() or "*"
+        self.archive_gaps_by_symbol.setdefault(sym, []).append(
+            (_to_utc(start_utc), _to_utc(end_utc))
+        )
 
     def add_quote(
         self,
@@ -227,6 +255,9 @@ class OfflineQuoteStore:
         received_at_utc: str | datetime | None = None,
         requested_at: datetime | None = None,
         is_post_close_continuation: bool = False,
+        archive_completeness: str | None = None,
+        coalesce_heartbeat_s: float = 0.0,
+        source_dataset: str | None = None,
     ) -> None:
         q_dt = _to_utc(quoted_at)
         recv_dt = _to_utc(received_at_utc) if received_at_utc is not None else q_dt
@@ -240,6 +271,9 @@ class OfflineQuoteStore:
             "bid_usd": None if bid_usd is None else float(bid_usd),
             "ask_usd": None if ask_usd is None else float(ask_usd),
             "is_post_close_continuation": bool(is_post_close_continuation),
+            "_archive_completeness": archive_completeness,
+            "_coalesce_heartbeat_s": max(0.0, float(coalesce_heartbeat_s or 0.0)),
+            "_source_dataset": source_dataset,
         }
         lst = self.quotes_by_symbol.setdefault(sym, [])
         lst.append(entry)
@@ -258,10 +292,22 @@ class OfflineQuoteStore:
         close_utc = _session_close_utc(sd)
         if as_of_utc > close_utc:
             return {"data": {"unavailable": True, "reason": "POST_SESSION_CLOSE", "quotes": []}}
+        if self.sampling_check_error:
+            return {
+                "data": {
+                    "unavailable": True,
+                    "reason": "ARCHIVE_INTEGRITY_CHECK_FAILED",
+                    "detail": self.sampling_check_error,
+                    "quotes": [],
+                }
+            }
 
         out_quotes: list[dict[str, Any]] = []
+        coalesced_symbols: list[str] = []
+        gap_symbols: list[str] = []
         for sym in symbols:
-            rows = self.quotes_by_symbol.get(sym.upper(), [])
+            sym_u = sym.upper()
+            rows = self.quotes_by_symbol.get(sym_u, [])
             visible_rows = [
                 row
                 for row in rows
@@ -271,11 +317,48 @@ class OfflineQuoteStore:
                 and row["_requested_dt"] in (None, as_of_utc)
                 and row["_quoted_dt"].astimezone(ET).date().isoformat() == sd
             ]
+            # Check archive gaps overlapping the freshness window.
+            win_lo = as_of_utc - timedelta(seconds=max_age_seconds)
+            sym_gaps = self.archive_gaps_by_symbol.get(sym_u, ()) + self.archive_gaps_by_symbol.get("*", ())
+            ws_gap_hit = any(gs <= as_of_utc and ge >= win_lo for gs, ge in sym_gaps)
+
+            def _coal_overlaps(lo_dt: datetime, hi_dt: datetime) -> bool:
+                return any(
+                    ws_s <= hi_dt and ws_e >= lo_dt
+                    for ws_s, ws_e, _hb in self.coalesced_windows_by_symbol.get(sym_u, ())
+                )
+
             if not visible_rows:
+                if ws_gap_hit:
+                    gap_symbols.append(sym_u)
+                elif _coal_overlaps(win_lo, as_of_utc):
+                    coalesced_symbols.append(sym_u)
                 continue
-            # R0-03: pick latest visible state FIRST; never fall back to an older quote if latest is bad/stale/zero
+
+            # R0-03 & R2-02: evaluate the ACTUAL selected latest state (never mask coalesced WS with older REST!).
             latest = visible_rows[-1]
+            latest_ds = latest.get("_source_dataset")
+            is_auth_source = latest_ds in ("spx_option_pit_quote", "spx_rest_quote", "spx_candidate_quote")
+            if latest_ds == "ws_option_quote":
+                # If coalescing overlaps [latest_quoted_dt, as_of_utc] (or latest itself is COALESCED), refuse.
+                if latest.get("_archive_completeness") == "COALESCED" or _coal_overlaps(
+                    latest["_quoted_dt"], as_of_utc
+                ):
+                    coalesced_symbols.append(sym_u)
+                    continue
+                if ws_gap_hit:
+                    gap_symbols.append(sym_u)
+                    continue
+            elif not is_auth_source:
+                if _coal_overlaps(win_lo, as_of_utc):
+                    coalesced_symbols.append(sym_u)
+                    continue
+
             if (as_of_utc - latest["_quoted_dt"]).total_seconds() > max_age_seconds:
+                if not is_auth_source and _coal_overlaps(win_lo, as_of_utc):
+                    coalesced_symbols.append(sym_u)
+                elif not is_auth_source and ws_gap_hit:
+                    gap_symbols.append(sym_u)
                 continue
             bid = latest["bid_usd"]
             ask = latest["ask_usd"]
@@ -293,6 +376,24 @@ class OfflineQuoteStore:
                     "ask_usd": ask,
                 }
             )
+        if coalesced_symbols:
+            return {
+                "data": {
+                    "unavailable": True,
+                    "reason": "COALESCED_WS_QUOTES",
+                    "coalesced_symbols": coalesced_symbols,
+                    "quotes": out_quotes,
+                }
+            }
+        if gap_symbols:
+            return {
+                "data": {
+                    "unavailable": True,
+                    "reason": "ARCHIVE_GAP",
+                    "gap_symbols": gap_symbols,
+                    "quotes": out_quotes,
+                }
+            }
         return {"data": {"quotes": out_quotes}}
 
 
@@ -1788,13 +1889,107 @@ def load_session_quotes(arch: Any, ds: str) -> OfflineQuoteStore:
                 symbol = mm.osi_option(ds, spread["right"], float(spread[f"{leg}_strike"]))
                 store.add_quote(contract_symbol=symbol, quoted_at=str(spread[f"{leg}_quoted_at"]),
                                 received_at_utc=env["received_at_utc"], bid_usd=spread[f"{leg}_bid"],
-                                ask_usd=spread[f"{leg}_ask"])
+                                ask_usd=spread[f"{leg}_ask"], source_dataset="spx_candidate_quote")
             except (KeyError, ValueError, TypeError, OverflowError, mm.DataUnavailable):
                 continue
+    # Load persisted coalescing intervals and WS archive gaps (fail-closed on query error when table exists).
+    arch_conn = getattr(arch, "conn", None)
+    arch_root = getattr(arch, "root_dir", None)
+    if arch_conn is not None:
+        try:
+            tbls = {
+                str(r[0]) for r in arch_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "archive_sampling_intervals" in tbls:
+                for si_tk, si_s, si_e, si_hb in arch_conn.execute(
+                    """SELECT ticker, window_start_utc, window_end_utc, heartbeat_seconds
+                         FROM archive_sampling_intervals
+                        WHERE session_date_et = ? AND dataset = 'ws_option_quote'""",
+                    (ds,),
+                ).fetchall():
+                    store.add_coalesced_window(
+                        contract_symbol=str(si_tk),
+                        start_utc=str(si_s),
+                        end_utc=str(si_e),
+                        heartbeat_seconds=float(si_hb or 1.0),
+                    )
+            if "archive_gaps" in tbls:
+                for g_tk, g_s, g_e in arch_conn.execute(
+                    """SELECT ticker, window_start_utc, window_end_utc
+                         FROM archive_gaps
+                        WHERE session_date_et = ? AND dataset IN ('ws_option_quote', '*')""",
+                    (ds,),
+                ).fetchall():
+                    if not g_s:
+                        store.sampling_check_error = "archive_gap_missing_window_start_utc"
+                        break
+                    store.add_archive_gap_window(
+                        contract_symbol=str(g_tk or "*"),
+                        start_utc=str(g_s),
+                        end_utc=str(g_e or g_s),
+                    )
+            if not store.sampling_check_error and "archive_gap_chunks" in tbls and arch_root is not None:
+                import research_archive as _ra
+                gap_root = (Path(arch_root).resolve() / "gap_chunks").resolve()
+                gc_cols = {
+                    str(r[1]) for r in arch_conn.execute("PRAGMA table_info(archive_gap_chunks)").fetchall()
+                }
+                sha_expr = "sha256" if "sha256" in gc_cols else "''"
+                cnt_expr = "record_count" if "record_count" in gc_cols else "NULL"
+                for rel_path, fmt, exp_sha, exp_cnt in arch_conn.execute(
+                    f"""SELECT rel_path, COALESCE(storage_format, 'jsonl.zst'),
+                               {sha_expr}, {cnt_expr}
+                          FROM archive_gap_chunks
+                         WHERE session_date_et = ? AND dataset IN ('ws_option_quote', '*')""",
+                    (ds,),
+                ).fetchall():
+                    gp = (Path(arch_root).resolve() / str(rel_path)).resolve()
+                    try:
+                        in_gaps = gp.is_relative_to(gap_root)
+                    except ValueError:
+                        in_gaps = False
+                    if not in_gaps or not gp.is_file():
+                        store.sampling_check_error = f"missing_or_escaped_gap_chunk:{rel_path}"
+                        break
+                    sha_s = str(exp_sha or "").strip().lower()
+                    if sha_s and (not _ra._HEX64_RE.fullmatch(sha_s) or _ra._file_sha256(gp) != sha_s):
+                        store.sampling_check_error = f"gap_chunk_sha256_mismatch:{rel_path}"
+                        break
+                    if exp_cnt is not None and int(exp_cnt) < 0:
+                        store.sampling_check_error = f"gap_chunk_negative_record_count:{rel_path}"
+                        break
+                    line_cnt = 0
+                    with _ra._open_chunk_text_read(gp, str(fmt)) as fh:
+                        for raw_line in fh:
+                            s = raw_line.strip()
+                            if not s:
+                                continue
+                            g = json.loads(s)
+                            if not isinstance(g, dict):
+                                store.sampling_check_error = f"gap_chunk_non_dict_line:{rel_path}"
+                                break
+                            line_cnt += 1
+                            if g.get("dataset") in ("ws_option_quote", "*"):
+                                if not g.get("window_start_utc"):
+                                    store.sampling_check_error = f"gap_chunk_missing_window_start_utc:{rel_path}"
+                                    break
+                                store.add_archive_gap_window(
+                                    contract_symbol=str(g.get("ticker") or "*"),
+                                    start_utc=str(g["window_start_utc"]),
+                                    end_utc=str(g.get("window_end_utc") or g["window_start_utc"]),
+                                )
+                    if store.sampling_check_error:
+                        break
+                    if exp_cnt is not None and line_cnt != int(exp_cnt):
+                        store.sampling_check_error = f"gap_chunk_record_count_mismatch:{rel_path}"
+                        break
+        except Exception as exc:
+            store.sampling_check_error = f"{type(exc).__name__}:{str(exc)[:120]}"
     for dataset in ("spx_option_pit_quote", "ws_option_quote", "spx_rest_quote"):
         pit = dataset == "spx_option_pit_quote"
         for env in arch.read_latest_records(dataset=dataset, session_date_et=ds, latest_only=pit):
             payload = env.get("payload") or {}
+            env_meta = env.get("metadata") if isinstance(env.get("metadata"), dict) else {}
             data = payload.get("data", payload)
             sym = str(env.get("ticker") or "").upper()
             if not isinstance(data, dict) or not sym or not data.get("quoted_at"):
@@ -1812,7 +2007,7 @@ def load_session_quotes(arch: Any, ds: str) -> OfflineQuoteStore:
             else:
                 requested = None
                 received = env.get("received_at_utc")
-                if not received or not (env.get("metadata") or {}).get("received_at_known", True) or str(data.get("contract_symbol") or "").upper() != sym:
+                if not received or not env_meta.get("received_at_known", True) or str(data.get("contract_symbol") or "").upper() != sym:
                     continue
             try:
                 bid, ask = data.get("bid_usd"), data.get("ask_usd")
@@ -1822,9 +2017,32 @@ def load_session_quotes(arch: Any, ds: str) -> OfflineQuoteStore:
             except (TypeError, ValueError, OverflowError):
                 bid = ask = None
             try:
-                store.add_quote(contract_symbol=sym, quoted_at=str(data["quoted_at"]),
-                                bid_usd=bid, ask_usd=ask,
-                                received_at_utc=received, requested_at=requested)
+                if dataset == "ws_option_quote":
+                    if env_meta.get("coalesced_prior_start_utc") and env_meta.get("coalesced_prior_end_utc"):
+                        store.add_coalesced_window(
+                            contract_symbol=sym,
+                            start_utc=str(env_meta["coalesced_prior_start_utc"]),
+                            end_utc=str(env_meta["coalesced_prior_end_utc"]),
+                            heartbeat_seconds=float(env_meta.get("coalesce_heartbeat_s") or 1.0),
+                        )
+                    if env_meta.get("coalesced_prior_rx_start_utc") and env_meta.get("coalesced_prior_rx_end_utc"):
+                        store.add_coalesced_window(
+                            contract_symbol=sym,
+                            start_utc=str(env_meta["coalesced_prior_rx_start_utc"]),
+                            end_utc=str(env_meta["coalesced_prior_rx_end_utc"]),
+                            heartbeat_seconds=float(env_meta.get("coalesce_heartbeat_s") or 1.0),
+                        )
+                store.add_quote(
+                    contract_symbol=sym,
+                    quoted_at=str(data["quoted_at"]),
+                    bid_usd=bid,
+                    ask_usd=ask,
+                    received_at_utc=received,
+                    requested_at=requested,
+                    archive_completeness=env_meta.get("archive_completeness"),
+                    coalesce_heartbeat_s=float(env_meta.get("coalesce_heartbeat_s") or 0.0),
+                    source_dataset=dataset,
+                )
             except (InvalidData, TypeError, ValueError):
                 continue
     return store

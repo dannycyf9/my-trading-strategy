@@ -146,14 +146,25 @@ def post_bid(reader, row, closed, cutoff, *, minutes=5, ws=False):
         return {"status": "stream_gap"}
     # Uncapped exact window overlap check across archive_gaps and compressed archive_gap_chunks.
     if hasattr(reader, "has_archive_gap_in_window"):
-        gap = reader.has_archive_gap_in_window(
-            dataset=dataset,
-            session_date_et=kw["session_date_et"],
-            ticker=row["contract_symbol"],
-            start_utc=kw["start_utc"],
-            end_utc=kw["end_utc"],
-            cutoff_utc=kw["cutoff_utc"],
-        )
+        try:
+            gap = reader.has_archive_gap_in_window(
+                dataset=dataset,
+                session_date_et=kw["session_date_et"],
+                ticker=row["contract_symbol"],
+                start_utc=kw["start_utc"],
+                end_utc=kw["end_utc"],
+                cutoff_utc=kw["cutoff_utc"],
+                include_post_cutoff_audit=True,
+            )
+        except TypeError:
+            gap = reader.has_archive_gap_in_window(
+                dataset=dataset,
+                session_date_et=kw["session_date_et"],
+                ticker=row["contract_symbol"],
+                start_utc=kw["start_utc"],
+                end_utc=kw["end_utc"],
+                cutoff_utc=kw["cutoff_utc"],
+            )
         if gap is None:
             return {"status": "gap_check_unavailable"}
     else:
@@ -186,6 +197,19 @@ def post_bid(reader, row, closed, cutoff, *, minutes=5, ws=False):
             return {"status": "gap_check_unavailable"}
     if gap:
         return {"status": "archive_gap"}
+    if hasattr(reader, "has_sampling_interval_in_window"):
+        sampled = reader.has_sampling_interval_in_window(
+            dataset=dataset,
+            session_date_et=kw["session_date_et"],
+            ticker=row["contract_symbol"],
+            start_utc=kw["start_utc"],
+            end_utc=kw["end_utc"],
+            cutoff_utc=kw["cutoff_utc"],
+        )
+        if sampled is None:
+            return {"status": "sampling_check_unavailable"}
+        if sampled is True:
+            return {"status": "coalesced_stream"}
     if ws:
         kw["include_withdrawn"] = True
     records, meta = reader.query_records_sampled(dataset=dataset, ticker=row["contract_symbol"],
@@ -195,6 +219,9 @@ def post_bid(reader, row, closed, cutoff, *, minutes=5, ws=False):
         return {"status": "incomplete"}
     if not records:
         return {"status": "missing_bid"}
+    from trade_review_data import envelope_coalescing_overlaps_window
+    if any(envelope_coalescing_overlaps_window(e, kw["start_utc"], kw["end_utc"]) for e in records):
+        return {"status": "coalesced_stream"}
     if any(e.get("version") != 1 for e in records):
         return {"status": "revision"}
     first = min(records, key=lambda e: e["received_at_utc"])

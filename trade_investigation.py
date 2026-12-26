@@ -211,7 +211,10 @@ def _inspect_pulse_archive(
         (closed_utc - timedelta(seconds=35), closed_utc + timedelta(seconds=15)),
     ]
     total_indexed_quotes = 0
-    sampling_modes: list[str] = []
+    display_sampling_modes: list[str] = []
+    hold_integrity_flags: list[str] = []
+    bg_integrity_flags: list[str] = []
+    from trade_review_data import envelope_coalescing_overlaps_window
     for sd in sess_list:
         if sym:
             qs, q_meta = reader.query_records_sampled(
@@ -227,11 +230,49 @@ def _inspect_pulse_archive(
             )
             raw_quotes.extend(qs)
             total_indexed_quotes += int(q_meta.get("total_indexed_rows") or len(qs))
-            sampling_modes.append(str(q_meta.get("sampling_mode") or "FULL"))
+            display_sampling_modes.append(str(q_meta.get("sampling_mode") or "FULL"))
+            if hasattr(reader, "has_sampling_interval_in_window"):
+                si_hold = reader.has_sampling_interval_in_window(
+                    dataset="pulse_option_quote",
+                    session_date_et=sd,
+                    ticker=sym,
+                    start_utc=opened_utc,
+                    end_utc=closed_utc,
+                    cutoff_utc=cutoff_utc,
+                )
+                if si_hold is None:
+                    hold_integrity_flags.append("SAMPLING_CHECK_UNAVAILABLE")
+                elif si_hold is True:
+                    hold_integrity_flags.append("COALESCED_IN_HOLD")
+                si_bg = reader.has_sampling_interval_in_window(
+                    dataset="pulse_option_quote",
+                    session_date_et=sd,
+                    ticker=sym,
+                    start_utc=q_start,
+                    end_utc=q_end,
+                    cutoff_utc=cutoff_utc,
+                )
+                if si_bg is None:
+                    bg_integrity_flags.append("SAMPLING_CHECK_UNAVAILABLE")
+                elif si_bg is True:
+                    bg_integrity_flags.append("COALESCED_IN_BACKGROUND")
+            if any(envelope_coalescing_overlaps_window(e, opened_utc, closed_utc) for e in qs):
+                hold_integrity_flags.append("COALESCED_IN_HOLD")
+            if any(envelope_coalescing_overlaps_window(e, q_start, q_end) for e in qs):
+                bg_integrity_flags.append("COALESCED_IN_BACKGROUND")
         raw_ticks.extend(reader.query_records(dataset="pulse_index_tick", session_date_et=sd, cutoff_utc=cutoff_utc, ticker="SPX", start_utc=q_start, end_utc=q_end))
         win_anoms.extend(reader.query_stream_anomalies_window(session_date_et=sd, start_utc=q_start, end_utc=q_end, cutoff_utc=cutoff_utc))
 
-    quote_sampling = next((m for m in sampling_modes if m != "FULL"), "FULL")
+    display_sampling = next((m for m in display_sampling_modes if m != "FULL"), "FULL")
+    hold_integrity = (
+        "SAMPLING_CHECK_UNAVAILABLE" if "SAMPLING_CHECK_UNAVAILABLE" in hold_integrity_flags
+        else ("COALESCED_IN_HOLD" if "COALESCED_IN_HOLD" in hold_integrity_flags else "TICK_COMPLETE")
+    )
+    bg_integrity = (
+        "SAMPLING_CHECK_UNAVAILABLE" if "SAMPLING_CHECK_UNAVAILABLE" in bg_integrity_flags
+        else ("COALESCED_IN_BACKGROUND" if "COALESCED_IN_BACKGROUND" in bg_integrity_flags else "TICK_COMPLETE")
+    )
+    quote_sampling = hold_integrity if hold_integrity != "TICK_COMPLETE" else display_sampling
     if not win_anoms:
         for a in stream_anomalies:
             at = parse_ts_strict(a.get("recorded_at_utc"))
@@ -262,6 +303,9 @@ def _inspect_pulse_archive(
         "ticks": ticks_clean,
         "anomalies": win_anoms[:10],
         "quote_sampling": quote_sampling,
+        "display_sampling_mode": display_sampling,
+        "hold_window_integrity": hold_integrity,
+        "background_window_integrity": bg_integrity,
         "total_indexed_quotes": total_indexed_quotes,
     }
 
@@ -318,6 +362,9 @@ def _analyze_pulse_timeline(
         "background_quotes_count": len(all_quotes),
         "bad_or_wide_quotes_count": pulse_ev["bad_quotes"],
         "quote_sampling": pulse_ev.get("quote_sampling") or "FULL",
+        "display_sampling_mode": pulse_ev.get("display_sampling_mode") or "FULL",
+        "hold_window_integrity": pulse_ev.get("hold_window_integrity") or "TICK_COMPLETE",
+        "background_window_integrity": pulse_ev.get("background_window_integrity") or "TICK_COMPLETE",
         "total_indexed_quotes": int(pulse_ev.get("total_indexed_quotes") or len(all_quotes)),
         "ticks_count": len(pulse_ev["ticks"]),
         "stream_anomalies_in_window": len(pulse_ev["anomalies"]),
@@ -561,12 +608,20 @@ def _investigate_trade(
 
     elif engine == "pulse_t3" and pulse_obs is not None:
         pt = pulse_obs
-        is_sampled = pt.get("quote_sampling") != "FULL"
+        hold_integ = pt.get("hold_window_integrity") or "TICK_COMPLETE"
+        disp_mode = pt.get("display_sampling_mode") or "FULL"
+        is_hold_unverified = hold_integ != "TICK_COMPLETE"
+        is_sampled = is_hold_unverified or (disp_mode != "FULL")
         if pt["valid_quotes_count"] > 0:
             evidence_grade = "B_PARTIAL_QUOTES"
-            sample_note = ""
-            if is_sampled:
-                sample_note = f"（索引共 {pt.get('total_indexed_quotes')} 条，边界全量+中段 2s 抽样）"
+            notes_parts: list[str] = []
+            if hold_integ == "COALESCED_IN_HOLD":
+                notes_parts.append("持仓窗口存在合流抑制，非逐笔完整")
+            elif hold_integ == "SAMPLING_CHECK_UNAVAILABLE":
+                notes_parts.append("持仓窗口采样完整性检查不可用")
+            if disp_mode != "FULL":
+                notes_parts.append(f"展示抽样={disp_mode}，索引共 {pt.get('total_indexed_quotes')} 条，边界全量+中段 2s 抽样")
+            sample_note = f"（{'；'.join(notes_parts)}）" if notes_parts else ""
             verified_facts.append(
                 f"持仓区间 [opened, closed] 内归档捕获 {pt['valid_quotes_count']} 条合法双边报价{sample_note}（点差<=15%/报价年龄<=15s；另有 {pt['bad_or_wide_quotes_count']} 条过滤），"
                 f"持仓内观测最低/最高 Bid = {pt['observed_min_bid']} / {pt['observed_peak_bid']}（账本峰值价 {peak_opt}）"
@@ -577,13 +632,13 @@ def _investigate_trade(
             unknowns.append("研究归档缺少持仓窗口内有效的 pulse_option_quote")
         if pt["first_stop_breach_observed"] is not None:
             fb = pt["first_stop_breach_observed"]
-            prefix = "样本中首次观察" if is_sampled else "市场观察：首个"
+            prefix = "不完整/抽样观测（不代表逐笔首次）" if is_sampled else "市场观察：首个"
             verified_facts.append(
                 f"{prefix} <= 初始止损参考价 ${pt['stop_ref_px']} 的双边报价出现于 {fb['received_et']} ET（Bid ${fb['bid']} / Ask ${fb['ask']}）"
             )
         if pt["earlier_higher_bid_observed"] is not None:
             eb = pt["earlier_higher_bid_observed"]
-            prefix = "样本中观察到" if is_sampled else "市场观察"
+            prefix = "不完整/抽样观测（不代表逐笔首次）" if is_sampled else "市场观察"
             verified_facts.append(
                 f"{prefix}：持仓内退出前约 <=30s 于 {eb['received_et']} ET 曾有更高双边报价 Bid ${eb['bid']} / Ask ${eb['ask']}"
             )

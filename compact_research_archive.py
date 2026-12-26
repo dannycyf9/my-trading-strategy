@@ -139,6 +139,7 @@ def _canonical_gap_tuple(g: dict[str, Any]) -> tuple[Any, ...]:
         notes,
         str(g.get("created_at_utc") or ""),
         str(g.get("updated_at_utc") or ""),
+        str(g.get("first_observed_utc") or g.get("created_at_utc") or ""),
         lost,
     )
 
@@ -303,19 +304,7 @@ def _iter_source_shard_rows(
 
 
 def _read_single_shard(root_dir: Path, row: sqlite3.Row) -> tuple[list[dict[str, Any]], int]:
-    p = root_dir / str(row["rel_path"])
-    if not p.is_file():
-        raise ra.ResearchArchiveError(f"Source shard missing: {p}")
-    expected_sha = str(row["sha256"] or "").strip() if "sha256" in row.keys() else ""
-    if expected_sha and ra._file_sha256(p) != expected_sha:
-        raise ra.ResearchArchiveError(f"Source shard SHA-256 mismatch: {p}")
-    fmt = str(row["storage_format"])
-    st_size = p.stat().st_size
-    if fmt == "jsonl.gz":
-        with gzip.open(p, "rt", encoding="utf-8") as fh:
-            loaded = [json.loads(line) for line in fh if line.strip()]
-    else:
-        loaded = ra.read_chunk_envelopes(p, fmt)
+    loaded, st_size, _meta = ra.verify_and_read_shard(root_dir, row, require_sha256=True)
     return loaded, st_size
 
 
@@ -339,6 +328,7 @@ def _iter_source_gaps_for_day(conn: sqlite3.Connection, root_dir: Path, day: str
     if "archive_gaps" in tbls:
         gap_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(archive_gaps)").fetchall()}
         lost_expr = "lost_count" if "lost_count" in gap_cols else "0"
+        first_obs_expr = "first_observed_utc" if "first_observed_utc" in gap_cols else "created_at_utc"
         ds_rows = conn.execute(
             """
             WITH RECURSIVE d(ds) AS (
@@ -356,7 +346,8 @@ def _iter_source_gaps_for_day(conn: sqlite3.Connection, root_dir: Path, day: str
                 f"""
                 SELECT gap_id, session_date_et, dataset, ticker, gap_kind,
                        window_start_utc, window_end_utc, status, notes,
-                       created_at_utc, updated_at_utc, {lost_expr} AS lost_count
+                       created_at_utc, updated_at_utc, {lost_expr} AS lost_count,
+                       {first_obs_expr} AS first_observed_utc
                   FROM archive_gaps
                  WHERE session_date_et = ? AND dataset = ?
                 """,
@@ -377,30 +368,54 @@ def _iter_source_gaps_for_day(conn: sqlite3.Connection, root_dir: Path, day: str
                     "created_at_utc": str(r["created_at_utc"]),
                     "updated_at_utc": str(r["updated_at_utc"]),
                     "lost_count": ra._extract_lost_count(notes, int(r["lost_count"] or 0)),
+                    "first_observed_utc": str(r["first_observed_utc"] or r["created_at_utc"]),
                 }
 
     if "archive_gap_chunks" in tbls:
+        gap_chunk_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(archive_gap_chunks)").fetchall()}
+        sha_expr = "sha256" if "sha256" in gap_chunk_cols else "''"
+        cnt_expr = "record_count" if "record_count" in gap_chunk_cols else "NULL"
         chunks = conn.execute(
-            """
-            SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format
+            f"""
+            SELECT rel_path, COALESCE(storage_format, 'jsonl.zst') AS storage_format,
+                   {sha_expr} AS sha256, {cnt_expr} AS record_count
               FROM archive_gap_chunks
              WHERE session_date_et = ?
              ORDER BY dataset ASC, chunk_id ASC
             """,
             (day,),
         ).fetchall()
+        gap_root = (root_dir / "gap_chunks").resolve()
         for ch in chunks:
-            p = root_dir / str(ch["rel_path"])
-            if not p.is_file():
-                raise ra.ResearchArchiveError(f"Source archive_gap_chunk missing: {p}")
+            p = (root_dir / str(ch["rel_path"])).resolve()
+            try:
+                in_gaps = p.is_relative_to(gap_root)
+            except ValueError:
+                in_gaps = False
+            if not in_gaps or not p.is_file():
+                raise ra.ResearchArchiveError(f"Source archive_gap_chunk missing or escapes gap_chunks/: {p}")
+            exp_sha = str(ch["sha256"] or "").strip().lower()
+            if not exp_sha or not ra._HEX64_RE.fullmatch(exp_sha):
+                raise ra.ResearchArchiveError(f"Source archive_gap_chunk missing or invalid SHA-256: {p}")
+            if ra._file_sha256(p) != exp_sha:
+                raise ra.ResearchArchiveError(f"Source archive_gap_chunk SHA-256 mismatch: {p}")
+            if ch["record_count"] is not None and int(ch["record_count"]) < 0:
+                raise ra.ResearchArchiveError(f"Source archive_gap_chunk has negative record_count: {p}")
+            line_count = 0
             with ra._open_chunk_text_read(p, str(ch["storage_format"])) as fh:
                 for line in fh:
                     s = line.strip()
                     if not s:
                         continue
                     g = json.loads(s)
-                    if isinstance(g, dict):
-                        yield g
+                    if not isinstance(g, dict):
+                        raise ra.ResearchArchiveError(f"Source archive_gap_chunk contains non-dict JSON line: {p}")
+                    line_count += 1
+                    yield g
+            if ch["record_count"] is not None and line_count != int(ch["record_count"]):
+                raise ra.ResearchArchiveError(
+                    f"Source archive_gap_chunk record_count mismatch: {p} (expected={ch['record_count']} actual={line_count})"
+                )
 
 
 def _expected_throttled_stream_health(
@@ -474,22 +489,26 @@ def _flush_tier1_window_chunk(
     final_path = dst_arch.root_dir / rel_path
     tmp_path = abs_dir / f"{shard_id}{ext}.tmp"
 
-    ra.write_chunk_envelopes(tmp_path, envs, storage_fmt)
-    with tmp_path.open("rb") as fh:
-        os.fsync(fh.fileno())
-    os.replace(str(tmp_path), str(final_path))
-    ra._fsync_dir(abs_dir)
+    try:
+        ra.write_chunk_envelopes(tmp_path, envs, storage_fmt)
+        with tmp_path.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(final_path))
+        ra._fsync_dir(abs_dir)
 
-    # Bounded readback verification against written chunk only (NOT whole day in RAM)
-    written_counter = Counter(_canonical_event_digest(e) for e in envs)
-    read_envs = ra.read_chunk_envelopes(final_path, storage_fmt)
-    read_counter = Counter(_canonical_event_digest(e) for e in read_envs)
-    if len(read_envs) != len(envs) or read_counter != written_counter:
+        # Bounded readback verification against written chunk only (NOT whole day in RAM)
+        written_counter = Counter(_canonical_event_digest(e) for e in envs)
+        read_envs = ra.read_chunk_envelopes(final_path, storage_fmt)
+        read_counter = Counter(_canonical_event_digest(e) for e in read_envs)
+        if len(read_envs) != len(envs) or read_counter != written_counter:
+            raise ra.ResearchArchiveError(f"Readback verification failed for {dataset}/{day} chunk {shard_id}")
+
+        sha = ra._file_sha256(final_path)
+        bsz = final_path.stat().st_size
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
         final_path.unlink(missing_ok=True)
-        raise ra.ResearchArchiveError(f"Readback verification failed for {dataset}/{day} chunk {shard_id}")
-
-    sha = ra._file_sha256(final_path)
-    bsz = final_path.stat().st_size
+        raise
     min_ev = min(str(e.get("event_at_utc") or "") for e in envs)
     max_ev = max(str(e.get("event_at_utc") or "") for e in envs)
     min_rc = min(str(e.get("received_at_utc") or "") for e in envs)
@@ -587,9 +606,8 @@ def _copy_tier2_dataset_indexed(
     copied_bytes = 0
     for s in shards:
         rel = str(s["rel_path"])
+        _loaded, _sz, _meta = ra.verify_and_read_shard(src_root, s, require_sha256=True)
         src_p = src_root / rel
-        if not src_p.is_file():
-            raise ra.ResearchArchiveError(f"Tier 2 source shard missing: {src_p}")
         dst_p = dst_arch.root_dir / rel
         dst_p.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(str(src_p), str(dst_p))
@@ -972,6 +990,34 @@ def pilot_compact_day(
                 storage_fmt=fmt, source_fp=source_fp, cap_val=cap_val,
             )
 
+        # archive_sampling_intervals (lossless copy if present in source)
+        src_tbls = {str(r[0]) for r in src_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "archive_sampling_intervals" in src_tbls:
+            si_rows = src_conn.execute(
+                """
+                SELECT interval_id, session_date_et, dataset, ticker, sampling_kind,
+                       heartbeat_seconds, window_start_utc, window_end_utc,
+                       first_observed_utc, last_observed_utc, suppressed_count,
+                       created_at_utc, updated_at_utc
+                  FROM archive_sampling_intervals
+                 WHERE session_date_et = ?
+                """,
+                (day,),
+            ).fetchall()
+            if si_rows:
+                with dst_arch._lock, dst_arch.conn:
+                    dst_arch.conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO archive_sampling_intervals (
+                            interval_id, session_date_et, dataset, ticker, sampling_kind,
+                            heartbeat_seconds, window_start_utc, window_end_utc,
+                            first_observed_utc, last_observed_utc, suppressed_count,
+                            created_at_utc, updated_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [tuple(r) for r in si_rows],
+                    )
+
         ic = dst_arch.conn.execute("PRAGMA integrity_check").fetchone()[0]
         if str(ic).lower() != "ok":
             raise ra.ResearchArchiveError(f"Target index integrity check failed: {ic}")
@@ -1262,23 +1308,61 @@ def verify_parity(
             # 5) FULL bidirectional archive_gaps + archive_gap_chunks parity (NO LIMIT 50!)
             src_gaps: Counter[str] = Counter()
             src_gap_cnt = 0
-            for g in _iter_source_gaps_for_day(src_conn, src_root, day):
-                src_gaps[_canonical_gap_digest(g)] += 1
-                src_gap_cnt += 1
             dst_gaps: Counter[str] = Counter()
             dst_gap_cnt = 0
-            for g in _iter_source_gaps_for_day(dst_arch.conn, dst_root, day):
-                dst_gaps[_canonical_gap_digest(g)] += 1
-                dst_gap_cnt += 1
+            gap_read_err = False
+            try:
+                for g in _iter_source_gaps_for_day(src_conn, src_root, day):
+                    src_gaps[_canonical_gap_digest(g)] += 1
+                    src_gap_cnt += 1
+            except ra.ResearchArchiveError as exc:
+                gap_read_err = True
+                report["ok"] = False
+                report["errors"].append(f"{day} source archive_gaps integrity error: {exc}")
+            try:
+                for g in _iter_source_gaps_for_day(dst_arch.conn, dst_root, day):
+                    dst_gaps[_canonical_gap_digest(g)] += 1
+                    dst_gap_cnt += 1
+            except ra.ResearchArchiveError as exc:
+                gap_read_err = True
+                report["ok"] = False
+                report["errors"].append(f"{day} target archive_gaps integrity error: {exc}")
             report["source_gap_count"] = src_gap_cnt
             report["target_gap_count"] = dst_gap_cnt
-            gap_match = src_gaps == dst_gaps
+            gap_match = (not gap_read_err) and (src_gaps == dst_gaps)
             report["gap_mismatches"] = sum((src_gaps - dst_gaps).values()) + sum((dst_gaps - src_gaps).values())
-            if not gap_match:
+            if not gap_match and not gap_read_err:
                 report["ok"] = False
                 report["errors"].append(
                     f"{day} archive_gaps: mismatch missing={sum((src_gaps - dst_gaps).values())} "
                     f"extra={sum((dst_gaps - src_gaps).values())} src={src_gap_cnt} dst={dst_gap_cnt}"
+                )
+
+            # 6) Full bidirectional archive_sampling_intervals parity check
+            src_tbls = {str(r[0]) for r in src_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            dst_tbls = {str(r[0]) for r in dst_arch.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            si_cols = (
+                "interval_id, session_date_et, dataset, ticker, sampling_kind, "
+                "heartbeat_seconds, window_start_utc, window_end_utc, "
+                "first_observed_utc, last_observed_utc, suppressed_count"
+            )
+            src_si = Counter(
+                tuple(r) for r in src_conn.execute(
+                    f"SELECT {si_cols} FROM archive_sampling_intervals WHERE session_date_et = ?", (day,)
+                ).fetchall()
+            ) if "archive_sampling_intervals" in src_tbls else Counter()
+            dst_si = Counter(
+                tuple(r) for r in dst_arch.conn.execute(
+                    f"SELECT {si_cols} FROM archive_sampling_intervals WHERE session_date_et = ?", (day,)
+                ).fetchall()
+            ) if "archive_sampling_intervals" in dst_tbls else Counter()
+            report["source_sampling_count"] = sum(src_si.values())
+            report["target_sampling_count"] = sum(dst_si.values())
+            report["sampling_intervals_match"] = src_si == dst_si
+            if src_si != dst_si:
+                report["ok"] = False
+                report["errors"].append(
+                    f"{day} archive_sampling_intervals: mismatch src={sum(src_si.values())} dst={sum(dst_si.values())}"
                 )
         finally:
             src_conn.close()
@@ -1307,107 +1391,137 @@ def compact_live_day(
     result: dict[str, Any] = {"day": day, "format": fmt, "datasets": {}}
 
     with closing(ra.ResearchArchive(root, chunk_format=fmt)) as arch:
-        datasets = _discover_datasets_for_day(arch.conn, day)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for ds in datasets:
-            if ds not in ra.HIGH_FREQ_STREAM_DATASETS:
-                continue
-            lock_path = arch.locks_dir / f"compact_{ra._sanitize_segment(ds)}_{day}.lock"
-            with _hold_lock(lock_path):
-                _check_free_space(root, min_free_gib)
-                rows = arch.conn.execute(
-                    """
-                    SELECT shard_id, rel_path, COALESCE(storage_format, 'jsonl.gz') AS storage_format,
-                           COALESCE(index_mode, 'record') AS index_mode
-                      FROM shards
-                     WHERE dataset = ? AND session_date_et = ?
-                       AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
-                       AND COALESCE(index_mode, 'record') = 'chunk'
-                     ORDER BY min_event_at_utc ASC, shard_id ASC
-                    """,
-                    (ds, day),
-                ).fetchall()
-                if len(rows) <= 1:
-                    result["datasets"][ds] = {"skipped": True, "reason": "<=1 chunk shard", "chunk_shards": len(rows)}
-                    continue
+        with arch._hold_day_maintenance_lock(day), arch._hold_session_version_lock(day):
+            datasets = _discover_datasets_for_day(arch.conn, day)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            # Stage ALL datasets first, then publish atomically in ONE SQLite transaction (R2-08).
+            all_staged_files: list[Path] = []
+            staged_plans: list[tuple[str, list[str], list[dict[str, Any]], int, int]] = []
+            try:
+                for ds in datasets:
+                    if ds not in ra.HIGH_FREQ_STREAM_DATASETS:
+                        continue
+                    _check_free_space(root, min_free_gib)
+                    rows = arch.conn.execute(
+                        """
+                        SELECT shard_id, rel_path, sha256, record_count,
+                               COALESCE(storage_format, 'jsonl.gz') AS storage_format,
+                               COALESCE(index_mode, 'record') AS index_mode
+                          FROM shards
+                         WHERE dataset = ? AND session_date_et = ?
+                           AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                           AND COALESCE(index_mode, 'record') = 'chunk'
+                         ORDER BY min_event_at_utc ASC, shard_id ASC
+                        """,
+                        (ds, day),
+                    ).fetchall()
+                    if len(rows) <= 1:
+                        # Still validate single-shard integrity (R2-08)!
+                        for r in rows:
+                            ra.verify_and_read_shard(root, r, require_sha256=True)
+                        result["datasets"][ds] = {"skipped": True, "reason": "<=1 chunk shard", "chunk_shards": len(rows)}
+                        continue
 
-                old_ids = [str(r["shard_id"]) for r in rows]
-                buf: list[dict[str, Any]] = []
-                cur_bucket: int | None = None
-                chunk_metas: list[dict[str, Any]] = []
-                chunk_idx = 0
-                total_recs = 0
-                total_bytes = 0
-                for r in rows:
-                    p = root / str(r["rel_path"])
-                    if not p.is_file():
-                        raise ra.ResearchArchiveError(f"Chunk shard missing during compaction: {p}")
-                    for env in ra.read_chunk_envelopes(p, str(r["storage_format"])):
-                        ev_dt = parse_ts_strict(env.get("event_at_utc"))
-                        ev_bucket = int(ev_dt.timestamp()) // window_secs if ev_dt is not None else -1
-                        if buf and (len(buf) >= max_recs or (cur_bucket is not None and ev_bucket != cur_bucket)):
-                            cm = _flush_tier1_window_chunk(
-                                dst_arch=arch, dataset=ds, day=day, envs=buf,
-                                storage_fmt=fmt, chunk_idx=chunk_idx, now_iso=now_iso,
+                    old_ids = [str(r["shard_id"]) for r in rows]
+                    buf: list[dict[str, Any]] = []
+                    cur_bucket: int | None = None
+                    chunk_metas: list[dict[str, Any]] = []
+                    chunk_idx = 0
+                    total_recs = 0
+                    total_bytes = 0
+                    for r in rows:
+                        loaded, _st_sz, _meta = ra.verify_and_read_shard(root, r, require_sha256=True)
+                        for env in loaded:
+                            ev_dt = parse_ts_strict(env.get("event_at_utc"))
+                            ev_bucket = int(ev_dt.timestamp()) // window_secs if ev_dt is not None else -1
+                            if buf and (len(buf) >= max_recs or (cur_bucket is not None and ev_bucket != cur_bucket)):
+                                cm = _flush_tier1_window_chunk(
+                                    dst_arch=arch, dataset=ds, day=day, envs=buf,
+                                    storage_fmt=fmt, chunk_idx=chunk_idx, now_iso=now_iso,
+                                )
+                                chunk_metas.append(cm)
+                                all_staged_files.append(root / str(cm["rel_path"]))
+                                total_recs += cm["record_count"]
+                                total_bytes += cm["byte_size"]
+                                chunk_idx += 1
+                                buf = []
+                            buf.append(env)
+                            cur_bucket = ev_bucket
+                    if buf:
+                        cm = _flush_tier1_window_chunk(
+                            dst_arch=arch, dataset=ds, day=day, envs=buf,
+                            storage_fmt=fmt, chunk_idx=chunk_idx, now_iso=now_iso,
+                        )
+                        chunk_metas.append(cm)
+                        all_staged_files.append(root / str(cm["rel_path"]))
+                        total_recs += cm["record_count"]
+                        total_bytes += cm["byte_size"]
+                    staged_plans.append((ds, old_ids, chunk_metas, total_recs, total_bytes))
+
+                if staged_plans:
+                    with arch._lock, arch.conn:
+                        for ds, old_ids, chunk_metas, total_recs, total_bytes in staged_plans:
+                            for cm in chunk_metas:
+                                arch.conn.execute(
+                                    """
+                                    INSERT INTO shards (
+                                        shard_id, dataset, session_date_et, ticker, rel_path,
+                                        state, record_count, min_event_at_utc, max_event_at_utc,
+                                        sha256, byte_size, created_at_utc, finalized_at_utc,
+                                        storage_format, index_mode, min_received_at_utc, max_received_at_utc
+                                    ) VALUES (?, ?, ?, ?, ?, 'COMPLETE', ?, ?, ?, ?, ?, ?, ?, ?, 'chunk', ?, ?)
+                                    """,
+                                    (
+                                        cm["shard_id"], ds, day, cm["ticker"], cm["rel_path"],
+                                        cm["record_count"], cm["min_event_at_utc"], cm["max_event_at_utc"],
+                                        cm["sha256"], cm["byte_size"], now_iso, now_iso,
+                                        fmt, cm["min_received_at_utc"], cm["max_received_at_utc"],
+                                    ),
+                                )
+                                arch.conn.executemany(
+                                    """
+                                    INSERT OR REPLACE INTO shard_tickers (
+                                        shard_id, dataset, session_date_et, ticker, record_count,
+                                        min_event_at_utc, max_event_at_utc, min_received_at_utc, max_received_at_utc
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    [
+                                        (cm["shard_id"], ds, day, tk, cnt, mn_e, mx_e, mn_r, mx_r)
+                                        for tk, cnt, mn_e, mx_e, mn_r, mx_r in cm["tk_stats"]
+                                    ],
+                                )
+                            # Record explicit replacement lineage for prune safety (R2-07).
+                            arch.conn.executemany(
+                                """
+                                INSERT OR REPLACE INTO shard_replacements (
+                                    old_shard_id, new_shard_id, dataset, session_date_et, replaced_at_utc
+                                ) VALUES (?, ?, ?, ?, ?)
+                                """,
+                                [
+                                    (old_id, cm["shard_id"], ds, day, now_iso)
+                                    for old_id in old_ids
+                                    for cm in chunk_metas
+                                ],
                             )
-                            chunk_metas.append(cm)
-                            total_recs += cm["record_count"]
-                            total_bytes += cm["byte_size"]
-                            chunk_idx += 1
-                            buf = []
-                        buf.append(env)
-                        cur_bucket = ev_bucket
-                if buf:
-                    cm = _flush_tier1_window_chunk(
-                        dst_arch=arch, dataset=ds, day=day, envs=buf,
-                        storage_fmt=fmt, chunk_idx=chunk_idx, now_iso=now_iso,
-                    )
-                    chunk_metas.append(cm)
-                    total_recs += cm["record_count"]
-                    total_bytes += cm["byte_size"]
-
-                placeholders = ",".join("?" for _ in old_ids)
-                with arch._lock, arch.conn:
-                    for cm in chunk_metas:
-                        arch.conn.execute(
-                            """
-                            INSERT INTO shards (
-                                shard_id, dataset, session_date_et, ticker, rel_path,
-                                state, record_count, min_event_at_utc, max_event_at_utc,
-                                sha256, byte_size, created_at_utc, finalized_at_utc,
-                                storage_format, index_mode, min_received_at_utc, max_received_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, 'COMPLETE', ?, ?, ?, ?, ?, ?, ?, ?, 'chunk', ?, ?)
-                            """,
-                            (
-                                cm["shard_id"], ds, day, cm["ticker"], cm["rel_path"],
-                                cm["record_count"], cm["min_event_at_utc"], cm["max_event_at_utc"],
-                                cm["sha256"], cm["byte_size"], now_iso, now_iso,
-                                fmt, cm["min_received_at_utc"], cm["max_received_at_utc"],
-                            ),
-                        )
-                        arch.conn.executemany(
-                            """
-                            INSERT OR REPLACE INTO shard_tickers (
-                                shard_id, dataset, session_date_et, ticker, record_count,
-                                min_event_at_utc, max_event_at_utc, min_received_at_utc, max_received_at_utc
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            [
-                                (cm["shard_id"], ds, day, tk, cnt, mn_e, mx_e, mn_r, mx_r)
-                                for tk, cnt, mn_e, mx_e, mn_r, mx_r in cm["tk_stats"]
-                            ],
-                        )
-                    arch.conn.execute(
-                        f"UPDATE shards SET state = 'SUPERSEDED', finalized_at_utc = ? WHERE shard_id IN ({placeholders})",
-                        (now_iso, *old_ids),
-                    )
-                result["datasets"][ds] = {
-                    "skipped": False,
-                    "superseded_chunks": len(old_ids),
-                    "new_chunks": len(chunk_metas),
-                    "record_count": total_recs,
-                    "target_bytes": total_bytes,
-                }
+                            placeholders = ",".join("?" for _ in old_ids)
+                            arch.conn.execute(
+                                f"UPDATE shards SET state = 'SUPERSEDED', finalized_at_utc = ? WHERE shard_id IN ({placeholders})",
+                                (now_iso, *old_ids),
+                            )
+                            result["datasets"][ds] = {
+                                "skipped": False,
+                                "superseded_chunks": len(old_ids),
+                                "new_chunks": len(chunk_metas),
+                                "record_count": total_recs,
+                                "target_bytes": total_bytes,
+                            }
+            except Exception:
+                for sp in all_staged_files:
+                    try:
+                        sp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
     return result
 
 

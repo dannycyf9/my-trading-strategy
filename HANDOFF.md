@@ -1,5 +1,18 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-25 ET · TD-016 第三轮终审闭环修复（ADR-040，已准备提交推送）
+
+- **闭环范围**：基于 Codex R2（`review/td-016-storage-fix-codex-r2-review-2026-12-25.md`）完整修复 `R2-01..10`，并经独立对抗审查子代理检出后再修复 3 项边界 P1（超过 `max_equivalence_keys=250_000` fail-closed、`archive_gap_chunks` 空 SHA/负计数/非 dict 行拒收、`spx_backtest.load_session_quotes` 缺口块 containment/SHA/计数强检），详情见 `review/td-016-storage-fix-antigravity-final-review.md`。
+- **核心验证**：全量 `python3 -B -m unittest discover -s tests` 通过 **`658/658`**（含 `tests/test_td016_remediation.py` 全部回归）。三向同负载离线基准（`2026-12-24` 12 分片，WAL=0B + 5,000 条真实信封）降量维持 `87.81%`/`87.72%`（零抑制仍标 `TICK_COMPLETE`：`2,626/7,052` 与 `2,558/6,639`），输入吞吐 `26,240`/`26,237 rec/s`、实际落盘吞吐 `4,010`/`4,082 rec/s`，总存储较未过滤降 `-55.0%`/`-54.3%`，持仓保留 `100%`。
+- **安全边界与下一步**：**未改动/删除任何真实 `state/` 数据，未重启服务，`work/optimization-release` 保持 `9581e75`**。后续实盘部署严格按「先升级读取器 → 再启用新写入 → 独立评估升级 `work/optimization-release` → 单独授权三日白名单 `--dates 2026-12-22,2026-12-23,2026-12-24` 清理」执行。
+
+## 2026-12-25 ET · TD-016 二次独立审查修复（ADR-039，本地未提交待 Codex 复审）
+
+- **结论**：独立复核 Codex 对 `91ce5bc`（ADR-038）的全部 11 项发现（6 P1 + 5 P2）均为 `CONFIRMED`，另新发现 4 项（`NEW-01..04`）。已全部完成本地代码修复、测试、离线基准与文档更新，详细报告见 `review/td-016-storage-fix-antigravity-remediation.md`。
+- **核心修复**：① `archive_sampling_intervals` + 信封 `archive_completeness`，严格读取器（S-tier/Radar/Lab/Backtest/Investigation）遇合流一律 fail-closed；② 过滤器分离 `last_seen_dt`/`last_passed_dt`、防 `1.0==True`/`None`vs`0.0`/NaN/零量边界、`bypass True→False` 重置、LRU/TTL、`epoch`/`reset`、WS/Pulse 异常跳过写显式质量记录；③ `_DispatchSnapshot` 统一不可变保护集合、`sub_ack` 锁外回调、`exit_contracts` 失败保留旧集合、Pulse 开平仓前瞬时保护；④ `DISK_GUARD` 先写 marker 再熔断、`OSError` 退避+cold-start/连续3次 fail-safe、统一保护 `exit_observation=True` 与 Flow `WITHDRAWN`、`first_observed_utc`+episode 合并+`record_gaps_batch`、Tier-2/Tier-1 隔离、`ignition_replay` 遇缺口 fail-closed；⑤ `verify_and_read_shard()` 覆盖压缩/迁移/未同步版本重建（热路径不重哈希），`day_maint_<day>.lock` 统一互斥，清理新增 `--dates` 白名单、禁 `--apply --no-verify-shards`、拦截缺失/空索引/空 SHA/未结清日/坏 marker/无替代 `SUPERSEDED`、`.pruning/` 暂存删除。
+- **验证**：全量 `python3 -B -m unittest discover -s tests` 通过 **`650/650`**（`21.536s`，含新增 `tests/test_td016_remediation.py`）。四组对照全部复现并修复（S-tier 保护态 `$88` / 合流态 `COALESCED_STREAM`；Radar 拒绝伪 `+$193`；Lab 重叠退出观察 `observed Bid 10` / 合流态 `coalesced_stream`；Backtest 返回 `COALESCED_WS_QUOTES`）。12/24 12 分片离线基准降量保持 `87.81%`/`87.72%`，5,000 条真实信封写入吞吐 **`9,849 → 32,011 rec/s`（`3.25×`）** / **`9,780 → 32,242 rec/s`（`3.30×`）**，分片字节 `-84.1%`，版本库字节 `-77.5%`/`-74.3%`，持仓保留 `100%`。
+- **边界与下一步**：**未提交、未推送、未删除生产数据、未重启服务、`work/optimization-release` 保持 `9581e75`**。等待 Codex 二轮独立复审后，按「读取器先上线 → 新写入 → 单独评估升级独立优化实例 → `--dates 2026-12-22,2026-12-23,2026-12-24` 授权清理」顺序推进。
+
 ## 2026-12-25 ET · TD-016 归档存储复发根因与分层修复（ADR-038）
 
 - **复发根因**：12/21 迁移仅压缩了历史存量（当时 `11.5 GiB`），未削减实时写入量；12/22–23 高频记录较 12/21 激增约 `18` 倍（`ws_option_quote` ~`80M/日`、`pulse_option_quote` ~`77M/日`），且 12/24 20 分片抽样显示仅 `10.6%–11.2%` 为价格/状态变化，近 `90%` 为亚秒级同价挂单量微抖，却触发 `42%–46%` 的 `version > 1` 写入，使 `session_versions/` 每日膨至 `16 GiB` 并造成每日 `33–46M` 次 `QUEUE_DROP`。

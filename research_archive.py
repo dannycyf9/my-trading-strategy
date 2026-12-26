@@ -14,12 +14,14 @@ Phase A foundation:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import date, datetime, time as dtime, timedelta, timezone
 import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -30,7 +32,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -56,6 +58,7 @@ DEFAULT_RESEARCH_DIR = Path("state/research")
 
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _LOST_COUNT_RE = re.compile(r"lost_count=(\d+)")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 HIGH_FREQ_STREAM_DATASETS = frozenset({
     "ws_option_quote",
@@ -103,6 +106,14 @@ def _utc_now(now: datetime | None = None) -> datetime:
 
 def _iso_utc(dt: datetime | None = None) -> str:
     return _utc_now(dt).isoformat()
+
+
+def _normalize_utc_iso(raw: Any, default_now: datetime | None = None) -> str:
+    """Normalize any ISO timestamp string (including non-UTC offsets) into canonical UTC ISO-8601."""
+    dt = _parse_iso_dt(raw)
+    if dt is not None:
+        return dt.astimezone(UTC).isoformat()
+    return _iso_utc(default_now)
 
 
 def _parse_iso_dt(raw: Any) -> datetime | None:
@@ -155,6 +166,70 @@ def _file_sha256(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def verify_and_read_shard(
+    root_dir: Path,
+    row: Mapping[str, Any],
+    *,
+    require_sha256: bool = True,
+) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
+    """Verify shard containment, SHA-256, and record count before returning parsed envelopes."""
+    root_resolved = Path(root_dir).resolve()
+    shards_root = (root_resolved / "shards").resolve()
+    rel_path = str(row["rel_path"] or "").strip()
+    if not rel_path:
+        raise ResearchArchiveError("Source shard rel_path is empty")
+    p = (root_resolved / rel_path).resolve()
+    try:
+        in_shards = p.is_relative_to(shards_root)
+    except ValueError:
+        in_shards = False
+    if not in_shards:
+        raise ResearchArchiveError(f"Source shard escapes shards directory: {rel_path}")
+    if not p.is_file():
+        raise ResearchArchiveError(f"Source shard missing: {p}")
+
+    keys = set(row.keys())
+    expected_sha = str(row["sha256"] or "").strip().lower() if "sha256" in keys else ""
+    meta: dict[str, Any] = {"sha256_verified": False, "unverified_no_sha256": False}
+    if expected_sha:
+        if not _HEX64_RE.fullmatch(expected_sha):
+            raise ResearchArchiveError(f"Source shard has invalid SHA-256 format: {p}")
+        actual_sha = _file_sha256(p)
+        if actual_sha != expected_sha:
+            raise ResearchArchiveError(
+                f"Source shard SHA-256 mismatch: {p} (expected={expected_sha[:12]} actual={actual_sha[:12]})"
+            )
+        meta["sha256_verified"] = True
+        meta["sha256"] = actual_sha
+    elif require_sha256:
+        raise ResearchArchiveError(f"Source shard missing SHA-256: {p}")
+    else:
+        meta["unverified_no_sha256"] = True
+
+    fmt = str(row["storage_format"] if "storage_format" in keys and row["storage_format"] else "jsonl.gz")
+    st_size = p.stat().st_size
+    if fmt == "jsonl.gz":
+        try:
+            with gzip.open(p, "rt", encoding="utf-8") as fh:
+                loaded = [json.loads(line) for line in fh if line.strip()]
+        except (OSError, EOFError, ValueError, gzip.BadGzipFile) as exc:
+            raise ResearchArchiveError(f"Corrupt jsonl.gz shard {p}: {exc}") from exc
+    else:
+        loaded = read_chunk_envelopes(p, fmt)
+
+    if "record_count" in keys and row["record_count"] is not None:
+        expected_cnt = int(row["record_count"])
+        if expected_cnt < 0:
+            raise ResearchArchiveError(
+                f"Source shard has negative record_count: {p} (expected={expected_cnt})"
+            )
+        if len(loaded) != expected_cnt:
+            raise ResearchArchiveError(
+                f"Source shard record_count mismatch: {p} (expected={expected_cnt} actual={len(loaded)})"
+            )
+    return loaded, st_size, meta
 
 
 def format_extension(storage_format: str) -> str:
@@ -365,6 +440,8 @@ class ResearchArchive:
         *,
         read_only: bool = False,
         chunk_format: str | None = None,
+        require_existing_index: bool = False,
+        allow_unverified_legacy_shards: bool = False,
     ) -> None:
         self.root_dir = Path(root_dir)
         self.shards_dir = self.root_dir / "shards"
@@ -374,7 +451,16 @@ class ResearchArchive:
         self.gap_chunks_dir = self.root_dir / "gap_chunks"
         self.index_path = self.root_dir / "index.sqlite3"
         self.read_only = bool(read_only)
+        self.allow_unverified_legacy_shards = bool(allow_unverified_legacy_shards)
         self.chunk_format = _resolve_chunk_format(chunk_format) if chunk_format is not None else DEFAULT_CHUNK_FORMAT
+        self._index_existed_at_open = self.index_path.is_file()
+        self._missing_index_with_existing_sidecars = (
+            (not self._index_existed_at_open)
+            and self.session_versions_dir.is_dir()
+            and any(self.session_versions_dir.glob("*.sqlite3"))
+        )
+        if require_existing_index and not self._index_existed_at_open:
+            raise ResearchArchiveError(f"Required archive index does not exist: {self.index_path}")
         if read_only:
             self._lock = threading.RLock()
             self.conn = sqlite3.connect(self.index_path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -411,6 +497,8 @@ class ResearchArchive:
                 "stream_health",
                 "archive_gaps",
                 "archive_gap_chunks",
+                "archive_sampling_intervals",
+                "shard_replacements",
             }
             required_shard_cols = {
                 "owner_pid",
@@ -421,7 +509,7 @@ class ResearchArchive:
                 "min_received_at_utc",
                 "max_received_at_utc",
             }
-            required_gap_cols = {"lost_count"}
+            required_gap_cols = {"lost_count", "first_observed_utc"}
             if required_tables.issubset(existing_tables):
                 shard_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
                 gap_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(archive_gaps)").fetchall()}
@@ -563,6 +651,35 @@ class ResearchArchive:
                 );
                 CREATE INDEX IF NOT EXISTS idx_archive_gap_chunks_lookup
                     ON archive_gap_chunks (session_date_et, dataset, min_window_start_utc, max_window_end_utc);
+
+                CREATE TABLE IF NOT EXISTS archive_sampling_intervals (
+                    interval_id TEXT PRIMARY KEY,
+                    session_date_et TEXT NOT NULL,
+                    dataset TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    sampling_kind TEXT NOT NULL,
+                    heartbeat_seconds REAL NOT NULL,
+                    window_start_utc TEXT NOT NULL,
+                    window_end_utc TEXT NOT NULL,
+                    first_observed_utc TEXT NOT NULL,
+                    last_observed_utc TEXT NOT NULL,
+                    suppressed_count INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sampling_intervals_lookup
+                    ON archive_sampling_intervals (session_date_et, dataset, ticker, window_start_utc, window_end_utc);
+
+                CREATE TABLE IF NOT EXISTS shard_replacements (
+                    old_shard_id TEXT NOT NULL,
+                    new_shard_id TEXT NOT NULL,
+                    dataset TEXT NOT NULL,
+                    session_date_et TEXT NOT NULL,
+                    replaced_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (old_shard_id, new_shard_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_shard_replacements_lookup
+                    ON shard_replacements (session_date_et, dataset, old_shard_id);
                 """
             )
             shard_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(shards)").fetchall()}
@@ -583,6 +700,8 @@ class ResearchArchive:
             gap_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(archive_gaps)").fetchall()}
             if "lost_count" not in gap_cols:
                 self.conn.execute("ALTER TABLE archive_gaps ADD COLUMN lost_count INTEGER NOT NULL DEFAULT 0")
+            if "first_observed_utc" not in gap_cols:
+                self.conn.execute("ALTER TABLE archive_gaps ADD COLUMN first_observed_utc TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -593,6 +712,24 @@ class ResearchArchive:
 
     def _session_version_db_path(self, session_date_et: str) -> Path:
         return self.session_versions_dir / f"{_sanitize_segment(session_date_et)}.sqlite3"
+
+    @contextmanager
+    def _hold_day_maintenance_lock(self, session_date_et: str) -> Iterator[None]:
+        """Unified per-day maintenance mutex shared by compaction and session_versions pruning.
+
+        Always acquire BEFORE `_hold_session_version_lock(session_date_et)` to prevent deadlocks.
+        """
+        lock_path = self.locks_dir / f"day_maint_{_sanitize_segment(session_date_et)}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
 
     @contextmanager
     def _hold_session_version_lock(self, session_date_et: str) -> Iterator[None]:
@@ -608,8 +745,57 @@ class ResearchArchive:
             finally:
                 fh.close()
 
+    def _recover_day_pruning_staging_locked(self, day: str) -> None:
+        """Finish an interrupted per-day `.pruning/<day>/` deletion strictly for `day` (caller holds session lock)."""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return
+        sv_dir = self.session_versions_dir
+        if sv_dir.is_symlink():
+            raise ResearchArchiveError(f"Refusing symlinked session_versions dir: {sv_dir}")
+        db_path = self._session_version_db_path(day)
+        staging_root = sv_dir / ".pruning"
+        day_dir = staging_root / day
+        if staging_root.is_symlink() or day_dir.is_symlink():
+            raise ResearchArchiveError(f"Refusing symlinked pruning staging path for {day}")
+        if day_dir.is_dir():
+            manifest_path = day_dir / "manifest.json"
+            if manifest_path.is_file() and not manifest_path.is_symlink():
+                try:
+                    mdoc = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    mdoc = None
+                if isinstance(mdoc, dict) and mdoc.get("day") == day and mdoc.get("state") == "DELETING":
+                    allowed_names = {f"{day}.sqlite3", f"{day}.sqlite3-wal", f"{day}.sqlite3-shm"}
+                    for entry_name in list(mdoc.get("files") or []):
+                        if entry_name not in allowed_names:
+                            continue
+                        src = sv_dir / entry_name
+                        staged = day_dir / entry_name
+                        if src.exists() and not src.is_symlink():
+                            os.replace(str(src), str(staged))
+                        if staged.exists() and not staged.is_symlink():
+                            staged.unlink(missing_ok=True)
+                    _fsync_dir(sv_dir)
+                    manifest_path.unlink(missing_ok=True)
+                    try:
+                        day_dir.rmdir()
+                    except OSError:
+                        pass
+                    try:
+                        staging_root.rmdir()
+                    except OSError:
+                        pass
+        # If primary DB is gone, remove orphan WAL/SHM strictly for this day so SQLite cannot reopen stale WAL.
+        if not db_path.exists():
+            for sfx in ("-wal", "-shm"):
+                orphan = Path(f"{db_path}{sfx}")
+                if orphan.exists() and not orphan.is_symlink():
+                    orphan.unlink(missing_ok=True)
+            _fsync_dir(sv_dir)
+
     def _open_session_version_db(self, session_date_et: str) -> sqlite3.Connection:
         self.session_versions_dir.mkdir(parents=True, exist_ok=True)
+        self._recover_day_pruning_staging_locked(session_date_et)
         db_path = self._session_version_db_path(session_date_et)
         vconn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=30.0)
         vconn.execute("PRAGMA busy_timeout=15000")
@@ -787,7 +973,8 @@ class ResearchArchive:
         }
         all_chunks = self.conn.execute(
             """
-            SELECT shard_id, rel_path, COALESCE(storage_format, 'jsonl.gz') AS storage_format
+            SELECT shard_id, rel_path, sha256, record_count,
+                   COALESCE(storage_format, 'jsonl.gz') AS storage_format
               FROM shards
              WHERE dataset = ? AND session_date_et = ?
                AND COALESCE(index_mode, 'record') = 'chunk'
@@ -805,9 +992,13 @@ class ResearchArchive:
             if sid in already_synced:
                 continue
             try:
-                envs = read_chunk_envelopes(path, str(ch["storage_format"]))
+                envs, _st_size, _verify_meta = verify_and_read_shard(
+                    self.root_dir,
+                    ch,
+                    require_sha256=not self.allow_unverified_legacy_shards,
+                )
             except (OSError, EOFError, ValueError, gzip.BadGzipFile, ResearchArchiveError) as exc:
-                raise ResearchArchiveError(f"Corrupt COMPLETE chunk shard during version sync ({sid}): {exc}") from exc
+                raise ResearchArchiveError(f"Corrupt or unverified COMPLETE chunk shard during version sync ({sid}): {exc}") from exc
             with vconn:
                 if envs:
                     vconn.executemany(
@@ -1028,8 +1219,16 @@ class ResearchArchive:
             if not is_dead:
                 continue
 
-            started = str(meta.get("started_at_utc") or ts_now)
-            ended = str(meta.get("closed_at_utc") or meta.get("last_activity_utc") or ts_now)
+            started = _normalize_utc_iso(meta.get("started_at_utc"), now)
+            if status == "CLOSE_TIMEOUT":
+                raw_end = meta.get("closed_at_utc") or meta.get("last_activity_utc") or ts_now
+                ended = _normalize_utc_iso(raw_end, now)
+                if meta.get("last_activity_utc"):
+                    ended = max(ended, _normalize_utc_iso(meta.get("last_activity_utc"), now))
+            else:
+                # Dead ACTIVE crash marker: cover tail conservatively past last_activity_utc.
+                last_act = _normalize_utc_iso(meta.get("last_activity_utc"), now) if meta.get("last_activity_utc") else started
+                ended = max(last_act, ts_now)
             if ended < started:
                 ended = started
             sessions = meta.get("sessions")
@@ -1037,6 +1236,16 @@ class ResearchArchive:
             if isinstance(sessions, dict) and sessions:
                 for sd, ds_list in sorted(sessions.items()):
                     datasets = ds_list if isinstance(ds_list, list) and ds_list else ["*"]
+                    eff_end = ended
+                    if status != "CLOSE_TIMEOUT" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(sd)):
+                        try:
+                            sd_date = date.fromisoformat(str(sd))
+                            now_et_date = _utc_now(now).astimezone(ET).date()
+                            if sd_date < now_et_date:
+                                cap_utc = datetime.combine(sd_date, dtime(23, 59, 59, 999999), tzinfo=ET).astimezone(UTC).isoformat()
+                                eff_end = min(ended, max(started, cap_utc))
+                        except ValueError:
+                            pass
                     for ds in datasets:
                         self.record_gap(
                             gap_id=f"unclean_shutdown:{ds}:{sd}:{marker_path.stem}",
@@ -1045,7 +1254,7 @@ class ResearchArchive:
                             ticker="*",
                             gap_kind="UNCLEAN_SHUTDOWN",
                             window_start_utc=started,
-                            window_end_utc=ended,
+                            window_end_utc=eff_end,
                             status="OPEN",
                             notes=notes,
                             now=now,
@@ -1651,73 +1860,170 @@ class ResearchArchive:
         notes: str = "",
         lost_count: int = 0,
         accumulate: bool = False,
+        first_observed_utc: str | None = None,
         now: datetime | None = None,
     ) -> None:
+        self.record_gaps_batch(
+            [{
+                "gap_id": gap_id,
+                "session_date_et": session_date_et,
+                "dataset": dataset,
+                "ticker": ticker,
+                "gap_kind": gap_kind,
+                "window_start_utc": window_start_utc,
+                "window_end_utc": window_end_utc,
+                "status": status,
+                "notes": notes,
+                "lost_count": lost_count,
+                "accumulate": accumulate,
+                "first_observed_utc": first_observed_utc,
+            }],
+            now=now,
+        )
+
+    def record_gaps_batch(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        if not items:
+            return 0
         ts = _iso_utc(now)
-        eff_lost = _extract_lost_count(notes, lost_count)
         with self._lock, self.conn:
-            if accumulate:
+            for item in items:
+                gap_id = str(item["gap_id"])
+                session_date_et = str(item["session_date_et"])
+                dataset = str(item["dataset"])
+                ticker = str(item["ticker"]).upper()
+                gap_kind = str(item["gap_kind"])
+                window_start_utc = _normalize_utc_iso(item["window_start_utc"], now)
+                window_end_utc = _normalize_utc_iso(item["window_end_utc"], now)
+                status = str(item.get("status") or "OPEN")
+                notes = str(item.get("notes") or "")
+                eff_lost = _extract_lost_count(notes, int(item.get("lost_count") or 0))
+                accumulate = bool(item.get("accumulate", False))
+                first_obs = _normalize_utc_iso(item.get("first_observed_utc"), now) if item.get("first_observed_utc") else ts
+                if accumulate:
+                    self.conn.execute(
+                        """
+                        INSERT INTO archive_gaps (
+                            gap_id, session_date_et, dataset, ticker, gap_kind,
+                            window_start_utc, window_end_utc, status, notes,
+                            created_at_utc, updated_at_utc, lost_count, first_observed_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(gap_id) DO UPDATE SET
+                            window_start_utc = MIN(archive_gaps.window_start_utc, excluded.window_start_utc),
+                            window_end_utc = MAX(archive_gaps.window_end_utc, excluded.window_end_utc),
+                            first_observed_utc = CASE
+                                WHEN archive_gaps.first_observed_utc IS NULL THEN excluded.first_observed_utc
+                                WHEN excluded.first_observed_utc < archive_gaps.first_observed_utc THEN excluded.first_observed_utc
+                                ELSE archive_gaps.first_observed_utc
+                            END,
+                            status = excluded.status,
+                            lost_count = archive_gaps.lost_count + excluded.lost_count,
+                            notes = 'lost_count=' || (archive_gaps.lost_count + excluded.lost_count),
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (
+                            gap_id,
+                            session_date_et,
+                            dataset,
+                            ticker,
+                            gap_kind,
+                            window_start_utc,
+                            window_end_utc,
+                            status,
+                            notes or (f"lost_count={eff_lost}" if eff_lost else ""),
+                            ts,
+                            ts,
+                            eff_lost,
+                            first_obs,
+                        ),
+                    )
+                else:
+                    self.conn.execute(
+                        """
+                        INSERT INTO archive_gaps (
+                            gap_id, session_date_et, dataset, ticker, gap_kind,
+                            window_start_utc, window_end_utc, status, notes,
+                            created_at_utc, updated_at_utc, lost_count, first_observed_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(gap_id) DO UPDATE SET
+                            window_start_utc = MIN(archive_gaps.window_start_utc, excluded.window_start_utc),
+                            window_end_utc = MAX(archive_gaps.window_end_utc, excluded.window_end_utc),
+                            first_observed_utc = CASE
+                                WHEN archive_gaps.first_observed_utc IS NULL THEN excluded.first_observed_utc
+                                WHEN excluded.first_observed_utc < archive_gaps.first_observed_utc THEN excluded.first_observed_utc
+                                ELSE archive_gaps.first_observed_utc
+                            END,
+                            status = excluded.status,
+                            lost_count = CASE WHEN excluded.lost_count > 0 THEN excluded.lost_count ELSE archive_gaps.lost_count END,
+                            notes = excluded.notes,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (
+                            gap_id,
+                            session_date_et,
+                            dataset,
+                            ticker,
+                            gap_kind,
+                            window_start_utc,
+                            window_end_utc,
+                            status,
+                            notes,
+                            ts,
+                            ts,
+                            eff_lost,
+                            first_obs,
+                        ),
+                    )
+        return len(items)
+
+    def record_sampling_intervals_batch(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        if not items:
+            return 0
+        ts = _iso_utc(now)
+        with self._lock, self.conn:
+            for item in items:
                 self.conn.execute(
                     """
-                    INSERT INTO archive_gaps (
-                        gap_id, session_date_et, dataset, ticker, gap_kind,
-                        window_start_utc, window_end_utc, status, notes,
-                        created_at_utc, updated_at_utc, lost_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(gap_id) DO UPDATE SET
-                        window_start_utc = MIN(archive_gaps.window_start_utc, excluded.window_start_utc),
-                        window_end_utc = MAX(archive_gaps.window_end_utc, excluded.window_end_utc),
-                        status = excluded.status,
-                        lost_count = archive_gaps.lost_count + excluded.lost_count,
-                        notes = 'lost_count=' || (archive_gaps.lost_count + excluded.lost_count),
+                    INSERT INTO archive_sampling_intervals (
+                        interval_id, session_date_et, dataset, ticker, sampling_kind,
+                        heartbeat_seconds, window_start_utc, window_end_utc,
+                        first_observed_utc, last_observed_utc, suppressed_count,
+                        created_at_utc, updated_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(interval_id) DO UPDATE SET
+                        window_start_utc = MIN(archive_sampling_intervals.window_start_utc, excluded.window_start_utc),
+                        window_end_utc = MAX(archive_sampling_intervals.window_end_utc, excluded.window_end_utc),
+                        first_observed_utc = MIN(archive_sampling_intervals.first_observed_utc, excluded.first_observed_utc),
+                        last_observed_utc = MAX(archive_sampling_intervals.last_observed_utc, excluded.last_observed_utc),
+                        suppressed_count = archive_sampling_intervals.suppressed_count + excluded.suppressed_count,
                         updated_at_utc = excluded.updated_at_utc
                     """,
                     (
-                        gap_id,
-                        session_date_et,
-                        dataset,
-                        ticker.upper(),
-                        gap_kind,
-                        window_start_utc,
-                        window_end_utc,
-                        status,
-                        notes or (f"lost_count={eff_lost}" if eff_lost else ""),
+                        str(item["interval_id"]),
+                        str(item["session_date_et"]),
+                        str(item["dataset"]),
+                        str(item["ticker"]).upper(),
+                        str(item.get("sampling_kind") or "QUOTE_COALESCE_1S"),
+                        float(item.get("heartbeat_seconds") or 1.0),
+                        _normalize_utc_iso(item["window_start_utc"], now),
+                        _normalize_utc_iso(item["window_end_utc"], now),
+                        _normalize_utc_iso(item.get("first_observed_utc"), now) if item.get("first_observed_utc") else ts,
+                        _normalize_utc_iso(item.get("last_observed_utc"), now) if item.get("last_observed_utc") else ts,
+                        int(item.get("suppressed_count") or 0),
                         ts,
                         ts,
-                        eff_lost,
                     ),
                 )
-            else:
-                self.conn.execute(
-                    """
-                    INSERT INTO archive_gaps (
-                        gap_id, session_date_et, dataset, ticker, gap_kind,
-                        window_start_utc, window_end_utc, status, notes,
-                        created_at_utc, updated_at_utc, lost_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(gap_id) DO UPDATE SET
-                        window_start_utc = MIN(archive_gaps.window_start_utc, excluded.window_start_utc),
-                        window_end_utc = MAX(archive_gaps.window_end_utc, excluded.window_end_utc),
-                        status = excluded.status,
-                        lost_count = CASE WHEN excluded.lost_count > 0 THEN excluded.lost_count ELSE archive_gaps.lost_count END,
-                        notes = excluded.notes,
-                        updated_at_utc = excluded.updated_at_utc
-                    """,
-                    (
-                        gap_id,
-                        session_date_et,
-                        dataset,
-                        ticker.upper(),
-                        gap_kind,
-                        window_start_utc,
-                        window_end_utc,
-                        status,
-                        notes,
-                        ts,
-                        ts,
-                        eff_lost,
-                    ),
-                )
+        return len(items)
 
     def _dir_size_bytes(self, path: Path) -> int:
         if not path.exists():
@@ -1913,28 +2219,466 @@ class ResearchArchive:
             },
         }
 
+    def _inspect_tap_markers_for_prune(self) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+        """Inspect all `tap_active_*.json` markers fail-closed for prune safety.
+
+        Returns `(by_session, global_blockers)`.
+        """
+        by_session: dict[str, list[dict[str, Any]]] = {}
+        global_blockers: list[dict[str, Any]] = []
+        if not self.locks_dir.is_dir():
+            return by_session, global_blockers
+        for mp in sorted(self.locks_dir.glob("tap_active_*.json")):
+            try:
+                doc = json.loads(mp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                global_blockers.append({"marker": mp.name, "reason": "corrupt_tap_marker"})
+                continue
+            if not isinstance(doc, dict):
+                global_blockers.append({"marker": mp.name, "reason": "corrupt_tap_marker"})
+                continue
+            pid = doc.get("pid")
+            status = str(doc.get("status") or "").strip().upper()
+            sessions = doc.get("sessions")
+            session_keys = [str(sd) for sd in sessions.keys()] if isinstance(sessions, dict) and sessions else []
+
+            blocker_reason: str | None = None
+            if status == "CLOSE_TIMEOUT":
+                blocker_reason = "close_timeout_tap_marker"
+            elif status == "ACTIVE":
+                alive = False
+                if isinstance(pid, int) and pid > 0:
+                    if pid == os.getpid():
+                        alive = True
+                    else:
+                        try:
+                            os.kill(pid, 0)
+                            alive = True
+                        except ProcessLookupError:
+                            alive = False
+                        except PermissionError:
+                            alive = True
+                else:
+                    blocker_reason = "corrupt_tap_marker"
+                if blocker_reason is None:
+                    blocker_reason = "active_tap_marker" if alive else "unrecovered_dead_tap_marker"
+            else:
+                blocker_reason = "unresolved_tap_marker"
+
+            info = {"marker": mp.name, "pid": pid, "status": status, "reason": blocker_reason}
+            if session_keys:
+                for sd in session_keys:
+                    by_session.setdefault(sd, []).append(info)
+            else:
+                global_blockers.append(info)
+        return by_session, global_blockers
+
+    def _stage_and_delete_sqlite_family(self, db_path: Path, day: str) -> None:
+        """Crash-safe per-day removal: manifest + fsync inside `.pruning/<day>/`, move, fsync, unlink.
+
+        Never touches any other day's staging directory or unknown files.
+        """
+        sv_dir = self.session_versions_dir
+        if sv_dir.is_symlink():
+            raise ResearchArchiveError(f"Refusing symlinked session_versions dir: {sv_dir}")
+        staging_root = sv_dir / ".pruning"
+        if staging_root.is_symlink():
+            raise ResearchArchiveError(f"Refusing symlinked pruning staging root: {staging_root}")
+        day_dir = staging_root / day
+        if day_dir.is_symlink():
+            raise ResearchArchiveError(f"Refusing symlinked pruning staging dir: {day_dir}")
+        files_to_move: list[Path] = []
+        for suffix in ("", "-wal", "-shm"):
+            src = Path(f"{db_path}{suffix}")
+            if src.is_symlink():
+                raise ResearchArchiveError(f"Refusing symlinked SQLite file: {src}")
+            if src.exists():
+                files_to_move.append(src)
+        allowed_names = {f"{day}.sqlite3", f"{day}.sqlite3-wal", f"{day}.sqlite3-shm", "manifest.json"}
+        if day_dir.is_dir():
+            for existing in day_dir.iterdir():
+                if existing.is_symlink() or existing.name not in allowed_names:
+                    raise ResearchArchiveError(f"Unexpected entry in pruning staging dir {day_dir}: {existing.name}")
+        day_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = day_dir / "manifest.json"
+        manifest_doc = {
+            "day": day,
+            "state": "DELETING",
+            "files": [p.name for p in files_to_move],
+            "started_at_utc": _iso_utc(),
+        }
+        tmp_manifest = day_dir / "manifest.json.tmp"
+        tmp_manifest.write_text(json.dumps(manifest_doc, sort_keys=True), encoding="utf-8")
+        with tmp_manifest.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_manifest), str(manifest_path))
+        _fsync_dir(day_dir)
+
+        moved: list[Path] = []
+        for src in files_to_move:
+            dst = day_dir / src.name
+            os.replace(str(src), str(dst))
+            moved.append(dst)
+        _fsync_dir(sv_dir)
+        _fsync_dir(day_dir)
+        for dst in moved:
+            dst.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
+        try:
+            day_dir.rmdir()
+        except OSError:
+            pass
+        try:
+            staging_root.rmdir()
+        except OSError:
+            pass
+
+    def _check_index_for_prune(self) -> str | None:
+        if not self.index_path.is_file() or getattr(self, "_missing_index_with_existing_sidecars", False):
+            return "missing_index_db"
+        try:
+            tbls = {
+                str(r[0])
+                for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            required = {"shards", "shard_tickers", "records"}
+            if not required <= tbls:
+                return "incomplete_index_schema"
+            qc = self.conn.execute("PRAGMA quick_check(1)").fetchone()
+            if qc is None or str(qc[0]).lower() != "ok":
+                return "corrupt_index_db"
+        except sqlite3.Error:
+            return "corrupt_index_db"
+        return None
+
+    def _superseded_has_verified_lineage(
+        self,
+        *,
+        shard_id: str,
+        dataset: str,
+        day: str,
+        valid_ids: set[str],
+        replacements_by_old: dict[str, list[str]],
+    ) -> bool:
+        """Return True iff `shard_id` maps through explicit `shard_replacements` to >=1 valid chunk."""
+        targets = replacements_by_old.get(shard_id)
+        if not targets:
+            return False
+        seen: set[str] = {shard_id}
+        stack = list(targets)
+        found_valid = False
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in valid_ids:
+                found_valid = True
+                continue
+            nxt = replacements_by_old.get(cur)
+            if nxt:
+                stack.extend(nxt)
+            else:
+                return False
+        return found_valid
+
+    def _inspect_day_prune_eligibility(
+        self,
+        *,
+        db_path: Path,
+        day: str,
+        size_bytes: int,
+        today_et: str,
+        verify_shards: bool,
+        max_equivalence_keys: int = 250_000,
+    ) -> dict[str, Any]:
+        """Single shared eligibility evaluator for both dry-run preview and locked apply."""
+        if day >= today_et:
+            return {"eligible": False, "day": day, "reason": "session_not_closed", "bytes": size_bytes}
+        if self.session_versions_dir.is_symlink():
+            return {"eligible": False, "day": day, "reason": "symlink_not_allowed", "bytes": size_bytes}
+        for sfx in ("", "-wal", "-shm"):
+            fp = Path(f"{db_path}{sfx}")
+            if fp.is_symlink():
+                return {"eligible": False, "day": day, "reason": "symlink_not_allowed", "bytes": size_bytes}
+
+        marker_by_day, global_markers = self._inspect_tap_markers_for_prune()
+        if global_markers:
+            return {
+                "eligible": False,
+                "day": day,
+                "reason": str(global_markers[0]["reason"]),
+                "markers": global_markers,
+                "bytes": size_bytes,
+            }
+        if day in marker_by_day:
+            return {
+                "eligible": False,
+                "day": day,
+                "reason": str(marker_by_day[day][0]["reason"]),
+                "markers": marker_by_day[day],
+                "bytes": size_bytes,
+            }
+
+        writing_cnt = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM shards WHERE session_date_et = ? AND state = 'WRITING'",
+                (day,),
+            ).fetchone()[0]
+        )
+        if writing_cnt > 0:
+            return {
+                "eligible": False,
+                "day": day,
+                "reason": "writing_shards_present",
+                "writing_count": writing_cnt,
+                "bytes": size_bytes,
+            }
+
+        # Inspect sidecar read-only to cross-check key_versions & synced_shards against index.sqlite3
+        sv_key_count = 0
+        sv_datasets: set[str] = set()
+        sv_synced: set[tuple[str, str]] = set()
+        sv_key_map: dict[tuple[str, str], tuple[int, str]] | None = None
+        try:
+            sv_conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+            try:
+                sv_tbls = {
+                    str(r[0])
+                    for r in sv_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if not ({"key_versions", "synced_shards"} <= sv_tbls):
+                    return {"eligible": False, "day": day, "reason": "corrupt_session_version_db", "bytes": size_bytes}
+                sv_key_count = int(sv_conn.execute("SELECT COUNT(*) FROM key_versions").fetchone()[0])
+                sv_datasets = {
+                    str(r[0]) for r in sv_conn.execute("SELECT DISTINCT dataset FROM key_versions").fetchall()
+                }
+                sv_synced = {
+                    (str(r[0]), str(r[1]))
+                    for r in sv_conn.execute("SELECT shard_id, dataset FROM synced_shards").fetchall()
+                }
+                if verify_shards:
+                    if sv_key_count > max_equivalence_keys:
+                        return {
+                            "eligible": False,
+                            "day": day,
+                            "reason": "equivalence_check_exceeded_limit",
+                            "key_versions": sv_key_count,
+                            "max_equivalence_keys": max_equivalence_keys,
+                            "bytes": size_bytes,
+                        }
+                    sv_key_map = {
+                        (str(r[0]), str(r[1])): (int(r[2]), str(r[3]))
+                        for r in sv_conn.execute("SELECT dataset, record_key, version, content_hash FROM key_versions").fetchall()
+                    }
+            finally:
+                sv_conn.close()
+        except (sqlite3.Error, OSError):
+            return {"eligible": False, "day": day, "reason": "corrupt_session_version_db", "bytes": size_bytes}
+
+        all_chunk_rows = self.conn.execute(
+            """
+            SELECT shard_id, dataset, rel_path, sha256, record_count, state,
+                   COALESCE(storage_format, 'jsonl.gz') AS storage_format
+              FROM shards
+             WHERE session_date_et = ?
+               AND COALESCE(index_mode, 'record') = 'chunk'
+            """,
+            (day,),
+        ).fetchall()
+        all_indexed_chunks: dict[tuple[str, str], str] = {}
+        valid_chunks: list[sqlite3.Row] = []
+        valid_chunk_datasets: set[str] = set()
+        valid_chunk_ids_by_ds: dict[str, set[str]] = {}
+        for r in all_chunk_rows:
+            sid = str(r["shard_id"])
+            ds = str(r["dataset"])
+            st = str(r["state"] or "")
+            all_indexed_chunks[(sid, ds)] = st
+            if st in ("COMPLETE", "RECOVERED_COMPLETE"):
+                valid_chunks.append(r)
+                valid_chunk_datasets.add(ds)
+                valid_chunk_ids_by_ds.setdefault(ds, set()).add(sid)
+
+        legacy_record_datasets = {
+            str(r[0])
+            for r in self.conn.execute(
+                "SELECT DISTINCT dataset FROM records WHERE session_date_et = ?",
+                (day,),
+            ).fetchall()
+        }
+
+        if sv_key_count > 0 and not all_indexed_chunks and not (sv_datasets <= legacy_record_datasets):
+            return {
+                "eligible": False,
+                "day": day,
+                "reason": "empty_index_for_nonempty_version_db",
+                "key_versions": sv_key_count,
+                "bytes": size_bytes,
+            }
+
+        replacements_by_ds: dict[str, dict[str, list[str]]] = {}
+        idx_tbls = {
+            str(r[0])
+            for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "shard_replacements" in idx_tbls:
+            for old_id, new_id, r_ds in self.conn.execute(
+                "SELECT old_shard_id, new_shard_id, dataset FROM shard_replacements WHERE session_date_et = ?",
+                (day,),
+            ).fetchall():
+                replacements_by_ds.setdefault(str(r_ds), {}).setdefault(str(old_id), []).append(str(new_id))
+
+        for sid, ds in sorted(sv_synced):
+            st = all_indexed_chunks.get((sid, ds))
+            if st is None or st not in ("COMPLETE", "RECOVERED_COMPLETE", "SUPERSEDED"):
+                return {
+                    "eligible": False,
+                    "day": day,
+                    "reason": "synced_shard_missing_in_index",
+                    "shard_id": sid,
+                    "dataset": ds,
+                    "bytes": size_bytes,
+                }
+            if st == "SUPERSEDED":
+                has_lineage = self._superseded_has_verified_lineage(
+                    shard_id=sid,
+                    dataset=ds,
+                    day=day,
+                    valid_ids=valid_chunk_ids_by_ds.get(ds, set()),
+                    replacements_by_old=replacements_by_ds.get(ds, {}),
+                )
+                if not has_lineage:
+                    return {
+                        "eligible": False,
+                        "day": day,
+                        "reason": "superseded_without_verified_replacement",
+                        "shard_id": sid,
+                        "dataset": ds,
+                        "bytes": size_bytes,
+                    }
+
+        if sv_key_count > 0 and not valid_chunks and not (sv_datasets <= legacy_record_datasets):
+            return {
+                "eligible": False,
+                "day": day,
+                "reason": "empty_index_for_nonempty_version_db",
+                "key_versions": sv_key_count,
+                "bytes": size_bytes,
+            }
+
+        for ds in sorted(sv_datasets):
+            if ds not in valid_chunk_datasets and ds not in legacy_record_datasets:
+                return {
+                    "eligible": False,
+                    "day": day,
+                    "reason": "missing_dataset_shards_in_index",
+                    "dataset": ds,
+                    "bytes": size_bytes,
+                }
+
+        verified_shards = 0
+        full_key_equiv_verified = False
+        rebuilt_keys: dict[tuple[str, str], tuple[int, str]] | None = None
+        if verify_shards:
+            if sv_key_map is not None:
+                rebuilt_keys = {}
+                for ds in sorted(legacy_record_datasets & sv_datasets):
+                    for r_key, r_ver, r_hash in self.conn.execute(
+                        "SELECT record_key, version, content_hash FROM records WHERE dataset = ? AND session_date_et = ?",
+                        (ds, day),
+                    ).fetchall():
+                        k = (ds, str(r_key))
+                        cand = (int(r_ver), str(r_hash))
+                        if k not in rebuilt_keys or cand[0] >= rebuilt_keys[k][0]:
+                            rebuilt_keys[k] = cand
+
+            for r in valid_chunks:
+                shard_id = str(r["shard_id"])
+                ds = str(r["dataset"])
+                try:
+                    loaded, _st_sz, _meta = verify_and_read_shard(self.root_dir, r, require_sha256=True)
+                except ResearchArchiveError as exc:
+                    msg = str(exc)
+                    if "missing SHA-256" in msg or "invalid SHA-256" in msg:
+                        reason = "missing_shard_sha256"
+                    elif "SHA-256 mismatch" in msg:
+                        reason = "shard_sha256_mismatch"
+                    elif "record_count mismatch" in msg:
+                        reason = "shard_record_count_mismatch"
+                    elif "missing" in msg or "escapes" in msg:
+                        reason = "missing_shard_file"
+                    else:
+                        reason = "corrupt_shard_file"
+                    return {"eligible": False, "day": day, "reason": reason, "shard_id": shard_id, "bytes": size_bytes}
+                if rebuilt_keys is not None and ds in sv_datasets:
+                    for env in loaded:
+                        k = (ds, str(env["record_key"]))
+                        cand = (int(env["version"]), str(env["content_hash"]))
+                        if k not in rebuilt_keys or cand[0] >= rebuilt_keys[k][0]:
+                            rebuilt_keys[k] = cand
+                verified_shards += 1
+
+            if sv_key_map is not None and rebuilt_keys is not None:
+                if rebuilt_keys != sv_key_map:
+                    return {
+                        "eligible": False,
+                        "day": day,
+                        "reason": "rebuild_equivalence_mismatch",
+                        "bytes": size_bytes,
+                    }
+                full_key_equiv_verified = True
+
+        return {
+            "eligible": True,
+            "day": day,
+            "bytes": size_bytes,
+            "mib": round(size_bytes / (1024 ** 2), 2),
+            "verified_shards": verified_shards if verify_shards else None,
+            "full_key_equivalence_verified": full_key_equiv_verified,
+        }
+
     def prune_closed_session_versions(
         self,
         *,
-        before_date_et: str,
+        before_date_et: str | None = None,
+        dates: Sequence[str] | None = None,
         dry_run: bool = True,
         verify_shards: bool = True,
+        now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Safely prune closed-day `session_versions/<day>.sqlite3` sidecars strictly before `before_date_et`.
-
-        Sidecars are write-time version caches rebuildable from verified `COMPLETE` chunk shards.
-        Refuses to delete any day that has an alive tap marker, any `WRITING` shard, or (when
-        `verify_shards=True`) any missing or SHA-256-mismatched shard.
-        """
-        if self.read_only:
+        """Safely prune closed-day `session_versions/<day>.sqlite3` sidecars (fail-closed)."""
+        if not dry_run and self.read_only:
             raise ResearchArchiveError("Cannot prune session_versions in read-only mode")
-        try:
-            cutoff_date = date.fromisoformat(str(before_date_et).strip())
-        except ValueError as exc:
-            raise ResearchArchiveError(f"Invalid --before date (expected YYYY-MM-DD): {before_date_et}") from exc
-        cutoff_str = cutoff_date.isoformat()
+        if not dry_run and not verify_shards:
+            raise ResearchArchiveError("Cannot skip shard verification when dry_run=False (--apply requires SHA-256 verification)")
+        if before_date_et is None and dates is None:
+            raise ResearchArchiveError("Specify --before YYYY-MM-DD and/or --dates YYYY-MM-DD,...")
 
-        active_markers = self._alive_marker_sessions()
+        cutoff_str: str | None = None
+        if before_date_et is not None:
+            try:
+                cutoff_str = date.fromisoformat(str(before_date_et).strip()).isoformat()
+            except ValueError as exc:
+                raise ResearchArchiveError(f"Invalid --before date (expected YYYY-MM-DD): {before_date_et}") from exc
+
+        date_whitelist: set[str] | None = None
+        if dates is not None:
+            cleaned_dates: set[str] = set()
+            for raw_d in dates:
+                try:
+                    cleaned_dates.add(date.fromisoformat(str(raw_d).strip()).isoformat())
+                except ValueError as exc:
+                    raise ResearchArchiveError(f"Invalid --dates entry (expected YYYY-MM-DD): {raw_d}") from exc
+            if not cleaned_dates:
+                raise ResearchArchiveError("--dates whitelist cannot be empty")
+            date_whitelist = cleaned_dates
+
+        idx_err = self._check_index_for_prune()
+        if idx_err is not None:
+            raise ResearchArchiveError(f"Refusing to prune session_versions: {idx_err}")
+
+        today_et = (now or datetime.now(ET)).astimezone(ET).date().isoformat()
         candidates: list[str] = []
         pruned: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
@@ -1946,100 +2690,101 @@ class ResearchArchive:
             return {
                 "dry_run": bool(dry_run),
                 "before_date_et": cutoff_str,
+                "dates": sorted(date_whitelist) if date_whitelist is not None else None,
                 "verify_shards": bool(verify_shards),
                 "candidates": candidates,
                 "pruned": pruned,
                 "skipped": skipped,
                 "blocked": blocked,
                 "reclaimable_bytes": 0,
+                "reclaimable_gib": 0.0,
                 "reclaimed_bytes": 0,
+                "reclaimed_gib": 0.0,
             }
+        if self.session_versions_dir.is_symlink():
+            raise ResearchArchiveError(f"Refusing symlinked session_versions dir: {self.session_versions_dir}")
 
-        db_files = sorted(self.session_versions_dir.glob("*.sqlite3"))
-        for db_path in db_files:
+        # Discover candidates strictly by authorized scope (no global .pruning/ sweep!).
+        db_files_by_day: dict[str, Path] = {}
+        for db_path in sorted(self.session_versions_dir.glob("*.sqlite3")):
             day = db_path.stem
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
                 skipped.append({"day": day, "reason": "non_date_filename"})
                 continue
-            if day >= cutoff_str:
+            db_files_by_day[day] = db_path
+        # Also detect authorized days with interrupted `.pruning/<day>/manifest.json`
+        staging_root = self.session_versions_dir / ".pruning"
+        if staging_root.is_dir() and not staging_root.is_symlink():
+            for child in sorted(staging_root.iterdir()):
+                if child.is_dir() and not child.is_symlink() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", child.name):
+                    day = child.name
+                    if date_whitelist is not None and day not in date_whitelist:
+                        continue
+                    if cutoff_str is not None and day >= cutoff_str:
+                        continue
+                    if day not in db_files_by_day:
+                        db_files_by_day[day] = self._session_version_db_path(day)
+
+        for day in sorted(db_files_by_day.keys()):
+            db_path = db_files_by_day[day]
+            if date_whitelist is not None and day not in date_whitelist:
+                skipped.append({"day": day, "reason": "not_in_date_whitelist"})
+                continue
+            if cutoff_str is not None and day >= cutoff_str:
                 skipped.append({"day": day, "reason": "on_or_after_cutoff"})
                 continue
             candidates.append(day)
             size_bytes = self._sqlite_family_bytes(db_path)
 
-            if day in active_markers:
-                blocked.append({"day": day, "reason": "active_tap_marker", "markers": active_markers[day], "bytes": size_bytes})
-                continue
-
-            with self._hold_session_version_lock(day):
-                # Re-check active markers after acquiring the session lock.
-                if day in self._alive_marker_sessions():
-                    blocked.append({"day": day, "reason": "active_tap_marker", "bytes": size_bytes})
-                    continue
-                writing_cnt = int(
-                    self.conn.execute(
-                        "SELECT COUNT(*) FROM shards WHERE session_date_et = ? AND state = 'WRITING'",
-                        (day,),
-                    ).fetchone()[0]
+            if dry_run:
+                res = self._inspect_day_prune_eligibility(
+                    db_path=db_path,
+                    day=day,
+                    size_bytes=size_bytes,
+                    today_et=today_et,
+                    verify_shards=verify_shards,
                 )
-                if writing_cnt > 0:
-                    blocked.append({"day": day, "reason": "writing_shards_present", "writing_count": writing_cnt, "bytes": size_bytes})
+                if not res["eligible"]:
+                    res.pop("eligible", None)
+                    blocked.append(res)
                     continue
-
-                verified_shards = 0
-                if verify_shards:
-                    rows = self.conn.execute(
-                        """
-                        SELECT shard_id, rel_path, sha256 FROM shards
-                        WHERE session_date_et = ? AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
-                          AND COALESCE(index_mode, 'record') = 'chunk'
-                        """,
-                        (day,),
-                    ).fetchall()
-                    bad_reason: str | None = None
-                    bad_shard: str | None = None
-                    for r in rows:
-                        shard_id = str(r[0])
-                        rel_path = str(r[1] or "")
-                        expected_sha = str(r[2] or "").strip()
-                        p = (self.root_dir / rel_path).resolve()
-                        try:
-                            in_shards = p.is_relative_to((self.root_dir / "shards").resolve())
-                        except ValueError:
-                            in_shards = False
-                        if not in_shards or not p.is_file():
-                            bad_reason = "missing_shard_file"
-                            bad_shard = shard_id
-                            break
-                        if expected_sha and _file_sha256(p) != expected_sha:
-                            bad_reason = "shard_sha256_mismatch"
-                            bad_shard = shard_id
-                            break
-                        verified_shards += 1
-                    if bad_reason is not None:
-                        blocked.append({"day": day, "reason": bad_reason, "shard_id": bad_shard, "bytes": size_bytes})
-                        continue
-
                 reclaimable_bytes += size_bytes
-                entry: dict[str, Any] = {
-                    "day": day,
-                    "bytes": size_bytes,
-                    "mib": round(size_bytes / (1024 ** 2), 2),
-                    "verified_shards": verified_shards if verify_shards else None,
-                }
-                if not dry_run:
-                    for suffix in ("", "-wal", "-shm"):
-                        p = Path(f"{db_path}{suffix}")
-                        p.unlink(missing_ok=True)
+                res.pop("eligible", None)
+                res["deleted"] = False
+                pruned.append(res)
+            else:
+                with self._hold_day_maintenance_lock(day), self._hold_session_version_lock(day):
+                    if db_path.is_symlink():
+                        blocked.append({"day": day, "reason": "symlink_not_allowed", "bytes": size_bytes})
+                        continue
+                    # Recover strictly THIS authorized day's interrupted staging if any.
+                    if not db_path.exists():
+                        self._recover_day_pruning_staging_locked(day)
+                        skipped.append({"day": day, "reason": "recovered_or_already_removed"})
+                        continue
+                    size_bytes = self._sqlite_family_bytes(db_path)
+                    res = self._inspect_day_prune_eligibility(
+                        db_path=db_path,
+                        day=day,
+                        size_bytes=size_bytes,
+                        today_et=today_et,
+                        verify_shards=True,
+                    )
+                    if not res["eligible"]:
+                        res.pop("eligible", None)
+                        blocked.append(res)
+                        continue
+                    self._stage_and_delete_sqlite_family(db_path, day)
+                    reclaimable_bytes += size_bytes
                     reclaimed_bytes += size_bytes
-                    entry["deleted"] = True
-                else:
-                    entry["deleted"] = False
-                pruned.append(entry)
+                    res.pop("eligible", None)
+                    res["deleted"] = True
+                    pruned.append(res)
 
         return {
             "dry_run": bool(dry_run),
             "before_date_et": cutoff_str,
+            "dates": sorted(date_whitelist) if date_whitelist is not None else None,
             "verify_shards": bool(verify_shards),
             "candidates": candidates,
             "pruned": pruned,
@@ -2052,23 +2797,253 @@ class ResearchArchive:
         }
 
 
-class OptionQuoteArchiveFilter:
-    """Coalesce sub-second same-price size jitter for non-held option quote streams.
+def _classify_quote_price(val: Any) -> tuple[str, float | None]:
+    """Classify quote price without Python bool==int/float conflation."""
+    if val is None:
+        return ("NONE", None)
+    if isinstance(val, bool):
+        return ("BOOL", None)
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return ("INVALID_TYPE", None)
+    if math.isnan(fv):
+        return ("NAN", None)
+    if not math.isfinite(fv):
+        return ("INF", None)
+    return ("FINITE", fv)
 
-    Never suppresses:
-    - held / pinned / exit-observed contracts (`bypass=True`),
-    - any bid/ask price change,
-    - any quote state/mode/confirmation/revision change (`state_sig`),
-    - missing or out-of-order timestamps (`event_dt is None` or `event_dt < prev_dt`),
-    - periodic heartbeat (`>= heartbeat_seconds`).
+
+def _classify_size_boundary(val: Any) -> tuple[str, Any]:
+    """Classify size boundary so zero/non-positive/invalid/bool transitions are never suppressed."""
+    if val is None:
+        return ("NONE", None)
+    if isinstance(val, bool):
+        return ("BOOL", None)
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return ("INVALID", None)
+    if not math.isfinite(fv):
+        return ("INVALID", None)
+    return ("POS" if fv > 0 else "ZERO_OR_NEG", fv > 0)
+
+
+class OptionQuoteArchiveFilter:
+    """Coalesce sub-second same-price size jitter for non-protected option quote streams.
+
+    Guarantees:
+    - Protected (held / pinned / exit-observed / immediately-opened) contracts ALWAYS bypass (`TICK_COMPLETE`).
+    - Price, state, size-validity boundary (0 vs >0, None, bool, invalid), non-finite/inverted prices,
+      missing timestamps, out-of-order relative to LAST SEEN event time, and heartbeat intervals pass.
+    - Tracks `last_seen_dt` separately from `last_passed_dt` so hidden out-of-order quotes (e.g. 0, 800, 500ms) pass.
+    - Tracks `last_was_bypass` so switching bypass True -> False never coalesces against a bypass baseline.
+    - Bounded LRU + TTL cache with explicit `reset()` and `epoch` boundary invalidation.
     """
 
-    def __init__(self, heartbeat_seconds: float = 1.0) -> None:
+    def __init__(
+        self,
+        heartbeat_seconds: float = 1.0,
+        *,
+        max_keys: int = 4096,
+        ttl_seconds: float = 3600.0,
+    ) -> None:
         self.heartbeat_seconds = max(0.0, float(heartbeat_seconds))
+        self.max_keys = max(1, int(max_keys))
+        self.ttl_seconds = max(1.0, float(ttl_seconds))
         self._lock = threading.Lock()
-        self._last: dict[tuple[str, str], tuple[Any, Any, Any, datetime | None]] = {}
+        self._last: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self.passed_count = 0
         self.coalesced_count = 0
+        self.evicted_count = 0
+        self.reset_count = 0
+
+    def reset(self, *, reason: str = "") -> None:
+        del reason
+        with self._lock:
+            self._last.clear()
+            self.reset_count += 1
+
+    def _evict_locked(self, now_mono: float) -> None:
+        while self._last:
+            k, st = next(iter(self._last.items()))
+            if (now_mono - st["updated_mono"]) > self.ttl_seconds or len(self._last) > self.max_keys:
+                self._last.popitem(last=False)
+                self.evicted_count += 1
+            else:
+                break
+
+    def evaluate(
+        self,
+        *,
+        dataset: str,
+        symbol: str,
+        bid: Any,
+        ask: Any,
+        state_sig: Any,
+        event_dt: datetime | None,
+        bid_size: Any = None,
+        ask_size: Any = None,
+        received_dt: datetime | None = None,
+        epoch: Any = None,
+        bypass: bool = False,
+    ) -> dict[str, Any]:
+        key = (str(dataset), str(symbol))
+        bid_cls, bid_num = _classify_quote_price(bid)
+        ask_cls, ask_num = _classify_quote_price(ask)
+        bsz_cls, bsz_ok = _classify_size_boundary(bid_size)
+        asz_cls, asz_ok = _classify_size_boundary(ask_size)
+        ev_iso = event_dt.astimezone(UTC).isoformat() if event_dt is not None else None
+        rx_iso = received_dt.astimezone(UTC).isoformat() if received_dt is not None else ev_iso
+        price_valid = (
+            bid_cls == "FINITE"
+            and ask_cls == "FINITE"
+            and bid_num is not None
+            and ask_num is not None
+            and bid_num > 0.0
+            and ask_num >= bid_num
+        )
+        size_valid_type = bsz_cls not in ("BOOL", "INVALID") and asz_cls not in ("BOOL", "INVALID")
+        can_coalesce = (not bypass) and (self.heartbeat_seconds > 0.0) and price_valid and size_valid_type and (event_dt is not None)
+        bid_key = (bid_cls, bid_num)
+        ask_key = (ask_cls, ask_num)
+        size_sig = (bsz_cls, bsz_ok, asz_cls, asz_ok)
+        now_mono = time.monotonic()
+
+        with self._lock:
+            prev = self._last.get(key)
+            # Enforce TTL strictly BEFORE reusing the entry (R2-10).
+            if prev is not None and (now_mono - prev["updated_mono"]) > self.ttl_seconds:
+                self._last.pop(key, None)
+                self.evicted_count += 1
+                prev = None
+            if prev is not None and prev["epoch"] != epoch:
+                prev = None
+
+            prior_count = int(prev["coal_count"]) if prev is not None else 0
+            prior_start = prev["coal_start_utc"] if prev is not None else None
+            prior_end = prev["coal_end_utc"] if prev is not None else None
+            prior_rx_start = prev["coal_rx_start_utc"] if prev is not None else None
+            prior_rx_end = prev["coal_rx_end_utc"] if prev is not None else None
+
+            if bypass or self.heartbeat_seconds <= 0.0:
+                self._last[key] = {
+                    "bid_key": bid_key,
+                    "ask_key": ask_key,
+                    "size_sig": size_sig,
+                    "state_sig": state_sig,
+                    "last_passed_dt": event_dt,
+                    "last_seen_dt": event_dt,
+                    "last_was_bypass": True,
+                    "epoch": epoch,
+                    "updated_mono": now_mono,
+                    "coal_count": 0,
+                    "coal_start_utc": None,
+                    "coal_end_utc": None,
+                    "coal_rx_start_utc": None,
+                    "coal_rx_end_utc": None,
+                }
+                self._last.move_to_end(key)
+                self._evict_locked(now_mono)
+                self.passed_count += 1
+                return {
+                    "archive": True,
+                    "completeness": "TICK_COMPLETE",
+                    "coalescing_policy": "EXEMPT_PROTECTED",
+                    "coalesced_prior_count": prior_count,
+                    "coalesced_prior_start_utc": prior_start,
+                    "coalesced_prior_end_utc": prior_end,
+                    "coalesced_prior_rx_start_utc": prior_rx_start,
+                    "coalesced_prior_rx_end_utc": prior_rx_end,
+                    "heartbeat_seconds": self.heartbeat_seconds,
+                    "reason": "bypass" if bypass else "disabled",
+                    "transition_from_coalesced": prior_count > 0,
+                }
+
+            reason = "first_or_reset"
+            if prev is not None:
+                last_seen_dt = prev["last_seen_dt"]
+                last_passed_dt = prev["last_passed_dt"]
+                if not can_coalesce:
+                    reason = "invalid_or_missing_field"
+                elif prev["last_was_bypass"]:
+                    reason = "bypass_to_normal_boundary"
+                elif event_dt is not None and last_seen_dt is not None and event_dt < last_seen_dt:
+                    reason = "out_of_order_vs_last_seen"
+                elif prev["bid_key"] != bid_key or prev["ask_key"] != ask_key:
+                    reason = "price_change"
+                elif prev["size_sig"] != size_sig:
+                    reason = "size_boundary_change"
+                elif prev["state_sig"] != state_sig:
+                    reason = "state_change"
+                elif last_passed_dt is None or (event_dt - last_passed_dt).total_seconds() >= self.heartbeat_seconds:
+                    reason = "heartbeat"
+                else:
+                    # Coalesce this quote: update last_seen_dt (NOT last_passed_dt!)
+                    prev["last_seen_dt"] = event_dt
+                    prev["updated_mono"] = now_mono
+                    prev["coal_count"] = int(prev["coal_count"]) + 1
+                    if ev_iso is not None:
+                        if prev["coal_start_utc"] is None or ev_iso < prev["coal_start_utc"]:
+                            prev["coal_start_utc"] = ev_iso
+                        if prev["coal_end_utc"] is None or ev_iso > prev["coal_end_utc"]:
+                            prev["coal_end_utc"] = ev_iso
+                    if rx_iso is not None:
+                        if prev["coal_rx_start_utc"] is None or rx_iso < prev["coal_rx_start_utc"]:
+                            prev["coal_rx_start_utc"] = rx_iso
+                        if prev["coal_rx_end_utc"] is None or rx_iso > prev["coal_rx_end_utc"]:
+                            prev["coal_rx_end_utc"] = rx_iso
+                    self._last.move_to_end(key)
+                    self._evict_locked(now_mono)
+                    self.coalesced_count += 1
+                    return {
+                        "archive": False,
+                        "completeness": "COALESCED",
+                        "coalescing_policy": "COALESCE_ELIGIBLE",
+                        "coalesced_prior_count": prev["coal_count"],
+                        "coalesced_prior_start_utc": prev["coal_start_utc"],
+                        "coalesced_prior_end_utc": prev["coal_end_utc"],
+                        "coalesced_prior_rx_start_utc": prev["coal_rx_start_utc"],
+                        "coalesced_prior_rx_end_utc": prev["coal_rx_end_utc"],
+                        "heartbeat_seconds": self.heartbeat_seconds,
+                        "reason": "coalesced_subsecond_size_jitter",
+                        "transition_from_coalesced": False,
+                    }
+
+            self._last[key] = {
+                "bid_key": bid_key,
+                "ask_key": ask_key,
+                "size_sig": size_sig,
+                "state_sig": state_sig,
+                "last_passed_dt": event_dt,
+                "last_seen_dt": event_dt,
+                "last_was_bypass": False,
+                "epoch": epoch,
+                "updated_mono": now_mono,
+                "coal_count": 0,
+                "coal_start_utc": None,
+                "coal_end_utc": None,
+                "coal_rx_start_utc": None,
+                "coal_rx_end_utc": None,
+            }
+            self._last.move_to_end(key)
+            self._evict_locked(now_mono)
+            self.passed_count += 1
+            return {
+                "archive": True,
+                # Separate policy ("COALESCE_ELIGIBLE") from actual suppression ("COALESCED" iff prior_count > 0).
+                "completeness": "COALESCED" if prior_count > 0 else "TICK_COMPLETE",
+                "coalescing_policy": "COALESCE_ELIGIBLE",
+                "coalesced_prior_count": prior_count,
+                "coalesced_prior_start_utc": prior_start,
+                "coalesced_prior_end_utc": prior_end,
+                "coalesced_prior_rx_start_utc": prior_rx_start,
+                "coalesced_prior_rx_end_utc": prior_rx_end,
+                "heartbeat_seconds": self.heartbeat_seconds,
+                "reason": reason,
+                "transition_from_coalesced": prior_count > 0,
+                "received_at_utc": rx_iso,
+            }
 
     def should_archive(
         self,
@@ -2079,31 +3054,25 @@ class OptionQuoteArchiveFilter:
         ask: Any,
         state_sig: Any,
         event_dt: datetime | None,
+        bid_size: Any = None,
+        ask_size: Any = None,
+        epoch: Any = None,
         bypass: bool = False,
     ) -> bool:
-        key = (str(dataset), str(symbol))
-        with self._lock:
-            if bypass or self.heartbeat_seconds <= 0.0:
-                self._last[key] = (bid, ask, state_sig, event_dt)
-                self.passed_count += 1
-                return True
-            prev = self._last.get(key)
-            if prev is not None:
-                prev_bid, prev_ask, prev_state, prev_dt = prev
-                if (
-                    prev_bid == bid
-                    and prev_ask == ask
-                    and prev_state == state_sig
-                    and event_dt is not None
-                    and prev_dt is not None
-                    and event_dt >= prev_dt
-                    and (event_dt - prev_dt).total_seconds() < self.heartbeat_seconds
-                ):
-                    self.coalesced_count += 1
-                    return False
-            self._last[key] = (bid, ask, state_sig, event_dt)
-            self.passed_count += 1
-            return True
+        return bool(
+            self.evaluate(
+                dataset=dataset,
+                symbol=symbol,
+                bid=bid,
+                ask=ask,
+                state_sig=state_sig,
+                event_dt=event_dt,
+                bid_size=bid_size,
+                ask_size=ask_size,
+                epoch=epoch,
+                bypass=bypass,
+            )["archive"]
+        )
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -2111,6 +3080,8 @@ class OptionQuoteArchiveFilter:
                 "passed": self.passed_count,
                 "coalesced": self.coalesced_count,
                 "tracked_keys": len(self._last),
+                "evicted": self.evicted_count,
+                "resets": self.reset_count,
             }
 
 
@@ -2163,6 +3134,7 @@ class _ArchiveQueue(queue.Queue):
         self.normal_limit = max(16, int(capacity))
         self.position_limit = self.normal_limit + max(16, self.normal_limit // 8)
         self.positions: frozenset[str] = frozenset()
+        self.protected: frozenset[str] = frozenset()
         super().__init__(maxsize=self.position_limit + max(16, self.normal_limit // 16))
 
     def _put(self, item):
@@ -2171,11 +3143,22 @@ class _ArchiveQueue(queue.Queue):
             kind, data = item
             if kind == "record":
                 dataset = data["dataset"]
-                held = dataset in ("ws_option_quote", "pulse_option_quote") and data["ticker"] in self.positions
-                if not held and dataset not in ("flow_option_quote", "flow_exit_observation",
-                                                "flow_heatmap_5m", "flow_entry_evidence", "flow_exit_evidence",
-                                                "gex_option_quote", "spx_spot_1m_live",
-                                                "pulse_index_tick", "pulse_gex_live", "ws_control_event"):
+                ticker = data["ticker"]
+                meta = data.get("metadata") or {}
+                payload = data.get("payload")
+                is_flow_withdrawal = dataset in ("flow_ws_revision", "pulse_flow_ws") and isinstance(payload, dict) and bool(
+                    payload.get("is_busted") or str(payload.get("revision_status") or "").upper() == "WITHDRAWN"
+                )
+                is_protected = (dataset in ("ws_option_quote", "pulse_option_quote") and (
+                    ticker in self.positions
+                    or ticker in self.protected
+                    or bool(meta.get("exit_observation"))
+                    or bool(meta.get("archive_protected"))
+                )) or is_flow_withdrawal
+                if not is_protected and dataset not in ("flow_option_quote", "flow_exit_observation",
+                                                        "flow_heatmap_5m", "flow_entry_evidence", "flow_exit_evidence",
+                                                        "gex_option_quote", "spx_spot_1m_live",
+                                                        "pulse_index_tick", "pulse_gex_live", "ws_control_event"):
                     raise queue.Full
                 if self._qsize() >= self.position_limit:
                     raise queue.Full
@@ -2188,6 +3171,7 @@ class AsyncArchiveTap:
     _DROP_COALESCE_SECONDS = 5.0
     _MAX_DISCRETE_DROP_INTERVALS = 64
     _DISK_GUARD_RESUME_HYSTERESIS_GIB = 5.0
+    _DISK_PROBE_FAILSAFE_CONSECUTIVE = 3
     _DISK_GUARD_BULK_DATASETS = frozenset({
         "ws_option_quote",
         "pulse_option_quote",
@@ -2205,6 +3189,7 @@ class AsyncArchiveTap:
         flush_interval_seconds: float = 5.0,
         min_free_gib: float = 20.0,
         disk_check_interval_seconds: float = 60.0,
+        disk_probe_error_backoff_seconds: float = 5.0,
         disk_usage_fn: Any = None,
     ) -> None:
         self.archive = archive
@@ -2214,22 +3199,33 @@ class AsyncArchiveTap:
         self._flush_interval_seconds = max(0.01, float(flush_interval_seconds))
         self.min_free_gib = float(min_free_gib)
         self._disk_check_interval_seconds = max(0.0, float(disk_check_interval_seconds))
+        self._disk_probe_error_backoff_seconds = max(0.0, float(disk_probe_error_backoff_seconds))
         self._disk_usage_fn = disk_usage_fn or shutil.disk_usage
         self._disk_lock = threading.Lock()
         self.disk_guard_active = False
         self.disk_guard_dropped_count = 0
+        self._disk_probe_error_count = 0
+        self._disk_probe_consecutive_errors = 0
+        self._disk_probe_next_mono = 0.0
         self._last_disk_free_gib: float | None = None
         self._last_disk_check_mono = 0.0
         self._stop_event = threading.Event()
         self._flush_event = threading.Event()
         self._idle_cond = threading.Condition()
         self._in_flight = 0
+        self._active_producers = 0
         self._drop_lock = threading.Lock()
         self._drop_agg: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+        self._active_gap_episodes: dict[tuple[str, str, str, str], dict[str, str]] = {}
+        self._sampling_lock = threading.Lock()
+        self._sampling_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._closed_sampling_queue: list[dict[str, Any]] = []
         self._marker_lock = threading.Lock()
         self._marker_sessions: dict[str, set[str]] = {}
         self._marker_started_utc = _iso_utc()
+        self._last_marker_heartbeat_mono = time.monotonic()
         self._marker_path: Path | None = None
+        self.marker_error_count = 0
         if not getattr(archive, "read_only", False):
             locks_dir = archive.root_dir / "locks"
             try:
@@ -2243,6 +3239,11 @@ class AsyncArchiveTap:
         self.error_count = 0
         self.last_error: str | None = None
         self.written_count = 0
+        self.persisted_tier1_count = 0
+        self.persisted_tier2_count = 0
+        self.write_failed_tier1_count = 0
+        self.write_failed_tier2_count = 0
+        self.gap_persist_error_count = 0
         self._worker = threading.Thread(target=self._run, name="research-archive-tap", daemon=True)
         self._worker.start()
 
@@ -2263,7 +3264,15 @@ class AsyncArchiveTap:
         try:
             tmp.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
             os.replace(tmp, mp)
-        except OSError:
+            self._last_marker_heartbeat_mono = time.monotonic()
+        except OSError as exc:
+            self.marker_error_count += 1
+            self.last_error = f"MARKER_{type(exc).__name__}"
+            if self.marker_error_count == 1 or self.marker_error_count % 50 == 0:
+                print(
+                    f"Research archive marker write failed ({type(exc).__name__}, errors={self.marker_error_count}).",
+                    file=sys.stderr,
+                )
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
@@ -2284,33 +3293,90 @@ class AsyncArchiveTap:
 
     def set_position_contracts(self, contracts) -> None:
         """Use the last successful position refresh. Does not alter subscriptions."""
-        self._queue.positions = frozenset(contracts)
+        self._queue.positions = frozenset(str(c).strip().upper() for c in contracts if str(c).strip())
+
+    def set_protected_contracts(self, contracts) -> None:
+        """Publish unified archive protection set (positions | pins | exit_watch | immediate)."""
+        self._queue.protected = frozenset(str(c).strip().upper() for c in contracts if str(c).strip())
+
+    def add_protected_contracts(self, contracts) -> None:
+        extra = frozenset(str(c).strip().upper() for c in contracts if str(c).strip())
+        if extra:
+            self._queue.protected = self._queue.protected | extra
 
     @property
     def position_contracts(self) -> frozenset[str]:
         return self._queue.positions
+
+    @property
+    def protected_contracts(self) -> frozenset[str]:
+        return self._queue.positions | self._queue.protected
+
+    def _is_protected_record(self, data: dict[str, Any]) -> bool:
+        dataset = str(data.get("dataset") or "")
+        if dataset not in ("ws_option_quote", "pulse_option_quote"):
+            return False
+        ticker = str(data.get("ticker") or "").upper()
+        meta = data.get("metadata") or {}
+        return (
+            ticker in self._queue.positions
+            or ticker in self._queue.protected
+            or bool(meta.get("exit_observation"))
+            or bool(meta.get("archive_protected"))
+        )
+
+    @staticmethod
+    def _is_flow_withdrawal(data: dict[str, Any]) -> bool:
+        dataset = str(data.get("dataset") or "")
+        if dataset not in ("flow_ws_revision", "pulse_flow_ws"):
+            return False
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return False
+        return bool(payload.get("is_busted") or str(payload.get("revision_status") or "").upper() == "WITHDRAWN")
 
     def _is_disk_guarded(self) -> bool:
         if self.min_free_gib <= 0.0:
             return False
         now_mono = time.monotonic()
         with self._disk_lock:
-            if (
-                self._last_disk_free_gib is None
-                or (now_mono - self._last_disk_check_mono) >= self._disk_check_interval_seconds
-            ):
+            due = (
+                self._last_disk_free_gib is None and now_mono >= self._disk_probe_next_mono
+            ) or (
+                self._last_disk_free_gib is not None
+                and now_mono >= self._disk_probe_next_mono
+                and (now_mono - self._last_disk_check_mono) >= self._disk_check_interval_seconds
+            )
+            if due:
+                self._last_disk_check_mono = now_mono
                 try:
                     usage = self._disk_usage_fn(self.archive.root_dir)
                     free_gib = float(usage.free) / (1024 ** 3)
-                except OSError:
+                except OSError as exc:
+                    self._disk_probe_error_count += 1
+                    self._disk_probe_consecutive_errors += 1
+                    consec = self._disk_probe_consecutive_errors
+                    base = max(self._disk_probe_error_backoff_seconds, self._disk_check_interval_seconds)
+                    backoff = min(300.0, base * (2 ** min(5, consec - 1))) if base > 0 else 0.0
+                    self._disk_probe_next_mono = now_mono + backoff
+                    # Fail-safe on cold-start probe failure or repeated consecutive errors
+                    if self._last_disk_free_gib is None or consec >= self._DISK_PROBE_FAILSAFE_CONSECUTIVE:
+                        self.disk_guard_active = True
+                    if consec == 1 or consec == self._DISK_PROBE_FAILSAFE_CONSECUTIVE or consec % 10 == 0:
+                        print(
+                            f"Research archive disk_usage failed ({type(exc).__name__}, consec={consec}, "
+                            f"guard_active={self.disk_guard_active}, backoff={backoff:.1f}s).",
+                            file=sys.stderr,
+                        )
                     return self.disk_guard_active
+                self._disk_probe_consecutive_errors = 0
+                self._disk_probe_next_mono = now_mono
                 self._last_disk_free_gib = free_gib
-                self._last_disk_check_mono = now_mono
                 if not self.disk_guard_active and free_gib < self.min_free_gib:
                     self.disk_guard_active = True
                     print(
                         f"Research archive DISK_GUARD engaged (free={free_gib:.2f} GiB < {self.min_free_gib:.2f} GiB); "
-                        "pausing non-held bulk stream writes while preserving Tier-2 and held quotes.",
+                        "pausing non-protected bulk stream writes while preserving Tier-2 and protected quotes.",
                         file=sys.stderr,
                     )
                 elif self.disk_guard_active and free_gib >= self.min_free_gib + self._DISK_GUARD_RESUME_HYSTERESIS_GIB:
@@ -2322,40 +3388,141 @@ class AsyncArchiveTap:
             return self.disk_guard_active
 
     def _enqueue(self, kind: str, data: dict[str, Any]) -> bool:
-        if self._stop_event.is_set():
-            return False
-        if kind == "record" and self._is_disk_guarded():
-            dataset = str(data.get("dataset") or "")
-            ticker = str(data.get("ticker") or "")
-            is_held = dataset in ("ws_option_quote", "pulse_option_quote") and ticker in self._queue.positions
-            if dataset in self._DISK_GUARD_BULK_DATASETS and not is_held:
-                self.disk_guard_dropped_count += 1
-                self._note_loss(kind, data, "DISK_GUARD")
+        with self._idle_cond:
+            if self._stop_event.is_set():
                 return False
-        self._track_marker_session(kind, data)
+            self._active_producers += 1
         try:
-            with self._idle_cond:
-                if self._stop_event.is_set():
+            # Track active marker BEFORE DISK_GUARD rejection so crashes still recover the dataset.
+            self._track_marker_session(kind, data)
+            if kind == "record" and self._is_disk_guarded():
+                dataset = str(data.get("dataset") or "")
+                if (
+                    dataset in self._DISK_GUARD_BULK_DATASETS
+                    and not self._is_protected_record(data)
+                    and not self._is_flow_withdrawal(data)
+                ):
+                    with self._disk_lock:
+                        self.disk_guard_dropped_count += 1
+                    self._note_loss(kind, data, "DISK_GUARD")
                     return False
-                self._queue.put_nowait((kind, data))
-                self._in_flight += 1
-            return True
-        except queue.Full:
-            self.dropped_full_count += 1
-            self._note_loss(kind, data, "QUEUE_DROP")
-            return False
-        except Exception as exc:
-            self.error_count += 1
-            self.last_error = str(exc)[:200]
-            return False
+            try:
+                with self._idle_cond:
+                    if self._stop_event.is_set():
+                        return False
+                    self._queue.put_nowait((kind, data))
+                    self._in_flight += 1
+                return True
+            except queue.Full:
+                self.dropped_full_count += 1
+                self._note_loss(kind, data, "QUEUE_DROP")
+                return False
+            except Exception as exc:
+                self.error_count += 1
+                self.last_error = str(exc)[:200]
+                return False
+        finally:
+            with self._idle_cond:
+                self._active_producers -= 1
+                self._idle_cond.notify_all()
 
-    def _note_loss(self, kind, data, reason, *, end=None, count=1, conservative=False):
+    def note_coalesced_quote(
+        self,
+        *,
+        dataset: str,
+        session_date_et: str,
+        ticker: str,
+        event_at_utc: str,
+        received_at_utc: str | None = None,
+        heartbeat_seconds: float = 1.0,
+    ) -> None:
+        with self._idle_cond:
+            if self._stop_event.is_set():
+                return
+            self._active_producers += 1
+        try:
+            tk = str(ticker or "UNKNOWN").upper()
+            sd = str(session_date_et or "UNKNOWN")
+            ds = str(dataset or "")
+            ev_iso = _normalize_utc_iso(event_at_utc)
+            rx_iso = _normalize_utc_iso(received_at_utc) if received_at_utc is not None else ev_iso
+            key = (ds, sd, tk)
+            with self._sampling_lock:
+                cur = self._sampling_agg.get(key)
+                if cur is None:
+                    self._sampling_agg[key] = {
+                        "interval_id": f"coal:{ds}:{sd}:{tk}:{ev_iso}",
+                        "session_date_et": sd,
+                        "dataset": ds,
+                        "ticker": tk,
+                        "sampling_kind": "QUOTE_COALESCE_1S",
+                        "heartbeat_seconds": float(heartbeat_seconds),
+                        "window_start_utc": ev_iso,
+                        "window_end_utc": ev_iso,
+                        "first_observed_utc": rx_iso,
+                        "last_observed_utc": rx_iso,
+                        "suppressed_count": 1,
+                    }
+                else:
+                    if ev_iso < cur["window_start_utc"]:
+                        cur["window_start_utc"] = ev_iso
+                    if ev_iso > cur["window_end_utc"]:
+                        cur["window_end_utc"] = ev_iso
+                    if rx_iso < cur["first_observed_utc"]:
+                        cur["first_observed_utc"] = rx_iso
+                    if rx_iso > cur["last_observed_utc"]:
+                        cur["last_observed_utc"] = rx_iso
+                    cur["suppressed_count"] = int(cur["suppressed_count"]) + 1
+        finally:
+            with self._idle_cond:
+                self._active_producers -= 1
+                self._idle_cond.notify_all()
+
+    def close_coalesced_episode(self, dataset: str, session_date_et: str, ticker: str) -> None:
+        """Enqueue a contract's coalesced episode for async persistence (NEVER blocks quote callback on SQLite)."""
+        key = (str(dataset or ""), str(session_date_et or "UNKNOWN"), str(ticker or "UNKNOWN").upper())
+        with self._sampling_lock:
+            item = self._sampling_agg.pop(key, None)
+            if item is not None:
+                self._closed_sampling_queue.append(item)
+        if item is not None:
+            self._flush_event.set()
+
+    def note_quote_quality_anomaly(
+        self,
+        *,
+        dataset: str,
+        session_date_et: str,
+        ticker: str,
+        gap_kind: str,
+        event_at_utc: str | None = None,
+        received_at_utc: str | None = None,
+        note: str = "",
+    ) -> None:
+        del note
+        ts_now = _iso_utc()
+        self._note_loss(
+            "record",
+            {
+                "dataset": dataset,
+                "session_date_et": session_date_et,
+                "ticker": ticker or "UNKNOWN",
+                "event_at_utc": event_at_utc or received_at_utc or ts_now,
+                "received_at_utc": received_at_utc or ts_now,
+            },
+            gap_kind,
+        )
+
+    def _note_loss(self, kind, data, reason, *, end=None, count=1, conservative=False, first_observed_utc=None):
         key = (str(data.get("dataset") or kind), str(data.get("session_date_et") or "UNKNOWN"),
                str(data.get("ticker") or "UNKNOWN").upper(), reason)
-        stamp = str(data.get("event_at_utc") or data.get("decided_at_utc") or data.get("recorded_at_utc") or _iso_utc())
-        end_stamp = str(end or stamp)
+        raw_stamp = data.get("event_at_utc") or data.get("decided_at_utc") or data.get("recorded_at_utc")
+        stamp = _normalize_utc_iso(raw_stamp)
+        end_stamp = _normalize_utc_iso(end) if end is not None else stamp
         if end_stamp < stamp:
             end_stamp = stamp
+        raw_obs = first_observed_utc or data.get("received_at_utc")
+        obs_stamp = _normalize_utc_iso(raw_obs)
         s_dt = _parse_iso_dt(stamp)
         e_dt = _parse_iso_dt(end_stamp)
         with self._drop_lock:
@@ -2374,14 +3541,26 @@ class AsyncArchiveTap:
                             b["start_utc"] = stamp
                         if end_stamp > b["end_utc"]:
                             b["end_utc"] = end_stamp
+                        if obs_stamp < b["first_observed_utc"]:
+                            b["first_observed_utc"] = obs_stamp
                         merged = True
                         break
             if not merged:
+                ep_gap_id: str | None = None
+                ep = self._active_gap_episodes.get(key)
+                if not conservative and ep is not None and s_dt is not None:
+                    ep_end_dt = _parse_iso_dt(ep["last_end_utc"])
+                    if ep_end_dt is not None and s_dt <= ep_end_dt + timedelta(seconds=self._DROP_COALESCE_SECONDS) and end_stamp >= ep["last_start_utc"]:
+                        ep_gap_id = ep["gap_id"]
+                        ep["last_end_utc"] = max(ep["last_end_utc"], end_stamp)
+                        ep["first_observed_utc"] = min(ep["first_observed_utc"], obs_stamp)
                 if len(buckets) < self._MAX_DISCRETE_DROP_INTERVALS:
                     buckets.append({
                         "count": int(count),
                         "start_utc": stamp,
                         "end_utc": end_stamp,
+                        "first_observed_utc": ep["first_observed_utc"] if (ep_gap_id and ep is not None) else obs_stamp,
+                        "gap_id": ep_gap_id,
                         "conservative": bool(conservative),
                     })
                 else:
@@ -2392,6 +3571,8 @@ class AsyncArchiveTap:
                         b["start_utc"] = stamp
                     if end_stamp > b["end_utc"]:
                         b["end_utc"] = end_stamp
+                    if obs_stamp < b["first_observed_utc"]:
+                        b["first_observed_utc"] = obs_stamp
                     b["conservative"] = True
 
     def _write_failure(self, exc):
@@ -2400,41 +3581,98 @@ class AsyncArchiveTap:
         if self.error_count == 1 or self.error_count % 100 == 0:
             print(f"Research archive degraded ({self.last_error}), errors={self.error_count}", file=sys.stderr)
 
+    def _drain_sampling_intervals(self) -> None:
+        with self._sampling_lock:
+            if not self._closed_sampling_queue and not self._sampling_agg:
+                return
+            closed_items = list(self._closed_sampling_queue)
+            self._closed_sampling_queue.clear()
+            agg_items = list(self._sampling_agg.values())
+            self._sampling_agg.clear()
+        items = closed_items + agg_items
+        try:
+            self.archive.record_sampling_intervals_batch(items)
+        except Exception as exc:
+            self.gap_persist_error_count += 1
+            self._write_failure(exc)
+            with self._sampling_lock:
+                self._closed_sampling_queue = closed_items + self._closed_sampling_queue
+                for it in agg_items:
+                    key = (it["dataset"], it["session_date_et"], it["ticker"])
+                    cur = self._sampling_agg.get(key)
+                    if cur is None:
+                        self._sampling_agg[key] = it
+                    else:
+                        cur["suppressed_count"] = int(cur["suppressed_count"]) + int(it["suppressed_count"])
+                        cur["window_start_utc"] = min(cur["window_start_utc"], it["window_start_utc"])
+                        cur["window_end_utc"] = max(cur["window_end_utc"], it["window_end_utc"])
+                        cur["first_observed_utc"] = min(cur["first_observed_utc"], it["first_observed_utc"])
+                        cur["last_observed_utc"] = max(cur["last_observed_utc"], it["last_observed_utc"])
+
     def _drain_drop_gaps(self) -> None:
         with self._drop_lock:
             if not self._drop_agg:
                 return
             items = list(self._drop_agg.items())
             self._drop_agg.clear()
+        batch: list[dict[str, Any]] = []
+        meta_keys: list[tuple[tuple[str, str, str, str], dict[str, Any]]] = []
         for (ds, sd, tk, reason), intervals in items:
             for info in intervals:
                 notes = f"lost_count={info['count']}"
                 if info.get("conservative"):
                     notes += ";conservative_span=1"
-                try:
-                    self.archive.record_gap(
-                        gap_id=f"{reason.lower()}:{ds}:{sd}:{tk}:{info['start_utc']}",
-                        session_date_et=sd,
-                        dataset=ds,
-                        ticker=tk,
-                        gap_kind=reason,
-                        window_start_utc=info["start_utc"],
-                        window_end_utc=info["end_utc"],
-                        status="OPEN",
-                        notes=notes,
-                        lost_count=int(info["count"]),
-                        accumulate=True,
-                    )
-                except Exception as exc:
-                    self._write_failure(exc)
-                    self._note_loss(
-                        ds,
-                        {"session_date_et": sd, "ticker": tk, "event_at_utc": info["start_utc"]},
-                        reason,
-                        end=info["end_utc"],
-                        count=info["count"],
-                        conservative=bool(info.get("conservative")),
-                    )
+                gid = info.get("gap_id") or f"{reason.lower()}:{ds}:{sd}:{tk}:{info['start_utc']}"
+                entry = {
+                    "gap_id": gid,
+                    "session_date_et": sd,
+                    "dataset": ds,
+                    "ticker": tk,
+                    "gap_kind": reason,
+                    "window_start_utc": info["start_utc"],
+                    "window_end_utc": info["end_utc"],
+                    "status": "OPEN",
+                    "notes": notes,
+                    "lost_count": int(info["count"]),
+                    "accumulate": True,
+                    "first_observed_utc": info.get("first_observed_utc") or _iso_utc(),
+                }
+                batch.append(entry)
+                meta_keys.append(((ds, sd, tk, reason), info))
+        if not batch:
+            return
+        # Honor instance-monkeypatched `record_gap` (used by deterministic time fixtures).
+        use_batch = "record_gap" not in getattr(self.archive, "__dict__", {}) and hasattr(self.archive, "record_gaps_batch")
+        try:
+            if use_batch:
+                self.archive.record_gaps_batch(batch)
+            else:
+                for entry in batch:
+                    # Drop default wall-clock first_observed_utc so monkeypatched `now=` governs visibility.
+                    entry_copy = dict(entry)
+                    entry_copy["first_observed_utc"] = None
+                    self.archive.record_gap(**entry_copy)
+            with self._drop_lock:
+                for key, entry in zip((mk[0] for mk in meta_keys), batch):
+                    self._active_gap_episodes[key] = {
+                        "gap_id": entry["gap_id"],
+                        "last_start_utc": entry["window_start_utc"],
+                        "last_end_utc": entry["window_end_utc"],
+                        "first_observed_utc": entry["first_observed_utc"],
+                    }
+        except Exception as exc:
+            self.gap_persist_error_count += 1
+            self._write_failure(exc)
+            for (ds, sd, tk, reason), info in meta_keys:
+                self._note_loss(
+                    ds,
+                    {"session_date_et": sd, "ticker": tk, "event_at_utc": info["start_utc"]},
+                    reason,
+                    end=info["end_utc"],
+                    count=info["count"],
+                    conservative=bool(info.get("conservative")),
+                    first_observed_utc=info.get("first_observed_utc"),
+                )
 
     def tap_record(
         self,
@@ -2515,17 +3753,27 @@ class AsyncArchiveTap:
     def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
         self._flush_event.set()
+        timed_out = False
         try:
             with self._idle_cond:
-                while self._in_flight > 0:
+                while self._in_flight > 0 or self._active_producers > 0:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
-                        self._drain_drop_gaps()
-                        return False
+                        timed_out = True
+                        break
                     self._idle_cond.wait(timeout=min(0.05, rem))
         finally:
             self._flush_event.clear()
         self._drain_drop_gaps()
+        self._drain_sampling_intervals()
+        if timed_out:
+            return False
+        with self._drop_lock:
+            if self._drop_agg:
+                return False
+        with self._sampling_lock:
+            if self._sampling_agg or self._closed_sampling_queue:
+                return False
         return True
 
     def close(self, timeout: float = 20.0, *, raise_on_timeout: bool = False) -> bool:
@@ -2536,7 +3784,7 @@ class AsyncArchiveTap:
         self._flush_event.set()
         try:
             with self._idle_cond:
-                while self._in_flight > 0 or not self._queue.empty():
+                while self._active_producers > 0 or self._in_flight > 0 or not self._queue.empty():
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
@@ -2550,12 +3798,23 @@ class AsyncArchiveTap:
         join_rem = max(0.05, deadline - time.monotonic())
         self._worker.join(timeout=join_rem)
         self._drain_drop_gaps()
+        self._drain_sampling_intervals()
         with self._idle_cond:
             unflushed = self._in_flight
+            active_prod = self._active_producers
         with self._drop_lock:
             pending_drops = bool(self._drop_agg)
+        with self._sampling_lock:
+            pending_sampling = bool(self._sampling_agg or self._closed_sampling_queue)
         worker_alive = self._worker.is_alive()
-        clean = (not worker_alive) and (unflushed == 0) and self._queue.empty() and (not pending_drops)
+        clean = (
+            (not worker_alive)
+            and (active_prod == 0)
+            and (unflushed == 0)
+            and self._queue.empty()
+            and (not pending_drops)
+            and (not pending_sampling)
+        )
         if clean:
             if self._marker_path is not None:
                 try:
@@ -2574,6 +3833,7 @@ class AsyncArchiveTap:
                     "unflushed_in_flight": unflushed,
                     "worker_alive": worker_alive,
                     "pending_drop_gaps": pending_drops,
+                    "pending_sampling": pending_sampling,
                 },
             )
         print(
@@ -2583,6 +3843,7 @@ class AsyncArchiveTap:
                     "unflushed_in_flight": unflushed,
                     "worker_alive": worker_alive,
                     "pending_drop_gaps": pending_drops,
+                    "pending_sampling": pending_sampling,
                     "timeout_seconds": float(timeout),
                 },
                 ensure_ascii=False,
@@ -2601,6 +3862,7 @@ class AsyncArchiveTap:
                 first = self._queue.get(timeout=self._poll_interval_seconds)
             except queue.Empty:
                 self._drain_drop_gaps()
+                self._drain_sampling_intervals()
                 if self._stop_event.is_set():
                     break
                 continue
@@ -2651,13 +3913,41 @@ class AsyncArchiveTap:
 
             try:
                 if batch_records:
-                    try:
-                        res = self.archive.append_records(batch_records)
-                        self.written_count += res["written_initial"] + res["written_revision"]
-                    except Exception as exc:
-                        self._write_failure(exc)
-                        for data in batch_records:
-                            self._note_loss("record", data, "WRITE_FAILED")
+                    # Isolate Tier-2 decision evidence from Tier-1 bulk stream failures.
+                    tier2_records = [
+                        r for r in batch_records
+                        if str(r.get("dataset") or "") not in HIGH_FREQ_STREAM_DATASETS
+                    ]
+                    tier1_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                    for r in batch_records:
+                        ds = str(r.get("dataset") or "")
+                        if ds in HIGH_FREQ_STREAM_DATASETS:
+                            sd = str(r.get("session_date_et") or "")
+                            tier1_groups.setdefault((ds, sd), []).append(r)
+
+                    if tier2_records:
+                        try:
+                            res2 = self.archive.append_records(tier2_records)
+                            n2 = res2["written_initial"] + res2["written_revision"]
+                            self.written_count += n2
+                            self.persisted_tier2_count += n2
+                        except Exception as exc:
+                            self.write_failed_tier2_count += len(tier2_records)
+                            self._write_failure(exc)
+                            for data in tier2_records:
+                                self._note_loss("record", data, "WRITE_FAILED")
+
+                    for (_ds, _sd), grp in tier1_groups.items():
+                        try:
+                            res1 = self.archive.append_records(grp)
+                            n1 = res1["written_initial"] + res1["written_revision"]
+                            self.written_count += n1
+                            self.persisted_tier1_count += n1
+                        except Exception as exc:
+                            self.write_failed_tier1_count += len(grp)
+                            self._write_failure(exc)
+                            for data in grp:
+                                self._note_loss("record", data, "WRITE_FAILED")
                 for kind, data in other_events:
                     try:
                         if kind == "decision":
@@ -2668,6 +3958,10 @@ class AsyncArchiveTap:
                         self._write_failure(exc)
                         self._note_loss(kind, data, "WRITE_FAILED")
                 self._drain_drop_gaps()
+                self._drain_sampling_intervals()
+                if self._marker_path is not None and (time.monotonic() - self._last_marker_heartbeat_mono) >= 30.0:
+                    with self._marker_lock:
+                        self._write_marker(status="ACTIVE")
             finally:
                 with self._idle_cond:
                     self._in_flight -= len(batch_records) + len(other_events)
@@ -3300,10 +4594,12 @@ def import_local_state_to_archive(
 
 
 def _parse_dates_arg(raw: str | None) -> list[str] | None:
-    if not raw:
+    if raw is None:
         return None
     parts = [p.strip() for p in raw.split(",") if p.strip()]
-    return parts or None
+    if not parts:
+        raise ResearchArchiveError(f"Invalid --dates whitelist (empty): {raw!r}")
+    return parts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3329,8 +4625,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if not (args.inventory or args.import_local or args.recover or args.storage_report or args.prune_session_versions):
         parser.error("Specify at least one of --inventory, --import-local, --recover, --storage-report, or --prune-session-versions")
-    if args.prune_session_versions and not args.before:
-        parser.error("--prune-session-versions requires --before YYYY-MM-DD")
+    if args.prune_session_versions and not (args.before or dates):
+        parser.error("--prune-session-versions requires --before YYYY-MM-DD and/or --dates YYYY-MM-DD,...")
+    if args.prune_session_versions and args.apply and args.no_verify_shards:
+        parser.error("--prune-session-versions --apply forbids --no-verify-shards (SHA-256 verification is mandatory)")
 
     result: dict[str, Any] = {}
     if args.inventory and not (args.import_local or args.recover or args.storage_report or args.prune_session_versions):
@@ -3349,7 +4647,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
-    arch = ResearchArchive(research_path, read_only=bool(args.prune_session_versions and not args.apply and not (args.recover or args.import_local)))
+    if args.prune_session_versions and not (research_path / "index.sqlite3").is_file():
+        raise ResearchArchiveError(f"Refusing to prune session_versions: missing index.sqlite3 at {research_path}")
+
+    prune_ro = bool(args.prune_session_versions and not args.apply and not (args.recover or args.import_local))
+    arch = ResearchArchive(
+        research_path,
+        read_only=prune_ro,
+        require_existing_index=bool(args.prune_session_versions),
+    )
     try:
         if args.recover:
             result["recover"] = arch.recover_orphans()
@@ -3358,19 +4664,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.storage_report:
             result["storage_report"] = arch.storage_report()
         if args.prune_session_versions:
-            if arch.read_only:
-                # dry-run prune only reads index/markers/shards; reopen writable only when --apply
-                result["prune_session_versions"] = _prune_session_versions_readonly_preview(
-                    arch,
-                    before_date_et=args.before,
-                    verify_shards=not args.no_verify_shards,
-                )
-            else:
-                result["prune_session_versions"] = arch.prune_closed_session_versions(
-                    before_date_et=args.before,
-                    dry_run=not args.apply,
-                    verify_shards=not args.no_verify_shards,
-                )
+            result["prune_session_versions"] = arch.prune_closed_session_versions(
+                before_date_et=args.before,
+                dates=dates,
+                dry_run=not args.apply,
+                verify_shards=not args.no_verify_shards,
+            )
         if args.inventory:
             result["inventory"] = inventory_local_state(ws, dates=dates, archive=arch)
     finally:
@@ -3383,94 +4682,19 @@ def main(argv: list[str] | None = None) -> int:
 def _prune_session_versions_readonly_preview(
     arch: ResearchArchive,
     *,
-    before_date_et: str,
+    before_date_et: str | None = None,
+    dates: Sequence[str] | None = None,
     verify_shards: bool = True,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Preview prune candidates strictly read-only without acquiring write locks or touching DB."""
-    cutoff_str = date.fromisoformat(str(before_date_et).strip()).isoformat()
-    active_markers = arch._alive_marker_sessions()
-    candidates: list[str] = []
-    pruned: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    blocked: list[dict[str, Any]] = []
-    reclaimable_bytes = 0
-    if arch.session_versions_dir.is_dir():
-        for db_path in sorted(arch.session_versions_dir.glob("*.sqlite3")):
-            day = db_path.stem
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-                skipped.append({"day": day, "reason": "non_date_filename"})
-                continue
-            if day >= cutoff_str:
-                skipped.append({"day": day, "reason": "on_or_after_cutoff"})
-                continue
-            candidates.append(day)
-            size_bytes = arch._sqlite_family_bytes(db_path)
-            if day in active_markers:
-                blocked.append({"day": day, "reason": "active_tap_marker", "markers": active_markers[day], "bytes": size_bytes})
-                continue
-            writing_cnt = int(
-                arch.conn.execute(
-                    "SELECT COUNT(*) FROM shards WHERE session_date_et = ? AND state = 'WRITING'",
-                    (day,),
-                ).fetchone()[0]
-            )
-            if writing_cnt > 0:
-                blocked.append({"day": day, "reason": "writing_shards_present", "writing_count": writing_cnt, "bytes": size_bytes})
-                continue
-            verified_shards = 0
-            if verify_shards:
-                rows = arch.conn.execute(
-                    """
-                    SELECT shard_id, rel_path, sha256 FROM shards
-                    WHERE session_date_et = ? AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
-                      AND COALESCE(index_mode, 'record') = 'chunk'
-                    """,
-                    (day,),
-                ).fetchall()
-                bad_reason: str | None = None
-                bad_shard: str | None = None
-                for r in rows:
-                    shard_id = str(r[0])
-                    rel_path = str(r[1] or "")
-                    expected_sha = str(r[2] or "").strip()
-                    p = (arch.root_dir / rel_path).resolve()
-                    try:
-                        in_shards = p.is_relative_to((arch.root_dir / "shards").resolve())
-                    except ValueError:
-                        in_shards = False
-                    if not in_shards or not p.is_file():
-                        bad_reason = "missing_shard_file"
-                        bad_shard = shard_id
-                        break
-                    if expected_sha and _file_sha256(p) != expected_sha:
-                        bad_reason = "shard_sha256_mismatch"
-                        bad_shard = shard_id
-                        break
-                    verified_shards += 1
-                if bad_reason is not None:
-                    blocked.append({"day": day, "reason": bad_reason, "shard_id": bad_shard, "bytes": size_bytes})
-                    continue
-            reclaimable_bytes += size_bytes
-            pruned.append({
-                "day": day,
-                "bytes": size_bytes,
-                "mib": round(size_bytes / (1024 ** 2), 2),
-                "verified_shards": verified_shards if verify_shards else None,
-                "deleted": False,
-            })
-    return {
-        "dry_run": True,
-        "before_date_et": cutoff_str,
-        "verify_shards": bool(verify_shards),
-        "candidates": candidates,
-        "pruned": pruned,
-        "skipped": skipped,
-        "blocked": blocked,
-        "reclaimable_bytes": reclaimable_bytes,
-        "reclaimable_gib": round(reclaimable_bytes / (1024 ** 3), 3),
-        "reclaimed_bytes": 0,
-        "reclaimed_gib": 0.0,
-    }
+    """Read-only preview wrapper delegating to the unified fail-closed eligibility engine."""
+    return arch.prune_closed_session_versions(
+        before_date_et=before_date_et,
+        dates=dates,
+        dry_run=True,
+        verify_shards=verify_shards,
+        now=now,
+    )
 
 
 if __name__ == "__main__":

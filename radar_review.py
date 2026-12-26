@@ -163,16 +163,39 @@ def quote_exit(reader, day, trade, trigger, closed):
         session_date_et=day, start_utc=trigger, end_utc=end, cutoff_utc=end
     ):
         return None
-    gap = reader.has_archive_gap_in_window(
-        dataset="ws_option_quote",
-        datasets=("ws_option_quote", "pulse_option_quote", "*"),
-        session_date_et=day,
-        start_utc=trigger,
-        end_utc=end,
-        cutoff_utc=end,
-    )
+    try:
+        gap = reader.has_archive_gap_in_window(
+            dataset="ws_option_quote",
+            datasets=("ws_option_quote", "pulse_option_quote", "*"),
+            session_date_et=day,
+            ticker=sym,
+            start_utc=trigger,
+            end_utc=end,
+            cutoff_utc=end,
+            include_post_cutoff_audit=True,
+        )
+    except TypeError:
+        gap = reader.has_archive_gap_in_window(
+            dataset="ws_option_quote",
+            datasets=("ws_option_quote", "pulse_option_quote", "*"),
+            session_date_et=day,
+            start_utc=trigger,
+            end_utc=end,
+            cutoff_utc=end,
+        )
     if gap is None or gap:
         return None
+    if hasattr(reader, "has_sampling_interval_in_window"):
+        sampled = reader.has_sampling_interval_in_window(
+            dataset="ws_option_quote",
+            session_date_et=day,
+            ticker=sym,
+            start_utc=trigger,
+            end_utc=end,
+            cutoff_utc=end,
+        )
+        if sampled is None or sampled is True:
+            return None
     records = reader.query_records(
         dataset="ws_option_quote",
         session_date_et=day,
@@ -181,8 +204,12 @@ def quote_exit(reader, day, trade, trigger, closed):
         end_utc=end,
         cutoff_utc=end,
         latest_only=False,
+        include_withdrawn=True,
     )
     if reader.shard_errors:
+        return None
+    from trade_review_data import envelope_coalescing_overlaps_window
+    if any(envelope_coalescing_overlaps_window(r, trigger, end) for r in records):
         return None
     candidates = [
         r for r in records if utc(r["event_at_utc"]) > trigger and utc(r["received_at_utc"]) < closed
@@ -191,6 +218,8 @@ def quote_exit(reader, day, trade, trigger, closed):
         return None
     first = min(candidates, key=lambda r: utc(r["received_at_utc"]))
     p = first["payload"]
+    if p.get("is_busted") or str(p.get("revision_status") or "").upper() == "WITHDRAWN":
+        return None
     if first.get("version", 1) != 1 or any(
         utc(p[k]) > utc(first["received_at_utc"])
         for k in ("revision_at", "revised_at", "available_at")

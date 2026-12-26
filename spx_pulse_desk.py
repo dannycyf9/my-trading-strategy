@@ -596,6 +596,8 @@ class PulseDeskService:
         self.now_fn = now_fn
         self.archive_tap = archive_tap
         self._quote_archive_filter = ra.OptionQuoteArchiveFilter(heartbeat_seconds=quote_archive_heartbeat_seconds)
+        self._local_protected_ttl: dict[str, float] = {}
+        self._t3_open_symbol: str | None = None
         self.tail_observer = tail_observer
         self.radar = None
         self.forecast_root = ra.DEFAULT_RESEARCH_DIR
@@ -2117,6 +2119,75 @@ class PulseDeskService:
                     metadata={"source": "spx_pulse_desk.ingest_index_price"},
                 )
 
+    def _register_immediate_protection(self, symbol: str, *, ttl_seconds: float = 60.0) -> None:
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return
+        exp = time.monotonic() + max(1.0, float(ttl_seconds))
+        with self._lock:
+            ttl_map = getattr(self, "_local_protected_ttl", None)
+            if ttl_map is None:
+                ttl_map = {}
+                self._local_protected_ttl = ttl_map
+            if exp > ttl_map.get(sym, 0.0):
+                ttl_map[sym] = exp
+        ws_mgr = getattr(self, "ws_manager", None)
+        prot_fn = getattr(ws_mgr, "protect_contracts_immediately", None)
+        if callable(prot_fn):
+            prot_fn([sym], ttl_seconds=ttl_seconds)
+        add_prot = getattr(self.archive_tap, "add_protected_contracts", None)
+        if callable(add_prot):
+            add_prot({sym})
+
+    def _all_protected_contracts_locked(self) -> frozenset[str]:
+        out: set[str] = set()
+        tap = self.archive_tap
+        if tap is not None:
+            for attr in ("protected_contracts", "position_contracts"):
+                raw = getattr(tap, attr, frozenset())
+                if isinstance(raw, (set, frozenset, list, tuple)):
+                    out.update(str(s).strip().upper() for s in raw if str(s).strip())
+        ws_mgr = getattr(self, "ws_manager", None)
+        if ws_mgr is not None:
+            ws_prot = getattr(ws_mgr, "archive_protected_contracts", None)
+            if isinstance(ws_prot, (set, frozenset, list, tuple)):
+                out.update(str(s).strip().upper() for s in ws_prot if str(s).strip())
+        ttl_map = getattr(self, "_local_protected_ttl", None)
+        if ttl_map:
+            now_mono = time.monotonic()
+            expired = [k for k, exp in ttl_map.items() if exp <= now_mono]
+            for k in expired:
+                del ttl_map[k]
+            out.update(ttl_map.keys())
+        open_sym = getattr(self, "_t3_open_symbol", None)
+        if open_sym:
+            out.add(str(open_sym).strip().upper())
+        return frozenset(out)
+
+    def _note_pulse_quote_anomaly(
+        self,
+        *,
+        session_date_et: str,
+        symbol: str,
+        gap_kind: str,
+        event_dt: datetime | None,
+        received_dt: datetime,
+        note: str,
+    ) -> None:
+        if self.archive_tap is None:
+            return
+        note_anom = getattr(self.archive_tap, "note_quote_quality_anomaly", None)
+        if callable(note_anom):
+            note_anom(
+                dataset="pulse_option_quote",
+                session_date_et=session_date_et,
+                ticker=symbol or "UNKNOWN",
+                gap_kind=gap_kind,
+                event_at_utc=(event_dt or received_dt).astimezone(timezone.utc).isoformat(),
+                received_at_utc=received_dt.astimezone(timezone.utc).isoformat(),
+                note=note,
+            )
+
     def ingest_option_quote(
         self,
         quote_row: dict[str, Any],
@@ -2138,11 +2209,21 @@ class PulseDeskService:
         want_exp = nearest_option_expiration(live_sess, "SPX" if is_spx_opt else self.ticker)
         if exp != want_exp:
             return
+        ref_now = now_utc or datetime.now(timezone.utc)
         q_dt = _parse_ts(quote_row.get("quoted_at") or quote_row.get("as_of") or quote_row.get("timestamp"))
         if q_dt is None:
+            if is_spx_opt:
+                self._note_pulse_quote_anomaly(
+                    session_date_et=live_sess, symbol=sym, gap_kind="INVALID_QUOTE_SKIPPED",
+                    event_dt=None, received_dt=ref_now, note="missing_quoted_at",
+                )
             return
-        ref_now = now_utc or datetime.now(timezone.utc)
         if q_dt > ref_now + timedelta(seconds=5) or q_dt.astimezone(ET).date().isoformat() != live_sess:
+            if is_spx_opt:
+                self._note_pulse_quote_anomaly(
+                    session_date_et=live_sess, symbol=sym, gap_kind="INVALID_QUOTE_SKIPPED",
+                    event_dt=q_dt, received_dt=ref_now, note="future_or_wrong_session",
+                )
             return
         bid = quote_row.get("bid_usd") if quote_row.get("bid_usd") is not None else quote_row.get("bid")
         ask = quote_row.get("ask_usd") if quote_row.get("ask_usd") is not None else quote_row.get("ask")
@@ -2150,16 +2231,47 @@ class PulseDeskService:
             bid_f = float(bid) if bid is not None else 0.0
             ask_f = float(ask) if ask is not None else 0.0
         except (TypeError, ValueError):
+            if is_spx_opt:
+                self._note_pulse_quote_anomaly(
+                    session_date_et=live_sess, symbol=sym, gap_kind="INVALID_QUOTE_SKIPPED",
+                    event_dt=q_dt, received_dt=ref_now, note="non_numeric_price",
+                )
             return
         bsz = quote_row.get("bid_size")
         asz = quote_row.get("ask_size")
+
+        def _safe_int_size(val: Any) -> tuple[int | None, bool]:
+            if val is None:
+                return None, True
+            if isinstance(val, bool):
+                return None, False
+            try:
+                fv = float(val)
+            except (TypeError, ValueError, OverflowError):
+                return None, False
+            if not math.isfinite(fv):
+                return None, False
+            return int(fv), True
+
+        bsz_i, bsz_ok = _safe_int_size(bsz)
+        asz_i, asz_ok = _safe_int_size(asz)
+        if is_spx_opt and (not bsz_ok or not asz_ok):
+            self._note_pulse_quote_anomaly(
+                session_date_et=live_sess, symbol=sym, gap_kind="INVALID_SIZE_VALUE",
+                event_dt=q_dt, received_dt=ref_now, note="non_finite_or_bool_size",
+            )
         with self._lock:
             prev = self.quotes_by_symbol.get(sym)
             if prev is not None:
                 prev_dt = _parse_ts(prev.get("quoted_at"))
                 if prev_dt is not None and q_dt < prev_dt:
+                    if is_spx_opt:
+                        self._note_pulse_quote_anomaly(
+                            session_date_et=live_sess, symbol=sym, gap_kind="OUT_OF_ORDER_QUOTE_SKIPPED",
+                            event_dt=q_dt, received_dt=ref_now, note="out_of_order_vs_live_state",
+                        )
                     return
-            self.quotes_by_symbol[sym] = {
+            live_entry = {
                 "exit_live": (self.mode == "LIVE" and is_spx_opt
                               and not isinstance(bid, bool) and not isinstance(ask, bool)),
                 "symbol": sym,
@@ -2169,32 +2281,90 @@ class PulseDeskService:
                 "ask": ask_f,
                 "quoted_at": q_dt.isoformat(),
                 "received_at": ref_now.isoformat(),
-                "bid_size": int(bsz) if isinstance(bsz, (int, float)) and not isinstance(bsz, bool) else None,
-                "ask_size": int(asz) if isinstance(asz, (int, float)) and not isinstance(asz, bool) else None,
+                "bid_size": bsz_i,
+                "ask_size": asz_i,
             }
+            self.quotes_by_symbol[sym] = live_entry
             if self.archive_tap is not None and is_spx_opt:
-                tap_pos_raw = getattr(self.archive_tap, "position_contracts", frozenset())
-                tap_pos = tap_pos_raw if isinstance(tap_pos_raw, (set, frozenset, list, tuple)) else frozenset()
-                state_sig = (bool(self.quotes_by_symbol[sym].get("exit_live")),)
-                if self._quote_archive_filter.should_archive(
+                protected_syms = self._all_protected_contracts_locked()
+                bypass = sym in protected_syms
+                q_mode = str(quote_row.get("quote_mode") or quote_row.get("mode") or "unknown").strip().lower()
+                ws_epoch = getattr(self.ws_manager, "market_epoch", 0)
+                if not isinstance(ws_epoch, int):
+                    ws_epoch = 0
+                state_sig = (
+                    bool(live_entry.get("exit_live")),
+                    self.mode,
+                    q_mode,
+                    quote_row.get("confirmed"),
+                    quote_row.get("is_busted"),
+                    quote_row.get("revision_status"),
+                    quote_row.get("revision_at"),
+                    quote_row.get("revised_at"),
+                    quote_row.get("available_at"),
+                )
+                decision = self._quote_archive_filter.evaluate(
                     dataset="pulse_option_quote",
                     symbol=sym,
-                    bid=bid_f,
-                    ask=ask_f,
+                    bid=bid,
+                    ask=ask,
+                    bid_size=bsz,
+                    ask_size=asz,
                     state_sig=state_sig,
                     event_dt=q_dt,
-                    bypass=(sym in tap_pos),
-                ):
+                    received_dt=ref_now,
+                    epoch=(live_sess, self.mode, ws_epoch),
+                    bypass=bypass,
+                )
+                ev_iso = q_dt.astimezone(timezone.utc).isoformat()
+                rx_iso = ref_now.astimezone(timezone.utc).isoformat()
+                if decision["archive"]:
+                    if bypass and decision.get("transition_from_coalesced"):
+                        close_ep = getattr(self.archive_tap, "close_coalesced_episode", None)
+                        if callable(close_ep):
+                            close_ep("pulse_option_quote", live_sess, sym)
+                    # Preserve full revision/withdrawal/confirmation fields in archive payload (R2-01).
+                    archive_payload = dict(live_entry)
+                    archive_payload["quote_mode"] = q_mode
+                    for fld in ("confirmed", "is_busted", "revision_status", "revision_at", "revised_at", "available_at"):
+                        if quote_row.get(fld) is not None:
+                            archive_payload[fld] = quote_row[fld]
+                    meta: dict[str, Any] = {
+                        "source": "spx_pulse_desk.ingest_option_quote",
+                        "archive_completeness": decision["completeness"],
+                        "coalescing_policy": decision["coalescing_policy"],
+                        "archive_protected": bool(bypass),
+                    }
+                    if decision["completeness"] == "COALESCED":
+                        meta["coalesce_heartbeat_s"] = decision["heartbeat_seconds"]
+                    if decision.get("coalesced_prior_count"):
+                        meta["coalesced_prior_count"] = decision["coalesced_prior_count"]
+                        meta["coalesced_prior_start_utc"] = decision["coalesced_prior_start_utc"]
+                        meta["coalesced_prior_end_utc"] = decision["coalesced_prior_end_utc"]
+                        if decision.get("coalesced_prior_rx_start_utc"):
+                            meta["coalesced_prior_rx_start_utc"] = decision["coalesced_prior_rx_start_utc"]
+                            meta["coalesced_prior_rx_end_utc"] = decision["coalesced_prior_rx_end_utc"]
                     self.archive_tap.tap_record(
-                        record_key=f"pulse_option_quote:{sym}:{q_dt.astimezone(timezone.utc).isoformat()}",
+                        record_key=f"pulse_option_quote:{sym}:{ev_iso}",
                         dataset="pulse_option_quote",
                         session_date_et=live_sess,
                         ticker=sym,
-                        event_at_utc=q_dt.astimezone(timezone.utc).isoformat(),
-                        received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
-                        payload=self.quotes_by_symbol[sym],
-                        metadata={"source": "spx_pulse_desk.ingest_option_quote"},
+                        event_at_utc=ev_iso,
+                        received_at_utc=rx_iso,
+                        payload=archive_payload,
+                        metadata=meta,
                     )
+                else:
+                    note_coal = getattr(self.archive_tap, "note_coalesced_quote", None)
+                    if callable(note_coal):
+                        note_coal(
+                            dataset="pulse_option_quote",
+                            session_date_et=live_sess,
+                            ticker=sym,
+                            event_at_utc=ev_iso,
+                            received_at_utc=rx_iso,
+                            heartbeat_seconds=decision["heartbeat_seconds"],
+                        )
 
     @staticmethod
     def _replace_flow_head_in(flow_heads, pending, cached_orders, recent_tape, key, rank, trade=None):
@@ -3130,6 +3300,10 @@ class PulseDeskService:
                         print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": "post-fetch spot/bar/micro stale"}, ensure_ascii=False), flush=True)
                         res["_lab_skip"] = "stale spot/bar"
                         return None
+            # Protect candidate contract BEFORE opening to close the 0-5s pre-refresh window.
+            cand_sym = str((quote or {}).get("contract_symbol") or (quote or {}).get("symbol") or "").strip().upper()
+            if cand_sym:
+                self._register_immediate_protection(cand_sym, ttl_seconds=60.0)
             opened = self.t3_book.open_from_signal(
                 res,
                 quote,
@@ -3138,6 +3312,9 @@ class PulseDeskService:
                 ticker="SPX",
                 atr_5m=self._current_atr_5m(),
             )
+            self._t3_open_symbol = str(opened.get("contract_symbol") or "").strip().upper() or None
+            if self._t3_open_symbol:
+                self._register_immediate_protection(self._t3_open_symbol, ttl_seconds=60.0)
         except (PulseT3BookError, ValueError, KeyError, TypeError) as exc:
             print(json.dumps({"status": "T3_SHADOW_SKIPPED", "reason": str(exc)}, ensure_ascii=False), flush=True)
             res["_lab_skip"] = str(exc)[:120]
@@ -3218,6 +3395,10 @@ class PulseDeskService:
             return None
         status = ev.get("status")
         if status == "SHADOW_CLOSE":
+            self._t3_open_symbol = None
+            closed_sym = str(ev.get("contract_symbol") or "").strip().upper()
+            if closed_sym:
+                self._register_immediate_protection(closed_sym, ttl_seconds=1815.0)
             print(json.dumps(ev, ensure_ascii=False), flush=True)
             if self.enable_discord:
                 pnl = float(ev["realized_pnl_usd"])
