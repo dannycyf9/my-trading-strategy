@@ -243,3 +243,103 @@ class FlowEvidenceTests(unittest.TestCase):
         self.assertFalse(result["flow_contour"]["promotion_ready"])
         self.assertNotIn("synthetic", Path(result["md_path"]).read_text())
         self.assertIn("flow_spread", result)
+
+    def test_generated_at_only_snapshot_resolves_exact(self):
+        """Real 12/24 shared_heatmap_cache payloads provide data.generated_at without data.bucket_at."""
+        gen_only = json.loads(json.dumps(self.payload))
+        bucket = gen_only["data"].pop("bucket_at")
+        gen_only["data"]["generated_at"] = bucket
+        self.payload = gen_only
+        self.scan()
+        self.close_trades()
+        rep = self.report()
+        self.assertEqual(rep["blocked"], {})
+        self.assertEqual(rep["snapshot_audit"]["exact"], 1)
+
+    def test_missing_bucket_and_generated_at_logs_error_and_returns_none(self):
+        import io
+        from contextlib import redirect_stderr
+        bad = {"data": {"ticker": "NVDA", "cells": []}}
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            ref = flow_evidence.snapshot(
+                self.tap, "NVDA", DAY, bad, ("flow_monitor", OPEN, False), OPEN
+            )
+        self.assertIsNone(ref)
+        self.assertIn("FLOW_EVIDENCE_SNAPSHOT_ERROR", buf.getvalue())
+        self.assertIn("heatmap_missing_bucket_at", buf.getvalue())
+
+    def test_reader_passes_storage_format_to_read_chunk_envelopes(self):
+        self.scan()
+        self.close_trades()
+        real_read = ra.read_chunk_envelopes
+        seen_formats = []
+        def spy(path, storage_format=None, **kwargs):
+            seen_formats.append(storage_format)
+            return real_read(path, storage_format=storage_format, **kwargs)
+        with patch.object(ra, "read_chunk_envelopes", side_effect=spy):
+            rep = self.report()
+        self.assertEqual(rep["snapshot_audit"]["exact"], 1)
+        self.assertTrue(seen_formats)
+        self.assertTrue(all(fmt for fmt in seen_formats))
+
+    def test_review_reports_isolate_known_prior_versions_and_block_overlap_or_unknown(self):
+        import flow_spread_review as spread
+        import flow_o2_review as o2
+        from flow_strategy import STRATEGY_VERSION
+        self.scan()
+        self.close_trades()
+        # Add a non-overlapping known prior version row (closed before target opened on DAY)
+        with self.book.db as db:
+            db.execute(
+                """INSERT INTO positions SELECT
+                    'FLOW-PRIOR-12', ledger, status, ?, 'agg-prior', ticker,
+                    'NVDA261231C00115000', expiration, right, strike_usd, dte_at_open,
+                    flow_side, flow_premium_usd, flow_avg_price_usd, quantity,
+                    entry_ask_usd, entry_bid_usd, peak_bid_usd, stop_hits, trailing_armed,
+                    gex_ok, gex_structure, gex_dom_sign, gex_dom_side, gex_path_density,
+                    gex_score, gex_label, anchor_permission, anchor_room_pct,
+                    f1_below_avg, f1_gap_pct, reject_reason,
+                    '2026-12-17T09:40:00-05:00', '2026-12-17T09:40:00-05:00', '2026-12-17T09:45:00-05:00',
+                    entry_fee_usd, exit_fee_usd,
+                    '2026-12-17T09:45:00-05:00', '2026-12-17T09:45:00-05:00',
+                    exit_bid_usd, exit_reason, net_pnl_usd, roi_pct,
+                    has_sweep, conviction_tier, vol_oi_ratio, 'flow-gex-ict-1.2', 1, ict_enabled
+                FROM positions WHERE ledger='MAIN' LIMIT 1""",
+                (DAY,),
+            )
+        close_dt = OPEN + timedelta(hours=8)
+        rep_c = self.report()
+        self.assertEqual(rep_c["blocked"], {})
+        self.assertEqual(rep_c["other_versions"], {"flow-gex-ict-1.2": 1})
+        self.assertEqual(rep_c["checked"], 1)
+        self.assertIn("已按版本隔离其余已知版本记录", contour.render(rep_c))
+
+        rep_s = spread.build_report(self.root, DAY, now=close_dt)
+        self.assertEqual(rep_s["blocked"], {})
+        self.assertEqual(rep_s["other_versions"], {"flow-gex-ict-1.2": 1})
+        self.assertEqual(rep_s["checked"], 1)
+        self.assertIn("已按版本隔离其余已知版本记录", spread.render(rep_s))
+
+        # Unknown version still blocks fail-closed
+        with self.book.db as db:
+            db.execute("UPDATE positions SET strategy_version='unknown-9.9' WHERE position_id='FLOW-PRIOR-12'")
+        self.assertEqual(self.report()["blocked"], {"unverified_version": 1})
+        self.assertEqual(spread.build_report(self.root, DAY, now=close_dt)["blocked"], {"unverified_version": 1})
+
+        # Prior version overlapping target window blocks with prior_version_carry_in
+        with self.book.db as db:
+            db.execute(
+                "UPDATE positions SET strategy_version='flow-gex-ict-1.2', "
+                "closed_at=? WHERE position_id='FLOW-PRIOR-12'",
+                ((OPEN + timedelta(minutes=1)).isoformat(),),
+            )
+        self.assertEqual(self.report()["blocked"], {"prior_version_carry_in": 1})
+        self.assertEqual(spread.build_report(self.root, DAY, now=close_dt)["blocked"], {"prior_version_carry_in": 1})
+
+        # flow_o2_review honors explicit strategy_version
+        o2_rep = o2.paired_report(self.root, close_dt.isoformat(), strategy_version="flow-gex-ict-1.2")
+        self.assertEqual(o2_rep["strategy_version"], "flow-gex-ict-1.2")
+        self.assertEqual(o2_rep["closed_main"], 1)
+        self.assertEqual(o2_rep["other_version_skipped"], 1)
+        self.assertNotEqual(o2_rep["strategy_version"], STRATEGY_VERSION)

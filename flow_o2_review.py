@@ -35,10 +35,11 @@ def positive(value):
     return value
 
 
-def replay_pair(row, observations, *, legacy=False):
+def replay_pair(row, observations, *, legacy=False, target_version=None):
     """Both arms are identical until B exercises the extra exit. Keep following A."""
     if not observations:
         raise ValueError("NO_MARK_PATH")
+    expected_version = target_version or (LEGACY_STRATEGY_VERSION if legacy else STRATEGY_VERSION)
     cfg = FlowConfig()
     expected = json.loads(json.dumps(asdict(cfg)))
     opened, closed = instant(row["opened_at"]), instant(row["closed_at"])
@@ -64,7 +65,7 @@ def replay_pair(row, observations, *, legacy=False):
         data = env["payload"]
         checked, stamp = instant(env["received_at_utc"]), instant(env["event_at_utc"])
         if (env["metadata"].get("schema") != (1 if legacy else 2)
-                or data["strategy"] != (LEGACY_STRATEGY_VERSION if legacy else STRATEGY_VERSION)
+                or data["strategy"] != expected_version
                 or data["config"] != expected or data["position_id"] != row["position_id"]
                 or data["contract_symbol"] != row["contract_symbol"]):
             raise ValueError("CONFIG_OR_ID_MISMATCH")
@@ -143,6 +144,7 @@ def paired_report(
     as_of,
     *,
     legacy=False,
+    strategy_version=None,
     position_ids=None,
     session_date_et=None,
     include_per_position_excluded=False,
@@ -151,7 +153,7 @@ def paired_report(
     """Use only closed MAIN rows and evidence visible as of the explicit cutoff."""
     cutoff = instant(as_of)
     root = Path(state_dir)
-    target = LEGACY_STRATEGY_VERSION if legacy else STRATEGY_VERSION
+    target = strategy_version or (LEGACY_STRATEGY_VERSION if legacy else STRATEGY_VERSION)
     want_ids = set(position_ids) if position_ids is not None else None
     rows, missing, skipped = [], Counter(), 0
     per_position_excluded: dict[str, str] = {}
@@ -213,7 +215,7 @@ def paired_report(
                 raise ValueError(archive_error)
             if row["position_id"] in invalid_paths:
                 raise ValueError("INVALID_OBSERVATION_TIME")
-            pair = replay_pair(row, paths[row["position_id"]], legacy=legacy)
+            pair = replay_pair(row, paths[row["position_id"]], legacy=legacy, target_version=target)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
             reason_code = str(exc)
             missing[reason_code] += 1
@@ -246,8 +248,13 @@ def main():
     parser.add_argument("--state-dir", type=Path, default=Path("state"))
     parser.add_argument("--as-of", required=True, help="ISO-8601 with UTC offset")
     parser.add_argument("--legacy", action="store_true", help="replay only pre-ICT v1 observations")
+    parser.add_argument("--strategy-version", default=None, help="explicit strategy version to replay (e.g. flow-gex-ict-1.2)")
     args = parser.parse_args()
-    print(json.dumps(paired_report(args.state_dir, args.as_of, legacy=args.legacy), indent=2, allow_nan=False))
+    print(json.dumps(
+        paired_report(args.state_dir, args.as_of, legacy=args.legacy, strategy_version=args.strategy_version),
+        indent=2,
+        allow_nan=False,
+    ))
 
 
 if __name__ == "__main__":

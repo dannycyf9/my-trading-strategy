@@ -12,7 +12,7 @@ import sqlite3
 from bar_history import session_bounds
 import flow_entry_review as entry
 from flow_paper import DAILY_LOSS_LIMIT_USD, MAX_DAILY_MAIN, MAX_OPEN_MAIN
-from flow_strategy import parse_occ_symbol
+from flow_strategy import KNOWN_STRATEGY_VERSIONS, parse_occ_symbol
 from optimization_eval import SLEEVE, RESERVE, matched_control
 from strategy_lab import costs
 
@@ -177,14 +177,16 @@ def compare(rows):
     return result
 
 
-def build_report(state_dir, date_et, *, now=None):
+def build_report(state_dir, date_et, *, now=None, strategy_version=None):
+    target_version = strategy_version or entry.STRATEGY_VERSION
     day = date.fromisoformat(date_et)
     now = now or datetime.now(entry.ET)
     if now.utcoffset() is None or day > now.astimezone(entry.ET).date() or day.isoformat() != date_et:
         raise ValueError("invalid cutoff")
     until = datetime.combine(day + timedelta(days=1), time.min, entry.ET)
     uri = (Path(state_dir)/"flow_book.sqlite3").resolve().as_uri() + "?mode=ro"
-    rows, blocked = [], Counter()
+    rows, blocked, other_versions = [], Counter(), Counter()
+    other_spans = []
     outside = 0
     start = datetime.combine(entry.FORWARD, time.min, entry.ET)
     cutoff = min(now, until-timedelta(microseconds=1))
@@ -201,8 +203,13 @@ def build_report(state_dir, date_et, *, now=None):
                 if cutoff >= start and (not closed or closed >= start):
                     blocked["carry_in"] += 1
                 continue
-            if raw.get("strategy_version") != entry.STRATEGY_VERSION:
-                blocked["unverified_version"] += 1
+            ver = raw.get("strategy_version")
+            if ver != target_version:
+                if ver in KNOWN_STRATEGY_VERSIONS:
+                    other_versions[ver] += 1
+                    other_spans.append((opened, entry._instant(raw["closed_at"]), raw.get("status")))
+                else:
+                    blocked["unverified_version"] += 1
                 continue
             if not raw["position_id"]:
                 blocked["missing_id"] += 1
@@ -211,8 +218,15 @@ def build_report(state_dir, date_et, *, now=None):
                 rows.append(review_row(raw, cutoff))
             except ValueError as exc:
                 blocked[str(exc)] += 1
-    report = dict(experiment=VERSION, date_et=date_et, strategy_version=entry.STRATEGY_VERSION,
+    if rows and other_spans:
+        min_target_open = min(r["opened"] for r in rows)
+        for o_opened, o_closed, o_status in other_spans:
+            if (o_status != "CLOSED" or o_closed is None or o_closed > cutoff
+                    or o_closed >= min_target_open or (o_opened is not None and o_opened >= min_target_open)):
+                blocked["prior_version_carry_in"] += 1
+    report = dict(experiment=VERSION, date_et=date_et, strategy_version=target_version,
                   promotion_ready=False, status="INSUFFICIENT", blocked=dict(blocked),
+                  other_versions=dict(other_versions),
                   from_et=entry.FORWARD.isoformat(), before_window=outside,
                   checked=len(rows), over_5s=sum(r["slow"] for r in rows),
                   overnight=sum(r["opened"].date()!=r["closed"].date() for r in rows))
@@ -227,6 +241,8 @@ def render(report):
     lines = [f'{VERSION} · {report["strategy_version"]} · 仅历史诊断，不参与晋级。',
              f'沿用 {report["from_et"]} ET 起的观察窗口。研究本金 ${SLEEVE:,}，保留 ${RESERVE:,}。核验 {report["checked"]} 笔。'
              f'报价超过 5 秒 {report["over_5s"]} 笔，跨日 {report["overnight"]} 笔。']
+    if report.get("other_versions"):
+        lines.append(f'已按版本隔离其余已知版本记录：{report["other_versions"]}（不混入当前版本统计）。')
     if report["status"] != "EXPLORATORY":
         lines.append(f'证据不足，暂不比较。阻断 {report["blocked"]}，资金路径异常 {report.get("invalid_paths", [])}。')
         return "\n\n".join(lines)
@@ -257,7 +273,8 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--date", required=True)
     cli.add_argument("--state-dir", type=Path, default=entry.ROOT/"state")
+    cli.add_argument("--strategy-version", default=None)
     cli.add_argument("--json", action="store_true")
     args = cli.parse_args()
-    report = build_report(args.state_dir, args.date)
+    report = build_report(args.state_dir, args.date, strategy_version=args.strategy_version)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False) if args.json else render(report))

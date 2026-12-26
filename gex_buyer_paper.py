@@ -478,6 +478,8 @@ class GexBuyerBook:
                     "stop_confirm_hits": pos.stop_confirm_hits,
                     "spot_stop_hits": pos.spot_stop_hits,
                     "hold_reason": reason,
+                    "bid_usd": bid,
+                    "ask_usd": ask,
                     "spot_verified": spot_advanced,
                 })
                 continue

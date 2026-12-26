@@ -236,7 +236,7 @@ Discord 消息中的 `shadow_open`、`shadow_close` 明确标记为“本地模�
 
 ## Discord 通知
 
-`discord_notifier.py` 支持多频道路由（未单独配置时自动回退到 `DISCORD_SPX_WEBHOOK_URL`）：
+`discord_notifier.py` 支持多频道路由（未单独配置时自动回退到 `DISCORD_SPX_WEBHOOK_URL` 并在 `stderr` 记录显式告警；`deliver(..., strict_channel=True)` 与 `tail` 频道严禁回退，且 `deliver()` 内已使用 `BEGIN IMMEDIATE` 防并发重复投递）：
 
 - `DISCORD_SPX_WEBHOOK_URL`：`#spx日内垂直交易`（`signal` / `shadow_open` / `shadow_close`）
 - `DISCORD_OPS_WEBHOOK_URL`：`#系统监控与报错`（`ops` 启动/休市通知、`fault` 报错告警）
@@ -436,7 +436,9 @@ python3 -B -m unittest tests.test_flow_entry_review tests.test_daily_rsi_review
 ```bash
 python3 -B flow_spread_review.py --date 2026-12-22
 python3 -B flow_spread_review.py --date 2026-12-22 --json
+python3 -B flow_spread_review.py --date 2026-12-22 --strategy-version flow-gex-ict-1.2
 python3 -B flow_contour_review.py --date 2026-12-23 --include-f1-shadow
+python3 -B flow_contour_review.py --date 2026-12-23 --strategy-version flow-gex-ict-1.2 --include-f1-shadow
 python3 -B flow_contour_review.py --date 2026-12-23 --json
 python3 -B strategy_lab.py --date 2026-12-22 --exit-coverage
 python3 -B -m unittest tests.test_flow_evidence tests.test_daily_rsi_review tests.test_flow_contour_review tests.test_flow_entry_review tests.test_flow_engine tests.test_flow_ict tests.test_optimization tests.test_research_archive tests.test_research_replay_safety tests.test_strategy_lab
@@ -444,7 +446,7 @@ python3 -B -m unittest tests.test_flow_evidence tests.test_daily_rsi_review test
 
 - **每日自动复盘**。现有 20:00 ET 的 `--run-rsi-review` 任务将 `flow-contour-v2.2` 写入本机 `knowledge_hub/rsi_reviews/YYYY-MM-DD.md` 第八节及同名 JSON 的 `flow_contour`。默认包含独立 F1 副表、五臂累计结果、当日入选开仓笔数及按平仓日计算的净额和压力净额。组件异常只标记本节 `UNAVAILABLE`。不新增定时任务、行情请求或通知，不写提案，不进入分享站。
 - `flow_contour_review.py` 只做 Stage 1 历史诊断，固定 `promotion_ready=False`。沿用 2026-12-17 ET 起的 Flow MAIN 账本和价差报告的可负担基线。两报告共用开平仓校验与资金重放。OCC 合约代码须与标的、到期日、方向和行权价一致，平仓 Bid 须为正。每次平仓后各臂权益低于 $1,000 即判路径无效。仅在 `status=EXPLORATORY` 时解读历史模拟结果。
-- **新记录的精确绑定**。启用现有研究归档时，`flow_monitor.py` 通过 `flow_evidence.py` 被动保存实际取得的完整 Heatmap（`flow_heatmap_5m`）和 MAIN、F1 的开平仓凭证（`flow_entry_evidence`、`flow_exit_evidence`）。记录来源、桶起点、内容指纹、Flow 首次取得该份快照的时间、GEX 判断时间、合约、报价时间、各批次接收时间和账本决策时间。内存命中保留原接收时间。共享读取时间只证明 Flow 在该时刻读到了输入。沿用 `--no-research-archive` 和 `--research-archive-dir`，每日复盘默认读取状态目录下的 `research/`。
+- **新记录的精确绑定**。启用现有研究归档时，`flow_monitor.py` 通过 `flow_evidence.py` 被动保存实际取得的完整 Heatmap（`flow_heatmap_5m`）和 MAIN、F1 的开平仓凭证（`flow_entry_evidence`、`flow_exit_evidence`）。快照时间优先取 `data.bucket_at`，缺省回退 `data.generated_at`（与 `flow_strategy.py` 一致，两者均缺时显式记录 `FLOW_EVIDENCE_SNAPSHOT_ERROR` 而不推断），读取分片时显式透传 `storage_format`。记录来源、桶起点、内容指纹、Flow 首次取得该份快照的时间、GEX 判断时间、合约、报价时间、各批次接收时间和账本决策时间。`flow_spread_review.py`、`flow_contour_review.py` 与 `flow_o2_review.py` 支持 `--strategy-version` 按版本隔离核验，已知旧版本无重叠时计入 `other_versions`（重叠或未知版本仍 fail-closed 阻断）。
 - 复盘核对只读索引、完整分片、内容指纹、唯一版本、七字段、账本和时间顺序。标准工作区还读取 `logs/flow_decisions.jsonl` 判断是否应有凭证。扫描审计、决策日志或出场凭证显示应有绑定时，缺失、冲突、损坏、未来报价或报价晚于接收时间均阻断该笔，禁止改选缓存。MAIN 阻断时不输出五臂比较，F1 逐笔剔除。JSON 的 `snapshot_audit.exact`、`inferred` 及 `today_quality` 分列精确绑定、历史推断和当日核验。
 - **历史推断**。旧记录只读 `state/shared_heatmap_cache.sqlite3`，校验已闭合桶、缓存时间、来源和原 GEX 七字段。缓存时间可能是扫描开始时间。`gex_buyer` 候选必须在 `state/research/index.sqlite3` 中有不晚于开仓的同桶同内容接收凭证。无索引、缺凭证或晚到均排除该候选。若没有合格匹配，MAIN 停止比较，F1 剔除该笔。未知来源、同桶在开仓时已有多种归档内容、匹配桶分类冲突均阻断该笔。
 - `scan_coverage` 统计正常交易时段真实 `FLOW_SCAN` 覆盖的五分钟桶及决策、凭证归档缺口。`FLOW_SCAN_SKIPPED` 仅解释因轮询节奏、配额、容量和截止时间跳过的周期，不抵扣缺桶。缺桶不补调 API，不把无交易行当作已验证的零交易日。Stage 2 未启动，历史结果不回填。
@@ -464,6 +466,7 @@ python3 -B -m unittest tests.test_flow_evidence tests.test_daily_rsi_review test
 ```bash
 python3 flow_o2_review.py --state-dir state --as-of 2026-12-11T16:15:00-05:00 --legacy
 python3 flow_o2_review.py --state-dir state --as-of 2026-12-14T16:15:00-05:00
+python3 flow_o2_review.py --state-dir state --as-of 2026-12-24T16:15:00-05:00 --strategy-version flow-gex-ict-1.2
 python3 flow_context.py --root-dir state/research --ticker NVDA --as-of 2026-12-11T14:00:00-05:00
 python3 daily_rsi_review.py --date 2026-12-11 --hub-dir state/research/health_preview --no-merge
 python3 -B -m unittest tests.test_local_paper tests.test_flow_engine tests.test_flow_ict tests.test_flow_research tests.test_research_replay_safety

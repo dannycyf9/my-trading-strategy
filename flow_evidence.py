@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import zlib
 
 import research_archive as ra
@@ -27,6 +28,18 @@ def _utc(value):
     return stamp.astimezone(timezone.utc)
 
 
+def _payload_bucket_at(payload):
+    data = payload.get("data", payload)
+    if not isinstance(data, dict):
+        raise ValueError("heatmap_invalid_payload")
+    raw = data.get("bucket_at")
+    if raw is None:
+        raw = data.get("generated_at")
+    if raw is None:
+        raise ValueError("heatmap_missing_bucket_at")
+    return _utc(raw).isoformat()
+
+
 def _snapshot_key(ticker, ref):
     # Bind the particular Flow acquisition, including independent reads of a revised bucket.
     return f"flow_heatmap_5m:{ticker}:{ref['bucket_at']}:{ref['received_at_utc']}:{ref['snapshot_hash']}"
@@ -39,8 +52,7 @@ def snapshot(tap, ticker, session, payload, receipt, decision):
     try:
         source, received, memory = receipt
         source = source.strip().lower()
-        data = payload.get("data", payload)
-        bucket = _utc(data["bucket_at"]).isoformat()
+        bucket = _payload_bucket_at(payload)
         ref = dict(bucket_at=bucket, snapshot_hash=ra._content_hash(payload), source=source,
                    received_at_utc=received.isoformat(), memory_hit=memory,
                    gex_decided_at_utc=decision.isoformat())
@@ -51,8 +63,19 @@ def snapshot(tap, ticker, session, payload, receipt, decision):
                                 received_at_utc=ref["received_at_utc"], payload=payload,
                                 metadata={"source": source, "schema": 1})
         return dict(ref, record_key=key, queued=bool(queued))
-    except Exception:
+    except Exception as exc:
         # An observation failure must never affect execution or trigger a refetch.
+        print(
+            json.dumps(
+                {
+                    "status": "FLOW_EVIDENCE_SNAPSHOT_ERROR",
+                    "ticker": str(ticker),
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
         return None
 
 
@@ -165,7 +188,7 @@ class Reader:
         if not any(_utc(r[0]) <= self.cutoff for r in hits):
             return None
         rows = self.db.execute(
-            "SELECT r.*,s.rel_path,s.sha256,s.state FROM records r LEFT JOIN shards s "
+            "SELECT r.*,s.rel_path,s.sha256,s.state,s.storage_format FROM records r LEFT JOIN shards s "
             "ON r.shard_id=s.shard_id WHERE r.record_key=?", (key,))
         versions = [r for r in rows if _utc(r["received_at_utc"]) <= self.cutoff]
         if len(versions) != 1 or versions[0]["version"] != 1:
@@ -175,7 +198,7 @@ class Reader:
         if (row["state"] != "COMPLETE" or row["dataset"] != dataset or row["line_index"] < 0
                 or not path.is_relative_to(self.root / "shards") or ra._file_sha256(path) != row["sha256"]):
             raise ValueError("flow_evidence_shard_invalid")
-        env = ra.read_chunk_envelopes(path)[row["line_index"]]
+        env = ra.read_chunk_envelopes(path, storage_format=row["storage_format"])[row["line_index"]]
         if (any(env[k] != row[k] for k in ("record_uid", "record_key", "version", "content_hash",
                                           "dataset", "ticker", "session_date_et", "received_at_utc", "event_at_utc"))
                 or not isinstance(env["payload"], dict) or ra._content_hash(env["payload"]) != row["content_hash"]):

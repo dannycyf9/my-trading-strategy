@@ -25,7 +25,7 @@ from typing import Any, Literal
 import flow_entry_review as entry
 import flow_evidence
 import flow_spread_review as spread
-from flow_strategy import FlowConfig, classify_gex_3d, validate_completed_heatmap_payload
+from flow_strategy import FlowConfig, KNOWN_STRATEGY_VERSIONS, classify_gex_3d, validate_completed_heatmap_payload
 from optimization_eval import RESERVE, SLEEVE
 from research_archive import _content_hash
 
@@ -861,8 +861,11 @@ def compare(rows, day=None):
     return result
 
 
-def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg, reader=None):
+def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg, reader=None, *, target_version=None):
+    target_ver = target_version or entry.STRATEGY_VERSION
     rows, blocked, seen = [], Counter(), set()
+    other_versions = Counter()
+    other_spans = []
     audit = Counter()
     outside = 0
     start = datetime.combine(entry.FORWARD, time.min, entry.ET)
@@ -878,10 +881,15 @@ def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg, reader=None):
                 blocked["carry_in"] += 1
             continue
         try:
+            ver = raw.get("strategy_version")
+            if ver != target_ver:
+                if ver in KNOWN_STRATEGY_VERSIONS:
+                    other_versions[ver] += 1
+                    other_spans.append((opened, closed, raw.get("status")))
+                    continue
+                raise ValueError("unverified_version")
             if not opened or not closed or closed > cutoff:
                 raise ValueError("unsettled_or_invalid")
-            if raw.get("strategy_version") != entry.STRATEGY_VERSION:
-                raise ValueError("unverified_version")
             if ledger == "F1_SHADOW" and raw["status"] != "CLOSED":
                 raise ValueError(f"status_{raw['status']}")
             if raw["position_id"] in seen:
@@ -892,18 +900,26 @@ def _read_ledger(flow_db, ledger, cache_db, archive, cutoff, cfg, reader=None):
             blocked[str(exc)] += 1
         except (OverflowError, RecursionError):
             blocked["invalid_data"] += 1
-    return rows, dict(blocked), outside, audit
+    if ledger == "MAIN" and rows and other_spans:
+        min_target_open = min(r["opened"] for r in rows)
+        for o_opened, o_closed, o_status in other_spans:
+            if (o_status != "CLOSED" or o_closed is None or o_closed > cutoff
+                    or o_closed >= min_target_open or (o_opened is not None and o_opened >= min_target_open)):
+                blocked["prior_version_carry_in"] += 1
+    return rows, dict(blocked), outside, audit, dict(other_versions)
 
 
-def _shadow_report(flow_db, cache_db, archive, cutoff, cfg, reader=None):
+def _shadow_report(flow_db, cache_db, archive, cutoff, cfg, reader=None, *, target_version=None):
     try:
-        rows, blocked, _, audit = _read_ledger(flow_db, "F1_SHADOW", cache_db, archive, cutoff, cfg, reader)
+        rows, blocked, _, audit, other_versions = _read_ledger(
+            flow_db, "F1_SHADOW", cache_db, archive, cutoff, cfg, reader, target_version=target_version
+        )
     except (sqlite3.Error, KeyError):
-        rows, blocked, audit = [], {"shadow_read_error": 1}, Counter()
+        rows, blocked, audit, other_versions = [], {"shadow_read_error": 1}, Counter(), {}
     return dict(
         ledger="F1_SHADOW", status="DESCRIPTIVE" if rows else "INSUFFICIENT",
         note="仅列通过校验的副表记录，无资金重放，不与 MAIN 混算，不用于晋级",
-        blocked=blocked, **_quality(rows, audit), total=_summarize_bucket(rows),
+        blocked=blocked, other_versions=other_versions, **_quality(rows, audit), total=_summarize_bucket(rows),
         slices=_build_slices(rows) if rows else None,
     )
 
@@ -916,7 +932,8 @@ def _open_readonly(stack, path):
 
 
 def build_report(state_dir: Path | str, date_et: str, *, now: datetime | None = None,
-                 include_f1_shadow: bool = False) -> dict[str, Any]:
+                 include_f1_shadow: bool = False, strategy_version: str | None = None) -> dict[str, Any]:
+    target_ver = strategy_version or entry.STRATEGY_VERSION
     day = date.fromisoformat(date_et)
     now = now or datetime.now(entry.ET)
     if now.utcoffset() is None or day > now.astimezone(entry.ET).date() or day.isoformat() != date_et:
@@ -928,8 +945,8 @@ def build_report(state_dir: Path | str, date_et: str, *, now: datetime | None = 
     cache_path = root / "shared_heatmap_cache.sqlite3"
     archive_path = root / "research" / "index.sqlite3"
     report = dict(
-        experiment=VERSION, date_et=date_et, strategy_version=entry.STRATEGY_VERSION,
-        promotion_ready=False, status="INSUFFICIENT", blocked={}, from_et=entry.FORWARD.isoformat(),
+        experiment=VERSION, date_et=date_et, strategy_version=target_ver,
+        promotion_ready=False, status="INSUFFICIENT", blocked={}, other_versions={}, from_et=entry.FORWARD.isoformat(),
         before_window=0, archive_index_present=archive_path.is_file(), **_quality([]),
     )
     if not flow_path.is_file():
@@ -945,10 +962,15 @@ def build_report(state_dir: Path | str, date_et: str, *, now: datetime | None = 
             log = root.parent / "logs/flow_decisions.jsonl" if root.name == "state" else None
             reader = flow_evidence.Reader(archive, archive_path.parent, cutoff, log)
             report["scan_coverage"] = reader.coverage(date_et)
-            rows, blocked, outside, audit = _read_ledger(flow_db, "MAIN", cache_db, archive, cutoff, cfg, reader)
+            rows, blocked, outside, audit, other_versions = _read_ledger(
+                flow_db, "MAIN", cache_db, archive, cutoff, cfg, reader, target_version=target_ver
+            )
+            report["other_versions"] = other_versions
             report["today_quality"] = _quality([r for r in rows if r["session_date_et"] == date_et])
             if include_f1_shadow:
-                report["f1_shadow_diagnostic"] = _shadow_report(flow_db, cache_db, archive, cutoff, cfg, reader)
+                report["f1_shadow_diagnostic"] = _shadow_report(
+                    flow_db, cache_db, archive, cutoff, cfg, reader, target_version=target_ver
+                )
     except (sqlite3.Error, OSError, KeyError, TypeError, ValueError):
         report["blocked"] = {"database_or_schema_error": 1}
         return report
@@ -1017,6 +1039,8 @@ def render(report: dict[str, Any]) -> str:
         + _quality_text("MAIN 核验", report),
         "精确绑定要求开平仓报价凭证及原始快照可恢复。历史缓存推断不能证明实际输入。Stage 2 未启动。",
     ]
+    if report.get("other_versions"):
+        lines.append(f"已按版本隔离其余已知版本记录：{report['other_versions']}（不混入当前版本统计）。")
     if "today_quality" in report:
         lines.append(_quality_text("当日 MAIN 开仓核验", report["today_quality"]))
     scans = report.get("scan_coverage", {})
@@ -1130,6 +1154,12 @@ if __name__ == "__main__":
     cli.add_argument("--state-dir", type=Path, default=entry.ROOT / "state")
     cli.add_argument("--json", action="store_true")
     cli.add_argument("--include-f1-shadow", action="store_true")
+    cli.add_argument("--strategy-version", default=None)
     args = cli.parse_args()
-    out = build_report(args.state_dir, args.date, include_f1_shadow=args.include_f1_shadow)
+    out = build_report(
+        args.state_dir,
+        args.date,
+        include_f1_shadow=args.include_f1_shadow,
+        strategy_version=args.strategy_version,
+    )
     print(json.dumps(out, ensure_ascii=False, allow_nan=False) if args.json else render(out))

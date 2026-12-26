@@ -21,6 +21,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from discord_notifier import DeliveryError, deliver
+from quote_health import WideSpreadHoldTracker
 from gex_buyer_paper import BuyerBookError, GexBuyerBook
 from gex_buyer_strategy import (
     BuyerCandidate,
@@ -417,13 +418,15 @@ def _fault_bucket_id(prefix: str, now: datetime, bucket_minutes: int = 15) -> st
     return f"{prefix}-{floored.isoformat()}"
 
 
-def _safe_deliver(event: dict, *, channel: str | None = None) -> None:
+def _safe_deliver(event: dict, *, channel: str | None = None) -> bool:
     try:
         status = deliver(event, channel=channel)
         print(json.dumps({"discord": status, "channel": channel}, ensure_ascii=False), flush=True)
+        return True
     except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
         print(json.dumps({"discord": "FAILED", "channel": channel, "reason": str(exc)}, ensure_ascii=False),
               file=sys.stderr)
+        return False
 
 
 def _fmt_strike(strike: float | None) -> str:
@@ -765,6 +768,7 @@ def main() -> int:
 
             _check_quota(remaining)
             miss_streaks: dict[str, int] = {}
+            wide_hold_tracker = WideSpreadHoldTracker("GEX 方向买方")
             tap_close_ok = True
             with ra.install_graceful_shutdown_handlers() as shutdown_state:
               try:
@@ -843,6 +847,22 @@ def main() -> int:
                         else:
                             if st in ("SHADOW_HOLD", "SHADOW_SCALE_OUT", "SHADOW_CLOSE", "SHADOW_OPEN"):
                                 miss_streaks.pop(key, None)
+                            if st == "SHADOW_CLOSE":
+                                wide_hold_tracker.clear(key)
+                            elif st == "SHADOW_HOLD":
+                                wh_event = wide_hold_tracker.observe(
+                                    key,
+                                    now,
+                                    is_wide_hold=(ev.get("hold_reason") == "HOLD_STOPS_ON_HOLD"),
+                                    ticker=str(ev.get("ticker") or ""),
+                                    contract=str(ev.get("contract_symbol") or key),
+                                    bid=ev.get("bid_usd"),
+                                    ask=ev.get("ask_usd"),
+                                    roi_pct=ev.get("roi_pct"),
+                                )
+                                if args.discord and wh_event:
+                                    if _safe_deliver(wh_event, channel="ops") and wh_event.get("event_type") == "fault":
+                                        wide_hold_tracker.mark_notified(key, now)
                             events_to_publish.append(ev)
                     if args.discord and events_to_publish:
                         publish_shadow_events(events_to_publish, now)

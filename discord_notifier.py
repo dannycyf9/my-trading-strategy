@@ -541,11 +541,12 @@ def deliver_strict(
     return {"status": "sent", "event_key": key, "message_id": msg_id}
 
 
-def _webhook_url(channel: str = "spx") -> str:
+def _webhook_url(channel: str = "spx", *, strict: bool = False) -> str:
     env_vars = CHANNEL_ENV_VARS.get(channel)
     if not env_vars:
         raise DeliveryError("unknown Discord channel")
-    for var_name in env_vars:
+    candidates = env_vars[:1] if (strict or channel == "tail") else env_vars
+    for idx, var_name in enumerate(candidates):
         try:
             url = get_secret(var_name) or ""
         except SecretError as exc:
@@ -553,21 +554,29 @@ def _webhook_url(channel: str = "spx") -> str:
         if url:
             if not WEBHOOK_RE.fullmatch(url):
                 raise DeliveryError(f"{var_name} is invalid")
+            if idx > 0:
+                print(
+                    f"[discord_notifier] channel={channel} missing {env_vars[0]}; falling back to {var_name}",
+                    file=sys.stderr,
+                )
             return url
     raise DeliveryError(f"{env_vars[0]} is missing or invalid")
 
 
 def deliver(event: dict, *, db_path: str = "state/discord_events.sqlite3",
-            opener=_open_no_redirect, channel: str | None = None) -> str:
+            opener=_open_no_redirect, channel: str | None = None,
+            strict_channel: bool = False) -> str:
     payload = build_payload(event)
     resolved_channel = channel or default_channel_for_event(event["event_type"])
-    url = _webhook_url(resolved_channel)
+    url = _webhook_url(resolved_channel, strict=strict_channel)
     key = f"{event['session_date_et']}:{event['signal_id']}:{event['event_type']}"
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(path, timeout=5.0)) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS deliveries "
                      "(event_key TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
         prior = conn.execute("SELECT status FROM deliveries WHERE event_key = ?", (key,)).fetchone()
         if prior and not prior[0].startswith("rejected_"):
             # 'sending' may mean the prior request reached Discord before a crash.

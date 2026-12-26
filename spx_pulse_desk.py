@@ -45,6 +45,7 @@ from desk_overlays import (
     format_heatmap_grid,
 )
 from discord_notifier import deliver as deliver_event, deliver_strict
+from quote_health import WideSpreadHoldTracker
 import bar_history as bh
 import research_archive as ra
 import shared_heatmap_cache as shc
@@ -604,6 +605,7 @@ class PulseDeskService:
         self.low_freq_cache = None
         self._lock = threading.RLock()
         self._t3_mark_lock = threading.Lock()
+        self._t3_wide_hold_tracker = WideSpreadHoldTracker("Pulse T3+")
         self._sse_clients: list[queue.Queue[str]] = []
 
         self.mode: str = "LIVE"  # "LIVE" or "DEMO"
@@ -3344,8 +3346,18 @@ class PulseDeskService:
             try:
                 db_file = str(self.store.path.parent / "discord_events.sqlite3")
                 deliver_event(payload, db_path=db_file, channel="pulse")
-            except Exception:
-                pass
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "status": "T3_OPEN_DISCORD_FAILED",
+                            "simulation_id": opened.get("simulation_id"),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
         return opened
 
     def maybe_mark_t3_shadow(
@@ -3396,6 +3408,7 @@ class PulseDeskService:
         status = ev.get("status")
         if status == "SHADOW_CLOSE":
             self._t3_open_symbol = None
+            self._t3_wide_hold_tracker.clear(str(ev["simulation_id"]))
             closed_sym = str(ev.get("contract_symbol") or "").strip().upper()
             if closed_sym:
                 self._register_immediate_protection(closed_sym, ttl_seconds=1815.0)
@@ -3425,14 +3438,53 @@ class PulseDeskService:
                 try:
                     db_file = str(self.store.path.parent / "discord_events.sqlite3")
                     deliver_event(payload, db_path=db_file, channel="pulse")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                "status": "T3_CLOSE_DISCORD_FAILED",
+                                "simulation_id": ev.get("simulation_id"),
+                                "error": f"{type(exc).__name__}: {exc}",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        file=sys.stderr,
+                    )
+        elif status == "SHADOW_HOLD":
+            sim_id = str(ev.get("simulation_id") or "")
+            wh_event = self._t3_wide_hold_tracker.observe(
+                sim_id,
+                now,
+                is_wide_hold=(ev.get("hold_reason") == "HOLD_STOPS_ON_HOLD"),
+                ticker=str(ev.get("ticker") or "SPX"),
+                contract=str(ev.get("contract_symbol") or ""),
+                bid=ev.get("bid_usd"),
+                ask=ev.get("ask_usd"),
+                roi_pct=ev.get("roi_pct"),
+            )
+            if self.enable_discord and wh_event:
+                try:
+                    db_file = str(self.store.path.parent / "discord_events.sqlite3")
+                    deliver_event(wh_event, db_path=db_file, channel="ops")
+                    if wh_event.get("event_type") == "fault":
+                        self._t3_wide_hold_tracker.mark_notified(sim_id, now)
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                "status": "T3_WIDE_HOLD_DISCORD_FAILED",
+                                "simulation_id": sim_id,
+                                "error": f"{type(exc).__name__}: {exc}",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        file=sys.stderr,
+                    )
         elif status == "SHADOW_URGENT_REVIEW":
             print(json.dumps(ev, ensure_ascii=False), flush=True)
             if self.enable_discord and (
                 self._last_t3_urgent_at is None or (now - self._last_t3_urgent_at).total_seconds() >= 300.0
             ):
-                self._last_t3_urgent_at = now
                 sess = str(open_pos["session_date_et"])
                 payload = {
                     "event_type": "fault",
@@ -3446,8 +3498,19 @@ class PulseDeskService:
                 try:
                     db_file = str(self.store.path.parent / "discord_events.sqlite3")
                     deliver_event(payload, db_path=db_file, channel="ops")
-                except Exception:
-                    pass
+                    self._last_t3_urgent_at = now
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                "status": "T3_URGENT_DISCORD_FAILED",
+                                "simulation_id": ev.get("simulation_id"),
+                                "error": f"{type(exc).__name__}: {exc}",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        file=sys.stderr,
+                    )
         return ev
 
     def get_t3_shadow_status(self) -> dict[str, Any]:

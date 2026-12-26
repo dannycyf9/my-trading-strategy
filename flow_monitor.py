@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from quote_health import QuoteHealth
+from quote_health import QuoteHealth, WideSpreadHoldTracker
 import flow_evidence as evidence
 import research_archive as ra
 import shared_heatmap_cache as shc
@@ -866,13 +866,33 @@ def _wait_for_clock(quotes, priority, now, clock, sleep=wall_time.sleep):
     return now
 
 
-def _publish_marks(result, rows, health, now, enabled, final=False):
+def _publish_marks(result, rows, health, now, enabled, final=False, wide_hold_tracker=None):
     problems = {e["position_id"]: e["reason"] for e in result["shadow_events"]
                 if e["status"] == "SHADOW_URGENT_REVIEW"}
+    wide_holds = result.get("wide_holds") or {}
+    closed_ids = {e["position_id"] for e in result["shadow_events"] if e["status"] == "SHADOW_CLOSE"}
     for row in rows:
         if row["ledger"] != "MAIN":
             continue
         pid = row["position_id"]
+        if wide_hold_tracker is not None:
+            if pid in closed_ids:
+                wide_hold_tracker.clear(pid)
+            elif pid in result.get("fresh_ids", []):
+                info = wide_holds.get(pid)
+                wh_event = wide_hold_tracker.observe(
+                    pid,
+                    now,
+                    is_wide_hold=info is not None,
+                    ticker=str(row["ticker"]),
+                    contract=str(row["contract_symbol"]),
+                    bid=info.get("bid_usd") if info else None,
+                    ask=info.get("ask_usd") if info else None,
+                    roi_pct=info.get("roi_pct") if info else None,
+                )
+                if enabled and wh_event:
+                    if _safe_deliver(wh_event, channel="ops") and wh_event.get("event_type") == "fault":
+                        wide_hold_tracker.mark_notified(pid, now)
         problem = problems.get(pid)
         if not problem and pid not in result.get("fresh_ids", []):
             problem = "未取得更新的可用报价"
@@ -951,6 +971,7 @@ def run_flow_mark_cycle(
     received = now_fn().astimezone(ET) if now_fn is not None else et
     quote_now = _wait_for_clock(quotes, priority, received, now_fn)
     ages, fresh_ids = {}, []
+    wide_holds: dict[str, dict[str, Any]] = {}
     shadow_events: list[dict[str, Any]] = []
     ict_statuses, ict_signals = {}, {}
     for row in open_rows:
@@ -1045,6 +1066,14 @@ def run_flow_mark_cycle(
             evidence.trade(archive_tap, closed, "exit", quotes)
             if row["ledger"] == "MAIN":
                 shadow_events.append({**closed, "status": "SHADOW_CLOSE"})
+        elif row["ledger"] == "MAIN" and decision.reason == "HOLD_STOPS_ON_HOLD":
+            wide_holds[row["position_id"]] = {
+                "ticker": row["ticker"],
+                "contract": sym,
+                "bid_usd": bid,
+                "ask_usd": ask,
+                "roi_pct": decision.roi_pct,
+            }
         if archive_tap is not None and row["ledger"] == "MAIN":
             # Link only marks the book actually consumed. A missing link invalidates a pair.
             archive_tap.tap_record(
@@ -1067,6 +1096,7 @@ def run_flow_mark_cycle(
         "open_count": len(book.open_positions()),
         "marked_count": len(open_rows),
         "ages": ages, "fresh_ids": fresh_ids,
+        "wide_holds": wide_holds,
         "ict_windows": ict_statuses,
         "ict_shadow_signals": ict_signals,
         "shadow_events": shadow_events,
@@ -1097,15 +1127,17 @@ def run_flow_mark_cycle(
     return result_payload
 
 
-def _safe_deliver(event: dict[str, Any], *, channel: str | None = None) -> None:
+def _safe_deliver(event: dict[str, Any], *, channel: str | None = None) -> bool:
     try:
         status = deliver(event, channel=channel)
         print(json.dumps({"discord": status, "channel": channel}, ensure_ascii=False), flush=True)
+        return True
     except (DeliveryError, ValueError, sqlite3.Error, OSError) as exc:
         print(
             json.dumps({"discord": "FAILED", "channel": channel, "reason": str(exc)}, ensure_ascii=False),
             file=sys.stderr,
         )
+        return False
 
 
 def filter_flow_mark_discord_events(
@@ -1465,6 +1497,7 @@ def main() -> int:
             _check_quota(remaining)
             last_f1_mark_at: datetime | None = None
             health = QuoteHealth("Flow")
+            wide_hold_tracker = WideSpreadHoldTracker("Flow")
             last_flow_scan_at: datetime | None = None
             try:
                 while True:
@@ -1490,7 +1523,7 @@ def main() -> int:
                                     archive_tap=research_tap,
                                 )
                                 print(json.dumps(final_mark, ensure_ascii=False), flush=True)
-                                _publish_marks(final_mark, open_all, health, datetime.now(ET), args.discord, True)
+                                _publish_marks(final_mark, open_all, health, datetime.now(ET), args.discord, True, wide_hold_tracker)
                             expired_f1 = book.expire_unquoted_f1_shadow(
                                 now_et=et,
                                 reason="EOD_NO_QUOTE_CLEANUP",
@@ -1549,7 +1582,7 @@ def main() -> int:
                                       if ev["status"] == "SHADOW_URGENT_REVIEW"}
                         print(json.dumps(mark_out, ensure_ascii=False), flush=True)
                         _publish_marks(mark_out, open_all, health, datetime.now(ET), args.discord,
-                                       not args.watch or et.time() >= flat_cutoff)
+                                       not args.watch or et.time() >= flat_cutoff, wide_hold_tracker)
 
                     should_poll_flow = (
                         (not args.watch)

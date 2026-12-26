@@ -1,5 +1,18 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-25 PST · 第一批修复完成（TD-002 + TD-018）
+
+- **TD-002**：`flow_evidence.py` 兼容 `data.generated_at` 回退并在均缺失时显式报错（禁推断）、`Reader._record` 透传 `storage_format`；`flow_spread_review.py` / `flow_contour_review.py` / `flow_o2_review.py` 支持 `--strategy-version` 按 `KNOWN_STRATEGY_VERSIONS` 隔离核验（旧版重叠报 `prior_version_carry_in`，未知版本仍 `unverified_version`）。
+- **TD-018**：`quote_health.py` 新增 `WideSpreadHoldTracker`（连续 2 次宽价差挂起发 `ops` 告警、仅成功投递后节流、解除发恢复通知），已接入 Flow / GEX Buyer / Pulse T3；`spx_pulse_desk.py` 修复 `_last_t3_urgent_at` 先节流后发信并消除静默 `except Exception: pass`；`discord_notifier.py` `deliver()` 增加 `BEGIN IMMEDIATE`、`strict_channel=True` 与回退 `stderr` 告警。
+- **验证**：全量 Python 3.14 测试 `669` 项通过（首跑 668/669，唯一失败为新增测试夹具日期 `2026-12-22` 晚于 `cutoff=2026-12-17`，修正夹具后 `test_flow_evidence.py` `19/19` 通过）。未修改任何生产账本或重启服务。
+
+## 2026-12-25 PST · TD-016 线路 A 发布准备（`work/optimization-release` 升级 `77de11a` 与实盘验收基线）
+
+- **读取端先行对齐**：确认无交易/优化进程运行且 `state/research/index.sqlite3-wal` 为 `0B` 后，备份 `loop.sqlite3` 与 `view.json` 至本机 `work/optimization-backups/9581e75-before-77de11a-20261225/`（目录 `700`、文件 `600`），将 `work/optimization-release` 从 `9581e75` 切换至 `77de11a`（detached HEAD）。软链（`.env`、`knowledge_hub`、`logs`、`state`）完好，`/opt/homebrew/opt/python@3.14/bin/python3.14 -B` 核验 `optimization_worker.clean() == True`、`source=f9ccf3b5a6854cf373162453be84184fbad64d0097acd567f8be55926b890297`。升级前后 `loop.sqlite3`（`a5b055cb…`）与 `view.json`（`2c15e7e2…`）SHA-256 逐字节一致，`index.sqlite3-wal` 仍为 `0B`，旧库未自动迁移新表。
+- **Python 3.14 验证**：在 `work/optimization-release` 用 LaunchAgent 解释器跑通 5 组定向测试（`test_optimization.py`、`test_strategy_lab.py`、`test_td016_remediation.py`、`test_research_replay_safety.py`、`test_research_archive_compaction.py`）**`108/108`**（`4.343s`）；只读冒烟验证旧版 `state/research/index.sqlite3`（缺 `archive_sampling_intervals`）通过（`ResearchIndexReader.status=OK`、`query_stream_anomalies_window=1`、`has_archive_gap_in_window=True`、`has_sampling_interval_in_window=False`、`strategy_lab.build('2026-12-24')` `events=2072`、`optimization_data.coverage` 正常）；主仓 8 个 LaunchAgent 入口脚本 `py_compile` 与 `--help` 全部通过。
+- **实盘前存储基线（2026-12-25 22:13 PST）**：`disk_free_gib=271.6`（`disk_total_gib=460.43`），`research_totals_gib=75.783`（`shards=34.993`、`session_versions=35.77`、`index_sqlite3=2.958`、`gap_chunks=2.062`）。
+- **后续检查点**：① `2026-12-26 07:00 PST`（`10:00 ET`）`com.mytradingstrategy.optimization` 按 `77de11a` 跑首次周评（同步核对 `TD-001`）；② `2026-12-28 06:20–06:26 PST` 四大引擎以 `77de11a` 启动并写入 ADR-040 合流归档，`10:25 PST` 优化服务兼容读取；③ **`2026-12-28` 收盘后只读验收**：运行 `python3 -B research_archive.py --storage-report` 并只读查询 `2026-12-28` 的 `shards` 增量、`session_versions` 增量、`archive_gaps` 中的 `QUEUE_DROP`、`archive_sampling_intervals` 覆盖与 `stream_health`。历史 `35.77 GiB`（`2026-12-22..24`）**未删未改**，仍待周一实盘验收 + 磁盘流式等价核对 + 用户单独授权。
+
 ## 2026-12-25 ET · TD-016 第三轮终审闭环修复（ADR-040，已准备提交推送）
 
 - **闭环范围**：基于 Codex R2（`review/td-016-storage-fix-codex-r2-review-2026-12-25.md`）完整修复 `R2-01..10`，并经独立对抗审查子代理检出后再修复 3 项边界 P1（超过 `max_equivalence_keys=250_000` fail-closed、`archive_gap_chunks` 空 SHA/负计数/非 dict 行拒收、`spx_backtest.load_session_quotes` 缺口块 containment/SHA/计数强检），详情见 `review/td-016-storage-fix-antigravity-final-review.md`。
