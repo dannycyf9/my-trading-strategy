@@ -92,7 +92,12 @@ python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --discord --discord-min-t
 python3 spx_pulse_desk.py --host 127.0.0.1 --port 8765 --reconstruct
 ```
 
-四套本地组件共享跨进程 Nightwatch 限流协调器（`state/nightwatch_rate_limit.json` 文件锁：全账户 60s 内 ≤55 RPM、Heatmap `/snapshot` ≥1.05s 间隔、429 `Retry-After` 完整跨进程冷却不截断）与月度配额保护（`/v1/discover` 启动预检 + `< 15,000` 预警、`< 3,000` 暂停开新仓），4 本本地影子账本彼此资金隔离（`spx_vertical` / `pulse_t3` / `gex_buyer` / `flow` MAIN 均已按 ADR-041 统一为 `$5,000` 本金含 `$1,000` 储备、`$4,000` 可用；`pulse-t3-1.1` 新增 `strategy_version`、日损 `-$500`、日上限 3 笔与 15m 冷却），正常交易日合计月消耗约占 100,000 配额的 35%–40%。
+四套本地组件共享跨进程 Nightwatch 限流协调器（`state/nightwatch_rate_limit.json` 文件锁：全账户 60s 内 ≤55 RPM、Heatmap `/snapshot` ≥1.05s 间隔、429 `Retry-After` 完整跨进程冷却不截断）、被动无密钥 REST 遥测（`logs/nightwatch_rest_telemetry.jsonl`，覆盖 `NightwatchClient` 与 `stream_token`/`dealer_gex_live`，仅记端点路径、状态码、耗时与配额头）与月度配额保护（`/v1/discover` 启动预检 + `< 15,000` 预警、`< 3,000` 暂停开新仓），4 本本地影子账本彼此资金隔离（`spx_vertical` / `pulse_t3` / `gex_buyer` / `flow` MAIN 均已按 ADR-041 统一为 `$5,000` 本金含 `$1,000` 储备、`$4,000` 可用；`pulse-t3-1.1` 新增 `strategy_version`、日损 `-$500`、日上限 3 笔与 15m 冷却）。可随时用只读脚本生成 `TD-007` Pro vs Pro+ 配额决策包：
+
+```bash
+python3 -B rest_quota_report.py --as-of 2026-12-25
+python3 -B rest_quota_report.py --as-of 2026-12-25 --json
+```
 
 ## SPX Radar 日内参考带（ADR-023，研究观察）
 

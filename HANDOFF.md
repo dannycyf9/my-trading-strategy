@@ -1,5 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-25 PST · TD-007 被动 REST 遥测与决策包工具落地
+
+- `nightwatch_client.py` 与 `nightwatch_stream.py`（`stream_token`/`dealer_gex_live`）接入无密钥被动遥测 `logs/nightwatch_rest_telemetry.jsonl`（安全解析 `X-Quota-Remaining`/`X-Quota-Cost`，仅记无参数路径、状态码、耗时与错误码，单测自定义 `opener` 不落盘）。
+- 新增只读 `rest_quota_report.py` 分离 `[实测]`/`[估算]`/`[缺测]`，已生成基线包 `review/td-007-pro-vs-pro-plus-decision-package-2026-12-25.md`（本地忽略）。`12/28` 起累积 ADR-037+ 全日实测，于 `2027-01-15` 前重跑拍板 Pro vs Pro+。
+
 ## 2026-12-25 PST · TD-015 优化闭环阻断修复（代码已修，待 `12/26` 后结案 `OPT-0026`）
 
 - `optimization_loop.py` 仅放行 `flow_book` 中带合法 `closed_at` 与非空 `exit_reason` 的 `F1_SHADOW EXPIRED_NO_QUOTE` 终态（其余非 `CLOSED` / 缺字段 / 旧表结构一律 fail-closed），并新增保留审计轨迹的 `--control retire`（`APPROVED → RETIRED`）；`junkman_web_ui.html` 补 `RETIRED` 归档标签。

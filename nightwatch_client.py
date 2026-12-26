@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -19,6 +20,59 @@ from zoneinfo import ZoneInfo
 from secrets_loader import SecretError, get_secret
 
 DEFAULT_RATE_LIMIT_PATH = Path(__file__).resolve().parent / "state" / "nightwatch_rate_limit.json"
+DEFAULT_TELEMETRY_PATH = Path(__file__).resolve().parent / "logs" / "nightwatch_rest_telemetry.jsonl"
+
+
+def _safe_int_header(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def append_rest_telemetry(
+    path: Path | str | None,
+    *,
+    engine: str,
+    endpoint: str,
+    status_code: int | None,
+    quota_remaining: int | None = None,
+    quota_cost: int | None = None,
+    retry_after_sec: float | None = None,
+    latency_ms: float | None = None,
+    error_code: str = "",
+    now_ts: float | None = None,
+) -> None:
+    """Append one secret-free JSONL telemetry row; never raise into caller."""
+    if path is None:
+        return
+    try:
+        ts = float(now_ts) if now_ts is not None else time.time()
+        dt_utc = datetime.fromtimestamp(ts, tz=timezone.utc)
+        rec = {
+            "ts_utc": dt_utc.isoformat(),
+            "session_date_et": dt_utc.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+            "pid": os.getpid(),
+            "engine": str(engine or "unknown")[:64],
+            "endpoint": str(endpoint or "").split("?", 1)[0][:160],
+            "status_code": status_code,
+            "quota_remaining": quota_remaining,
+            "quota_cost": quota_cost,
+            "retry_after_sec": round(float(retry_after_sec), 2) if retry_after_sec is not None else None,
+            "latency_ms": round(float(latency_ms), 1) if latency_ms is not None else None,
+            "error_code": str(error_code or "")[:64],
+        }
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
 
 
 def parse_retry_after_seconds(
@@ -195,6 +249,8 @@ class NightwatchClient:
         coordinator: RateLimitCoordinator | None = None,
         rate_limit_path: Path | str | None = None,
         max_in_flight: int | None = None,
+        telemetry_path: Path | str | None = None,
+        telemetry_source: str | None = None,
         time_fn=time.time,
         sleep_fn=time.sleep,
     ):
@@ -236,6 +292,13 @@ class NightwatchClient:
             )
         else:
             self._coordinator = None
+        self._telemetry_source = (telemetry_source or Path(sys.argv[0]).stem or "unknown")[:64]
+        if telemetry_path is not None:
+            self._telemetry_path: Path | None = Path(telemetry_path)
+        elif opener is urlopen:
+            self._telemetry_path = DEFAULT_TELEMETRY_PATH
+        else:
+            self._telemetry_path = None
 
     def get(self, path: str, max_attempts: int = 4, *, deadline_ts: float | None = None) -> dict:
         if not path.startswith("/v1/"):
@@ -264,14 +327,34 @@ class NightwatchClient:
             req = Request("https://api.yehangshe.com" + path,
                           headers={"Authorization": "Bearer " + self._key,
                                    "Accept": "application/json"})
+            attempt_t0 = float(self._time())
             try:
                 sem_ctx = self._in_flight_sem if self._in_flight_sem is not None else nullcontext()
                 with sem_ctx:
                     with self._opener(req, timeout=req_timeout) as response:
                         body = json.load(response)
+                        resp_status = int(getattr(response, "status", 200))
+                        rem_hdr = response.headers.get("X-Quota-Remaining") if getattr(response, "headers", None) else None
+                        cost_hdr = response.headers.get("X-Quota-Cost") if getattr(response, "headers", None) else None
+                        parsed_rem = _safe_int_header(rem_hdr)
+                        parsed_cost = _safe_int_header(cost_hdr)
+                        if parsed_rem is not None:
+                            self.monthly_remaining = parsed_rem
+                        if path == "/v1/discover":
+                            self.monthly_remaining = body.get("data", {}).get("quota", {}).get("monthly_remaining")
+                        append_rest_telemetry(
+                            self._telemetry_path,
+                            engine=self._telemetry_source,
+                            endpoint=path,
+                            status_code=resp_status,
+                            quota_remaining=self.monthly_remaining if path == "/v1/discover" else parsed_rem,
+                            quota_cost=parsed_cost,
+                            latency_ms=(float(self._time()) - attempt_t0) * 1000.0,
+                            now_ts=float(self._time()),
+                        )
                         if deadline_ts is not None and float(self._time()) > float(deadline_ts):
                             raise NightwatchError("Nightwatch response exceeded deadline")
-                        if getattr(response, "status", 200) == 202:
+                        if resp_status == 202:
                             if attempt + 1 < max_attempts:
                                 wait = max(1.0, min(30.0, float(body.get("_meta", {}).get("retry_after_seconds", 5))))
                                 if deadline_ts is not None and (float(self._time()) + wait) >= float(deadline_ts):
@@ -288,13 +371,9 @@ class NightwatchClient:
                                 status_code=202,
                                 error_code="PROCESSING",
                             )
-                        remaining = response.headers.get("X-Quota-Remaining")
-                        if remaining is not None:
-                            self.monthly_remaining = int(remaining)
-                        if path == "/v1/discover":
-                            self.monthly_remaining = body.get("data", {}).get("quota", {}).get("monthly_remaining")
                         return body
             except HTTPError as exc:
+                lat_ms = (float(self._time()) - attempt_t0) * 1000.0
                 try:
                     body = None
                     if exc.code == 503:
@@ -308,6 +387,16 @@ class NightwatchClient:
                             code503 = str(err503.get("code", "")).strip() if isinstance(err503, dict) else ""
                         except (ValueError, TypeError, AttributeError):
                             wait = 5.0
+                        append_rest_telemetry(
+                            self._telemetry_path,
+                            engine=self._telemetry_source,
+                            endpoint=path,
+                            status_code=503,
+                            retry_after_sec=wait,
+                            latency_ms=lat_ms,
+                            error_code=code503 or "SERVICE_UNAVAILABLE",
+                            now_ts=float(self._time()),
+                        )
                         if wait > 60.0:
                             raise NightwatchError(
                                 f"Nightwatch read model unavailable (retry_after={int(wait)}s)",
@@ -339,6 +428,15 @@ class NightwatchClient:
                         except (ValueError, AttributeError):
                             exhausted = False
                         if exhausted:
+                            append_rest_telemetry(
+                                self._telemetry_path,
+                                engine=self._telemetry_source,
+                                endpoint=path,
+                                status_code=429,
+                                latency_ms=lat_ms,
+                                error_code="QUOTA_EXHAUSTED",
+                                now_ts=float(self._time()),
+                            )
                             raise NightwatchError(
                                 "monthly quota exhausted",
                                 status_code=429,
@@ -346,6 +444,16 @@ class NightwatchClient:
                             ) from None
                         wait = parse_retry_after_seconds(
                             exc.headers.get("Retry-After") if exc.headers else None,
+                            now_ts=float(self._time()),
+                        )
+                        append_rest_telemetry(
+                            self._telemetry_path,
+                            engine=self._telemetry_source,
+                            endpoint=path,
+                            status_code=429,
+                            retry_after_sec=wait,
+                            latency_ms=lat_ms,
+                            error_code="RATE_LIMITED",
                             now_ts=float(self._time()),
                         )
                         if self._coordinator is not None:
@@ -390,6 +498,15 @@ class NightwatchClient:
                         m_dt = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", msg)
                         if m_dt:
                             earliest = m_dt.group(1)
+                    append_rest_telemetry(
+                        self._telemetry_path,
+                        engine=self._telemetry_source,
+                        endpoint=path,
+                        status_code=exc.code,
+                        latency_ms=lat_ms,
+                        error_code=code or f"HTTP_{exc.code}",
+                        now_ts=float(self._time()),
+                    )
                     if code or msg:
                         detail = f" ({code})" if code else ""
                         suffix = f": {msg}" if msg else ""
@@ -403,6 +520,15 @@ class NightwatchClient:
                 finally:
                     exc.close()
             except (URLError, TimeoutError):
+                append_rest_telemetry(
+                    self._telemetry_path,
+                    engine=self._telemetry_source,
+                    endpoint=path,
+                    status_code=None,
+                    latency_ms=(float(self._time()) - attempt_t0) * 1000.0,
+                    error_code="NETWORK_ERROR",
+                    now_ts=float(self._time()),
+                )
                 raise NightwatchError("Nightwatch network error") from None
         raise NightwatchError("Nightwatch retry limit reached")
 

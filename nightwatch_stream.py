@@ -23,13 +23,21 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from market_calendar import is_nyse_trading_day, nyse_close_hm
-from nightwatch_client import NightwatchClient, NightwatchError, parse_retry_after_seconds
+from nightwatch_client import (
+    DEFAULT_TELEMETRY_PATH,
+    NightwatchClient,
+    NightwatchError,
+    _safe_int_header,
+    append_rest_telemetry,
+    parse_retry_after_seconds,
+)
 import research_archive as ra
 from secrets_loader import get_secret
 
@@ -167,11 +175,20 @@ def volatility_bundle(
     return out
 
 
-def stream_token(api_key: str | None = None, *, opener=urlopen, coordinator=None) -> dict[str, Any]:
+def stream_token(
+    api_key: str | None = None,
+    *,
+    opener=urlopen,
+    coordinator=None,
+    telemetry_path: Path | str | None = None,
+    telemetry_source: str = "pulse_desk",
+) -> dict[str, Any]:
     """Exchange API key for a 10-minute Nightwatch WS token (weight-0, 0 quota)."""
     key = api_key or get_secret("YEHANGSHE_API_KEY")
     if coordinator is not None:
         coordinator.acquire(is_snapshot=False)
+    t_path = Path(telemetry_path) if telemetry_path is not None else (DEFAULT_TELEMETRY_PATH if opener is urlopen else None)
+    t0 = time.time()
     req = Request(
         API_BASE + "/v1/stream/token",
         method="POST",
@@ -183,22 +200,57 @@ def stream_token(api_key: str | None = None, *, opener=urlopen, coordinator=None
     )
     try:
         with opener(req, timeout=15) as resp:
+            status = int(getattr(resp, "status", 200))
             body = json.load(resp)
+            append_rest_telemetry(
+                t_path,
+                engine=telemetry_source,
+                endpoint="/v1/stream/token",
+                status_code=status,
+                quota_cost=0,
+                latency_ms=(time.time() - t0) * 1000.0,
+            )
     except HTTPError as exc:
+        lat_ms = (time.time() - t0) * 1000.0
         try:
             code = exc.code
             if code == 429:
                 wait = parse_retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+                append_rest_telemetry(
+                    t_path,
+                    engine=telemetry_source,
+                    endpoint="/v1/stream/token",
+                    status_code=429,
+                    retry_after_sec=wait,
+                    latency_ms=lat_ms,
+                    error_code="RATE_LIMITED",
+                )
                 if coordinator is not None:
                     coordinator.record_rate_limit(wait)
                 raise NightwatchError(
                     f"Nightwatch stream token rate limited (retry_after={int(round(wait))}s)",
                     retry_after_seconds=wait,
                 ) from None
+            append_rest_telemetry(
+                t_path,
+                engine=telemetry_source,
+                endpoint="/v1/stream/token",
+                status_code=code,
+                latency_ms=lat_ms,
+                error_code=f"HTTP_{code}",
+            )
             raise NightwatchError(f"Nightwatch stream token HTTP {code}") from None
         finally:
             exc.close()
     except (URLError, TimeoutError, ValueError) as exc:
+        append_rest_telemetry(
+            t_path,
+            engine=telemetry_source,
+            endpoint="/v1/stream/token",
+            status_code=None,
+            latency_ms=(time.time() - t0) * 1000.0,
+            error_code=type(exc).__name__,
+        )
         raise NightwatchError(f"Nightwatch stream token error: {exc}") from None
     data = body.get("data") if isinstance(body, dict) else None
     if not isinstance(data, dict) or not data.get("token") or not data.get("url"):
@@ -213,6 +265,8 @@ def dealer_gex_live(
     etag: str | None = None,
     opener=urlopen,
     coordinator=None,
+    telemetry_path: Path | str | None = None,
+    telemetry_source: str = "pulse_desk",
 ) -> tuple[dict[str, Any] | None, str | None, int | None]:
     """Fetch `/v1/derived/dealer-gex/{ticker}/live` with ETag (`304` -> None, 0 quota)."""
     if not re.fullmatch(r"[A-Z]{1,5}", ticker):
@@ -220,37 +274,86 @@ def dealer_gex_live(
     key = api_key or get_secret("YEHANGSHE_API_KEY")
     if coordinator is not None:
         coordinator.acquire(is_snapshot=False)
+    t_path = Path(telemetry_path) if telemetry_path is not None else (DEFAULT_TELEMETRY_PATH if opener is urlopen else None)
+    t0 = time.time()
+    endpoint = f"/v1/derived/dealer-gex/{quote(ticker)}/live"
     headers = {
         "Authorization": "Bearer " + key,
         "Accept": "application/json",
     }
     if etag:
         headers["If-None-Match"] = etag
-    req = Request(API_BASE + f"/v1/derived/dealer-gex/{quote(ticker)}/live", headers=headers)
+    req = Request(API_BASE + endpoint, headers=headers)
     try:
         with opener(req, timeout=15) as resp:
+            status = int(getattr(resp, "status", 200))
             new_etag = resp.headers.get("ETag") or etag
-            rem_hdr = resp.headers.get("X-Quota-Remaining")
-            rem = int(rem_hdr) if rem_hdr is not None and rem_hdr.isdigit() else None
+            rem_hdr = resp.headers.get("X-Quota-Remaining") if getattr(resp, "headers", None) else None
+            cost_hdr = resp.headers.get("X-Quota-Cost") if getattr(resp, "headers", None) else None
+            rem = _safe_int_header(rem_hdr)
+            cost = _safe_int_header(cost_hdr)
+            append_rest_telemetry(
+                t_path,
+                engine=telemetry_source,
+                endpoint=endpoint,
+                status_code=status,
+                quota_remaining=rem,
+                quota_cost=cost,
+                latency_ms=(time.time() - t0) * 1000.0,
+            )
             body = json.load(resp)
             return body, new_etag, rem
     except HTTPError as exc:
+        lat_ms = (time.time() - t0) * 1000.0
         try:
             if exc.code == 304:
                 new_etag = exc.headers.get("ETag") or etag
+                append_rest_telemetry(
+                    t_path,
+                    engine=telemetry_source,
+                    endpoint=endpoint,
+                    status_code=304,
+                    quota_cost=0,
+                    latency_ms=lat_ms,
+                )
                 return None, new_etag, None
             if exc.code == 429:
                 wait = parse_retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+                append_rest_telemetry(
+                    t_path,
+                    engine=telemetry_source,
+                    endpoint=endpoint,
+                    status_code=429,
+                    retry_after_sec=wait,
+                    latency_ms=lat_ms,
+                    error_code="RATE_LIMITED",
+                )
                 if coordinator is not None:
                     coordinator.record_rate_limit(wait)
                 raise NightwatchError(
                     f"Nightwatch GEX live rate limited (retry_after={int(round(wait))}s)",
                     retry_after_seconds=wait,
                 ) from None
+            append_rest_telemetry(
+                t_path,
+                engine=telemetry_source,
+                endpoint=endpoint,
+                status_code=exc.code,
+                latency_ms=lat_ms,
+                error_code=f"HTTP_{exc.code}",
+            )
             raise NightwatchError(f"Nightwatch GEX live HTTP {exc.code}") from None
         finally:
             exc.close()
     except (URLError, TimeoutError, ValueError) as exc:
+        append_rest_telemetry(
+            t_path,
+            engine=telemetry_source,
+            endpoint=endpoint,
+            status_code=None,
+            latency_ms=(time.time() - t0) * 1000.0,
+            error_code=type(exc).__name__,
+        )
         raise NightwatchError(f"Nightwatch GEX live error: {exc}") from None
 
 
