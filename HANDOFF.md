@@ -1,5 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-25 PST · TD-015 优化闭环阻断修复（代码已修，待 `12/26` 后结案 `OPT-0026`）
+
+- `optimization_loop.py` 仅放行 `flow_book` 中带合法 `closed_at` 与非空 `exit_reason` 的 `F1_SHADOW EXPIRED_NO_QUOTE` 终态（其余非 `CLOSED` / 缺字段 / 旧表结构一律 fail-closed），并新增保留审计轨迹的 `--control retire`（`APPROVED → RETIRED`）；`junkman_web_ui.html` 补 `RETIRED` 归档标签。
+- 真实只读 `state/` 通过 `check_release_window` 校验（`72` 条均合规）；未修改实时 `loop.sqlite3`。`12/26` 周评后可人工执行 `OPT-0026` `--control retire` 解除 `repair/gex_buyer` 入队阻塞。
+
 ## 2026-12-25 PST · 第二批治理完成（TD-017，ADR-041）
 
 - **已统一口径（旧账只读保留不倒填，自 `2026-12-28` 新版本前向生效）**：① Flow `flow-gex-ict-1.4`（`$5,000` 本金含 `$1,000` 储备 / `$4,000` 可用，同步 `strategy_eval_gate.py` 并支持浮亏扣减与熔断）；② GEX `gex-buyer-1.2`（`$0.65/边`、`MAX_CONTRACTS_PER_TRADE=3`、`day_pnl` 按 `closed_day_et(closed_at)` 损坏 fail-closed、`$4,000` 可用上限）；③ Pulse T3 `pulse-t3-1.1`（幂等补 `strategy_version` 列留旧 `NULL`、补 `day_pnl` / `-$500` / 3 笔日限 / 15m 冷却 / `$4,000` 上限）；④ ADR-041 文档化组合级单账户熔断前置要求。

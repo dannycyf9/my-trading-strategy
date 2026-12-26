@@ -1004,12 +1004,12 @@
         if (!data?.budget) return '<section><h2>自动优化中心</h2><small>'+esc(data?.message || '尚未完成首次离线检查')+'</small></section>';
         const groups = [
           ["队列",["QUEUED","RUNNING","BLOCKED","DEFERRED"]],["验证中",["FORWARD"]],
-          ["待批准",["REVIEW","APPROVED"]],["已归档",["REJECTED","INSUFFICIENT","STALE","ROLLED_BACK","SUPERSEDED"]],
+          ["待批准",["REVIEW","APPROVED"]],["已归档",["REJECTED","INSUFFICIENT","STALE","ROLLED_BACK","SUPERSEDED","RETIRED"]],
           ["已上线",["DEPLOYED"]]
         ];
         const states = {QUEUED:"等待研究",RUNNING:"开发中",BLOCKED:"需复核",DEFERRED:"已暂缓",FORWARD:"前向验证",
           REVIEW:"待批准",APPROVED:"已批准待部署",STALE:"版本变化",REJECTED:"已淘汰",INSUFFICIENT:"证据不足",
-          SUPERSEDED:"已更新",DEPLOYED:"已上线",ROLLED_BACK:"已回滚"};
+          SUPERSEDED:"已更新",DEPLOYED:"已上线",ROLLED_BACK:"已回滚",RETIRED:"已作废"};
         const b=data.budget, r=data.report||{}, gaps=r.gaps||{};
         const filter=[["全部",[]],...groups].map(([title,list],i)=>{
           const count=data.tasks.filter(x=>!i||list.includes(x.status)).length;

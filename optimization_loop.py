@@ -14,6 +14,7 @@ import time
 from bar_history import ET, session_bounds, is_nyse_trading_day
 from daily_trade_review import _atomic_write_text
 import discord_notifier
+from flow_strategy import parse_ts_tz
 import optimization_data as data
 from optimization_eval import encode, fingerprint, observation, dates_after, project, evaluate, HORIZON, SLEEVE, RESERVE
 import optimization_worker as worker
@@ -360,14 +361,40 @@ def approval_key(db,row):
                         row["result"],proof,trial,"local-shadow"])
 
 
+def _has_unclosed_or_unverified_positions(conn, *, allow_f1_expired=False):
+    if not allow_f1_expired:
+        return conn.execute(
+            "SELECT 1 FROM positions WHERE status IS NULL OR status!='CLOSED' LIMIT 1"
+        ).fetchone() is not None
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+    if not {"ledger", "status", "closed_at", "exit_reason"}.issubset(cols):
+        return conn.execute(
+            "SELECT 1 FROM positions WHERE status IS NULL OR status!='CLOSED' LIMIT 1"
+        ).fetchone() is not None
+    rows = conn.execute(
+        "SELECT ledger, status, closed_at, exit_reason FROM positions "
+        "WHERE status IS NULL OR status!='CLOSED'"
+    ).fetchall()
+    for ledger, status, closed_at, exit_reason in rows:
+        if (
+            ledger != "F1_SHADOW"
+            or status != "EXPIRED_NO_QUOTE"
+            or not closed_at
+            or parse_ts_tz(str(closed_at)) is None
+            or not bool(str(exit_reason or "").strip())
+        ):
+            return True
+    return False
+
+
 def check_release_window(state, now):
     start = now.astimezone(ET)
     if is_nyse_trading_day(start.date()) and start<session_bounds(str(start.date()))[1]+timedelta(minutes=20):
         raise ValueError("outside_release_window")
-    for spec in lab.gate.LEDGER_SPECS.values():
+    for name, spec in lab.gate.LEDGER_SPECS.items():
         path=state/Path(spec["db_path"]).name
         with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as conn:
-            if conn.execute("SELECT 1 FROM positions WHERE status IS NULL OR status!='CLOSED' LIMIT 1").fetchone():
+            if _has_unclosed_or_unverified_positions(conn, allow_f1_expired=(name == "flow")):
                 raise ValueError("open_or_unverified_position")
 
 
@@ -403,12 +430,17 @@ def decide(db,folder,task,action,token,base,now):
     if task!=opt(num) or not row or token!=approval_key(db,row):
         raise ValueError("evidence_changed")
     expected,status={"approve":("REVIEW","APPROVED"),"reject":("REVIEW","REJECTED"),
-                     "deployed":("APPROVED","DEPLOYED"),"rollback":("DEPLOYED","ROLLED_BACK")}[action]
+                     "deployed":("APPROVED","DEPLOYED"),"rollback":("DEPLOYED","ROLLED_BACK"),
+                     "retire":("APPROVED","RETIRED")}[action]
     if row["status"]!=expected:
         raise ValueError("wrong_state")
     old=json.loads(row["base"])
     result=json.loads(row["result"])
-    if action!="reject":
+    if action=="retire":
+        approval=db.execute("SELECT token FROM decisions WHERE task=? AND action='approve'",(num,)).fetchone()
+        if not approval or approval[0]!=token:
+            raise ValueError("approval_changed")
+    elif action!="reject":
         if not worker.clean() or (action=="approve" and base!=old):
             raise ValueError("baseline_changed")
         if action=="rollback" and base["source"]!=old["source"]:
@@ -477,7 +509,7 @@ def weekly(db,now):
         WHERE status!='SUPERSEDED' AND (week=? OR status IN ('FORWARD','REVIEW','APPROVED') OR day>=?) ORDER BY id""",
         (b["week"],b["week"])).fetchall()
     labels=dict(REVIEW="待批准",APPROVED="已批准",REJECTED="淘汰",FORWARD="验证中",BLOCKED="阻断",
-                INSUFFICIENT="证据不足",QUEUED="等待",DEFERRED="暂缓",STALE="版本变化")
+                INSUFFICIENT="证据不足",QUEUED="等待",DEFERRED="暂缓",STALE="版本变化",RETIRED="已作废")
     lines=[f"本周 Codex 任务 {b['weekday']+b['weekend']}/3 · 工作日 {b['weekday']}/2 · 周末 {b['weekend']}/1"]
     for r in rows:
         line=f"{opt(r['id'])} · {LABELS[r['engine']]} · {labels.get(r['status'],r['status'])}"
@@ -654,7 +686,7 @@ def main(argv=None):
     p.add_argument("--free-data",action="store_true")
     p.add_argument("--develop",action="store_true")
     p.add_argument("--send",action="store_true")
-    p.add_argument("--control",choices=("pause","resume","approve","reject","deployed","rollback","status"))
+    p.add_argument("--control",choices=("pause","resume","approve","reject","deployed","rollback","retire","status"))
     p.add_argument("--task")
     p.add_argument("--token")
     args=p.parse_args(argv)
@@ -675,7 +707,7 @@ def main(argv=None):
         outcome=args.control
         if args.control=="resume":
             pause.unlink(missing_ok=True)
-        elif args.control in ("approve","reject","deployed","rollback"):
+        elif args.control in ("approve","reject","deployed","rollback","retire"):
             decide(db,folder,args.task or "",args.control,args.token,worker.baseline(),now)
         elif not args.control and (not pause.exists() or not args.scheduled):
             try:

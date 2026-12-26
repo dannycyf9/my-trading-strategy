@@ -343,6 +343,100 @@ assert result==[]
             record("rollback")
             self.assertEqual(self.db.execute("SELECT status FROM tasks").fetchone()[0],"ROLLED_BACK")
 
+    def test_release_window_allows_verified_f1_expired_and_blocks_all_others(self):
+        state=self.folder/"state_f1"
+        state.mkdir()
+        for name, spec in loop.lab.gate.LEDGER_SPECS.items():
+            path=state/Path(spec["db_path"]).name
+            with closing(sqlite3.connect(path)) as conn:
+                if name=="flow":
+                    conn.execute("CREATE TABLE positions(ledger TEXT, status TEXT, closed_at TEXT, exit_reason TEXT)")
+                    conn.execute(
+                        "INSERT INTO positions VALUES('F1_SHADOW','EXPIRED_NO_QUOTE','2026-12-24T12:40:31-05:00','EOD_NO_QUOTE_CLEANUP')"
+                    )
+                else:
+                    conn.execute("CREATE TABLE positions(status TEXT)")
+                    conn.execute("INSERT INTO positions VALUES('CLOSED')")
+                conn.commit()
+        sat=datetime(2026,12,26,10,0,tzinfo=loop.ET)
+        # Verified F1_SHADOW EXPIRED_NO_QUOTE passes
+        loop.check_release_window(state,sat)
+        flow_db=state/"flow_book.sqlite3"
+        bad_cases=(
+            ("MAIN","EXPIRED_NO_QUOTE","2026-12-24T12:40:31-05:00","EOD_NO_QUOTE_CLEANUP"),
+            ("F1_SHADOW","OPEN",None,None),
+            ("F1_SHADOW","EXPIRED_NO_QUOTE",None,"EOD_NO_QUOTE_CLEANUP"),
+            ("F1_SHADOW","EXPIRED_NO_QUOTE","not-a-timestamp","EOD_NO_QUOTE_CLEANUP"),
+            ("F1_SHADOW","EXPIRED_NO_QUOTE","2026-12-24T12:40:31-05:00",""),
+            ("F1_SHADOW",None,"2026-12-24T12:40:31-05:00","EOD_NO_QUOTE_CLEANUP"),
+            ("F1_SHADOW","UNKNOWN","2026-12-24T12:40:31-05:00","EOD_NO_QUOTE_CLEANUP"),
+        )
+        for case in bad_cases:
+            with self.subTest(case=case):
+                with closing(sqlite3.connect(flow_db)) as conn:
+                    with conn:
+                        conn.execute("DELETE FROM positions")
+                        conn.execute("INSERT INTO positions VALUES(?,?,?,?)",case)
+                with self.assertRaisesRegex(ValueError,"open_or_unverified_position"):
+                    loop.check_release_window(state,sat)
+        # Restore valid flow_book and confirm non-flow non-CLOSED still blocks
+        with closing(sqlite3.connect(flow_db)) as conn:
+            with conn:
+                conn.execute("DELETE FROM positions")
+                conn.execute(
+                    "INSERT INTO positions VALUES('F1_SHADOW','EXPIRED_NO_QUOTE','2026-12-24T12:40:31-05:00','EOD_NO_QUOTE_CLEANUP')"
+                )
+        with closing(sqlite3.connect(state/"gex_buyer_book.sqlite3")) as conn:
+            with conn:
+                conn.execute("INSERT INTO positions VALUES('EXPIRED_NO_QUOTE')")
+        with self.assertRaisesRegex(ValueError,"open_or_unverified_position"):
+            loop.check_release_window(state,sat)
+
+    def test_retire_approved_task_preserves_audit_and_unblocks_enqueue(self):
+        state=self.folder/"state_retire"
+        state.mkdir()
+        folder=state/"optimization"
+        n=self.enqueue()
+        moved=dict(commit="newsha",source="newsrc")
+        result=dict(diff="single verified change",patch={},release_source="relsrc")
+        loop.finish(self.db,n,"REVIEW",result,DAY)
+        row=self.db.execute("SELECT * FROM tasks WHERE id=?",(n,)).fetchone()
+        token=loop.approval_key(self.db,row)
+        # Wrong state (REVIEW) rejected
+        with self.assertRaisesRegex(ValueError,"wrong_state"):
+            loop.decide(self.db,folder,loop.opt(n),"retire",token,moved,NOW)
+        with patch.object(worker,"clean",return_value=True),patch.object(worker,"validate",return_value=result):
+            loop.decide(self.db,folder,loop.opt(n),"approve",token,BASE,NOW)
+        review_path=folder/loop.opt(n)/"review.json"
+        self.assertTrue(review_path.exists())
+        # Enqueue blocked while APPROVED
+        loop.enqueue(self.db,"2026-12-24",ENGINE,"repair",10,dict(days=10,missing=0),moved)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],1)
+        # Wrong token rejected
+        with self.assertRaisesRegex(ValueError,"evidence_changed"):
+            loop.decide(self.db,folder,loop.opt(n),"retire","bad-token",moved,NOW)
+        # Missing approve row rejected
+        with self.db:
+            self.db.execute("UPDATE decisions SET token='other' WHERE task=? AND action='approve'",(n,))
+        with self.assertRaisesRegex(ValueError,"approval_changed"):
+            loop.decide(self.db,folder,loop.opt(n),"retire",token,moved,NOW)
+        with self.db:
+            self.db.execute("UPDATE decisions SET token=? WHERE task=? AND action='approve'",(token,n))
+        # Retire succeeds on moved baseline without touching check_release_window
+        loop.decide(self.db,folder,loop.opt(n),"retire",token,moved,NOW)
+        self.assertEqual(self.db.execute("SELECT status FROM tasks WHERE id=?",(n,)).fetchone()[0],"RETIRED")
+        self.assertTrue(review_path.exists())
+        actions=[r[0] for r in self.db.execute("SELECT action FROM decisions WHERE task=? ORDER BY stamp",(n,))]
+        self.assertEqual(actions,["approve","retire"])
+        retire_detail=json.loads(self.db.execute("SELECT detail FROM decisions WHERE task=? AND action='retire'",(n,)).fetchone()[0])
+        self.assertEqual(retire_detail,moved)
+        # Cannot retire twice
+        with self.assertRaisesRegex(ValueError,"wrong_state"):
+            loop.decide(self.db,folder,loop.opt(n),"retire",token,moved,NOW)
+        # Now enqueue succeeds on moved baseline
+        loop.enqueue(self.db,"2026-12-24",ENGINE,"repair",10,dict(days=10,missing=0),moved)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],2)
+
     def test_worker_to_registered_rule_and_immutable_day(self):
         inputs=dict(days=5,missing=0,engine_version="A",training_start="2025-10-01")
         loop.enqueue(self.db,DAY,ENGINE,"strategy",2,inputs,BASE)
