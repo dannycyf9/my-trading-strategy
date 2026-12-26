@@ -4,6 +4,8 @@
 
 ## Antigravity 与 Codex 协作
 
+跨会话规划先看 [项目待办 TODO.md](TODO.md)，其中有任务编号、优先级、验收条件和可复制的只读评审指令。再用 [HANDOFF.md](HANDOFF.md) 核对最近交接。多个智能体可分别评审同一版清单，由一位汇总更新。
+
 用 Antigravity 打开本仓库根目录，检查项目级 `.agents/skills/` 中的五个 Skill。若当前会话还未发现它们，重新打开项目或新建会话。默认由 Antigravity 实现、Codex 独立审查，同一任务只保留一位代码写入者。没有后台轮询、自动推送或自动修复循环。
 
 | 在 Antigravity 中输入 | 作用 |

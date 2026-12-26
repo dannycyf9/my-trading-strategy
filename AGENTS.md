@@ -28,6 +28,7 @@
 
 - Treat the repository as the shared source of truth across agents and sessions.
 - At the start of a task, check git status, relevant recent commits, and HANDOFF.md if it exists.
+- Check TODO.md for related open items and reuse their IDs. When authorized work changes a task's status or leaves a follow-up, update the relevant item with evidence and the next step. Keep review-only requests read-only unless the user asks for edits. A listed task is not authorization to execute it.
 - Do not assume access to another agent's conversation history or reasoning.
 - Preserve existing uncommitted changes. Never overwrite, revert, or discard another agent's work without explicit approval.
 - If unexpected changes overlap with the current task, inspect them before editing and report conflicts when necessary.
