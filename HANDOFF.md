@@ -1,5 +1,16 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-26 PST · TD-020 盘后补数已改，独立实例尚未切换
+
+- `optimization_data.py`、`optimization_loop.py` 按 ADR-042 实现分钟限额等待、暂停与分批续跑。全量 688 项，687 通过，沙箱内跳过的 macOS 隔离测试单独通过。历史缓存离线回放首轮检查 5/60 → 50/60，恢复 15 分钟窗口 7 → 66，模拟等待 540 秒。没有联网补数或改动运行库。
+- `work/optimization-release` 仍为 `6cd2f64`。升级前处理待审 OPT-0030（切换基线会使旧候选过期）。经授权发布后，核对首个交易日盘后请求节奏、日预算和 47 笔 Flow 缺口（43 个组合）实际恢复情况。
+
+## 2026-12-26 PST · TD-001 周评核对完成
+
+- 07:00 漏跑，09:49 在 `work/optimization-release`（基线 `6cd2f64`）补跑周评。11:16 经授权单独运行 `--scheduled --develop`。临时 launchd 作业重复唤起一次，仅多做本地检查，已注销。核对 `state/optimization/loop.sqlite3` 的 launches 当日仅 1 次，周末 1/1，全周 3/3，quick_check 正常。原调度未改，早先周报（研发前快照）和 OPT-0030 提醒均 PENDING。
+- OPT-0030（Flow）→ REVIEW。候选修正 `lab_events.py` 峰值分钟舍入误判，合成数据复现，隔离回归通过。对照原研究指纹回放 2,370 条事件、另查 SPX 37,564 个有效窗口均无变化。未批准或部署。0029（SPX）仍排队，Pulse 策略排队数为 0。
+- OPT-0025、0028 → SUPERSEDED，0027 → STALE。0026 仍为 APPROVED，核对 `OPT-0026/review.json` 仍绑定 `139ea51`。TD-015 待授权后人工结案，勿重绑。
+
 ## 2026-12-25 PST · TD-007 被动 REST 遥测与决策包工具落地
 
 - `nightwatch_client.py` 与 `nightwatch_stream.py`（`stream_token`/`dealer_gex_live`）接入无密钥被动遥测 `logs/nightwatch_rest_telemetry.jsonl`（安全解析 `X-Quota-Remaining`/`X-Quota-Cost`，仅记无参数路径、状态码、耗时与错误码，单测自定义 `opener` 不落盘）。
@@ -26,7 +37,7 @@
 - **读取端先行对齐**：确认无交易/优化进程运行且 `state/research/index.sqlite3-wal` 为 `0B` 后，备份 `loop.sqlite3` 与 `view.json` 至本机 `work/optimization-backups/9581e75-before-77de11a-20261225/`（目录 `700`、文件 `600`），将 `work/optimization-release` 从 `9581e75` 切换至 `77de11a`（detached HEAD）。软链（`.env`、`knowledge_hub`、`logs`、`state`）完好，`/opt/homebrew/opt/python@3.14/bin/python3.14 -B` 核验 `optimization_worker.clean() == True`、`source=f9ccf3b5a6854cf373162453be84184fbad64d0097acd567f8be55926b890297`。升级前后 `loop.sqlite3`（`a5b055cb…`）与 `view.json`（`2c15e7e2…`）SHA-256 逐字节一致，`index.sqlite3-wal` 仍为 `0B`，旧库未自动迁移新表。
 - **Python 3.14 验证**：在 `work/optimization-release` 用 LaunchAgent 解释器跑通 5 组定向测试（`test_optimization.py`、`test_strategy_lab.py`、`test_td016_remediation.py`、`test_research_replay_safety.py`、`test_research_archive_compaction.py`）**`108/108`**（`4.343s`）；只读冒烟验证旧版 `state/research/index.sqlite3`（缺 `archive_sampling_intervals`）通过（`ResearchIndexReader.status=OK`、`query_stream_anomalies_window=1`、`has_archive_gap_in_window=True`、`has_sampling_interval_in_window=False`、`strategy_lab.build('2026-12-24')` `events=2072`、`optimization_data.coverage` 正常）；主仓 8 个 LaunchAgent 入口脚本 `py_compile` 与 `--help` 全部通过。
 - **实盘前存储基线（2026-12-25 22:13 PST）**：`disk_free_gib=271.6`（`disk_total_gib=460.43`），`research_totals_gib=75.783`（`shards=34.993`、`session_versions=35.77`、`index_sqlite3=2.958`、`gap_chunks=2.062`）。
-- **后续检查点**：① `2026-12-26 07:00 PST`（`10:00 ET`）`com.mytradingstrategy.optimization` 按 `77de11a` 跑首次周评（同步核对 `TD-001`）；② `2026-12-28 06:20–06:26 PST` 四大引擎以 `77de11a` 启动并写入 ADR-040 合流归档，`10:25 PST` 优化服务兼容读取；③ **`2026-12-28` 收盘后只读验收**：运行 `python3 -B research_archive.py --storage-report` 并只读查询 `2026-12-28` 的 `shards` 增量、`session_versions` 增量、`archive_gaps` 中的 `QUEUE_DROP`、`archive_sampling_intervals` 覆盖与 `stream_health`。历史 `35.77 GiB`（`2026-12-22..24`）**未删未改**，仍待周一实盘验收 + 磁盘流式等价核对 + 用户单独授权。
+- **后续检查点**：① `2026-12-28 06:20–06:26 PST` 四大引擎以 `77de11a` 启动并写入 ADR-040 合流归档，`10:25 PST` 优化服务兼容读取；② **`2026-12-28` 收盘后只读验收**：运行 `python3 -B research_archive.py --storage-report` 并只读查询 `2026-12-28` 的 `shards` 增量、`session_versions` 增量、`archive_gaps` 中的 `QUEUE_DROP`、`archive_sampling_intervals` 覆盖与 `stream_health`。历史 `35.77 GiB`（`2026-12-22..24`）**未删未改**，仍待周一实盘验收 + 磁盘流式等价核对 + 用户单独授权。
 
 ## 2026-12-25 ET · TD-016 第三轮终审闭环修复（ADR-040，已准备提交推送）
 
@@ -51,7 +62,7 @@
 ## 2026-12-25 ET · 独立自动优化服务已升级
 
 - `work/optimization-release` 从 `139ea51` 切到 `9581e75`，已恢复调度。ADR-034 资金约束、匹配对照、Pulse T3 新策略及排队策略开发暂停均已验证。628 项测试通过，含单独复跑的 macOS 隔离测试。暂停时实际唤起 LaunchAgent 正常退出，21 个时段与新版一致。未改交易进程、账本或风控，未启动 Stage 2。
-- 升级前后优化库逐项相同，28 个任务、44 条运行历史、审批和预算全部保留。备份在本机 `work/optimization-backups/139ea51-before-9581e75-20261225/`。下一次检查为 12/26 10:00 ET。副本周评演练中，旧基线 OPT-0025、0028 转为 SUPERSEDED，0027 转为 STALE，0026 保持 APPROVED。后续核对实际周评和任务状态，不重绑旧审批。
+- 升级前后优化库逐项相同，28 个任务、44 条运行历史、审批和预算全部保留。备份在本机 `work/optimization-backups/139ea51-before-9581e75-20261225/`。实际周评见 TD-001。
 
 ## 2026-12-24 ET · Flow Contour 每日观察和被动归档
 

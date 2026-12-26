@@ -19,35 +19,54 @@ class Limit(Exception):
 
 
 class FreeFeed:
-    def __init__(self, db, now, opener=None, *, pause=None):
+    def __init__(self, db, now, opener=None, *, pause=None, wait_for_slot=False):
         self.pause = pause
         self.db = db
         self.now = now
         self.open = opener or build_opener(bars.NoRedirect).open
         self.day = now.astimezone(bars.ET).date().isoformat()
+        # A full 50-page day needs at most nine normal 60s waits. Bound the
+        # scheduler's patience even if another writer or a clock jump intervenes.
+        self.deadline = time.monotonic() + 600 if wait_for_slot else None
         self.block = None
         db.execute("CREATE TABLE IF NOT EXISTS requests(day, at REAL, symbol, session, status, retry REAL)")
         self.symbol = self.session = None
 
-    def __call__(self, req, timeout):
+    def _check_pause(self):
         if self.pause is not None and self.pause.exists():
             raise Limit("paused")
+
+    def _reserve(self):
+        while True:
+            self._check_pause()
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                at = time.time()
+                if self.deadline is not None and datetime.fromtimestamp(at, bars.ET).date().isoformat() != self.day:
+                    raise Limit("day_changed")
+                count = self.db.execute("SELECT count(*) FROM requests WHERE day=?", (self.day,)).fetchone()[0]
+                if count >= 50 or self.db.execute("SELECT 1 FROM requests WHERE retry>?", (at,)).fetchone():
+                    raise Limit("daily_or_cooldown")
+                fifth = self.db.execute(
+                    "SELECT at FROM requests WHERE at>? ORDER BY at DESC LIMIT 1 OFFSET 4", (at-60,)
+                ).fetchone()
+                if fifth is None:
+                    return self.db.execute("INSERT INTO requests VALUES(?,?,?,?,?,0)",
+                                           (self.day, at, self.symbol, self.session, "reserved")).lastrowid
+            # Never sleep in a transaction. Re-check all limits atomically on wake.
+            ready = fifth[0] + 60
+            while (delay := ready - time.time()) > 0:
+                self._check_pause()
+                if self.deadline is None or time.monotonic() + delay > self.deadline:
+                    raise Limit("minute_limit")
+                time.sleep(min(1.0, delay))
+
+    def __call__(self, req, timeout):
         if not req.full_url.startswith("https://data.alpaca.markets/v2/stocks/bars?"):
             raise Limit("endpoint")
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            at = time.time()
-            n, retry = self.db.execute("SELECT count(*),max(retry) FROM requests WHERE day=?", (self.day,)).fetchone()
-            if n >= 50 or (retry or 0) > at or self.db.execute(
-                "SELECT 1 FROM requests WHERE retry>?", (at,)).fetchone():
-                raise Limit("daily_or_cooldown")
-            if self.db.execute("SELECT count(*) FROM requests WHERE at>?", (at-60,)).fetchone()[0] >= 5:
-                raise Limit("minute_limit")
-            num = self.db.execute("INSERT INTO requests VALUES(?,?,?,?,?,0)",
-                                  (self.day, at, self.symbol, self.session, "reserved")).lastrowid
+        num = self._reserve()
         try:
-            if self.pause is not None and self.pause.exists():
-                raise Limit("paused")
+            self._check_pause()
             response=self.open(req, timeout=timeout)
             with self.db:
                 self.db.execute("UPDATE requests SET status='received' WHERE rowid=?",(num,))
@@ -82,7 +101,7 @@ def coverage(state, events, now, feed=None):
         attempts={(t,d):at for t,d,at in feed.db.execute(
             "SELECT symbol,session,max(at) FROM requests GROUP BY symbol,session")}
     # Untouched gaps first, then oldest attempt. Hard-to-fill symbols cannot starve the queue.
-    for ticker,day in sorted(groups,key=lambda k:(attempts.get(k,0),-int(k[1].replace("-","")),k[0])):
+    for ticker,day in sorted(groups,key=lambda k:(attempts.get(k,0),k[1],k[0])):
         if not re.fullmatch(r"[A-Z]{1,5}(?:\.[A-Z])?",ticker):
             missing["unsupported"] += 1
             continue

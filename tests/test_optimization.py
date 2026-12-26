@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -128,6 +129,104 @@ class Research(unittest.TestCase):
         with self.assertRaisesRegex(data.Limit,"daily"):
             f(Request(url),1)
 
+    def test_scheduled_feed_drains_daily_budget_and_resumes_oldest_first(self):
+        now=NOW.replace(hour=16)
+        clock=[now.timestamp()]
+        calls=[]
+        def sleep(seconds):
+            self.assertFalse(self.db.in_transaction)
+            clock[0]+=seconds
+        def page(req,timeout):
+            from urllib.parse import parse_qs, urlsplit
+            q=parse_qs(urlsplit(req.full_url).query)
+            ticker=q["symbols"][0]
+            start=datetime.fromisoformat(q["start"][0])
+            calls.append((clock[0],ticker))
+            ticks=[dict(t=(start+timedelta(minutes=i)).isoformat(),o=3,h=4,l=2,c=3,v=2)
+                   for i in range(61)]
+            return BytesIO(ev.encode(dict(bars={ticker:ticks},next_page_token=None)).encode())
+        events=[]
+        for i in range(52):
+            day=DAY if i<51 else "2026-12-17"
+            ticker="A"+chr(65+i//26)+chr(65+i%26)
+            events.append(dict(ticker=ticker,day=day,engine="flow",key=ticker,
+                               decision=bars.session_bounds(day)[0].isoformat()))
+        args=SimpleNamespace(date=None,scheduled=True,free_data=True,develop=False)
+        def run(stamp):
+            clock[0]=stamp.timestamp()
+            self.assertEqual(loop.cycle(self.db,self.folder,self.folder/"hub",self.folder,stamp,args),"coverage")
+            return loop.summarize_gaps(loop.latest(self.db,str(stamp.date()),"repair"))
+        with patch.object(worker,"baseline",return_value=BASE), \
+                patch.object(loop.lab,"load_books",return_value=(events,{})), \
+                patch.object(data,"time",SimpleNamespace(time=lambda:clock[0],monotonic=lambda:clock[0],sleep=sleep)), \
+                patch.object(data,"build_opener",return_value=SimpleNamespace(open=page)), \
+                patch.object(bars,"get_secret",return_value="dummy"):
+            report=run(now)
+            self.assertEqual(report["status"],{"checked":50,"daily_or_cooldown":2})
+            self.assertEqual(report["recovered"],50)
+            self.assertEqual(calls[0][1],events[-1]["ticker"])
+            self.assertEqual(calls[-1][0]-calls[0][0],540)
+            self.assertTrue(all(calls[i][0]-calls[i-5][0]>=60 for i in range(5,len(calls))))
+            self.assertEqual(run(now+timedelta(hours=1)),report)
+            self.assertEqual(len(calls),50)
+            self.assertEqual(run(now+timedelta(days=3))["recovered"],2)
+            self.assertEqual(len({symbol for _,symbol in calls}),52)
+            self.assertEqual(len(calls),52)
+
+    def test_page_waits_for_rolling_slot_without_restarting_download(self):
+        clock=[NOW.timestamp()]
+        calls=[]
+        def sleep(seconds):
+            clock[0]+=seconds
+        def page(req,timeout):
+            calls.append((clock[0], "page_token=next" in req.full_url))
+            return BytesIO(ev.encode(dict(bars={"ABC":[]},next_page_token="next" if len(calls)==1 else None)).encode())
+        with patch.object(data,"time",SimpleNamespace(time=lambda:clock[0],monotonic=lambda:clock[0],sleep=sleep)), \
+                patch.object(bars,"get_secret",return_value="dummy"):
+            feed=data.FreeFeed(self.db,NOW,page,wait_for_slot=True)
+            with self.db:
+                self.db.executemany("INSERT INTO requests VALUES(?,?,NULL,NULL,NULL,0)",
+                                    [(DAY,clock[0]-age) for age in (59.5,35,20,15)])
+            self.assertEqual(bars.alpaca_minutes("ABC",DAY,NOW,opener=feed),[])
+        self.assertEqual(calls,[(NOW.timestamp(),False),(NOW.timestamp()+0.5,True)])
+
+    def test_wait_honors_pause_cooldown_day_change_and_deadline(self):
+        pause=self.folder/"PAUSE"
+        req=Request("https://data.alpaca.markets/v2/stocks/bars?symbols=ABC")
+        clock=[NOW.timestamp()]
+        def sleep(seconds):
+            self.assertLessEqual(seconds,1)
+            self.assertFalse(self.db.in_transaction)
+            clock[0]+=seconds
+            if cause=="paused":
+                pause.touch()
+            elif cause=="daily_or_cooldown":
+                with self.db:
+                    self.db.execute("UPDATE requests SET retry=?",(clock[0]+180,))
+        with patch.object(data,"time",SimpleNamespace(time=lambda:clock[0],monotonic=lambda:clock[0],sleep=sleep)):
+            for cause in ("paused","daily_or_cooldown","day_changed","minute_limit"):
+                with self.subTest(cause=cause):
+                    pause.unlink(missing_ok=True)
+                    clock[0]=(NOW.replace(hour=23,minute=59,second=59) if cause=="day_changed" else NOW).timestamp()
+                    feed=data.FreeFeed(self.db,NOW,self.fail,pause=pause,wait_for_slot=True)
+                    if cause=="minute_limit":
+                        feed.deadline=clock[0]+10
+                    with self.db:
+                        self.db.execute("DELETE FROM requests")
+                        self.db.executemany("INSERT INTO requests VALUES(?,?,NULL,NULL,NULL,0)",[(DAY,clock[0])]*5)
+                    with self.assertRaisesRegex(data.Limit,cause):
+                        feed(req,1)
+                    self.assertEqual(self.db.execute("SELECT count(*) FROM requests").fetchone()[0],5)
+
+    def test_control_pause_signals_busy_writer(self):
+        folder=self.folder/"state"/"optimization"
+        folder.mkdir(parents=True)
+        with (folder/"loop.lock").open("a") as lock,patch.object(loop,"ROOT",self.folder),patch("builtins.print"):
+            loop.fcntl.flock(lock,loop.fcntl.LOCK_EX)
+            self.assertEqual(loop.main(["--control","pause"]),0)
+            self.assertTrue((folder/"PAUSE").exists())
+            self.assertFalse((folder/"view.json").exists())
+
     def test_persistent_cooldown(self):
         def deny(req,timeout):
             raise HTTPError(req.full_url,429,"busy",{"Retry-After":"200"},BytesIO())
@@ -136,6 +235,29 @@ class Research(unittest.TestCase):
             data.FreeFeed(self.db,NOW,deny)(req,1)
         with self.assertRaises(data.Limit):
             data.FreeFeed(self.db,NOW,deny)(req,1)
+
+    def test_scheduled_429_defers_then_resumes_unattempted_symbol(self):
+        now=NOW.replace(hour=16)
+        calls=[]
+        def page(req,timeout):
+            calls.append(req.full_url)
+            if len(calls)==1:
+                raise HTTPError(req.full_url,429,"busy",{"Retry-After":"200"},BytesIO())
+            return BytesIO(b'{"bars":{"BBB":[]},"next_page_token":null}')
+        args=SimpleNamespace(date=None,scheduled=True,free_data=True,develop=False)
+        events=[dict(ticker=t,day=DAY,engine="flow",key=t,decision=bars.session_bounds(DAY)[0].isoformat())
+                for t in ("AAA","BBB")]
+        with patch.object(worker,"baseline",return_value=BASE), \
+                patch.object(loop.lab,"load_books",return_value=(events,{})), \
+                patch.object(data,"build_opener",return_value=SimpleNamespace(open=page)), \
+                patch.object(bars,"get_secret",return_value="dummy"):
+            for elapsed,expected in [(0,1),(199,1),(201,2)]:
+                stamp=now+timedelta(seconds=elapsed)
+                with patch.object(data.time,"time",return_value=stamp.timestamp()):
+                    loop.cycle(self.db,self.folder,self.folder/"hub",self.folder,stamp,args)
+                self.assertEqual(len(calls),expected)
+            self.assertIn("symbols=BBB",calls[-1])
+            self.assertEqual(loop.summarize_gaps(loop.latest(self.db,DAY,"repair"))["recovered"],0)
 
     def test_repair_and_no_lookahead(self):
         start=bars.session_bounds(DAY)[0]
@@ -523,7 +645,6 @@ assert result==[]
                 ev.observation(event,dict(raw,open_quote_at=raw["opened_at"]),NOW)
 
     def test_scheduled_fallback_regenerates_local_only(self):
-        from types import SimpleNamespace
         state=self.folder/"state"
         state.mkdir()
         hub=self.folder/"hub"
@@ -597,7 +718,6 @@ assert result==[]
             send.assert_called_once()
 
     def test_interrupted_call_not_reissued(self):
-        from types import SimpleNamespace
         n=self.enqueue()
         loop.reserve(self.db,n,NOW)
         args=SimpleNamespace(date=None,scheduled=True,free_data=False,develop=True)

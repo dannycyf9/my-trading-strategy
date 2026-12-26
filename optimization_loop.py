@@ -610,9 +610,10 @@ def cycle(db, state, hub, folder, now, args):
     warnings=[]
     events,raw=lab.load_books(state,cutoff,warnings)
     gaps=latest(db,day,"repair")
-    deferred=any(p["status"] in ("minute_limit","daily_or_cooldown") for p in gaps.get("pairs",[]))
+    deferred=any(p["status"] in ("minute_limit","daily_or_cooldown","HTTP_429","paused")
+                 for p in gaps.get("pairs",[]))
     if not gaps or not scheduled or (args.free_data and current and (not gaps.get("enabled") or deferred)):
-        feed=data.FreeFeed(db,now,pause=folder/"PAUSE") if args.free_data and current else None
+        feed=data.FreeFeed(db,now,pause=folder/"PAUSE",wait_for_slot=True) if args.free_data and current else None
         prior=gaps
         gaps=data.coverage(state,events,now,feed)
         if scheduled and prior:
@@ -625,6 +626,10 @@ def cycle(db, state, hub, folder, now, args):
             gaps["pairs"]=list(saved.values())
         gaps["enabled"]=bool(feed)
         save_run(db,day,"repair" if scheduled else "preview",gaps,now)
+        if scheduled and (folder/"PAUSE").exists():
+            return "已暂停"
+        if feed and feed.block=="day_changed":
+            return "outside_schedule"
     if scheduled and (warnings or gaps["excluded"].get("invalid_source") or any(
             p["status"] in ("HTTP_401","HTTP_403","credentials_missing") for p in gaps["pairs"])):
         with db:
@@ -703,7 +708,14 @@ def main(argv=None):
     if args.control=="pause":
         pause.touch()
     with (folder/"loop.lock").open("a") as lock,closing(connect(folder)) as db:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            if args.control!="pause":
+                raise
+            # The active writer sees PAUSE during throttling and owns view.json.
+            print(encode(dict(outcome="pause",paused=True)))
+            return 0
         outcome=args.control
         if args.control=="resume":
             pause.unlink(missing_ok=True)
