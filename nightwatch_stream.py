@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 
 from market_calendar import is_nyse_trading_day, nyse_close_hm
 from nightwatch_client import NightwatchClient, NightwatchError, parse_retry_after_seconds
+import research_archive as ra
 from secrets_loader import get_secret
 
 DAILY_EXPIRY_TICKERS = frozenset({"SPX", "SPY", "QQQ", "IWM"})
@@ -526,6 +527,8 @@ class NightwatchStreamManager:
     watchlist: tuple[str, ...] = ()
     keep_spx_pinned: bool = False
     exit_contracts: Callable[[], set[str]] | None = None
+    quote_archive_heartbeat_seconds: float = 1.0
+    _quote_archive_filter: Any = field(default=None, init=False)
     _exit_watch: set[str] = field(default_factory=set, init=False)
     _archive_only: frozenset[str] = field(default_factory=frozenset, init=False)
     _position_pins: set[str] = field(default_factory=set, init=False)
@@ -560,6 +563,7 @@ class NightwatchStreamManager:
         self.active_ticker = str(self.active_ticker or "SPX").strip().upper()
         self.watchlist = tuple(dict.fromkeys(str(t).strip().upper() for t in self.watchlist if str(t).strip()))
         self._view_ticker = self.active_ticker
+        self._quote_archive_filter = ra.OptionQuoteArchiveFilter(heartbeat_seconds=self.quote_archive_heartbeat_seconds)
         self._center_spot = self.initial_spot
         self._spx_center_spot = self.initial_spot if self.active_ticker == "SPX" else 7400.0
         if self.keep_spx_pinned:
@@ -1272,30 +1276,59 @@ class NightwatchStreamManager:
                 if self.archive_tap is not None:
                     q_ts = str(payload.get("quoted_at") or "")
                     q_mode = str(payload.get("quote_mode") or payload.get("mode") or msg.get("mode") or "unknown").strip().lower()
-                    if sym and _parse_iso_dt_opt(q_ts) is not None:
-                        self.archive_tap.tap_record(
-                            record_key=f"ws_option_quote:{sym}:{q_ts}:{now_iso}",
-                            dataset="ws_option_quote",
-                            session_date_et=self.session_date_et,
-                            ticker=sym,
-                            event_at_utc=q_ts,
-                            received_at_utc=now_iso,
-                            payload={
-                                "contract_symbol": sym,
-                                "bid_usd": payload.get("bid_usd") if payload.get("bid_usd") is not None else payload.get("bid"),
-                                "ask_usd": payload.get("ask_usd") if payload.get("ask_usd") is not None else payload.get("ask"),
-                                "bid_size": payload.get("bid_size"),
-                                "ask_size": payload.get("ask_size"),
-                                "quoted_at": q_ts,
-                                "received_at_utc": now_iso,
-                                "quote_mode": q_mode,
-                                "confirmed": sym in cur_confirmed,
-                                **{k:payload[k] for k in ("available_at","revision_at","revised_at","is_busted","revision_status")
-                                   if payload.get(k) is not None},
-                            },
-                            metadata={"source": "nightwatch_stream.ws_option_quote", "quote_mode": q_mode,
-                                      **({"exit_observation": True} if archive_only else {})},
+                    q_dt = _parse_iso_dt_opt(q_ts)
+                    if sym and q_dt is not None:
+                        bid_v = payload.get("bid_usd") if payload.get("bid_usd") is not None else payload.get("bid")
+                        ask_v = payload.get("ask_usd") if payload.get("ask_usd") is not None else payload.get("ask")
+                        state_sig = (
+                            q_mode,
+                            sym in cur_confirmed,
+                            payload.get("is_busted"),
+                            payload.get("revision_status"),
+                            payload.get("revision_at"),
+                            payload.get("revised_at"),
+                            payload.get("available_at"),
                         )
+                        tap_pos_raw = getattr(self.archive_tap, "position_contracts", frozenset())
+                        tap_pos = tap_pos_raw if isinstance(tap_pos_raw, (set, frozenset, list, tuple)) else frozenset()
+                        bypass = (
+                            bool(archive_only)
+                            or sym in tap_pos
+                            or sym in self._position_pins
+                            or sym in self._protected_contracts
+                        )
+                        if self._quote_archive_filter.should_archive(
+                            dataset="ws_option_quote",
+                            symbol=sym,
+                            bid=bid_v,
+                            ask=ask_v,
+                            state_sig=state_sig,
+                            event_dt=q_dt,
+                            bypass=bypass,
+                        ):
+                            self.archive_tap.tap_record(
+                                record_key=f"ws_option_quote:{sym}:{q_ts}:{now_iso}",
+                                dataset="ws_option_quote",
+                                session_date_et=self.session_date_et,
+                                ticker=sym,
+                                event_at_utc=q_ts,
+                                received_at_utc=now_iso,
+                                payload={
+                                    "contract_symbol": sym,
+                                    "bid_usd": bid_v,
+                                    "ask_usd": ask_v,
+                                    "bid_size": payload.get("bid_size"),
+                                    "ask_size": payload.get("ask_size"),
+                                    "quoted_at": q_ts,
+                                    "received_at_utc": now_iso,
+                                    "quote_mode": q_mode,
+                                    "confirmed": sym in cur_confirmed,
+                                    **{k: payload[k] for k in ("available_at", "revision_at", "revised_at", "is_busted", "revision_status")
+                                       if payload.get(k) is not None},
+                                },
+                                metadata={"source": "nightwatch_stream.ws_option_quote", "quote_mode": q_mode,
+                                          **({"exit_observation": True} if archive_only else {})},
+                            )
                 if not archive_only:
                     saw_quote = True
                     self.on_option_quote(payload)

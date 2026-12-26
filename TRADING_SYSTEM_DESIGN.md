@@ -402,3 +402,16 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
   3. **SPX Vertical (`market_monitor.py`)**：空仓保持 5 分钟已完成 Heatmap 桶扫描；持仓切至每 `30s`（`:25`/`:55`）盯盘退出，且仅在 `due.minute % 5 == 0 and due.second == 25` 槽位执行 5 分钟完整评估。保持 `MARK_1M` / `MARK_1M_SPOT_DEGRADED` 审计状态字符串兼容下游解析。
 - **确认窗口与小版本分群**：三套引擎均保留 `confirm_ticks = 2` 不变（确认窗口由约 2 分钟缩至约 1 分钟），为防止混入旧频率样本，分别升小版本：`flow-gex-ict-1.3`（原 `flow-gex-ict-1.2`）、`gex-buyer-1.1`、`spx-vertical-2.4`。`gex_buyer_paper.py` 与 `local_paper.py` 新增幂等 `strategy_version TEXT` 列，仅写入新开仓记录，**不倒填历史 NULL 行**。
 - **边界**：不改动 `spx_pulse_desk.py` / `nightwatch_stream.py`，不新增自动下单路径，不改变现有 ADR-032 至 ADR-036 的门禁与样本外要求。
+
+### 2026-12-25 ET · ADR-038 · 归档存储复发根因与分层止血（TD-016）
+
+- **复发根因（12/21 迁移后至 12/24 从 `11.5 GiB` 再次膨至 `77 GiB`）**：
+  1. **12/21 仅完成历史迁移，未削减实时写入量**：`12/22–23` 每日约 `1.6 亿` 条高频记录（较 `12/21` `890 万` 条激增约 `18 倍`），主要来自 `ws_option_quote`（~`80M/日`）与 `pulse_option_quote`（~`77M/日`）双流全量记录亚秒级 `bid_size`/`ask_size` 抖动（12/24 20 分片实测仅 `10.6%–11.2%` 为价格/状态变更，近 `90%` 为同价挂单量微抖）。
+  2. **同价挂单量抖动引发 `42%–46%` 的真实 `version > 1`**：因此既不能关闭版本查重，也不能直接删除活跃日 `session_versions/`，反而使 `session_versions/<day>.sqlite3` 每日膨至 `16 GiB`，拖慢单写入线程并引发每日 `33–46M` 次 `QUEUE_DROP`。
+  3. **缺少自动容量护栏、存储诊断与已结清版本库安全清理 CLI**，且 `compact_research_archive.py` 源分片读取缺 SHA-256 校验。
+- **已落地变更（不删任何现有历史数据、不合并逻辑来源、不改交易/风控/通知逻辑）**：
+  1. **非持仓期权报价归档合流 (`OptionQuoteArchiveFilter`)**：仅作用于归档写入旁路（实时策略回调 `on_option_quote`、微结构与尾盘观察保持 100% 原始逐笔）。非持仓/非锁定/非退出观察合约对**亚秒级同价同状态仅挂单量变化**按 `1.0s` 心跳合流（预期降量约 `87%`）；所有价格变化、状态/模式/确认/撤销变化、缺失或乱序时间戳及心跳均原样落盘。**所有持仓、锁定保护及退出观察合约 100% 旁路直写（保留全部盘口量修订）**。
+  2. **运行时磁盘空间熔断 (`DISK_GUARD`)**：`AsyncArchiveTap` 新增默认 `min_free_gib=20.0`（回升至 `25.0 GiB` 解除）周期性检测；触阈时仅暂停非持仓高频大流并记录 `DISK_GUARD` 缺口，**始终保护全部 Tier-2 决策/证据数据与持仓报价**。默认 `create_engine_archive_tap` 队列与批刷容量提升至 `32768 / 25000`。
+  3. **存储体检与安全清理 CLI**：`research_archive.py` 新增只读 `--storage-report` 与默认 dry-run 的 `--prune-session-versions --before YYYY-MM-DD [--apply]`（强制拦截活跃 tap marker、存在 `WRITING` 分片及 SHA-256 校验失败的交易日；已结清日清理后若遇迟到修订，自动从完整分片无损重建版本链）。
+  4. **源分片完整性校验**：`compact_research_archive._read_single_shard` 在索引含 `sha256` 时执行校验，损坏即 fail-closed 抛 `ResearchArchiveError`。
+- **边界与待办**：本变更未删除任何本机既有分片或 `session_versions/` 文件，未切换 `work/optimization-release` 或重启在线服务。后续须在下次交易日观察实盘单日增量与 `QUEUE_DROP`，并在用户单独授权后对历史已结清 `session_versions/` 执行 `--apply` 清理。

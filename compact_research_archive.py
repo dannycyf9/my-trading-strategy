@@ -306,6 +306,9 @@ def _read_single_shard(root_dir: Path, row: sqlite3.Row) -> tuple[list[dict[str,
     p = root_dir / str(row["rel_path"])
     if not p.is_file():
         raise ra.ResearchArchiveError(f"Source shard missing: {p}")
+    expected_sha = str(row["sha256"] or "").strip() if "sha256" in row.keys() else ""
+    if expected_sha and ra._file_sha256(p) != expected_sha:
+        raise ra.ResearchArchiveError(f"Source shard SHA-256 mismatch: {p}")
     fmt = str(row["storage_format"])
     st_size = p.stat().st_size
     if fmt == "jsonl.gz":

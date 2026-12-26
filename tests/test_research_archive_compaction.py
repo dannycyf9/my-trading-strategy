@@ -1309,5 +1309,165 @@ class TestPostUpgradeCodexReviewRegressions(unittest.TestCase):
             self.assertEqual(cnts["unreadable"], 1)
 
 
+class TestStorageGuardAndPruning(unittest.TestCase):
+    """TD-016 / ADR-038 regression tests for quote coalescing, DISK_GUARD, storage report, and safe pruning."""
+
+    def test_option_quote_archive_filter_coalesces_non_held_and_bypasses_held(self) -> None:
+        flt = ra.OptionQuoteArchiveFilter(heartbeat_seconds=1.0)
+        t0 = datetime(2026, 12, 24, 16, 16, 24, 651000, tzinfo=UTC)
+        # First quote passes
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.70, ask=1.75, state_sig=("live", True), event_dt=t0))
+        # Sub-second identical bid/ask/state size-only jitter is coalesced
+        self.assertFalse(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.70, ask=1.75, state_sig=("live", True), event_dt=t0 + timedelta(milliseconds=200)))
+        # Price change passes immediately
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.71, ask=1.75, state_sig=("live", True), event_dt=t0 + timedelta(milliseconds=250)))
+        # State change passes immediately
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.71, ask=1.75, state_sig=("snapshot", True), event_dt=t0 + timedelta(milliseconds=300)))
+        # Out-of-order timestamp passes immediately
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.71, ask=1.75, state_sig=("snapshot", True), event_dt=t0 + timedelta(milliseconds=100)))
+        # Missing timestamp passes immediately
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.71, ask=1.75, state_sig=("snapshot", True), event_dt=None))
+        # Heartbeat after >= 1.0s passes
+        t1 = t0 + timedelta(seconds=2)
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.71, ask=1.75, state_sig=("snapshot", True), event_dt=t1))
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="QQQ_OPT", bid=1.71, ask=1.75, state_sig=("snapshot", True), event_dt=t1 + timedelta(seconds=1)))
+        # Held/pinned/exit-observed contract ALWAYS bypasses coalescing
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="SPXW_HELD", bid=2.0, ask=2.1, state_sig=("live", True), event_dt=t0, bypass=True))
+        self.assertTrue(flt.should_archive(dataset="ws_option_quote", symbol="SPXW_HELD", bid=2.0, ask=2.1, state_sig=("live", True), event_dt=t0, bypass=True))
+        self.assertEqual(flt.stats()["coalesced"], 1)
+
+    def test_async_tap_disk_guard_preserves_tier2_and_held_quotes(self) -> None:
+        from types import SimpleNamespace
+        day = "2026-12-24"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "research"
+            free_box = [15.0 * (1024 ** 3)]  # Below 20 GiB threshold
+            arch = ra.ResearchArchive(root)
+            tap = ra.AsyncArchiveTap(
+                arch,
+                max_queue_size=128,
+                flush_batch_size=32,
+                flush_interval_seconds=0.1,
+                min_free_gib=20.0,
+                disk_check_interval_seconds=0.0,
+                disk_usage_fn=lambda _p: SimpleNamespace(total=460 * 1024 ** 3, used=445 * 1024 ** 3, free=free_box[0]),
+            )
+            try:
+                tap.set_position_contracts({"SPXW_HELD"})
+                # Non-held bulk quote must be dropped with DISK_GUARD
+                self.assertFalse(tap.tap_record(
+                    record_key="ws:nonheld:1", dataset="ws_option_quote", session_date_et=day,
+                    ticker="QQQ_OTHER", event_at_utc=f"{day}T15:00:00+00:00", payload={"bid": 1.0},
+                ))
+                # Held quote MUST still be accepted
+                self.assertTrue(tap.tap_record(
+                    record_key="ws:held:1", dataset="ws_option_quote", session_date_et=day,
+                    ticker="SPXW_HELD", event_at_utc=f"{day}T15:00:00+00:00", payload={"bid": 2.0},
+                ))
+                # Tier-2 decision evidence MUST still be accepted
+                self.assertTrue(tap.tap_record(
+                    record_key="flow_hm:1", dataset="flow_heatmap_5m", session_date_et=day,
+                    ticker="SPX", event_at_utc=f"{day}T15:00:00+00:00", payload={"ok": True},
+                ))
+                self.assertTrue(tap.disk_guard_active)
+                self.assertEqual(tap.disk_guard_dropped_count, 1)
+                # Recover above hysteresis (20 + 5 = 25 GiB)
+                free_box[0] = 26.0 * (1024 ** 3)
+                self.assertTrue(tap.tap_record(
+                    record_key="ws:nonheld:2", dataset="ws_option_quote", session_date_et=day,
+                    ticker="QQQ_OTHER", event_at_utc=f"{day}T15:01:00+00:00", payload={"bid": 1.1},
+                ))
+                self.assertFalse(tap.disk_guard_active)
+                self.assertTrue(tap.flush(timeout=5.0))
+            finally:
+                tap.close(timeout=5.0)
+                arch.close()
+
+            with closing(ra.ResearchArchive(root, read_only=True)) as ro:
+                gap_row = ro.conn.execute(
+                    "SELECT COUNT(*) FROM archive_gaps WHERE gap_kind='DISK_GUARD' AND session_date_et=?", (day,)
+                ).fetchone()
+                self.assertEqual(gap_row[0], 1)
+                ws_rows = ro.read_latest_records(dataset="ws_option_quote", session_date_et=day, latest_only=True)
+                self.assertEqual({r["record_key"] for r in ws_rows}, {"ws:held:1", "ws:nonheld:2"})
+                t2_rows = ro.read_latest_records(dataset="flow_heatmap_5m", session_date_et=day, latest_only=True)
+                self.assertEqual(len(t2_rows), 1)
+
+    def test_storage_report_and_prune_closed_session_versions_rebuilds_cleanly(self) -> None:
+        import os
+        day_ok = "2026-12-22"
+        day_corrupt = "2026-12-23"
+        day_active = "2026-12-24"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "state" / "research"
+            with closing(ra.ResearchArchive(root)) as arch:
+                # Write 2 revisions for day_ok, 1 for day_corrupt, 1 for day_active
+                for d, sym in [(day_ok, "SPXW_OK"), (day_corrupt, "SPXW_BAD"), (day_active, "SPXW_ACT")]:
+                    arch.append_records([
+                        {"record_key": f"ws:{sym}:1", "dataset": "ws_option_quote", "session_date_et": d,
+                         "ticker": sym, "event_at_utc": f"{d}T15:00:00+00:00", "payload": {"bid": 1.0, "size": 10}},
+                        {"record_key": f"ws:{sym}:1", "dataset": "ws_option_quote", "session_date_et": d,
+                         "ticker": sym, "event_at_utc": f"{d}T15:00:00+00:00", "payload": {"bid": 1.0, "size": 5}},
+                    ])
+                # Storage report sanity
+                rep = arch.storage_report(warn_free_gib=1e9, critical_free_gib=0.0)
+                self.assertEqual(rep["status"], "WARN")
+                self.assertIn("session_versions", rep["research_totals_gib"])
+                self.assertIn(day_ok, rep["session_versions_by_day_mib"])
+
+                # Corrupt one shard file on day_corrupt -> must be blocked
+                bad_rel = arch.conn.execute(
+                    "SELECT rel_path FROM shards WHERE session_date_et=? LIMIT 1", (day_corrupt,)
+                ).fetchone()[0]
+                (root / bad_rel).write_bytes(b"corrupted")
+
+                # Plant alive tap marker for day_active -> must be blocked
+                marker = root / "locks" / "tap_active_self.json"
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(json.dumps({
+                    "pid": os.getpid(),
+                    "status": "ACTIVE",
+                    "sessions": {day_active: ["ws_option_quote"]},
+                }), encoding="utf-8")
+
+                # Dry-run MUST NOT delete anything
+                dry = arch.prune_closed_session_versions(before_date_et="2026-12-25", dry_run=True, verify_shards=True)
+                self.assertTrue((root / "session_versions" / f"{day_ok}.sqlite3").is_file())
+                self.assertEqual([x["day"] for x in dry["pruned"]], [day_ok])
+                blocked_map = {x["day"]: x["reason"] for x in dry["blocked"]}
+                self.assertEqual(blocked_map[day_corrupt], "shard_sha256_mismatch")
+                self.assertEqual(blocked_map[day_active], "active_tap_marker")
+
+                # Apply deletes ONLY day_ok
+                applied = arch.prune_closed_session_versions(before_date_et="2026-12-25", dry_run=False, verify_shards=True)
+                self.assertFalse((root / "session_versions" / f"{day_ok}.sqlite3").exists())
+                self.assertTrue((root / "session_versions" / f"{day_corrupt}.sqlite3").is_file())
+                self.assertTrue((root / "session_versions" / f"{day_active}.sqlite3").is_file())
+                self.assertEqual([x["day"] for x in applied["pruned"]], [day_ok])
+
+                # Append a late revision on day_ok AFTER pruning -> MUST rebuild from shards and assign version=3!
+                arch.append_record({
+                    "record_key": "ws:SPXW_OK:1", "dataset": "ws_option_quote", "session_date_et": day_ok,
+                    "ticker": "SPXW_OK", "event_at_utc": f"{day_ok}T15:00:00+00:00", "payload": {"bid": 1.0, "size": 1},
+                })
+                all_vers = arch.read_latest_records(dataset="ws_option_quote", session_date_et=day_ok, latest_only=False)
+                self.assertEqual([r["version"] for r in all_vers], [1, 2, 3])
+
+    def test_compact_read_single_shard_rejects_sha256_mismatch(self) -> None:
+        day = "2026-12-22"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "research"
+            with closing(ra.ResearchArchive(root)) as arch:
+                arch.append_record({
+                    "record_key": "k1", "dataset": "ws_option_quote", "session_date_et": day,
+                    "ticker": "SPXW", "event_at_utc": f"{day}T15:00:00+00:00", "payload": {"bid": 1.0},
+                })
+                row = cra._iter_source_shard_rows(arch.conn, "ws_option_quote", day)[0]
+                (root / row["rel_path"]).write_bytes(b"tampered")
+                with self.assertRaises(ra.ResearchArchiveError) as ctx:
+                    cra._read_single_shard(root, row)
+                self.assertIn("SHA-256", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

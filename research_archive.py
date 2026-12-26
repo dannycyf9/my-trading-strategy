@@ -1719,6 +1719,400 @@ class ResearchArchive:
                     ),
                 )
 
+    def _dir_size_bytes(self, path: Path) -> int:
+        if not path.exists():
+            return 0
+        if path.is_file():
+            try:
+                return int(path.stat().st_size)
+            except OSError:
+                return 0
+        total = 0
+        for root, _dirs, files in os.walk(path):
+            for fn in files:
+                try:
+                    total += int((Path(root) / fn).stat().st_size)
+                except OSError:
+                    continue
+        return total
+
+    def _sqlite_family_bytes(self, db_path: Path) -> int:
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{db_path}{suffix}")
+            if p.is_file():
+                try:
+                    total += int(p.stat().st_size)
+                except OSError:
+                    continue
+        return total
+
+    def _alive_marker_sessions(self) -> dict[str, list[dict[str, Any]]]:
+        """Return `{session_date_et: [marker_info, ...]}` for alive tap markers."""
+        active: dict[str, list[dict[str, Any]]] = {}
+        if not self.locks_dir.is_dir():
+            return active
+        for mp in sorted(self.locks_dir.glob("tap_active_*.json")):
+            try:
+                doc = json.loads(mp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            pid = doc.get("pid")
+            status = str(doc.get("status") or "")
+            if status != "ACTIVE" or not isinstance(pid, int) or pid <= 0:
+                continue
+            alive = False
+            if pid == os.getpid():
+                alive = True
+            else:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except ProcessLookupError:
+                    alive = False
+                except PermissionError:
+                    alive = True
+            if not alive:
+                continue
+            sessions = doc.get("sessions") or {}
+            if isinstance(sessions, dict):
+                for sd in sessions.keys():
+                    active.setdefault(str(sd), []).append({"marker": mp.name, "pid": pid})
+        return active
+
+    def storage_report(
+        self,
+        *,
+        warn_free_gib: float = 60.0,
+        critical_free_gib: float = 25.0,
+        include_parent_state: bool = True,
+    ) -> dict[str, Any]:
+        """Return disk usage breakdown across shards, session_versions, index, gaps, and auxiliary state DBs."""
+        usage = shutil.disk_usage(self.root_dir)
+        free_gib = usage.free / (1024 ** 3)
+        total_gib = usage.total / (1024 ** 3)
+        if free_gib < critical_free_gib:
+            status = "CRITICAL"
+        elif free_gib < warn_free_gib:
+            status = "WARN"
+        else:
+            status = "OK"
+
+        shards_dir = self.root_dir / "shards"
+        shards_by_dataset: dict[str, int] = {}
+        if shards_dir.is_dir():
+            for child in sorted(shards_dir.iterdir()):
+                if child.is_dir():
+                    shards_by_dataset[child.name] = self._dir_size_bytes(child)
+
+        session_versions_by_day: dict[str, int] = {}
+        if self.session_versions_dir.is_dir():
+            for p in sorted(self.session_versions_dir.glob("*.sqlite3")):
+                session_versions_by_day[p.stem] = self._sqlite_family_bytes(p)
+
+        index_bytes = self._sqlite_family_bytes(self.index_path)
+        gap_chunks_bytes = self._dir_size_bytes(self.root_dir / "gap_chunks")
+        locks_bytes = self._dir_size_bytes(self.locks_dir)
+        shards_total_bytes = sum(shards_by_dataset.values())
+        sv_total_bytes = sum(session_versions_by_day.values())
+
+        recent_days_by_dataset: dict[str, dict[str, dict[str, Any]]] = {}
+        row_counts: dict[str, int] = {}
+        with _open_sqlite_ro(self.index_path) as ro:
+            if ro is not None:
+                tbls = _safe_table_names(ro)
+                for tbl in ("shards", "shard_tickers", "archive_gaps", "archive_gap_chunks", "records"):
+                    if tbl in tbls:
+                        try:
+                            row_counts[tbl] = int(ro.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                        except sqlite3.Error:
+                            continue
+                if "shards" in tbls:
+                    try:
+                        rows = ro.execute(
+                            """
+                            SELECT session_date_et, dataset, COUNT(*) AS n_shards,
+                                   COALESCE(SUM(record_count), 0) AS n_recs,
+                                   COALESCE(SUM(byte_size), 0) AS n_bytes
+                            FROM shards
+                            WHERE state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                              AND session_date_et >= (
+                                  SELECT COALESCE(MIN(d), '') FROM (
+                                      SELECT DISTINCT session_date_et AS d FROM shards
+                                      ORDER BY d DESC LIMIT 7
+                                  )
+                              )
+                            GROUP BY session_date_et, dataset
+                            ORDER BY session_date_et DESC, n_bytes DESC
+                            """
+                        ).fetchall()
+                        for r in rows:
+                            sd = str(r[0])
+                            ds = str(r[1])
+                            recent_days_by_dataset.setdefault(sd, {})[ds] = {
+                                "shards": int(r[2]),
+                                "records": int(r[3]),
+                                "bytes": int(r[4]),
+                                "mib": round(int(r[4]) / (1024 ** 2), 2),
+                            }
+                    except sqlite3.Error:
+                        pass
+
+        aux_state_bytes: dict[str, int] = {}
+        parent = self.root_dir.parent
+        if include_parent_state and parent.name == "state":
+            for name in (
+                "gex_buyer_snapshots.sqlite3",
+                "shared_heatmap_cache.sqlite3",
+                "spx_tail_observer.sqlite3",
+                "spx_radar.sqlite3",
+                "spx_pulse_desk.sqlite3",
+                "market_monitor.sqlite3",
+                ".pack-1221",
+            ):
+                target = parent / name
+                if target.exists():
+                    aux_state_bytes[name] = (
+                        self._sqlite_family_bytes(target) if target.is_file() and name.endswith(".sqlite3")
+                        else self._dir_size_bytes(target)
+                    )
+            for name in ("spx_tail_observer.sqlite3", "spx_radar.sqlite3"):
+                target = self.root_dir / name
+                if target.exists():
+                    aux_state_bytes[f"research/{name}"] = self._sqlite_family_bytes(target)
+
+        return {
+            "checked_at_utc": _iso_utc(),
+            "root_dir": str(self.root_dir),
+            "status": status,
+            "disk_free_gib": round(free_gib, 2),
+            "disk_total_gib": round(total_gib, 2),
+            "warn_free_gib": float(warn_free_gib),
+            "critical_free_gib": float(critical_free_gib),
+            "research_totals_gib": {
+                "shards": round(shards_total_bytes / (1024 ** 3), 3),
+                "session_versions": round(sv_total_bytes / (1024 ** 3), 3),
+                "index_sqlite3": round(index_bytes / (1024 ** 3), 3),
+                "gap_chunks": round(gap_chunks_bytes / (1024 ** 3), 3),
+                "locks": round(locks_bytes / (1024 ** 3), 3),
+                "subtotal": round(
+                    (shards_total_bytes + sv_total_bytes + index_bytes + gap_chunks_bytes + locks_bytes) / (1024 ** 3),
+                    3,
+                ),
+            },
+            "shards_by_dataset_mib": {
+                k: round(v / (1024 ** 2), 2) for k, v in sorted(shards_by_dataset.items(), key=lambda kv: -kv[1])
+            },
+            "session_versions_by_day_mib": {
+                k: round(v / (1024 ** 2), 2) for k, v in sorted(session_versions_by_day.items())
+            },
+            "index_row_counts": row_counts,
+            "recent_days_by_dataset": recent_days_by_dataset,
+            "aux_state_mib": {
+                k: round(v / (1024 ** 2), 2) for k, v in sorted(aux_state_bytes.items(), key=lambda kv: -kv[1])
+            },
+        }
+
+    def prune_closed_session_versions(
+        self,
+        *,
+        before_date_et: str,
+        dry_run: bool = True,
+        verify_shards: bool = True,
+    ) -> dict[str, Any]:
+        """Safely prune closed-day `session_versions/<day>.sqlite3` sidecars strictly before `before_date_et`.
+
+        Sidecars are write-time version caches rebuildable from verified `COMPLETE` chunk shards.
+        Refuses to delete any day that has an alive tap marker, any `WRITING` shard, or (when
+        `verify_shards=True`) any missing or SHA-256-mismatched shard.
+        """
+        if self.read_only:
+            raise ResearchArchiveError("Cannot prune session_versions in read-only mode")
+        try:
+            cutoff_date = date.fromisoformat(str(before_date_et).strip())
+        except ValueError as exc:
+            raise ResearchArchiveError(f"Invalid --before date (expected YYYY-MM-DD): {before_date_et}") from exc
+        cutoff_str = cutoff_date.isoformat()
+
+        active_markers = self._alive_marker_sessions()
+        candidates: list[str] = []
+        pruned: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        blocked: list[dict[str, Any]] = []
+        reclaimable_bytes = 0
+        reclaimed_bytes = 0
+
+        if not self.session_versions_dir.is_dir():
+            return {
+                "dry_run": bool(dry_run),
+                "before_date_et": cutoff_str,
+                "verify_shards": bool(verify_shards),
+                "candidates": candidates,
+                "pruned": pruned,
+                "skipped": skipped,
+                "blocked": blocked,
+                "reclaimable_bytes": 0,
+                "reclaimed_bytes": 0,
+            }
+
+        db_files = sorted(self.session_versions_dir.glob("*.sqlite3"))
+        for db_path in db_files:
+            day = db_path.stem
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                skipped.append({"day": day, "reason": "non_date_filename"})
+                continue
+            if day >= cutoff_str:
+                skipped.append({"day": day, "reason": "on_or_after_cutoff"})
+                continue
+            candidates.append(day)
+            size_bytes = self._sqlite_family_bytes(db_path)
+
+            if day in active_markers:
+                blocked.append({"day": day, "reason": "active_tap_marker", "markers": active_markers[day], "bytes": size_bytes})
+                continue
+
+            with self._hold_session_version_lock(day):
+                # Re-check active markers after acquiring the session lock.
+                if day in self._alive_marker_sessions():
+                    blocked.append({"day": day, "reason": "active_tap_marker", "bytes": size_bytes})
+                    continue
+                writing_cnt = int(
+                    self.conn.execute(
+                        "SELECT COUNT(*) FROM shards WHERE session_date_et = ? AND state = 'WRITING'",
+                        (day,),
+                    ).fetchone()[0]
+                )
+                if writing_cnt > 0:
+                    blocked.append({"day": day, "reason": "writing_shards_present", "writing_count": writing_cnt, "bytes": size_bytes})
+                    continue
+
+                verified_shards = 0
+                if verify_shards:
+                    rows = self.conn.execute(
+                        """
+                        SELECT shard_id, rel_path, sha256 FROM shards
+                        WHERE session_date_et = ? AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                          AND COALESCE(index_mode, 'record') = 'chunk'
+                        """,
+                        (day,),
+                    ).fetchall()
+                    bad_reason: str | None = None
+                    bad_shard: str | None = None
+                    for r in rows:
+                        shard_id = str(r[0])
+                        rel_path = str(r[1] or "")
+                        expected_sha = str(r[2] or "").strip()
+                        p = (self.root_dir / rel_path).resolve()
+                        try:
+                            in_shards = p.is_relative_to((self.root_dir / "shards").resolve())
+                        except ValueError:
+                            in_shards = False
+                        if not in_shards or not p.is_file():
+                            bad_reason = "missing_shard_file"
+                            bad_shard = shard_id
+                            break
+                        if expected_sha and _file_sha256(p) != expected_sha:
+                            bad_reason = "shard_sha256_mismatch"
+                            bad_shard = shard_id
+                            break
+                        verified_shards += 1
+                    if bad_reason is not None:
+                        blocked.append({"day": day, "reason": bad_reason, "shard_id": bad_shard, "bytes": size_bytes})
+                        continue
+
+                reclaimable_bytes += size_bytes
+                entry: dict[str, Any] = {
+                    "day": day,
+                    "bytes": size_bytes,
+                    "mib": round(size_bytes / (1024 ** 2), 2),
+                    "verified_shards": verified_shards if verify_shards else None,
+                }
+                if not dry_run:
+                    for suffix in ("", "-wal", "-shm"):
+                        p = Path(f"{db_path}{suffix}")
+                        p.unlink(missing_ok=True)
+                    reclaimed_bytes += size_bytes
+                    entry["deleted"] = True
+                else:
+                    entry["deleted"] = False
+                pruned.append(entry)
+
+        return {
+            "dry_run": bool(dry_run),
+            "before_date_et": cutoff_str,
+            "verify_shards": bool(verify_shards),
+            "candidates": candidates,
+            "pruned": pruned,
+            "skipped": skipped,
+            "blocked": blocked,
+            "reclaimable_bytes": reclaimable_bytes,
+            "reclaimable_gib": round(reclaimable_bytes / (1024 ** 3), 3),
+            "reclaimed_bytes": reclaimed_bytes,
+            "reclaimed_gib": round(reclaimed_bytes / (1024 ** 3), 3),
+        }
+
+
+class OptionQuoteArchiveFilter:
+    """Coalesce sub-second same-price size jitter for non-held option quote streams.
+
+    Never suppresses:
+    - held / pinned / exit-observed contracts (`bypass=True`),
+    - any bid/ask price change,
+    - any quote state/mode/confirmation/revision change (`state_sig`),
+    - missing or out-of-order timestamps (`event_dt is None` or `event_dt < prev_dt`),
+    - periodic heartbeat (`>= heartbeat_seconds`).
+    """
+
+    def __init__(self, heartbeat_seconds: float = 1.0) -> None:
+        self.heartbeat_seconds = max(0.0, float(heartbeat_seconds))
+        self._lock = threading.Lock()
+        self._last: dict[tuple[str, str], tuple[Any, Any, Any, datetime | None]] = {}
+        self.passed_count = 0
+        self.coalesced_count = 0
+
+    def should_archive(
+        self,
+        *,
+        dataset: str,
+        symbol: str,
+        bid: Any,
+        ask: Any,
+        state_sig: Any,
+        event_dt: datetime | None,
+        bypass: bool = False,
+    ) -> bool:
+        key = (str(dataset), str(symbol))
+        with self._lock:
+            if bypass or self.heartbeat_seconds <= 0.0:
+                self._last[key] = (bid, ask, state_sig, event_dt)
+                self.passed_count += 1
+                return True
+            prev = self._last.get(key)
+            if prev is not None:
+                prev_bid, prev_ask, prev_state, prev_dt = prev
+                if (
+                    prev_bid == bid
+                    and prev_ask == ask
+                    and prev_state == state_sig
+                    and event_dt is not None
+                    and prev_dt is not None
+                    and event_dt >= prev_dt
+                    and (event_dt - prev_dt).total_seconds() < self.heartbeat_seconds
+                ):
+                    self.coalesced_count += 1
+                    return False
+            self._last[key] = (bid, ask, state_sig, event_dt)
+            self.passed_count += 1
+            return True
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "passed": self.passed_count,
+                "coalesced": self.coalesced_count,
+                "tracked_keys": len(self._last),
+            }
+
 
 class GracefulShutdown(BaseException):
     """Raised on SIGTERM/SIGINT so monitor loops run finally cleanup and flush archive taps."""
@@ -1793,6 +2187,13 @@ class AsyncArchiveTap:
 
     _DROP_COALESCE_SECONDS = 5.0
     _MAX_DISCRETE_DROP_INTERVALS = 64
+    _DISK_GUARD_RESUME_HYSTERESIS_GIB = 5.0
+    _DISK_GUARD_BULK_DATASETS = frozenset({
+        "ws_option_quote",
+        "pulse_option_quote",
+        "flow_ws_revision",
+        "pulse_flow_ws",
+    })
 
     def __init__(
         self,
@@ -1802,12 +2203,23 @@ class AsyncArchiveTap:
         flush_batch_size: int = 64,
         poll_interval_seconds: float = 0.2,
         flush_interval_seconds: float = 5.0,
+        min_free_gib: float = 20.0,
+        disk_check_interval_seconds: float = 60.0,
+        disk_usage_fn: Any = None,
     ) -> None:
         self.archive = archive
         self._queue = _ArchiveQueue(max_queue_size)
         self._flush_batch_size = max(1, int(flush_batch_size))
         self._poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self._flush_interval_seconds = max(0.01, float(flush_interval_seconds))
+        self.min_free_gib = float(min_free_gib)
+        self._disk_check_interval_seconds = max(0.0, float(disk_check_interval_seconds))
+        self._disk_usage_fn = disk_usage_fn or shutil.disk_usage
+        self._disk_lock = threading.Lock()
+        self.disk_guard_active = False
+        self.disk_guard_dropped_count = 0
+        self._last_disk_free_gib: float | None = None
+        self._last_disk_check_mono = 0.0
         self._stop_event = threading.Event()
         self._flush_event = threading.Event()
         self._idle_cond = threading.Condition()
@@ -1874,9 +2286,52 @@ class AsyncArchiveTap:
         """Use the last successful position refresh. Does not alter subscriptions."""
         self._queue.positions = frozenset(contracts)
 
+    @property
+    def position_contracts(self) -> frozenset[str]:
+        return self._queue.positions
+
+    def _is_disk_guarded(self) -> bool:
+        if self.min_free_gib <= 0.0:
+            return False
+        now_mono = time.monotonic()
+        with self._disk_lock:
+            if (
+                self._last_disk_free_gib is None
+                or (now_mono - self._last_disk_check_mono) >= self._disk_check_interval_seconds
+            ):
+                try:
+                    usage = self._disk_usage_fn(self.archive.root_dir)
+                    free_gib = float(usage.free) / (1024 ** 3)
+                except OSError:
+                    return self.disk_guard_active
+                self._last_disk_free_gib = free_gib
+                self._last_disk_check_mono = now_mono
+                if not self.disk_guard_active and free_gib < self.min_free_gib:
+                    self.disk_guard_active = True
+                    print(
+                        f"Research archive DISK_GUARD engaged (free={free_gib:.2f} GiB < {self.min_free_gib:.2f} GiB); "
+                        "pausing non-held bulk stream writes while preserving Tier-2 and held quotes.",
+                        file=sys.stderr,
+                    )
+                elif self.disk_guard_active and free_gib >= self.min_free_gib + self._DISK_GUARD_RESUME_HYSTERESIS_GIB:
+                    self.disk_guard_active = False
+                    print(
+                        f"Research archive DISK_GUARD cleared (free={free_gib:.2f} GiB).",
+                        file=sys.stderr,
+                    )
+            return self.disk_guard_active
+
     def _enqueue(self, kind: str, data: dict[str, Any]) -> bool:
         if self._stop_event.is_set():
             return False
+        if kind == "record" and self._is_disk_guarded():
+            dataset = str(data.get("dataset") or "")
+            ticker = str(data.get("ticker") or "")
+            is_held = dataset in ("ws_option_quote", "pulse_option_quote") and ticker in self._queue.positions
+            if dataset in self._DISK_GUARD_BULK_DATASETS and not is_held:
+                self.disk_guard_dropped_count += 1
+                self._note_loss(kind, data, "DISK_GUARD")
+                return False
         self._track_marker_session(kind, data)
         try:
             with self._idle_cond:
@@ -2376,9 +2831,10 @@ def create_engine_archive_tap(
     *,
     root_dir: Path | str = DEFAULT_RESEARCH_DIR,
     enabled: bool = True,
-    max_queue_size: int = 16384,
-    flush_batch_size: int = 10000,
+    max_queue_size: int = 32768,
+    flush_batch_size: int = 25000,
     flush_interval_seconds: float = 5.0,
+    min_free_gib: float = 20.0,
     chunk_format: str | None = None,
     recover_orphans: bool = False,
 ) -> tuple[ResearchArchive | None, AsyncArchiveTap | None]:
@@ -2400,6 +2856,7 @@ def create_engine_archive_tap(
             max_queue_size=max_queue_size,
             flush_batch_size=flush_batch_size,
             flush_interval_seconds=flush_interval_seconds,
+            min_free_gib=min_free_gib,
         )
     except Exception as exc:
         print(f"{engine_name} research archive disabled ({type(exc).__name__})", file=sys.stderr)
@@ -2857,6 +3314,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inventory", action="store_true", help="Print read-only local state inventory JSON")
     parser.add_argument("--import-local", action="store_true", help="Import local SQLite state idempotently")
     parser.add_argument("--recover", action="store_true", help="Recover orphan .tmp files / WRITING shards")
+    parser.add_argument("--storage-report", action="store_true", help="Print read-only storage breakdown and disk status JSON")
+    parser.add_argument("--prune-session-versions", action="store_true", help="Prune verified closed-day session_versions sidecars")
+    parser.add_argument("--before", default=None, help="Exclusive YYYY-MM-DD cutoff for --prune-session-versions")
+    parser.add_argument("--apply", action="store_true", help="Apply deletions (default is dry-run)")
+    parser.add_argument("--no-verify-shards", action="store_true", help="Skip SHA-256 shard verification during dry-run/prune")
     args = parser.parse_args(argv)
 
     dates = _parse_dates_arg(args.dates)
@@ -2865,22 +3327,50 @@ def main(argv: list[str] | None = None) -> int:
     if not research_path.is_absolute():
         research_path = ws / research_path
 
-    if not (args.inventory or args.import_local or args.recover):
-        parser.error("Specify at least one of --inventory, --import-local, or --recover")
+    if not (args.inventory or args.import_local or args.recover or args.storage_report or args.prune_session_versions):
+        parser.error("Specify at least one of --inventory, --import-local, --recover, --storage-report, or --prune-session-versions")
+    if args.prune_session_versions and not args.before:
+        parser.error("--prune-session-versions requires --before YYYY-MM-DD")
 
     result: dict[str, Any] = {}
-    if args.inventory and not (args.import_local or args.recover):
+    if args.inventory and not (args.import_local or args.recover or args.storage_report or args.prune_session_versions):
         # Strictly read-only: do not even open/create research_archive index when only --inventory is requested
         result["inventory"] = inventory_local_state(ws, dates=dates)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if args.storage_report and not (args.import_local or args.recover or args.prune_session_versions):
+        arch_ro = ResearchArchive(research_path, read_only=True)
+        try:
+            result["storage_report"] = arch_ro.storage_report()
+            if args.inventory:
+                result["inventory"] = inventory_local_state(ws, dates=dates)
+        finally:
+            arch_ro.close()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
 
-    arch = ResearchArchive(research_path)
+    arch = ResearchArchive(research_path, read_only=bool(args.prune_session_versions and not args.apply and not (args.recover or args.import_local)))
     try:
         if args.recover:
             result["recover"] = arch.recover_orphans()
         if args.import_local:
             result["import_local"] = import_local_state_to_archive(ws, arch, dates=dates)
+        if args.storage_report:
+            result["storage_report"] = arch.storage_report()
+        if args.prune_session_versions:
+            if arch.read_only:
+                # dry-run prune only reads index/markers/shards; reopen writable only when --apply
+                result["prune_session_versions"] = _prune_session_versions_readonly_preview(
+                    arch,
+                    before_date_et=args.before,
+                    verify_shards=not args.no_verify_shards,
+                )
+            else:
+                result["prune_session_versions"] = arch.prune_closed_session_versions(
+                    before_date_et=args.before,
+                    dry_run=not args.apply,
+                    verify_shards=not args.no_verify_shards,
+                )
         if args.inventory:
             result["inventory"] = inventory_local_state(ws, dates=dates, archive=arch)
     finally:
@@ -2888,6 +3378,99 @@ def main(argv: list[str] | None = None) -> int:
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
+
+
+def _prune_session_versions_readonly_preview(
+    arch: ResearchArchive,
+    *,
+    before_date_et: str,
+    verify_shards: bool = True,
+) -> dict[str, Any]:
+    """Preview prune candidates strictly read-only without acquiring write locks or touching DB."""
+    cutoff_str = date.fromisoformat(str(before_date_et).strip()).isoformat()
+    active_markers = arch._alive_marker_sessions()
+    candidates: list[str] = []
+    pruned: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    reclaimable_bytes = 0
+    if arch.session_versions_dir.is_dir():
+        for db_path in sorted(arch.session_versions_dir.glob("*.sqlite3")):
+            day = db_path.stem
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                skipped.append({"day": day, "reason": "non_date_filename"})
+                continue
+            if day >= cutoff_str:
+                skipped.append({"day": day, "reason": "on_or_after_cutoff"})
+                continue
+            candidates.append(day)
+            size_bytes = arch._sqlite_family_bytes(db_path)
+            if day in active_markers:
+                blocked.append({"day": day, "reason": "active_tap_marker", "markers": active_markers[day], "bytes": size_bytes})
+                continue
+            writing_cnt = int(
+                arch.conn.execute(
+                    "SELECT COUNT(*) FROM shards WHERE session_date_et = ? AND state = 'WRITING'",
+                    (day,),
+                ).fetchone()[0]
+            )
+            if writing_cnt > 0:
+                blocked.append({"day": day, "reason": "writing_shards_present", "writing_count": writing_cnt, "bytes": size_bytes})
+                continue
+            verified_shards = 0
+            if verify_shards:
+                rows = arch.conn.execute(
+                    """
+                    SELECT shard_id, rel_path, sha256 FROM shards
+                    WHERE session_date_et = ? AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')
+                      AND COALESCE(index_mode, 'record') = 'chunk'
+                    """,
+                    (day,),
+                ).fetchall()
+                bad_reason: str | None = None
+                bad_shard: str | None = None
+                for r in rows:
+                    shard_id = str(r[0])
+                    rel_path = str(r[1] or "")
+                    expected_sha = str(r[2] or "").strip()
+                    p = (arch.root_dir / rel_path).resolve()
+                    try:
+                        in_shards = p.is_relative_to((arch.root_dir / "shards").resolve())
+                    except ValueError:
+                        in_shards = False
+                    if not in_shards or not p.is_file():
+                        bad_reason = "missing_shard_file"
+                        bad_shard = shard_id
+                        break
+                    if expected_sha and _file_sha256(p) != expected_sha:
+                        bad_reason = "shard_sha256_mismatch"
+                        bad_shard = shard_id
+                        break
+                    verified_shards += 1
+                if bad_reason is not None:
+                    blocked.append({"day": day, "reason": bad_reason, "shard_id": bad_shard, "bytes": size_bytes})
+                    continue
+            reclaimable_bytes += size_bytes
+            pruned.append({
+                "day": day,
+                "bytes": size_bytes,
+                "mib": round(size_bytes / (1024 ** 2), 2),
+                "verified_shards": verified_shards if verify_shards else None,
+                "deleted": False,
+            })
+    return {
+        "dry_run": True,
+        "before_date_et": cutoff_str,
+        "verify_shards": bool(verify_shards),
+        "candidates": candidates,
+        "pruned": pruned,
+        "skipped": skipped,
+        "blocked": blocked,
+        "reclaimable_bytes": reclaimable_bytes,
+        "reclaimable_gib": round(reclaimable_bytes / (1024 ** 3), 3),
+        "reclaimed_bytes": 0,
+        "reclaimed_gib": 0.0,
+    }
 
 
 if __name__ == "__main__":

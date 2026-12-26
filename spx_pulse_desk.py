@@ -579,6 +579,7 @@ class PulseDeskService:
         now_fn: Callable[[], datetime] | None = None,
         archive_tap: Any | None = None,
         tail_observer: Any | None = None,
+        quote_archive_heartbeat_seconds: float = 1.0,
     ) -> None:
         self.store = DeskStore(db_path)
         self.enable_discord = enable_discord
@@ -594,6 +595,7 @@ class PulseDeskService:
         self.client: NightwatchClient | None = None
         self.now_fn = now_fn
         self.archive_tap = archive_tap
+        self._quote_archive_filter = ra.OptionQuoteArchiveFilter(heartbeat_seconds=quote_archive_heartbeat_seconds)
         self.tail_observer = tail_observer
         self.radar = None
         self.forecast_root = ra.DEFAULT_RESEARCH_DIR
@@ -2171,16 +2173,28 @@ class PulseDeskService:
                 "ask_size": int(asz) if isinstance(asz, (int, float)) and not isinstance(asz, bool) else None,
             }
             if self.archive_tap is not None and is_spx_opt:
-                self.archive_tap.tap_record(
-                    record_key=f"pulse_option_quote:{sym}:{q_dt.astimezone(timezone.utc).isoformat()}",
+                tap_pos_raw = getattr(self.archive_tap, "position_contracts", frozenset())
+                tap_pos = tap_pos_raw if isinstance(tap_pos_raw, (set, frozenset, list, tuple)) else frozenset()
+                state_sig = (bool(self.quotes_by_symbol[sym].get("exit_live")),)
+                if self._quote_archive_filter.should_archive(
                     dataset="pulse_option_quote",
-                    session_date_et=live_sess,
-                    ticker=sym,
-                    event_at_utc=q_dt.astimezone(timezone.utc).isoformat(),
-                    received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
-                    payload=self.quotes_by_symbol[sym],
-                    metadata={"source": "spx_pulse_desk.ingest_option_quote"},
-                )
+                    symbol=sym,
+                    bid=bid_f,
+                    ask=ask_f,
+                    state_sig=state_sig,
+                    event_dt=q_dt,
+                    bypass=(sym in tap_pos),
+                ):
+                    self.archive_tap.tap_record(
+                        record_key=f"pulse_option_quote:{sym}:{q_dt.astimezone(timezone.utc).isoformat()}",
+                        dataset="pulse_option_quote",
+                        session_date_et=live_sess,
+                        ticker=sym,
+                        event_at_utc=q_dt.astimezone(timezone.utc).isoformat(),
+                        received_at_utc=ref_now.astimezone(timezone.utc).isoformat(),
+                        payload=self.quotes_by_symbol[sym],
+                        metadata={"source": "spx_pulse_desk.ingest_option_quote"},
+                    )
 
     @staticmethod
     def _replace_flow_head_in(flow_heads, pending, cached_orders, recent_tape, key, rank, trade=None):

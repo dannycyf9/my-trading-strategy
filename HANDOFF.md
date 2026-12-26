@@ -1,5 +1,12 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-25 ET · TD-016 归档存储复发根因与分层修复（ADR-038）
+
+- **复发根因**：12/21 迁移仅压缩了历史存量（当时 `11.5 GiB`），未削减实时写入量；12/22–23 高频记录较 12/21 激增约 `18` 倍（`ws_option_quote` ~`80M/日`、`pulse_option_quote` ~`77M/日`），且 12/24 20 分片抽样显示仅 `10.6%–11.2%` 为价格/状态变化，近 `90%` 为亚秒级同价挂单量微抖，却触发 `42%–46%` 的 `version > 1` 写入，使 `session_versions/` 每日膨至 `16 GiB` 并造成每日 `33–46M` 次 `QUEUE_DROP`。
+- **已落地变更**：`research_archive.py` 新增 `OptionQuoteArchiveFilter`（非持仓同价同态亚秒挂单量按 `1.0s` 心跳合流，持仓/锁定/退出观察 100% 原始直写，实盘回调不变）、`AsyncArchiveTap` `DISK_GUARD`（`<20 GiB` 仅暂停非持仓大流保 Tier-2 与持仓报价，默认队列/批刷提至 `32768/25000`）、只读 `--storage-report` 与默认 dry-run `--prune-session-versions`（强检活跃 marker、`WRITING` 分片与 SHA-256）；`nightwatch_stream.py` 与 `spx_pulse_desk.py` 接线合流过滤（兼容 `Mock` tap）；`compact_research_archive.py` 补源分片 SHA-256 校验。
+- **验证**：全量 `python3 -B -m unittest discover` 通过 **`632` 项**（含新增 4 项 `TestStorageGuardAndPruning`）。本机只读诊断：`disk_free_gib=232.87`、`state/research/` 小计 `75.783 GiB`（`shards` `34.993`、`session_versions` `35.77`、`index_sqlite3` `2.958`、`gap_chunks` `2.062`）；`--prune-session-versions --before 2026-12-25 --no-verify-shards` dry-run 报告可回收 `35.77 GiB`（12/22 `16.48 GiB`、12/23 `16.47 GiB`、12/24 `2.83 GiB`，`blocked=[]`）。
+- **边界与下一步**：**未删除任何本机归档/版本库文件**，未改策略/风控/账本，未重启或切换 `work/optimization-release`（仍为 `9581e75`）。下次交易日观察单日增量与 `QUEUE_DROP`；实际清理须另获用户授权并带默认 SHA-256 校验执行。
+
 ## 2026-12-25 ET · 独立自动优化服务已升级
 
 - `work/optimization-release` 从 `139ea51` 切到 `9581e75`，已恢复调度。ADR-034 资金约束、匹配对照、Pulse T3 新策略及排队策略开发暂停均已验证。628 项测试通过，含单独复跑的 macOS 隔离测试。暂停时实际唤起 LaunchAgent 正常退出，21 个时段与新版一致。未改交易进程、账本或风控，未启动 Stage 2。

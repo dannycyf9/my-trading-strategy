@@ -356,6 +356,10 @@ python3 -B -m unittest -v tests.test_spx_forecast_v2 tests.test_spx_forecast
 python3 research_archive.py --inventory --dates 2026-12-01,2026-12-04,2026-12-09
 python3 research_archive.py --inventory
 
+# 1b) 存储容量体检与已结清 session_versions 安全清理（默认只读 dry-run；显式加 --apply 才删除）
+python3 -B research_archive.py --storage-report
+python3 -B research_archive.py --prune-session-versions --before 2026-12-25
+
 # 2) 生成零联网 Dry-Run 历史回补与增量补洞预估报告（未传 --monthly-remaining 输出 UNKNOWN_REQUIRES_DISCOVER）
 python3 research_backfill.py --dry-run --start 2026-08-31 --end 2026-12-11 \
   --report-md state/research/next_stage_quota_plan_2026-12-13.md \
