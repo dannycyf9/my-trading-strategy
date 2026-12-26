@@ -955,16 +955,16 @@ class FlowEngineTests(unittest.TestCase):
                 self.assertEqual(m3["shadow_events"][0]["exit_reason"], "HARD_STOP_20PCT")
                 self.assertIsNotNone(p1["position_id"])
 
-                # Deployed capital cap ($7,500): 3 x $2,000 (~$6,002) succeeds, 4th x $2,000 (>$7,500) rejected atomically
+                # Deployed capital cap ($4,000 usable = $5,000 sleeve - $1,000 reserve):
+                # 1 x $2,000 (~$2,000.65) succeeds, 2nd x $2,000 (~$4,001.30 > $4,000) rejected atomically
                 book2 = FlowBook(Path(tmp) / "flow_cap.sqlite3")
                 try:
-                    for idx, tk in enumerate(("AAPL", "MSFT", "META")):
-                        sym_k = f"{tk}261218C00105000"
-                        al = FlowAlert(**{**a1.__dict__, "aggregate_id": f"cap-{idx}", "ticker": tk, "contract_symbol": sym_k})
-                        book2.open_position(ledger="MAIN", alert=al, gate=g20, gex=gex, quantity=1, now_et=t_open)
-                    al4 = FlowAlert(**{**a1.__dict__, "aggregate_id": "cap-3", "ticker": "AMZN", "contract_symbol": "AMZN261218C00105000"})
+                    sym0 = "AAPL261218C00105000"
+                    al0 = FlowAlert(**{**a1.__dict__, "aggregate_id": "cap-0", "ticker": "AAPL", "contract_symbol": sym0})
+                    book2.open_position(ledger="MAIN", alert=al0, gate=g20, gex=gex, quantity=1, now_et=t_open)
+                    al1 = FlowAlert(**{**a1.__dict__, "aggregate_id": "cap-1", "ticker": "MSFT", "contract_symbol": "MSFT261218C00105000"})
                     with self.assertRaisesRegex(FlowBookError, "总资金占用达限"):
-                        book2.open_position(ledger="MAIN", alert=al4, gate=g20, gex=gex, quantity=1, now_et=t_open)
+                        book2.open_position(ledger="MAIN", alert=al1, gate=g20, gex=gex, quantity=1, now_et=t_open)
                 finally:
                     book2.close()
             finally:
@@ -1157,7 +1157,7 @@ class FlowEngineTests(unittest.TestCase):
     def test_next_tick_seconds_and_strategy_version(self):
         from flow_strategy import STRATEGY_VERSION
 
-        self.assertEqual(STRATEGY_VERSION, "flow-gex-ict-1.3")
+        self.assertEqual(STRATEGY_VERSION, "flow-gex-ict-1.4")
         t = datetime(2026, 12, 24, 10, 45, 25, tzinfo=ET)
         self.assertEqual(
             flow_monitor._next_tick(t, interval_seconds=60),

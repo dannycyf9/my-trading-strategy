@@ -372,19 +372,20 @@ class FlowICTTests(unittest.TestCase):
         pos = self.enter()
         self.book.close_position(pos["position_id"], exit_bid_usd=.213, exit_reason="test", now_et=OPEN)
         self.assertEqual(self.book.daily_realized_pnl("2026-12-01"), -480)
-        for i, tk in enumerate(("AAA", "BBB", "CCC", "DDD", "EEE")):
+        # Available capital = $4,000 (5000 sleeve - 1000 reserve) - $480 realized loss = $3,520
+        for i, tk in enumerate(("AAA", "BBB", "CCC")):
             alert = replace(self.alert, ticker=tk, aggregate_id=str(i), contract_symbol=tk+"261218C00105000")
             def add():
                 return self.book.open_position(ledger="MAIN", alert=alert, gate=replace(self.gate, fill_ask_usd=14.9935),
                                                gex=self.gex, quantity=1, now_et=MARK)
-            if i < 4:
+            if i < 2:
                 add()
             else:
                 with self.assertRaisesRegex(FlowBookError, "总资金"):
                     add()
-        self.assertEqual(self.book.deployed_capital_main(), 6000)
-        self.assertIsNone(self.book.check_main_capacity("2026-12-01", "ZZZ", "C", "X", proposed_cost_usd=1020))
-        self.assertIsNotNone(self.book.check_main_capacity("2026-12-01", "ZZZ", "C", "X", proposed_cost_usd=1020.01))
+        self.assertEqual(self.book.deployed_capital_main(), 3000)
+        self.assertIsNone(self.book.check_main_capacity("2026-12-01", "ZZZ", "C", "X", proposed_cost_usd=520))
+        self.assertIsNotNone(self.book.check_main_capacity("2026-12-01", "ZZZ", "C", "X", proposed_cost_usd=520.01))
 
     def test_fic03_daily_fuse_and_ict_cooldown(self):
         t = OPEN.replace(minute=11)

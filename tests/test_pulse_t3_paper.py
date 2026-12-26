@@ -98,7 +98,7 @@ class PulseT3PaperTests(unittest.TestCase):
                 self.assertEqual(closed["reason"], "INITIAL_STOP_LOSS")
                 self.assertEqual(closed["realized_pnl_usd"], round((7.8 - 10.5) * 100.0 - 2.0, 2))
 
-                t4 = t3 + timedelta(minutes=1)
+                t4 = t3b + timedelta(minutes=16)
                 reopened = book.open_from_signal(
                     self._signal(t4, direction="BEAR", tier=4, price=7374.0),
                     {"contract_symbol": "SPXW261203P07375000", "bid_usd": 11.0, "ask_usd": 11.4, "quoted_at": t4.isoformat()},
@@ -149,11 +149,20 @@ class PulseT3PaperTests(unittest.TestCase):
                 stag_close = book.mark_open_position(self._quote(8.4, 8.8, t_stag2), 7378.0, t_stag2)
                 self.assertEqual(stag_close["reason"], "THETA_STAGNATION_TRUNCATE_25M")
 
-                # 4) EOD 15:40 ET close (and 12:40 ET on early close)
-                t6 = datetime(2026, 12, 3, 15, 10, tzinfo=ET)
-                book.open_from_signal(self._signal(t6, tier=3), self._quote(9.6, 10.0, t6), t6, session_date_et="2026-12-03")
-                t_eod = datetime(2026, 12, 3, 15, 40, tzinfo=ET)
-                eod_close = book.mark_open_position(self._quote(10.2, 10.5, t_eod), 7382.0, t_eod)
+                # 4) EOD 15:40 ET close (on next trading day to stay within MAX_DAILY_TRADES=3) and 12:40 ET on early close
+                t6 = datetime(2026, 12, 4, 15, 10, tzinfo=ET)
+                book.open_from_signal(
+                    self._signal(t6, tier=3),
+                    {"contract_symbol": "SPXW261204C07380000", "bid_usd": 9.6, "ask_usd": 10.0, "quoted_at": t6.isoformat()},
+                    t6,
+                    session_date_et="2026-12-04",
+                )
+                t_eod = datetime(2026, 12, 4, 15, 40, tzinfo=ET)
+                eod_close = book.mark_open_position(
+                    {"contract_symbol": "SPXW261204C07380000", "bid_usd": 10.2, "ask_usd": 10.5, "quoted_at": t_eod.isoformat()},
+                    7382.0,
+                    t_eod,
+                )
                 self.assertEqual(eod_close["reason"], "EOD_0DTE_CLOSE")
 
                 early_day = datetime(2026, 12, 24, 12, 10, tzinfo=ET)
@@ -172,14 +181,14 @@ class PulseT3PaperTests(unittest.TestCase):
                 self.assertEqual(early_close["reason"], "EOD_0DTE_CLOSE")
 
                 s_day = book.summary("2026-12-03")
-                self.assertEqual(s_day["closed_trades"], 4)
-                self.assertEqual(s_day["wins"], 3)
+                self.assertEqual(s_day["closed_trades"], 3)
+                self.assertEqual(s_day["wins"], 2)
                 self.assertEqual(s_day["losses"], 1)
-                self.assertEqual(s_day["win_rate_pct"], 75.0)
-                self.assertEqual(s_day["by_tier"]["T3"]["trades"], 3)
+                self.assertEqual(s_day["win_rate_pct"], 66.67)
+                self.assertEqual(s_day["by_tier"]["T3"]["trades"], 2)
                 self.assertEqual(s_day["by_tier"]["T4"]["trades"], 1)
                 txt = format_summary_text(s_day)
-                self.assertIn("已平仓 4 笔", txt)
+                self.assertIn("已平仓 3 笔", txt)
             finally:
                 book.close()
 

@@ -54,7 +54,7 @@ LEDGER_SPECS: dict[str, dict[str, Any]] = {
     },
     "flow": {
         "db_path": "state/flow_book.sqlite3",
-        "capital_usd": 7500.0,
+        "capital_usd": 5000.0,
         "id_col": "position_id",
         "pnl_col": "net_pnl_usd",
         "fee_expr": "entry_fee_usd + exit_fee_usd",

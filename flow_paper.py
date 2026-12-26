@@ -29,7 +29,9 @@ ICT_COOLDOWN = timedelta(minutes=20)
 ICT_DAILY_UNITS = 50
 ICT_REQUEST_UNITS = 25  # 500 records at the local estimate of 20 per unit
 MAX_OPEN_F1_SHADOW = 15
-MAX_DEPLOYED_CAPITAL_MAIN_USD = 7500.0
+SLEEVE_CAPITAL_MAIN_USD = 5000.0
+RESERVE_CAPITAL_MAIN_USD = 1000.0
+MAX_DEPLOYED_CAPITAL_MAIN_USD = SLEEVE_CAPITAL_MAIN_USD - RESERVE_CAPITAL_MAIN_USD
 DAILY_LOSS_LIMIT_USD = -500.0
 F1_CAPACITY_REASONS = ("持仓已满", "同标的同方向已有仓")
 
@@ -225,12 +227,16 @@ class FlowBook:
         *,
         proposed_cost_usd: float = 0.0,
         now_et: datetime | None = None,
+        unrealized_pnl_usd: float = 0.0,
     ) -> str | None:
         realized = self.daily_realized_pnl(session_date_et)
         if realized is None:
             return "平仓时间异常，暂停开仓"
         if realized <= DAILY_LOSS_LIMIT_USD:
             return "日内亏损达限"
+        unrealized_loss = min(0.0, float(unrealized_pnl_usd or 0.0))
+        if realized + unrealized_loss <= DAILY_LOSS_LIMIT_USD:
+            return "日内亏损达限（含浮亏）"
         if self.main_entries(session_date_et) >= MAX_DAILY_MAIN:
             return "实验日开仓达限"
         exits = self.db.execute(
@@ -251,7 +257,7 @@ class FlowBook:
             return "持仓已满"
         if any(r["ticker"] == ticker and r["right"] == right for r in open_main):
             return "同标的同方向已有仓"
-        capital_limit = max(0.0, round(MAX_DEPLOYED_CAPITAL_MAIN_USD + min(0.0, realized), 2))
+        capital_limit = max(0.0, round(MAX_DEPLOYED_CAPITAL_MAIN_USD + min(0.0, realized) + unrealized_loss, 2))
         if round(self.deployed_capital_main() + float(proposed_cost_usd or 0.0), 2) > capital_limit:
             return "总资金占用达限"
         return None
@@ -292,6 +298,7 @@ class FlowBook:
         quantity: int,
         now_et: datetime,
         reject_reason: str | None = None,
+        unrealized_pnl_usd: float = 0.0,
     ) -> dict[str, Any]:
         if ledger not in ("MAIN", "F1_SHADOW"):
             raise FlowBookError(f"invalid ledger: {ledger}")
@@ -319,6 +326,7 @@ class FlowBook:
                     alert.contract_symbol,
                     proposed_cost_usd=proposed_cost,
                     now_et=et,
+                    unrealized_pnl_usd=unrealized_pnl_usd,
                 )
                 if main_why is not None:
                     raise FlowBookError(main_why)

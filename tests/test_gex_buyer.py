@@ -271,7 +271,7 @@ class GexBuyerTests(unittest.TestCase):
                 # Open 2 contracts at ask=3.20 (~$640 notional)
                 opened = book.open_from_candidate(cand, {"bid_usd": 3.05, "ask_usd": 3.20, "quoted_at": self.now.isoformat()}, self.now)
                 self.assertEqual(opened["quantity"], 2)
-                self.assertEqual(opened["open_fee_usd"], 0.08)
+                self.assertEqual(opened["open_fee_usd"], 1.3)
 
                 # Scale out half at +87.5% (bid = 6.00) while spot stays below target 143.0
                 t1 = self.now + timedelta(minutes=10)
@@ -291,7 +291,7 @@ class GexBuyerTests(unittest.TestCase):
                 self.assertEqual(len(marks1), 1)
                 self.assertEqual(marks1[0]["status"], "SHADOW_SCALE_OUT")
                 self.assertEqual(marks1[0]["remaining_qty"], 1)
-                self.assertEqual(marks1[0]["realized_pnl_usd"], 279.92)  # (6.00 - 3.20)*100 - 0.08
+                self.assertEqual(marks1[0]["realized_pnl_usd"], 278.70)  # (6.00 - 3.20)*100 - 1.30
 
                 # Reopen DB to confirm state persisted, then hit target -> CLOSE_ALL remaining 1 contract
                 book.close()
@@ -305,8 +305,8 @@ class GexBuyerTests(unittest.TestCase):
                 )
                 self.assertEqual(marks2[0]["status"], "SHADOW_CLOSE")
                 self.assertEqual(marks2[0]["reason"], "STRUCTURE_TARGET")
-                self.assertEqual(marks2[0]["fees_usd"], 0.16)  # 2 contracts * $0.08 round-trip
-                self.assertEqual(marks2[0]["realized_pnl_usd"], 659.84)  # (2.80 + 3.80)*100 - 0.16
+                self.assertEqual(marks2[0]["fees_usd"], 2.60)  # 2 contracts * $1.30 round-trip
+                self.assertEqual(marks2[0]["realized_pnl_usd"], 657.40)  # (2.80 + 3.80)*100 - 2.60
 
                 # Immediate re-entry within 30m blocked by cooldown
                 t3 = t2 + timedelta(minutes=5)
@@ -1083,12 +1083,12 @@ class GexBuyerTests(unittest.TestCase):
                     id, session_date_et, status, ticker, direction, right,
                     structure_type, score, expiration, is_0dte, strike_usd, contract_symbol,
                     parity_symbol, initial_qty, remaining_qty, entry_spot, entry_option_price,
-                    initial_stop_loss_spot, stop_loss_spot, target_spot, opened_at, open_quote_at
+                    initial_stop_loss_spot, stop_loss_spot, target_spot, opened_at, open_quote_at, closed_at
                 ) VALUES (
                     'legacy-1', '2026-12-01', 'CLOSED', 'NVDA', 'BULLISH', 'C',
                     'SPRINGBOARD_STRUCTURE', 85.0, '2026-12-04', 0, 140.0, 'NVDA261204C00140000',
                     'NVDA261204P00140000', 1, 0, 140.0, 3.2, 137.0, 137.0, 145.0,
-                    '2026-12-01T15:00:00+00:00', '2026-12-01T15:00:00+00:00')""")
+                    '2026-12-01T15:00:00+00:00', '2026-12-01T15:00:00+00:00', '2026-12-01T15:30:00+00:00')""")
                 conn.commit()
             finally:
                 conn.close()

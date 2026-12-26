@@ -17,7 +17,8 @@ from zoneinfo import ZoneInfo
 from market_calendar import nyse_flat_by_hm, nyse_session_boundaries
 
 ET = ZoneInfo("America/New_York")
-STRATEGY_VERSION = "gex-buyer-1.1"
+STRATEGY_VERSION = "gex-buyer-1.2"
+MAX_CONTRACTS_PER_TRADE = 3
 
 DEFAULT_WATCHLIST = (
     "SPY", "QQQ", "IWM", "NVDA", "TSLA",
@@ -1475,11 +1476,16 @@ def validate_buyer_quote(
     }
 
 
-def contracts_for(ask_usd: float, target_usd: float = 650.0, max_band_usd: float = 800.0) -> int:
+def contracts_for(
+    ask_usd: float,
+    target_usd: float = 650.0,
+    max_band_usd: float = 800.0,
+    max_contracts: int = MAX_CONTRACTS_PER_TRADE,
+) -> int:
     cost = ask_usd * 100.0
     if cost <= 0 or cost >= 500.0:
         return 1
-    max_n = max(1, int(max_band_usd // cost))
+    max_n = max(1, min(max(1, int(max_contracts)), int(max_band_usd // cost)))
     return max(1, min(max_n, round(target_usd / cost)))
 
 

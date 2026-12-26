@@ -3331,6 +3331,7 @@ class PulseDeskService:
                 "title_prefix": f"Pulse T{opened['tier']} 0DTE 买方",
                 "signal_id": f"{opened['simulation_id']}-t3-open",
                 "session_date_et": session_date_et,
+                "strategy_version": opened.get("strategy_version"),
                 "data_at": post_now.isoformat(),
                 "ticker": "SPX",
                 "direction": f"{opened['direction']}（买 {right_cn}）",

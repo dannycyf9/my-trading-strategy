@@ -34,11 +34,23 @@ from market_calendar import nyse_flat_by_hm
 
 ET = ZoneInfo("America/New_York")
 STATE = Path("state/gex_buyer_book.sqlite3")
-FEE_PER_CONTRACT_SIDE_USD = 0.04
+FEE_PER_CONTRACT_SIDE_USD = 0.65
+SLEEVE_CAPITAL_USD = 5000.0
+RESERVE_CAPITAL_USD = 1000.0
+MAX_DEPLOYED_CAPITAL_USD = SLEEVE_CAPITAL_USD - RESERVE_CAPITAL_USD
 MAX_CONCURRENT_POSITIONS = 3
 MAX_TRADES_PER_TICKER_DAY = 2
 COOLDOWN_MINUTES = 30
 DAILY_LOSS_LIMIT_USD = -500.0
+
+
+def _closed_day(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        return parse_ts(str(raw)).astimezone(ET).date().isoformat()
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 class BuyerBookError(ValueError):
@@ -50,6 +62,7 @@ class GexBuyerBook:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("closed_day_et", 1, _closed_day, deterministic=True)
         self.db.execute("PRAGMA busy_timeout = 5000")
         self.ew = exit_weights
         self.db.execute("""CREATE TABLE IF NOT EXISTS positions (
@@ -123,12 +136,29 @@ class GexBuyerBook:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def day_pnl(self, session: str) -> float:
-        row = self.db.execute(
-            "SELECT COALESCE(SUM(realized_pnl_usd), 0) FROM positions WHERE session_date_et = ?",
+    def day_pnl(self, session: str) -> float | None:
+        """Attribute CLOSED realized PnL to closing ET day; fail closed on invalid closed_at."""
+        closed_row = self.db.execute(
+            """SELECT COALESCE(SUM(CASE WHEN closed_day_et(closed_at) = ? THEN realized_pnl_usd ELSE 0 END), 0),
+                      COUNT(*) - COUNT(closed_day_et(closed_at))
+                 FROM positions WHERE status = 'CLOSED'""",
             (session,),
         ).fetchone()
-        return round(float(row[0]), 2)
+        if int(closed_row[1] or 0) > 0:
+            return None
+        partial_row = self.db.execute(
+            """SELECT COALESCE(SUM(realized_pnl_usd), 0)
+                 FROM positions WHERE status = 'OPEN' AND session_date_et = ?""",
+            (session,),
+        ).fetchone()
+        return round(float(closed_row[0] or 0.0) + float(partial_row[0] or 0.0), 2)
+
+    def deployed_capital(self) -> float:
+        row = self.db.execute(
+            "SELECT COALESCE(SUM(entry_option_price * 100.0 * remaining_qty + fees_usd), 0.0) "
+            "FROM positions WHERE status = 'OPEN'"
+        ).fetchone()
+        return round(float(row[0] or 0.0), 2)
 
     def open_from_candidate(self, candidate: BuyerCandidate, quote: dict[str, Any], now: datetime) -> dict:
         ok, why, clean_q = validate_buyer_quote(quote, now)
@@ -151,8 +181,15 @@ class GexBuyerBook:
                 raise BuyerBookError(f"max concurrent positions ({MAX_CONCURRENT_POSITIONS}) reached")
             if any(r["ticker"] == candidate.ticker for r in open_rows):
                 raise BuyerBookError(f"{candidate.ticker} already has open shadow position")
-            if self.day_pnl(session) <= DAILY_LOSS_LIMIT_USD:
+            realized = self.day_pnl(session)
+            if realized is None:
+                raise BuyerBookError("daily realized loss gate unavailable (invalid closed_at)")
+            if realized <= DAILY_LOSS_LIMIT_USD:
                 raise BuyerBookError("daily realized loss gate reached")
+            proposed_cost = round(ask * 100.0 * qty + open_fee, 2)
+            capital_limit = max(0.0, round(MAX_DEPLOYED_CAPITAL_USD + min(0.0, realized), 2))
+            if round(self.deployed_capital() + proposed_cost, 2) > capital_limit:
+                raise BuyerBookError("capital sleeve limit reached")
             today_rows = self.db.execute(
                 "SELECT status, closed_at FROM positions WHERE session_date_et = ? AND ticker = ?",
                 (session, candidate.ticker),

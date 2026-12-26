@@ -35,12 +35,28 @@ ET = ZoneInfo("America/New_York")
 DEFAULT_DB_PATH = Path("state/pulse_t3_book.sqlite3")
 ENTRY_START_ET = time(9, 40)
 ENTRY_END_ET = time(15, 20)
+STRATEGY_VERSION = "pulse-t3-1.1"
 FIXED_QTY = 1
 MAX_CONCURRENT_POSITIONS = 1
 SPXW_FEE_PER_CONTRACT_SIDE_USD = 1.00
+SLEEVE_CAPITAL_USD = 5000.0
+RESERVE_CAPITAL_USD = 1000.0
+MAX_DEPLOYED_CAPITAL_USD = SLEEVE_CAPITAL_USD - RESERVE_CAPITAL_USD
+DAILY_LOSS_LIMIT_USD = -500.0
+MAX_DAILY_TRADES = 3
+COOLDOWN_MINUTES = 15
 MAX_OPEN_SPREAD_PCT = 0.10
 MAX_ENTRY_ABS_Z_VWAP = 1.0
 MAX_ENTRY_OPTION_ASK_USD = 20.0
+
+
+def _closed_day(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        return parse_ts(str(raw)).astimezone(ET).date().isoformat()
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 class PulseT3BookError(ValueError):
@@ -156,6 +172,7 @@ class PulseT3Book:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("closed_day_et", 1, _closed_day, deterministic=True)
         self.db.execute("PRAGMA busy_timeout = 5000")
         self.ew = exit_weights
         self.db.execute("""CREATE TABLE IF NOT EXISTS positions (
@@ -200,7 +217,8 @@ class PulseT3Book:
             fees_usd REAL NOT NULL DEFAULT 0.0,
             close_reason TEXT,
             decision_cot_json TEXT,
-            loss_reflection TEXT
+            loss_reflection TEXT,
+            strategy_version TEXT
         )""")
         cols = {row["name"] for row in self.db.execute("PRAGMA table_info(positions)").fetchall()}
         for col_def in (
@@ -214,6 +232,7 @@ class PulseT3Book:
             ("last_mark_quote_at", "TEXT"),
             ("last_mark_spot_at", "TEXT"),
             ("last_mark_option_price", "REAL"),
+            ("strategy_version", "TEXT"),
         ):
             if col_def[0] not in cols:
                 self.db.execute(f"ALTER TABLE positions ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -221,6 +240,18 @@ class PulseT3Book:
 
     def close(self) -> None:
         self.db.close()
+
+    def day_pnl(self, session: str) -> float | None:
+        """Attribute CLOSED realized PnL to closing ET day; fail closed on invalid closed_at."""
+        row = self.db.execute(
+            """SELECT COALESCE(SUM(CASE WHEN closed_day_et(closed_at) = ? THEN realized_pnl_usd ELSE 0 END), 0),
+                      COUNT(*) - COUNT(closed_day_et(closed_at))
+                 FROM positions WHERE status = 'CLOSED'""",
+            (session,),
+        ).fetchone()
+        if int(row[1] or 0) > 0:
+            return None
+        return round(float(row[0] or 0.0), 2)
 
     def open_position(self) -> dict[str, Any] | None:
         row = self.db.execute(
@@ -324,6 +355,25 @@ class PulseT3Book:
             ).fetchone()[0]
             if int(open_cnt) >= MAX_CONCURRENT_POSITIONS:
                 raise PulseT3BookError("max concurrent positions (1) reached")
+            realized = self.day_pnl(session_date_et)
+            if realized is None:
+                raise PulseT3BookError("daily realized loss gate unavailable (invalid closed_at)")
+            if realized <= DAILY_LOSS_LIMIT_USD:
+                raise PulseT3BookError("daily realized loss gate reached")
+            today_rows = self.db.execute(
+                "SELECT status, closed_at FROM positions WHERE session_date_et = ?",
+                (session_date_et,),
+            ).fetchall()
+            if len(today_rows) >= MAX_DAILY_TRADES:
+                raise PulseT3BookError(f"max daily trades ({MAX_DAILY_TRADES}) reached")
+            for tr in today_rows:
+                if tr["status"] == "CLOSED" and tr["closed_at"]:
+                    if now - parse_ts(tr["closed_at"]) < timedelta(minutes=COOLDOWN_MINUTES):
+                        raise PulseT3BookError(f"in {COOLDOWN_MINUTES}m post-close cooldown")
+            proposed_cost = round(ask * 100.0 * FIXED_QTY + open_fee, 2)
+            capital_limit = max(0.0, round(MAX_DEPLOYED_CAPITAL_USD + min(0.0, realized), 2))
+            if proposed_cost > capital_limit:
+                raise PulseT3BookError("capital sleeve limit reached")
 
             self.db.execute(
                 """INSERT INTO positions (
@@ -332,8 +382,8 @@ class PulseT3Book:
                     contract_symbol, quantity, entry_spot, entry_option_price,
                     opened_at, open_quote_at, peak_spot, peak_option_price,
                     soft_stop_level_pct, stop_loss_spot, initial_stop_loss_spot,
-                    entry_atr_5m, fees_usd, decision_cot_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    entry_atr_5m, fees_usd, decision_cot_json, strategy_version
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     sim_id,
                     session_date_et,
@@ -360,6 +410,7 @@ class PulseT3Book:
                     clean_atr,
                     open_fee,
                     cot_json,
+                    STRATEGY_VERSION,
                 ),
             )
             self.db.commit()
@@ -388,6 +439,7 @@ class PulseT3Book:
             "open_fee_usd": open_fee,
             "opened_at_et": now_et.strftime("%H:%M"),
             "decision_cot": cot,
+            "strategy_version": STRATEGY_VERSION,
             "note": "local hypothetical buy at real ask; no broker order",
         }
 

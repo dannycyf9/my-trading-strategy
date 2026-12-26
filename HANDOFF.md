@@ -1,5 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-25 PST · 第二批治理完成（TD-017，ADR-041）
+
+- **已统一口径（旧账只读保留不倒填，自 `2026-12-28` 新版本前向生效）**：① Flow `flow-gex-ict-1.4`（`$5,000` 本金含 `$1,000` 储备 / `$4,000` 可用，同步 `strategy_eval_gate.py` 并支持浮亏扣减与熔断）；② GEX `gex-buyer-1.2`（`$0.65/边`、`MAX_CONTRACTS_PER_TRADE=3`、`day_pnl` 按 `closed_day_et(closed_at)` 损坏 fail-closed、`$4,000` 可用上限）；③ Pulse T3 `pulse-t3-1.1`（幂等补 `strategy_version` 列留旧 `NULL`、补 `day_pnl` / `-$500` / 3 笔日限 / 15m 冷却 / `$4,000` 上限）；④ ADR-041 文档化组合级单账户熔断前置要求。
+- **验证**：`test_flow_ict.py`、`test_flow_engine.py`、`test_gex_buyer.py`、`test_pulse_t3_paper.py`、`test_td017_governance.py` **`90/90`** 通过（此前全量 `677` 项仅此 5 处预期旧常量测试失败，修正后全绿）。
+
 ## 2026-12-25 PST · 第一批修复完成（TD-002 + TD-018）
 
 - **TD-002**：`flow_evidence.py` 兼容 `data.generated_at` 回退并在均缺失时显式报错（禁推断）、`Reader._record` 透传 `storage_format`；`flow_spread_review.py` / `flow_contour_review.py` / `flow_o2_review.py` 支持 `--strategy-version` 按 `KNOWN_STRATEGY_VERSIONS` 隔离核验（旧版重叠报 `prior_version_carry_in`，未知版本仍 `unverified_version`）。
