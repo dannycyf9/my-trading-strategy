@@ -986,6 +986,8 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         lines.extend(["", "## 七、Flow 价差、结构与资金对照", "", report["flow_spread"]["markdown"]])
     if report.get("flow_contour"):
         lines.extend(["", "## 八、Flow Contour Stage 1 离线对照", "", report["flow_contour"]["markdown"]])
+    if report.get("flow_entry_quality"):
+        lines.extend(["", "## 九、Flow 入场价差与 Put 市场方向", "", report["flow_entry_quality"]["markdown"]])
     return "\n".join(lines)
 
 
@@ -1115,6 +1117,15 @@ def run_daily_rsi_review(
     except Exception as exc:
         report["flow_contour"] = dict(status="UNAVAILABLE", promotion_ready=False,
                                       markdown=f"Contour 观察不可用（{type(exc).__name__}），本日无对照结论。")
+
+    try:
+        import flow_entry_quality as quality
+        comparison = quality.build_report(st_dir, target_date, now=health_at)
+        json.dumps(comparison, allow_nan=False)
+        report["flow_entry_quality"] = dict(comparison, markdown=quality.render(comparison))
+    except Exception as exc:
+        report["flow_entry_quality"] = dict(status="UNAVAILABLE", promotion_ready=False,
+            markdown=f"Flow 入场质量证据不可用（{type(exc).__name__}），本日无对照结论。")
 
     reviews_dir = hub / "rsi_reviews"
     reviews_dir.mkdir(parents=True, exist_ok=True)

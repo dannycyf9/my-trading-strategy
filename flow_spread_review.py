@@ -2,7 +2,6 @@
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal
 import argparse
 import json
 import math
@@ -12,20 +11,12 @@ import sqlite3
 from bar_history import session_bounds
 import flow_entry_review as entry
 from flow_paper import DAILY_LOSS_LIMIT_USD, MAX_DAILY_MAIN, MAX_OPEN_MAIN
-from flow_strategy import KNOWN_STRATEGY_VERSIONS, parse_occ_symbol
+from flow_strategy import KNOWN_STRATEGY_VERSIONS, is_narrow_entry as is_narrow, parse_occ_symbol
 from optimization_eval import SLEEVE, RESERVE, matched_control
 from strategy_lab import costs
 
 ARMS = {"A": "原入场", "B": "价差 ≤3.5%", "C": "排除无序", "D": "价差＋结构"}
 VERSION = "flow-spread-v1"
-
-
-def is_narrow(ask, bid):
-    """Only entry features. Compare against the unrounded midpoint spread."""
-    if not all(type(v) in (int, float) and math.isfinite(v) for v in (ask, bid)) or not 0 < bid <= ask:
-        raise ValueError("invalid_book")
-    a, b = Decimal(str(ask)), Decimal(str(bid))
-    return 2000 * (a - b) <= 35 * (a + b)
 
 
 def classify(ask, bid, structure):
@@ -88,11 +79,12 @@ def review_row(raw, cutoff):
     slow = any((at-entry._instant(raw[field])).total_seconds() > 5
                for at, field in ((opened,"open_quote_at"), (closed,"close_quote_at")))
     return dict(id=normal["position_id"], opened=opened, closed=closed, keep=flags, quantity=qty,
+                right=raw["right"].strip().upper(), ticker=raw["ticker"], ask=ask, bid=raw["entry_bid_usd"],
                 session_date_et=opened.date().isoformat(), risk=round(ask*100*qty, 2),
                 occupied=round(ask*100*qty+open_fee, 2), pnl_usd=money["standard"], slow=slow)
 
 
-def compare_arms(rows, arms, baseline, comparisons):
+def compare_arms(rows, arms, baseline, comparisons, *, match_filter=None):
     """Reserve every baseline slot to its observed exit. No substituted trades."""
     timeline = []
     for r in rows:
@@ -151,7 +143,8 @@ def compare_arms(rows, arms, baseline, comparisons):
                            missed_profit=round(sum(v for v in skipped if v > 0), 2))
 
     for arm, base in comparisons:
-        pool = [r for r in accepted if r["keep"][base]]
+        pool = [r for r in accepted if r["keep"][base]
+                and (match_filter is None or match_filter(arm, r))]
         matched = matched_control(pool, {r["id"] for r in pool if r["keep"][arm]}, days)
         groups[arm]["comparison"] = dict(base=base, matched=matched,
             net_delta=round(groups[arm]["net"]-groups[base]["net"], 2),
@@ -177,7 +170,8 @@ def compare(rows):
     return result
 
 
-def build_report(state_dir, date_et, *, now=None, strategy_version=None):
+def load_rows(state_dir, date_et, *, now=None, strategy_version=None, verify=None):
+    """Common validated MAIN cohort for offline, version-specific comparisons."""
     target_version = strategy_version or entry.STRATEGY_VERSION
     day = date.fromisoformat(date_et)
     now = now or datetime.now(entry.ET)
@@ -215,7 +209,10 @@ def build_report(state_dir, date_et, *, now=None, strategy_version=None):
                 blocked["missing_id"] += 1
                 continue
             try:
-                rows.append(review_row(raw, cutoff))
+                row = review_row(raw, cutoff)
+                if verify is not None:
+                    verify(raw)
+                rows.append(row)
             except ValueError as exc:
                 blocked[str(exc)] += 1
     if rows and other_spans:
@@ -230,7 +227,12 @@ def build_report(state_dir, date_et, *, now=None, strategy_version=None):
                   from_et=entry.FORWARD.isoformat(), before_window=outside,
                   checked=len(rows), over_5s=sum(r["slow"] for r in rows),
                   overnight=sum(r["opened"].date()!=r["closed"].date() for r in rows))
-    if rows and not blocked:
+    return report, rows
+
+
+def build_report(state_dir, date_et, *, now=None, strategy_version=None):
+    report, rows = load_rows(state_dir, date_et, now=now, strategy_version=strategy_version)
+    if rows and not report["blocked"]:
         report.update(compare(rows))
         if report["entry_days"] and not report["invalid_paths"]:
             report["status"] = "EXPLORATORY"

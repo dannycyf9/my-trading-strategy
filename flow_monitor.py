@@ -55,6 +55,7 @@ from flow_strategy import (
     execution_gate,
     extract_flow_rows,
     hard_filter,
+    is_narrow_entry,
     normalize_flow_trade,
     visible_flow_row,
     parse_ts_tz,
@@ -737,6 +738,13 @@ def run_flow_scan_cycle(
                 continue
             counts["opened_main"] += 1
             evidence_ids.append(pos["position_id"])
+            # Passive label after the baseline decision. No additional price reads.
+            stamp = parse_ts_tz(gate.quoted_at)
+            base_log["narrow_spread_shadow"] = (
+                is_narrow_entry(gate.fill_ask_usd, gate.bid_usd)
+                if stamp and 0 <= (quote_now-stamp).total_seconds() <= cfg.max_quote_age_sec
+                and gate.bid_usd and 0 < gate.bid_usd <= gate.fill_ask_usd else None
+            )
             if archive_tap is not None:
                 base_log["entry_decision_at_utc"] = quote_now.astimezone(timezone.utc).isoformat()
                 base_log["entry_evidence_queued"] = evidence.trade(archive_tap, pos, "entry", quotes, ref)

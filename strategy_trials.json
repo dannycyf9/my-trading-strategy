@@ -12,7 +12,9 @@
         {"version":"ADR-024","frozen":"2026-12-17","hypothesis":"时间和期限过滤","evaluated":["B","C","D"]},
         {"version":"ADR-025","frozen":"2026-12-18","hypothesis":"无序结构方向过滤","evaluated":["B","C","D"]},
         {"version":"O2","frozen":null,"hypothesis":"15% 后保护 4%","evaluated":["B"]},
-        {"version":"ICT-shadow","frozen":"2026-12-14","hypothesis":"结构衰竭，未获有效样本","evaluated":[]}
+        {"version":"ICT-shadow","frozen":"2026-12-14","hypothesis":"结构衰竭，未获有效样本","evaluated":[]},
+        {"version":"ADR-034","frozen":null,"hypothesis":"MAIN 可负担基线上的窄价差过滤","evaluated":["B"]},
+        {"version":"ADR-043","frozen":null,"hypothesis":"窄价差内分别核对 Put 的 SPY 数据可用性与入场前 15 分钟方向","evaluated":["K","M"]}
       ]
     },
     "gex_buyer": {

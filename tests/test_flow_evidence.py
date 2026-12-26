@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import daily_rsi_review
 import flow_contour_review as contour
+import flow_entry_quality as quality
 import flow_evidence
 import flow_monitor as monitor
 from flow_paper import FlowBook
@@ -43,11 +44,11 @@ class FlowEvidenceTests(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.received = OPEN - timedelta(milliseconds=10)
 
-    def scan(self, *, second=False, tap=True, quote_time=None):
+    def scan(self, *, second=False, tap=True, quote_time=None, bid=4.8):
         symbols = [SYM, SECOND] if second else [SYM]
         alerts = [_sample_flow_row(OPEN, aggregate_id=str(i+1), contract_symbol="O:" + s)
                   for i, s in enumerate(symbols)]
-        quotes = {s: dict(contract_symbol=s, bid_usd=4.8, ask_usd=4.95,
+        quotes = {s: dict(contract_symbol=s, bid_usd=bid, ask_usd=4.95,
                           quoted_at=(quote_time or (OPEN - timedelta(seconds=1))).isoformat())
                   for s in symbols}
         self.client = FakeFlowClient([{"data": alerts}], quotes, {"NVDA": self.payload})
@@ -95,11 +96,24 @@ class FlowEvidenceTests(unittest.TestCase):
         with patch("socket.socket", side_effect=AssertionError("network forbidden")):
             review = daily_rsi_review.run_daily_rsi_review(DAY, state_dir=self.root,
                 hub_dir=self.root / "hub", merge_proposals=False)
-        result = json.loads(Path(review["json_path"]).read_text())["flow_contour"]
+        daily = json.loads(Path(review["json_path"]).read_text())
+        self.assertEqual(daily["flow_entry_quality"]["status"], "EXPLORATORY")
+        self.assertFalse(daily["flow_entry_quality"]["promotion_ready"])
+        self.assertIn("九、Flow 入场价差", Path(review["md_path"]).read_text())
+        result = daily["flow_contour"]
         self.assertEqual(result["groups"], report["groups"])
         self.assertFalse(result["promotion_ready"])
         self.assertIn("F1_SHADOW", Path(review["md_path"]).read_text())
         self.assertIn("当日入选开仓", Path(review["md_path"]).read_text())
+
+    def test_wide_spread_label_does_not_block_baseline(self):
+        self.scan(bid=4.6)
+        self.assertIs(json.loads(self.log.read_text().splitlines()[0])["narrow_spread_shadow"], False)
+        self.close_trades()
+        result = quality.build_report(self.root, DAY, now=OPEN + timedelta(hours=8))
+        self.assertEqual(result["groups"]["A"]["n"], 1)
+        self.assertEqual(result["groups"]["B"]["n"], 0)
+        self.assertFalse(result["promotion_ready"])
 
     def test_missing_entry_does_not_downgrade_to_legacy_cache(self):
         self.cache.shared_cache_db = self.root / "shared_heatmap_cache.sqlite3"
@@ -124,6 +138,7 @@ class FlowEvidenceTests(unittest.TestCase):
 
     def test_future_quote_recorded_unmodified_and_blocked(self):
         self.scan(quote_time=OPEN+timedelta(milliseconds=1))
+        self.assertIsNone(json.loads(self.log.read_text().splitlines()[0])["narrow_spread_shadow"])
         self.close_trades()
         self.assertEqual(self.report()["blocked"], {"open_quote_future": 1})
 
@@ -204,6 +219,9 @@ class FlowEvidenceTests(unittest.TestCase):
         with self.book.db as db:
             db.execute("UPDATE positions SET entry_bid_usd=4.81")
         self.assertEqual(self.report()["blocked"], {"flow_evidence_trade_mismatch": 1})
+        quality_report = quality.build_report(self.root, DAY, now=OPEN + timedelta(hours=8))
+        self.assertEqual(quality_report["blocked"], {"flow_evidence_trade_mismatch": 1})
+        self.assertNotIn("groups", quality_report)
         with self.book.db as db:
             db.execute("UPDATE positions SET entry_bid_usd=4.8")
         original = self.archive.conn.execute("SELECT * FROM records WHERE dataset='flow_heatmap_5m'").fetchone()

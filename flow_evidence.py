@@ -180,17 +180,18 @@ class Reader:
         return dict(status="COVERED" if complete else "INCOMPLETE", observed=len(seen), expected=expected,
                     decision_gap=gap, evidence_gap=lost, skipped_cycles=dict(skipped))
 
-    def _record(self, key, dataset):
+    def _record(self, key, dataset, *, cutoff=None):
         if self.db is None:
             return None
+        cutoff = self.cutoff if cutoff is None else min(self.cutoff, cutoff)
         # Legacy indexes may contain only GEX receipts. No inference for a broken explicit link.
         hits = self.db.execute("SELECT received_at_utc FROM records WHERE record_key=?", (key,)).fetchall()
-        if not any(_utc(r[0]) <= self.cutoff for r in hits):
+        if not any(_utc(r[0]) <= cutoff for r in hits):
             return None
         rows = self.db.execute(
             "SELECT r.*,s.rel_path,s.sha256,s.state,s.storage_format FROM records r LEFT JOIN shards s "
             "ON r.shard_id=s.shard_id WHERE r.record_key=?", (key,))
-        versions = [r for r in rows if _utc(r["received_at_utc"]) <= self.cutoff]
+        versions = [r for r in rows if _utc(r["received_at_utc"]) <= cutoff]
         if len(versions) != 1 or versions[0]["version"] != 1:
             raise ValueError("flow_evidence_revision")
         row = versions[0]

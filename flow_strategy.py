@@ -21,6 +21,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -683,6 +684,14 @@ def execution_gate(
         round(spread_pct, 4), round(chase_pct, 4), str(quote.get("quoted_at")),
         f1_below, f1_gap,
     )
+
+
+def is_narrow_entry(ask: float, bid: float) -> bool:
+    """ADR-034/043 research label only. Compare without rounding the spread."""
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in (ask, bid)) or not 0 < bid <= ask:
+        raise ValueError("invalid_book")
+    a, b = Decimal(str(ask)), Decimal(str(bid))
+    return 2000 * (a - b) <= 35 * (a + b)
 
 
 def compute_flow_quantity(ask_usd: float, cfg: FlowConfig) -> int:

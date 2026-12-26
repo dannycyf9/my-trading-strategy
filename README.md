@@ -36,7 +36,16 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
 
 ## 多引擎架构总览（盘中 Nightwatch 优先｜历史 K 线独立补缺）
 
-本仓库现包含三套相互隔离的盘中研究与本地影子模拟引擎，均采用零外部依赖的 Python 3 标准库实现，并通过三个错峰 `LaunchAgent` 在每个交易日开盘前自动就绪：
+四本本地模拟账本分别记录 SPX Vertical、GEX Buyer、Flow MAIN 和 Pulse T3。前三个引擎由独立的 `LaunchAgent` 错峰启动，Pulse T3 由观察台的 `--t3-shadow` 开关启用。四者均使用 Python 3 标准库。
+
+| 引擎 | 盘中额外模拟 | 每日 RSI 的规则对照 |
+|---|---|---|
+| Flow | `F1_SHADOW` 单列因满仓或同标的同向已有仓而拒绝的信号 | MAIN 按时段、到期日、结构、价差、Contour 和 Put 入场前 SPY 走势等分别回放 |
+| GEX Buyer | 无额外账本 | A–E 入场筛选与初始止损退出回放。入场按历史、前向分期，尚未按版本拆分（TD-030） |
+| Pulse T3 | 无额外账本 | 保留逐笔移动锁利退出检查，新策略开发暂停（TD-014） |
+| SPX Vertical | 无额外账本 | 暂无每日入场或退出规则配对，强平时间研究仅检查数据覆盖 |
+
+四个引擎还会在 Strategy Lab 用同一标的、同日同半小时内不重叠的随机窗口对照标的走势。该指标不衡量期权净收益。日报沿用已有样本，缺少交易或有效报价时可能没有新增配对。
 
 1. **引擎 1 · SPX 0DTE 垂直价差卖方 (`market_monitor.py`)** — `09:20 ET`（`06:20 AM PT`）启动
    - 仅使用 `SPX` Heatmap + 5 分钟 K 线（`spx-vertical-2.4`），10:00–12:30 ET 入场、13:00 ET 强平（短腿至少距现价 `1.25 × ATR`、失效价按近两根极值外扩 `0.50 × ATR`）；空仓保持 5 分钟已完成桶扫描，持仓自动切至每 30 秒盯盘退出（新开仓写入 `strategy_version`，历史 NULL 不倒填），推送至 `#spx日内垂直交易`。
@@ -48,7 +57,7 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
    - **Flow MAIN 实验版 `flow-gex-ict-1.4`**（ADR-041 由 `flow-gex-ict-1.3` 升级，统一 `$5,000` 本金含 `$1,000` 储备 / `$4,000` 可用上限，并支持浮亏同步扣减可用额度与触发日损熔断）每个美东交易日可开 10 笔，同时最多 5 仓。同日同合约不重开，同标的同方向不叠仓。$4,000 可用占用上限扣除当日已实现与未实现净亏损，盈利不扩容，含入场手续费。按实际平仓 ET 日期统计，净损益 ≤ −$500 或平仓时间损坏时停开新仓。已有仓位仍可能继续亏损。实际 `ICT_` 平仓后同标的同方向冷却 20 分钟。常规日 14:30 ET、半日市 11:30 ET 截止。F1 仍最多 15 仓。
    - **ICT 仅作影子对照**。默认 `--watch`、`--once` 及兼容选项 `--no-ict-exit` 均不拉取新增正股 K 线。只有显式添加 `--ict-shadow-rest` 且使用 `--watch` 并保留研究归档时才尝试采样。现有定时任务未启用，成功取数的计费权重仍待核验。以连续 25 根完整正股分钟线检查扫高失败或两根反向收盘破位，Put 镜像。窗口结束后只在 120 秒内观察收到数据后的新鲜双边报价，价差 ≤ 15%。触发时记录假设退出 Bid，MAIN 继续盯市至原规则退出，不释放资金或启动冷却。
    - **采样预算**。NVDA 的分钟 ISO 查询返回 HTTP 400，要求 `from` 为 `YYYY-MM-DD`。显式启用时仅作一次性抽样。每个标的每日最多请求一页当日数据，最多 500 根，全天所有持仓合计最多 2 次。若发现分页或截断即暂停当天该项采样，不追页。按本地每 20 根 1 unit 估算，每次原子预扣 25，独立日预算上限 50（失败不退、重启不重置）。仅在 discover 授权且预留后月余量仍至少 15,000 时请求。成功请求权重、盘前覆盖尚未核实。启动看 `ict_mode`、`ict_permitted`、`daily_loss_blocked`，盯市看 `ict_windows` 和 `ict_shadow_signals`。极少量观察有选择偏差，不能当作连续覆盖。详见 ADR-017。
-4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 按需启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
+4. **组件 4 · Nightwatch 多标的脉冲与微结构观察台 (`spx_pulse_desk.py`)** — 可定时或手动启动（默认 `http://127.0.0.1:8765`，严格只读 `仅观察 · 非交易建议`）
    - 基于 Nightwatch Pro+ WebSocket 流（`nightwatch_stream.py`）+ REST 回补搭建的本地网页监控台（`spx_pulse_ui.html`），支持自选股/自定义代码切换（`SPX`、`SPY`、`QQQ`、`IWM`、`NVDA`、`TSLA`、`AAPL`、`MSFT`、`META`、`AMD`、`GOOGL`、`AMZN`、`MU`、`SNDK` 等）、暗色弹窗月历选日与 `1m / 5m / 15m / 1D` 多周期K线。实时启动时默认开启**多标的常驻 WS 订阅**（`keep_spx_pinned=True`）：`market` 与 `flow` 连接同时订阅全部自选标的并按标的独立聚合/落盘 1m K 线与大单流，`option-quotes`、Radar、尾盘观察、SPX 微结构、Forecast V2、T3 与 `/api/exit-pair` 始终锁定 `SPX` 后台持续运行；前端切到任意个股或自定义代码（自动增量订阅 `stock-trades` + `flow`）均不暂停 SPX 采集。
    - **因果多指标共振引擎 (`desk_overlays.py`)**：严格 `<= t` 零未来函数，融合 **买卖翻多/空**、**承接吸收/派发压制**、**Put空竭/Call多竭**、**4门0DTE点火/中继**（`spx_flow_pulse.py`，含非 SPX 点数自适应缩放及 VWAP `±1.25σ` 防追高门控）、**`SPX × QQQ` 实时跨指数 SMT 背离、开盘池双扫顺势 (`DUAL_SWEEP_CONT`) / 单扫反转 (`SINGLE_SWEEP_REVERSAL`) 与 4 分钟 `Dual-CISD` 防单指假突破门控**（`compute_cross_index_smt` / `compute_dual_index_opening_sweep`，单指陷阱或逆双扫触发升档限制 ≤ T2）、**Daye QT 季度序列 (`3-6-9` / `T90mO`) 与每小时 Q4 末端衰竭防追锁 (`q4_climax_locked`)** 与 **L1/Flex盘口微结构**（`spx_microstructure.py`：采用 **U 型日内波动率时钟 Variance Clock** + 60 秒平值奇点下限，新增 **25Δ Put 偏度急陡预警 `skew_steepening_bear`**、**25Δ Call 偏度倒挂追价 `call_skew_inversion_bull`**、**`Liq` 双边撤单红牌 `liq_bilateral_withdrawal_shock`**、**Ep.4 五步回踩门铃状态机 `ep4_pullback_ready_bull/bear`** 与 1m `skew_history` N 日基线持久化），在图上渲染纵深共振光柱、带箭头指向引线的堆叠胶囊标签及 `共振(≥2) / 强共振(≥3) / 全部原始` 过滤切换。
    - **Pulse T3+ 0DTE 本地影子模拟 (`pulse_t3_paper.py` / `--t3-shadow`)**：美东 `09:40–15:20 ET` 内监测到 `SPX` 出现 **T3+** 强共振（需满足 `|z_vwap| ≤ 1.0`、期权入场 `Ask ≤ $20`、未命中 `Q4` 衰竭禁追锁与 `Liq` 双边撤单红牌、最新完成 1m K 线不滞后且取价后仍处于入场窗及运行期 `>= 3,000` 配额守卫；`11:45–13:15 ET` 午间震荡窗要求 `T4+` 确信度）且当前空仓时，自动在本地 `state/pulse_t3_book.sqlite3` 模拟买入 1 张平值 0DTE `SPXW` Call/Put（实时 Ask 入场、Bid 出场、往返 `$2` 手续费，盯市前先执行 UTC 严格单调报价戳检查防乱序/重复报价误触移动止损，同步记录 **5 步决策思维链 CoT** 与平仓 **`loss_reflection`** 护栏），沿用升级后的 GEX 0DTE 退出引擎（独立 5s T3 盯市线程、QQQ 对照仅用新鲜 WS、`15s` WS 实时报价优先盯市 + `TRAILING_STOP` / `BREAKEVEN_STOP` 1-tick 立即锁利 + `1.3 × ATR_5m` 标端初始保护 + Delta 自适应吊灯 + `-22%` 2-tick 确认硬止损 + 宽点差 >15% `Stops-on-Hold` + `25m` 钝化截断 + `15:40 ET` / 半日市 `12:40 ET` 强平），启动 `/v1/discover` 预检失败时跳过 `--reconstruct`/WS/GEX 后台拉取，并通过 `GET /api/t3-shadow` 与 `pulse_t3_paper.py --summary` 查看胜率与资金收益率，将开平仓信号推送至 `#pulse观察台`（`pulse`）、收盘汇总统一推送至每日复盘频道（`report`）、启动就绪/休市通知及预检/盯市异常故障告警推送至系统运维频道（`ops`）（**严格本地模拟，不发送券商订单**）。
@@ -436,12 +445,15 @@ python3 -B -m unittest tests.test_flow_entry_review tests.test_daily_rsi_review
 
 ## Flow 价差、Contour 对照与平仓后报价覆盖（ADR-034 至 ADR-036）
 
-以下命令只读本地账本和归档，输出到终端。两个报告都不生成交易建议或晋级申请。
+以下命令只读本地账本和归档，输出到终端。报告不生成交易建议或晋级申请。
 
 ```bash
 python3 -B flow_spread_review.py --date 2026-12-22
 python3 -B flow_spread_review.py --date 2026-12-22 --json
 python3 -B flow_spread_review.py --date 2026-12-22 --strategy-version flow-gex-ict-1.2
+python3 -B flow_entry_quality.py --date 2026-12-23 --strategy-version flow-gex-ict-1.2
+python3 -B flow_entry_quality.py --date 2026-12-24 --strategy-version flow-gex-ict-1.3 --json
+python3 -B -m unittest tests.test_flow_entry_quality tests.test_flow_evidence
 python3 -B flow_contour_review.py --date 2026-12-23 --include-f1-shadow
 python3 -B flow_contour_review.py --date 2026-12-23 --strategy-version flow-gex-ict-1.2 --include-f1-shadow
 python3 -B flow_contour_review.py --date 2026-12-23 --json
@@ -460,6 +472,8 @@ python3 -B -m unittest tests.test_flow_evidence tests.test_daily_rsi_review test
 - `--include-f1-shadow` 单列通过同等基础校验的 F1 描述性样本、阻断原因、慢报价及跨日数，不参与 MAIN 重放。2026-12-17 至 23 日五日复跑中，v2 修正 3 笔实值 Call 误排后，C2 标准净额由 +$287.20 改为 −$153.20，压力净额由 +$27.20 改为 −$493.20。v2.1 相对 v2 五臂金额和逐日结果不变。19 笔入选中 9 笔为未确认的 Flow 快照，所有匹配检验均证据不足。Stage 2 未启动。
 
 - 每日 RSI 报告新增 `flow_spread`。从 2026-12-17 ET 起重放 Flow MAIN 当前版本已记录的入场。按开平仓时间结转标准费用后净值，研究本金 $5,000，保留 $1,000。A 为可负担基线，B 要求入场价差除以中点 ≤3.5%，C 排除无序，D 同时满足两项。各组共用基线名额至原平仓时刻。主看 B 对 A，结构增量看 D 对 B。另列少亏、错过盈利、每张再扣 $10 的压力结果及日终已实现回撤。跨日或报价超过 5 秒的笔数单列。缺失、未结清、版本不一致或资金路径异常时不下结论。该窗口已经看过，只供探索。
+- **入场质量观察（ADR-043）**。MAIN 开仓后的本地决策日志用 `narrow_spread_shadow` 标记是否满足 3.5% 价差要求。报价无效时标为 `null`。原入场上限仍为 10%，不影响模拟仓、退出或通知。每日 RSI 第九节及 JSON `flow_entry_quality` 复用 A/B，对当前版本还要求原始开平仓和快照凭证。用已收盘的美东交易日运行 CLI，历史版本要明确指定。
+- **分开看市场数据与市场方向**。K 在 B 内仅保留有完整 SPY 证据的 Put，并保留 B 的全部 Call。M 在 K 内排除入场前 SPY 上涨的 Put。仅使用当时已收到的连续四个同日 SPY 五分钟快照，比较首尾现价，最早 09:50 ET 才有可能满足。报告分列开盘过早及其他缺证。K 相对 B 的差额来自覆盖限制，M 相对 K 才衡量方向过滤。市场记录不完整或缺少双向样本时不下结论。无新增 API 调用，不使用事后补录的分钟线。
 - `--exit-coverage` 按平仓日汇总 GEX 买方与 Pulse T3 在 +1/+5/+15/+30 分钟后 15 秒内的 WS Bid 证据。只核对时点覆盖，不推算成交。分开记录收盘截断、报价缺失、缺口、断线、撤回或未确认等状态。
 - `spx_pulse_desk.py --observe-exits` 是可选的在线采集开关，默认关闭。仅在已有行情流与归档时读取当日两本模拟账本，按实际平仓时间保留至 +30 分 15 秒或收盘。先满足原有订阅，在前 50 个名额内最多再用 10 个。仅额外订阅的报价写入 `ws_option_quote`，不进入策略与尾部观察回调，不加 REST 请求。断线、槽位不足及队列饱和仍可能缺数据。
 - 归档 FIFO 在普通容量之外为持仓及关键行情另留 1/8，为审计决策与连接健康再留 1/16，每层至少 16 条。保留原始流、派生流与丢包记录。启用部署顺序仍按 ADR-033。
