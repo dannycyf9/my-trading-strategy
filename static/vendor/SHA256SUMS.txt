@@ -1,0 +1,1 @@
+197180bdf2185bb33f3cad878d0d29d2128b4fca96ed847a0de4dc64da1c5e97  lightweight-charts-4.2.1.standalone.production.js

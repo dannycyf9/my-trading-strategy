@@ -1,5 +1,13 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-27 PST · Pulse Desktop M0–M5 正式验收通过（PASSED），待拍板安装 Rust 启动 M6
+
+- **M5 正式验收判定：`PASSED`**（报告见 [M5 正式验收报告](review/pulse-desktop-m5-acceptance-report.md)，M4 已关闭见 [M4 最终关闭报告](review/pulse-desktop-m4-antigravity-closure.md)）。
+  - 本轮修复 3 处细节：[CoreChartPane.tsx](pulse-desktop/src/charts/CoreChartPane.tsx) 同步上报 `emitPane0Metrics()`（防后台标签页 `rAF` 节流致 GEX 高度滞留 360px）；[MobileShell.tsx](pulse-desktop/src/mobile/MobileShell.tsx) 补充断流紧急人工核查条 `[data-testid="mobile-disconnect-warning"]` 与显式预览返回按钮；[DesktopWorkspace.tsx](pulse-desktop/src/layout/DesktopWorkspace.tsx) 恢复布局自动同步预设高亮并暴露 `linkGroup` 调试钩子。
+  - 新增永久验收套件 [tests/test_pulse_m5_acceptance.cjs](tests/test_pulse_m5_acceptance.cjs)（双回环服务：`127.0.0.1` 桌面 + 模拟远端 `192.0.2.42` 手机，含 T3 持仓 409 免疫、`$14.8M` Flow 多周期/缩放/拖拽/`1080×800` `0.00px` 对齐、`tick p95=0.30ms`、`multi_ticker` 隔离与 `linkGroup` 同步、工作区保存重载恢复、`replay_forecast` 并排、手机 `390×844` `head=73px / chartH=707px` 只读 `403` 与 `throttle_ms=800`、断流告警、124 包 `0` AGPL/GPL 与 `0` CDN）。
+- **最新全量验证**：`typecheck && build` 通过（`535ms`）；`test_pulse_m5_acceptance.cjs`（**7/7**）、`test_pulse_desktop_v2_e2e.cjs`（**8/8**）、`test_pulse_desktop_ui.cjs`、`test_pulse_flow_ui.cjs`（7/7）、`test_ignition_ui.cjs`（8/8）全绿；隔离六组 Python **`94/94 OK`**（`3.955s`）；`git diff --check` 通过；冻结模块与 `tests/test_pulse_replay_e2e.py` 哈希未变。
+- **下一步（D2）**：等待用户确认是否顺手做真机 Safari / 双屏抽检，并拍板安装 Rust/Cargo 以启动 **M6（Tauri 2 原生 macOS 封装 + 架构 ADR 闭环）**。
+
 ## 2026-12-26 PST · 12/28 首日验收与 TD-026
 
 - 已核对本机周一调度，12/28 当日证据尚未产生。旧索引两张新表与 Pulse T3 版本列待启动后验证。见本地 `review/fractal-ultra-pro-spx-preflight-2026-12-27.md`。

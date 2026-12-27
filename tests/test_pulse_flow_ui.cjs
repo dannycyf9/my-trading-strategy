@@ -89,6 +89,7 @@ function createSandbox() {
     clearTimeout: () => {},
     requestAnimationFrame: () => 0,
     cancelAnimationFrame: () => {},
+    AbortController: typeof AbortController !== 'undefined' ? AbortController : class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   };
   vm.createContext(sandbox);
   vm.runInContext(scriptSrc, sandbox);
@@ -224,3 +225,58 @@ function createSandbox() {
   assert.equal(storage.get('nw_side_tab'), 'flow');
   console.log('4. setSidebarTab PASS');
 }
+
+// 5. postContext handles HTTP 409 visibly without wiping chart or calling /api/state
+(async () => {
+  const { sandbox, getEl } = createSandbox();
+  let stateCalls = 0;
+  sandbox.renderState({
+    mode: 'LIVE',
+    ticker: 'SPX',
+    session_date_et: '2026-12-28',
+    bars_1m: [],
+    bars_5m: [],
+    bars_15m: [],
+    bars_1d: [],
+  });
+  sandbox.fetch = async (url) => {
+    if (String(url).startsWith('/api/context')) {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({ ok: false, error: 'cannot switch ticker or session_date_et while an open T3 shadow position exists' }),
+      };
+    }
+    if (String(url).startsWith('/api/state')) {
+      stateCalls += 1;
+      return { ok: true, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  getEl('datePickerLabel').textContent = '2026-12-24 加载中...';
+  const result = await sandbox.postContext('NVDA', '2026-12-24');
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 409);
+  assert.equal(stateCalls, 0, 'must not fetch /api/state on rejected switch');
+  assert.equal(getEl('ctxAlertBanner').hidden, false);
+  assert.ok(getEl('ctxAlertText').textContent.includes('409'));
+  assert.equal(getEl('datePickerLabel').textContent, '2026-12-28');
+  sandbox.clearContextAlert();
+  assert.equal(getEl('ctxAlertBanner').hidden, true);
+  console.log('5. postContext 409 alert PASS');
+
+  // 6. heatmapCacheKey isolates same ticker & metric across dates
+  const k1 = sandbox.heatmapCacheKey('SPX', 'gex', '2026-12-28');
+  const k2 = sandbox.heatmapCacheKey('SPX', 'gex', '2026-12-24');
+  assert.notEqual(k1, k2);
+  console.log('6. heatmapCacheKey date isolation PASS');
+
+  // 7. Local vendored LWC script & TradingView attribution link present
+  assert.ok(html.includes('/static/vendor/lightweight-charts-4.2.1.standalone.production.js'));
+  assert.ok(!html.includes('unpkg.com/lightweight-charts'));
+  assert.ok(html.includes('https://www.tradingview.com/'));
+  console.log('7. local LWC vendor & attribution PASS');
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

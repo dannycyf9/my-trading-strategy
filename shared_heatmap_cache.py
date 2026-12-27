@@ -333,7 +333,7 @@ def read_live_matrix(
     session_date_et: str,
     now: datetime,
     *,
-    max_age_sec: float = 300.0,
+    max_age_sec: float | None = 300.0,
     db_path: Path = DEFAULT_SHARED_CACHE_DB,
 ) -> dict[str, Any] | None:
     """Read cached `/live` ragged matrix if still within TTL."""
@@ -357,7 +357,7 @@ def read_live_matrix(
     if fetched_dt is None:
         return None
     age = (now.astimezone(UTC) - fetched_dt.astimezone(UTC)).total_seconds()
-    if age < -5.0 or age > max_age_sec:
+    if age < -5.0 or (max_age_sec is not None and age > max_age_sec):
         return None
     try:
         data = json.loads(row[1])

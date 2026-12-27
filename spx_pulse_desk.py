@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import mimetypes
 import queue
 import re
 import signal
@@ -28,11 +29,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from zoneinfo import ZoneInfo
 
 import radar_store
 import pulse_ignition
+from pulse_drawings_store import PulseDrawingsStore
+from pulse_view_hub import PulseViewHub, capabilities
 from desk_overlays import (
     aggregate_candles,
     compute_cross_index_smt,
@@ -84,6 +87,8 @@ ET = ZoneInfo("America/New_York")
 ROOT_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = ROOT_DIR / "state" / "spx_pulse_desk.sqlite3"
 UI_HTML_PATH = ROOT_DIR / "spx_pulse_ui.html"
+VENDOR_DIR = ROOT_DIR / "static" / "vendor"
+APP_DIST_DIR = ROOT_DIR / "pulse-desktop" / "dist"
 WATCHLIST = (
     "SPX", "SPY", "QQQ", "IWM", "NVDA", "TSLA", "AAPL",
     "MSFT", "META", "AMD", "GOOGL", "AMZN", "MU", "SNDK",
@@ -655,7 +660,7 @@ class PulseDeskService:
         self.cached_flow_orders: list[dict[str, Any]] = []
         self._cached_resonance_signals: list[dict[str, Any]] = []
         self._cached_micro_signals: list[dict[str, Any]] = []
-        self._heatmap_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._heatmap_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
         self._live_session_date: str = self.session_date_et
         self._live_states: dict[str, dict[str, Any]] = {}
         self._spx_bg_micro: MicrostructureEngine | None = None
@@ -1395,7 +1400,7 @@ class PulseDeskService:
 
     def get_heatmap(
         self,
-        client: NightwatchClient,
+        client: NightwatchClient | None,
         *,
         ticker: str | None = None,
         metric: str = "gex",
@@ -1404,19 +1409,41 @@ class PulseDeskService:
         tk = str(ticker or self.ticker or "SPX").strip().upper()
         m = metric if metric in ("gex", "vex") else "gex"
         now_m = time.monotonic()
+        now_dt = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        sess = self.session_date_et or _latest_trading_date_et(now_dt)
+        now_et = now_dt.astimezone(ET)
+        is_today = (
+            sess == _latest_trading_date_et(now_dt)
+            and sess == now_et.date().isoformat()
+            and is_nyse_trading_day(now_et.date())
+            and (now_et.hour, now_et.minute) >= (9, 30)
+        )
+        historical_view = (not is_today) or bool(self._manual_historical)
+        cache_key = (tk, m, sess)
         if not force:
-            cached = self._heatmap_cache.get((tk, m))
+            cached = self._heatmap_cache.get(cache_key)
             if cached and (now_m - cached[0]) < 60.0:
                 return cached[1]
 
-        now_dt = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
-        sess = self.session_date_et or _latest_trading_date_et(now_dt)
-        is_today = sess == _latest_trading_date_et(now_dt)
         state_dir = self.store.path.parent
         shared_db = state_dir / "shared_heatmap_cache.sqlite3"
         mm_db = state_dir / "market_monitor.sqlite3"
         gex_db = state_dir / "gex_buyer_snapshots.sqlite3"
         spot_ref = self.spot if tk == self.ticker else None
+
+        def _missing_historical_grid() -> dict[str, Any]:
+            return {
+                "available": False,
+                "source": "historical_missing",
+                "ticker": tk,
+                "metric": m,
+                "session_date_et": sess,
+                "expirations": [],
+                "rows": [],
+                "error": f"{sess} 无本地 {m.upper()} 历史缓存（历史模式禁止拉取实盘）",
+                "safety": SAFETY_TEXT,
+                "safety_code": OBSERVATION_SAFETY,
+            }
 
         def _finish_grid(
             data: dict[str, Any] | None,
@@ -1427,22 +1454,23 @@ class PulseDeskService:
         ) -> dict[str, Any]:
             grid = format_heatmap_grid(data, spot_ref)
             grid["source"] = source_tag
+            grid["session_date_et"] = sess
             if bucket_at:
                 grid["bucket_at"] = bucket_at
             if cache_origin:
                 grid["cache_origin"] = cache_origin
             grid["safety"] = SAFETY_TEXT
             grid["safety_code"] = OBSERVATION_SAFETY
-            self._heatmap_cache[(tk, m)] = (now_m, grid)
+            self._heatmap_cache[cache_key] = (now_m, grid)
             return grid
 
         if m == "gex":
-            if not force:
+            if not force or historical_view:
                 found = shc.read_latest_completed_snapshot(
                     tk,
                     sess,
                     now_dt,
-                    max_age_sec=360.0 if is_today else None,
+                    max_age_sec=360.0 if not historical_view else None,
                     shared_db=shared_db,
                     gex_db=gex_db,
                     mm_db=mm_db,
@@ -1457,6 +1485,13 @@ class PulseDeskService:
                             bucket_at=bucket_iso,
                             cache_origin=origin,
                         )
+                if historical_view:
+                    live_cached = shc.read_live_matrix(tk, "gex", sess, now_dt, max_age_sec=None, db_path=shared_db)
+                    if live_cached is not None:
+                        return _finish_grid(live_cached, source_tag="local_live_cache", cache_origin="shared_live_matrix")
+
+            if historical_view or client is None:
+                return _missing_historical_grid()
 
             # On cache miss or explicit force refresh: prefer 1-unit /snapshot + write-through to shared DB
             if hasattr(client, "heatmap_snapshot_for"):
@@ -1511,10 +1546,20 @@ class PulseDeskService:
             return _finish_grid(data, source_tag="rest_live_cached")
 
         # metric == "vex": check local live_matrices before 10-unit /live
-        if not force:
-            live_cached = shc.read_live_matrix(tk, "vex", sess, now_dt, max_age_sec=300.0, db_path=shared_db)
+        if not force or historical_view:
+            live_cached = shc.read_live_matrix(
+                tk,
+                "vex",
+                sess,
+                now_dt,
+                max_age_sec=(None if historical_view else 300.0),
+                db_path=shared_db,
+            )
             if live_cached is not None:
                 return _finish_grid(live_cached, source_tag="local_live_cache", cache_origin="shared_live_matrix")
+
+        if historical_view or client is None:
+            return _missing_historical_grid()
 
         raw = client.heatmap_live(tk, "vex")
         data = raw.get("data") if isinstance(raw, dict) else None
@@ -4350,7 +4395,10 @@ class PulseDeskService:
                     self._sse_clients.remove(q)
 
 
-def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]:
+def make_http_handler(service: PulseDeskService, *, capability_policy=capabilities) -> type[BaseHTTPRequestHandler]:
+    hub = PulseViewHub(service)
+    workspace = PulseDrawingsStore(service.store.path.parent / "pulse_workspace.sqlite3")
+
     class DeskHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -4362,6 +4410,8 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            if getattr(self, "_v2_unread_body", False):
+                self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -4374,8 +4424,136 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
             self.end_headers()
             self.wfile.write(html_bytes)
 
+        def _v2_error(self, status, code, message):
+            self._send_json(status, {"ok": False, "code": code, "error": message})
+
+        def _app_asset(self, path):
+            rel = unquote(path[len("/app/"):]) or "index.html"
+            try:
+                root = APP_DIST_DIR.resolve()
+                if "\\" in rel or "\0" in rel or ".." in Path(rel).parts or Path(rel).is_absolute():
+                    return self._v2_error(403, "INVALID_PATH", "Invalid asset path")
+                target = (root / rel).resolve()
+                if not target.is_relative_to(root):
+                    return self._v2_error(403, "INVALID_PATH", "Invalid asset path")
+                if not root.is_dir():
+                    return self._v2_error(404, "APP_NOT_BUILT", "Pulse desktop build missing (pulse-desktop/dist/)")
+                if not target.is_file():
+                    return self._v2_error(404, "NOT_FOUND", "App asset not found")
+                body = target.read_bytes()
+            except (OSError, RuntimeError, ValueError):
+                return self._v2_error(404, "NOT_FOUND", "App asset unavailable")
+            self.send_response(200)
+            self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _v2_stream(self, stream):
+            first = next(stream)  # validate and load before committing the HTTP status
+            self.close_connection = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+                event, data = first
+                while True:
+                    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                    self.wfile.write(f"event: {event}\ndata: {raw}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    event, data = next(stream)
+            except (OSError, StopIteration):
+                pass
+            finally:
+                stream.close()
+
+        def _v2(self, parsed, method):
+            name = parsed.path.removeprefix("/api/v2/")
+            caps = capability_policy(self.client_address[0])
+            if method != "GET":
+                # Close only when rejecting a request with an unconsumed body.
+                self._v2_unread_body = (self.headers.get("Content-Length", "0") != "0"
+                                        or bool(self.headers.get("Transfer-Encoding")))
+                if name not in ("drawings", "workspaces"):
+                    return self._v2_error(404, "NOT_FOUND", "Unknown endpoint")
+                if not caps["can_write_" + name]:
+                    return self._v2_error(403, "READ_ONLY", "Write capability required")
+            try:
+                query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=32)
+                if any(len(v) != 1 for v in query.values()):
+                    raise ValueError("duplicate parameter")
+                args = {k: v[0] for k, v in query.items()}
+                tk = args.get("ticker", "SPX")
+                if method == "PUT":
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 2 * 1024 * 1024 or self.headers.get("Transfer-Encoding"):
+                        raise ValueError("invalid request length")
+                    raw = self.rfile.read(size)
+                    self._v2_unread_body = False
+                    body = json.loads(raw.decode("utf-8"))
+                    if not isinstance(body, dict):
+                        raise ValueError("expected JSON object")
+                    saved = workspace.put_drawing(body) if name == "drawings" else workspace.put_workspace(body)
+                    return self._send_json(200, {"ok": True, **saved})
+                if method == "DELETE":
+                    key = args.get("id")
+                    removed = (workspace.delete_drawing(args.get("ticker"), key) if name == "drawings"
+                               else workspace.delete_workspace(key))
+                    if not removed:
+                        return self._v2_error(404, "NOT_FOUND", "Resource not found")
+                    return self._send_json(200, {"ok": True})
+                day = args.get("date", service.session_date_et)
+                tf = args.get("tf", "1m")
+                cutoff = args.get("as_of")
+                if name == "capabilities":
+                    result = caps
+                elif name == "drawings":
+                    result = {"ticker": tk, "drawings": workspace.list_drawings(tk)}
+                elif name == "workspaces":
+                    device = args.get("device_kind", "desktop")
+                    result = {"device_kind": device, "workspaces": workspace.list_workspaces(device)}
+                elif name == "view":
+                    result = hub.build_view(tk, day, tf, cutoff)
+                elif name == "heatmap":
+                    result = hub.get_heatmap_readonly(tk, day, args.get("metric", "gex"), cutoff)
+                elif name == "volatility":
+                    result = hub.get_volatility_readonly(tk, day, cutoff)
+                elif name == "flow-overview":
+                    result = hub.build_flow_overview(
+                        tk, day, cutoff, window=args.get("window", "5m"),
+                        min_prem=float(args.get("min_prem", "10000")), right_filter=args.get("right", "ALL"),
+                        direction=args.get("direction", "ALL"),
+                        only_0dte=args.get("only_0dte", "0").lower() in ("1", "true", "yes"),
+                        only_sweep=args.get("only_sweep", "0").lower() in ("1", "true", "yes"),
+                    )
+                elif name == "stream":
+                    default = 250 if caps["device_scope"] == "desktop_local" else 800
+                    return self._v2_stream(hub.stream_topic(tk, day, tf, int(args.get("throttle_ms", default)),
+                                                            as_of=cutoff))
+                else:
+                    return self._v2_error(404, "NOT_FOUND", "Unknown endpoint")
+            except (ValueError, OverflowError, RecursionError):
+                return self._v2_error(400, "INVALID_INPUT", "Invalid query, JSON or payload size")
+            except (sqlite3.Error, OSError, ra.ResearchArchiveError):
+                return self._v2_error(503, "ARCHIVE_UNAVAILABLE", "Local storage unavailable")
+            self._send_json(200, result)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._v2(urlparse(self.path), "PUT")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._v2(urlparse(self.path), "DELETE")
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if parsed.path.startswith("/api/v2/"):
+                return self._v2(parsed, "GET")
+            if parsed.path.startswith("/app/"):
+                return self._app_asset(parsed.path)
             if parsed.path in ("/", "/index.html"):
                 if UI_HTML_PATH.exists():
                     self._send_html(UI_HTML_PATH.read_bytes())
@@ -4392,6 +4570,32 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "forecast template unavailable"})
                     return
                 self._send_html(template)
+                return
+            if parsed.path.startswith("/static/vendor/"):
+                rel = parsed.path[len("/static/vendor/"):]
+                if not rel or "\\" in rel or ".." in Path(rel).parts:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "invalid vendor path"})
+                    return
+                vendor_root = VENDOR_DIR.resolve()
+                target = (vendor_root / rel).resolve()
+                if not target.is_relative_to(vendor_root):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "invalid vendor path"})
+                    return
+                if not target.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "vendor asset not found"})
+                    return
+                ctype = (
+                    "application/javascript; charset=utf-8" if target.suffix == ".js"
+                    else "text/plain; charset=utf-8" if target.suffix == ".txt"
+                    else "application/octet-stream"
+                )
+                body = target.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if parsed.path == "/api/exit-pair":
                 symbols = parse_qs(parsed.query).get("symbol", [])
@@ -4493,8 +4697,11 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 metric = (qs.get("metric") or ["gex"])[0]
                 force_q = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
                 try:
-                    c = service.client or NightwatchClient()
-                    service.client = c
+                    if getattr(service, "offline_mode", False) and service.client is None:
+                        c = None
+                    else:
+                        c = service.client or NightwatchClient()
+                        service.client = c
                     self._send_json(HTTPStatus.OK, service.get_heatmap(c, ticker=tk, metric=metric, force=force_q))
                 except Exception as exc:
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"available": False, "error": str(exc)})

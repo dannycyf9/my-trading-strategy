@@ -1,0 +1,12 @@
+Lightweight Charts
+Copyright (c) 2024 TradingView, Inc.
+https://www.tradingview.com/
+
+This product includes TradingView Lightweight Charts software (version 4.2.1),
+licensed under the Apache License, Version 2.0 (see LIGHTWEIGHT_CHARTS_LICENSE.txt).
+
+ATTRIBUTION REQUIREMENT (per upstream README / NOTICE):
+This license requires specifying TradingView as the product creator.
+Applications displaying charts rendered by this software must include this
+attribution notice and a visible link to https://www.tradingview.com/ on a page
+accessible to users (or keep the built-in `attributionLogo` enabled).

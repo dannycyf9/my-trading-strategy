@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Nightwatch · Multi-Ticker Pulse & Microstructure Desk</title>
-  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <script src="/static/vendor/lightweight-charts-4.2.1.standalone.production.js"></script>
   <style>
     :root {
       --bg: #080d16;
@@ -28,6 +28,20 @@
       font-size: 12px; overflow: hidden;
     }
     .app { display: flex; flex-direction: column; height: 100vh; }
+    .ctx-alert {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 5px 12px; background: rgba(239, 68, 68, 0.14);
+      border-bottom: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca;
+      font-size: 11px; flex-shrink: 0;
+    }
+    .ctx-alert[hidden] { display: none; }
+    .app-footer {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 2px 12px; background: var(--panel); border-top: 1px solid var(--border);
+      font-size: 10px; color: var(--muted); flex-shrink: 0;
+    }
+    .app-footer a { color: #93c5fd; text-decoration: none; }
+    .app-footer a:hover { text-decoration: underline; }
 
     /* Top Header */
     .topbar {
@@ -603,6 +617,11 @@
     </div>
   </div>
 
+  <div class="ctx-alert" id="ctxAlertBanner" role="alert" hidden>
+    <span id="ctxAlertText"></span>
+    <button type="button" class="btn" onclick="clearContextAlert()">知道了</button>
+  </div>
+
   <div class="main">
     <div class="left-col">
       <section id="radarPanel" hidden aria-label="SPX 日内参考带">
@@ -790,6 +809,10 @@
       </div>
     </div>
   </div>
+  <footer class="app-footer">
+    <span>Nightwatch Pulse · 仅本地观察，非交易建议</span>
+    <span>Charts powered by <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts</a> (Apache-2.0)</span>
+  </footer>
 </div>
 
 <!-- Dual-chart Microstructure Modal -->
@@ -2831,9 +2854,34 @@ function setBottomTab(tab) {
   setTimeout(() => window.dispatchEvent(new Event('resize')), 20);
 }
 
+function currentHeatmapSession() {
+  return selectedSessionDate || (lastState && lastState.session_date_et) || '';
+}
+
+function heatmapCacheKey(ticker, metric, sess) {
+  const tk = ticker || 'SPX';
+  const m = metric === 'vex' ? 'vex' : 'gex';
+  return `${tk}|${sess || ''}|${m}`;
+}
+
+function showContextAlert(msg) {
+  const bar = document.getElementById('ctxAlertBanner');
+  const txt = document.getElementById('ctxAlertText');
+  if (txt) txt.textContent = msg;
+  if (bar) bar.hidden = false;
+}
+
+function clearContextAlert() {
+  const bar = document.getElementById('ctxAlertBanner');
+  const txt = document.getElementById('ctxAlertText');
+  if (txt) txt.textContent = '';
+  if (bar) bar.hidden = true;
+}
+
 function getGexRailRows() {
   const tk = (lastState && lastState.ticker) || 'SPX';
-  const curKey = `${tk}|${opts.hmMetric}`;
+  const sess = currentHeatmapSession();
+  const curKey = heatmapCacheKey(tk, opts.hmMetric, sess);
   const active = heatmapCache.get(curKey) || (heatmapDataKey === curKey ? heatmapData : null);
   if (active && active.available && Array.isArray(active.rows) && active.rows.length) {
     const exps = Array.isArray(active.expirations) ? active.expirations : [];
@@ -3191,7 +3239,8 @@ function setGexRailMetric(metric) {
   document.getElementById('hmVexBtn').classList.toggle('active', opts.hmMetric === 'vex');
   clearGexRailHover();
   const tk = (lastState && lastState.ticker) || 'SPX';
-  const curKey = `${tk}|${opts.hmMetric}`;
+  const sess = currentHeatmapSession();
+  const curKey = heatmapCacheKey(tk, opts.hmMetric, sess);
   if (heatmapCache.has(curKey)) {
     const cached = heatmapCache.get(curKey);
     heatmapData = cached;
@@ -3222,7 +3271,7 @@ function toggleGexRailMode() {
   if (box) box.hidden = !isTable;
   if (isTable) {
     const tk = (lastState && lastState.ticker) || 'SPX';
-    const curKey = `${tk}|${opts.hmMetric}`;
+    const curKey = heatmapCacheKey(tk, opts.hmMetric, currentHeatmapSession());
     if (heatmapCache.has(curKey)) {
       renderHeatmapTable(heatmapCache.get(curKey));
     } else {
@@ -3265,7 +3314,7 @@ function ensureHeatmapLoaded(metric) {
   if (!opts.showGexRail) return;
   const tk = (lastState && lastState.ticker) || 'SPX';
   const m = metric === 'vex' ? 'vex' : 'gex';
-  const key = `${tk}|${m}`;
+  const key = heatmapCacheKey(tk, m, currentHeatmapSession());
   if (heatmapCache.has(key) || heatmapLoading.has(key)) return;
   const failedAt = heatmapFailedAt.get(key);
   if (failedAt && (Date.now() - failedAt) < 30000) return;
@@ -3277,7 +3326,8 @@ async function loadHeatmap(metric, force = false) {
   document.getElementById('hmGexBtn').classList.toggle('active', opts.hmMetric === 'gex');
   document.getElementById('hmVexBtn').classList.toggle('active', opts.hmMetric === 'vex');
   const tk = (lastState && lastState.ticker) || 'SPX';
-  const curKey = `${tk}|${opts.hmMetric}`;
+  const sess = currentHeatmapSession();
+  const curKey = heatmapCacheKey(tk, opts.hmMetric, sess);
   if (!force && heatmapCache.has(curKey)) {
     const cached = heatmapCache.get(curKey);
     heatmapData = cached;
@@ -3298,15 +3348,14 @@ async function loadHeatmap(metric, force = false) {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const g = await r.json();
     heatmapFailedAt.delete(curKey);
+    const activeKey = heatmapCacheKey((lastState && lastState.ticker) || 'SPX', opts.hmMetric, currentHeatmapSession());
+    if (curKey !== activeKey) return;
     heatmapCache.set(curKey, g);
-    const activeKey = `${(lastState && lastState.ticker) || 'SPX'}|${opts.hmMetric}`;
-    if (curKey === activeKey) {
-      heatmapData = g;
-      heatmapDataKey = curKey;
-      if (box) box.dataset.loaded = '1';
-      renderHeatmapTable(g);
-      refreshPriceScale();
-    }
+    heatmapData = g;
+    heatmapDataKey = curKey;
+    if (box) box.dataset.loaded = '1';
+    renderHeatmapTable(g);
+    refreshPriceScale();
   } catch (e) {
     heatmapFailedAt.set(curKey, Date.now());
     if (opts.gexRailMode === 'table' && box) box.innerHTML = `<div class="c-muted" style="padding:8px;">热力图加载失败: ${e}</div>`;
@@ -3545,14 +3594,28 @@ async function switchDate(sess) {
 }
 
 async function postContext(ticker, session_date_et) {
-  needsViewportReset = true;
-  await fetch('/api/context', {
+  const res = await fetch('/api/context', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ticker, session_date_et }),
   });
+  let body = null;
+  try { body = await res.json(); } catch (_) {}
+  if (!res.ok) {
+    const lbl = document.getElementById('datePickerLabel');
+    if (lbl) lbl.textContent = selectedSessionDate || (lastState && lastState.session_date_et) || '选择日期';
+    const detail = (body && body.error) || (res.status === 409 ? 'open T3 shadow position' : '请稍后重试');
+    const msg = res.status === 409
+      ? `切换已拒绝 (409)：当前存在未平仓 T3 模拟持仓，禁止切换标的或交易日（${detail}）`
+      : `切换失败 (HTTP ${res.status})：${detail}`;
+    showContextAlert(msg);
+    return { ok: false, status: res.status, error: msg };
+  }
+  clearContextAlert();
+  needsViewportReset = true;
   const r = await fetch('/api/state');
   renderState(await r.json());
+  return { ok: true };
 }
 
 function openMicroModal() {

@@ -21,7 +21,7 @@ async function check(browser, name, width, height) {
   await page.addInitScript(() => { window.EventSource = class { addEventListener() {} }; });
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
-    if (url.hostname === 'unpkg.com') return route.fulfill({contentType:'text/javascript', body:chart});
+    if (url.hostname === 'unpkg.com' || url.pathname.startsWith('/static/vendor/lightweight-charts')) return route.fulfill({contentType:'text/javascript', body:chart});
     if (url.pathname === '/') return route.fulfill({contentType:'text/html', body:html});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
     if (url.pathname === '/api/radar') {
