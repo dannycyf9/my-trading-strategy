@@ -22,6 +22,11 @@ LABEL = "com.mytradingstrategy.spx-monitor"
 ET = ZoneInfo("America/New_York")
 REPO_DIR = Path(__file__).resolve().parent
 SERVICES = {
+    "flow-files": {
+        "label": "com.mytradingstrategy.flow-files",
+        "script": "flow_file_archive.py",
+        "watch_dir": "state/research/flow_files",
+    },
     "spx": {
         "label": "com.mytradingstrategy.spx-monitor",
         "script": "market_monitor.py",
@@ -101,7 +106,7 @@ def plist_path(service: str = "spx") -> Path:
 
 def default_local_start_hm(now: datetime | None = None, service: str = "spx") -> tuple[int, int]:
     spec = SERVICES[service]
-    if spec.get("keep_alive"):
+    if spec.get("keep_alive") or spec.get("watch_dir"):
         return 0, 0
     local_tz = (now or datetime.now().astimezone()).tzinfo
     today_et = (now.astimezone(ET) if now else datetime.now(ET)).date()
@@ -128,6 +133,19 @@ def build_plist_dict(
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("hour must be 0..23 and minute must be 0..59")
     spec = SERVICES[service]
+    if spec.get("watch_dir"):
+        return {
+            "Label": spec["label"],
+            "ProgramArguments": [python_bin, "-B", str(repo_dir / spec["script"])],
+            "WorkingDirectory": str(repo_dir),
+            "WatchPaths": [str(repo_dir / spec["watch_dir"])],
+            "RunAtLoad": True,
+            "StartInterval": 3600,
+            "ThrottleInterval": 15,
+            "ProcessType": "Background",
+            "StandardOutPath": str(repo_dir / "logs/flow_files.stdout.log"),
+            "StandardErrorPath": str(repo_dir / "logs/flow_files.stderr.log"),
+        }
     if spec.get("keep_alive"):
         return {
             "Label": spec["label"],
@@ -275,6 +293,12 @@ def main() -> int:
         return 0
 
     # --install
+    if args.service == "flow-files":
+        try:
+            import pyarrow.parquet
+        except ImportError:
+            parser.error("use the Flow Parquet Python environment for --install")
+        (REPO_DIR / SERVICES[args.service]["watch_dir"]).mkdir(parents=True, exist_ok=True)
     (REPO_DIR / "logs").mkdir(parents=True, exist_ok=True)
     target_plist.parent.mkdir(parents=True, exist_ok=True)
     payload = build_plist_dict(
@@ -302,7 +326,9 @@ def main() -> int:
         "plist_path": str(target_plist),
         "note": "Keep Mac mini AC sleep disabled: System Settings -> Energy -> Prevent automatic sleeping when display is off",
     }
-    if SERVICES[args.service].get("keep_alive"):
+    if SERVICES[args.service].get("watch_dir"):
+        summary["mode"] = "watch_directory"
+    elif SERVICES[args.service].get("keep_alive"):
         summary["mode"] = "keep_alive"
     else:
         summary["local_start_time"] = f"{hour:02d}:{minute:02d}"

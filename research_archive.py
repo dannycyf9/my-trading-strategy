@@ -2118,6 +2118,11 @@ class ResearchArchive:
 
         index_bytes = self._sqlite_family_bytes(self.index_path)
         gap_chunks_bytes = self._dir_size_bytes(self.root_dir / "gap_chunks")
+        flow_dir = self.root_dir / "flow_files"
+        flow_bytes = self._dir_size_bytes(flow_dir)
+        flow_days = {}
+        stale_flow_days = []
+        missing_flow_days = []
         locks_bytes = self._dir_size_bytes(self.locks_dir)
         shards_total_bytes = sum(shards_by_dataset.values())
         sv_total_bytes = sum(session_versions_by_day.values())
@@ -2127,6 +2132,19 @@ class ResearchArchive:
         with _open_sqlite_ro(self.index_path) as ro:
             if ro is not None:
                 tbls = _safe_table_names(ro)
+                if "flow_files" in tbls:
+                    from flow_file_archive import check_current
+                    for item in ro.execute("SELECT * FROM flow_files ORDER BY session_date_et"):
+                        day = item["session_date_et"]
+                        flow_days[day] = {"rows": item["record_count"], "bytes": item["byte_size"]}
+                        try:
+                            check_current(self.root_dir, item)
+                        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                            if (flow_dir / (day + ".parquet")).is_file():
+                                stale_flow_days.append(day)
+                            else:
+                                missing_flow_days.append(day)
+                    row_counts["flow_files"] = len(flow_days)
                 for tbl in ("shards", "shard_tickers", "archive_gaps", "archive_gap_chunks", "records"):
                     if tbl in tbls:
                         try:
@@ -2200,9 +2218,11 @@ class ResearchArchive:
                 "session_versions": round(sv_total_bytes / (1024 ** 3), 3),
                 "index_sqlite3": round(index_bytes / (1024 ** 3), 3),
                 "gap_chunks": round(gap_chunks_bytes / (1024 ** 3), 3),
+                "flow_files": round(flow_bytes / (1024 ** 3), 3),
                 "locks": round(locks_bytes / (1024 ** 3), 3),
                 "subtotal": round(
-                    (shards_total_bytes + sv_total_bytes + index_bytes + gap_chunks_bytes + locks_bytes) / (1024 ** 3),
+                    (shards_total_bytes + sv_total_bytes + index_bytes + gap_chunks_bytes + locks_bytes
+                     + flow_bytes) / (1024 ** 3),
                     3,
                 ),
             },
@@ -2213,6 +2233,13 @@ class ResearchArchive:
                 k: round(v / (1024 ** 2), 2) for k, v in sorted(session_versions_by_day.items())
             },
             "index_row_counts": row_counts,
+            "flow_files": {
+                "indexed_days": flow_days,
+                "indexed_rows": sum(d["rows"] for d in flow_days.values()),
+                "unindexed_files": sorted(p.name for p in flow_dir.glob("*.parquet") if p.stem not in flow_days),
+                "missing_files": missing_flow_days,
+                "stale_files": stale_flow_days,
+            },
             "recent_days_by_dataset": recent_days_by_dataset,
             "aux_state_mib": {
                 k: round(v / (1024 ** 2), 2) for k, v in sorted(aux_state_bytes.items(), key=lambda kv: -kv[1])

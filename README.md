@@ -355,6 +355,41 @@ python3 -B spx_forecast_v2.py   # 0 API 消耗离线生成 V2 历史滚动回放
 python3 -B -m unittest -v tests.test_spx_forecast_v2 tests.test_spx_forecast
 ```
 
+## 夜航社全市场期权逐笔文件
+
+`flow_file_archive.py` 将 `state/research/flow_files/YYYY-MM-DD.parquet` 的元数据登记在现有 `index.sqlite3` 的 `flow_files` 表。原生 Parquet 保留 Zstd 压缩、重复成交和撤单，按美东交易日一份，不复制到事件分片。首次安装在已有研究归档的项目根目录执行以下命令。独立 Python 环境仅供逐笔归档和查询使用。
+
+```bash
+python3 -m venv work/flow-parquet-env
+work/flow-parquet-env/bin/python -m pip install --only-binary=:all: pyarrow==27.0.0
+work/flow-parquet-env/bin/python -B flow_file_archive.py
+work/flow-parquet-env/bin/python -B manage_schedule.py --service flow-files --install
+python3 -B manage_schedule.py --service flow-files --status
+python3 -B research_archive.py --storage-report
+work/flow-parquet-env/bin/python -B -m unittest tests.test_flow_file_archive
+```
+
+macOS 本机登录后，`flow-files` 在加载、目录变动和每小时补查时运行。仅做本地登记，不联网领取文件。下载器应先写 `.part`，校验后原子发布 Parquet 和同名 `.json` 回执。回执须含 `state=verified`、`date`、`version`、`sha256`、`bytes`、`rows` 和带时区的 `verified`。下载器也可在每份完成后调用 `flow_file_archive.sync(day=day)`，检查返回的 `errors`。首次或文件变动时复核哈希、行组、字段及美东日期，未变文件跳过。版本冲突、回执不全或校验失败时保留原文件，查看 `logs/flow_files.*.log` 并核实来源。恢复正确的文件和回执后自动重查，单日手工复核可加 `--day YYYY-MM-DD`。容量报告的 `flow_files` 分列索引行数、漏登、缺失和失效文件，目录容量计入研究总量。可用 `python3 -B manage_schedule.py --service flow-files --uninstall` 停止自动登记。
+
+使用上述独立环境，通过 `ResearchIndexReader.iter_flow_trades` 按源顺序分批读取。可选 `ticker`、`contract_symbol` 精确匹配，成交时间区间左闭右开。示例读取 SPX 开盘第一分钟。
+
+```python
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from trade_review_data import ResearchIndexReader
+
+with closing(ResearchIndexReader(Path("state/research"))) as reader:
+    trades = reader.iter_flow_trades(
+        "2026-12-24", ticker="SPX",
+        start_utc=datetime.fromisoformat("2026-12-24T14:30:00Z"),
+        end_utc=datetime.fromisoformat("2026-12-24T14:31:00Z"),
+    )
+    print(sum(1 for trade in trades))
+```
+
+默认仅供事后研究，每行标记 `research_only_no_early_entry=True` 和文件验收时间 `verified_at_utc`。按历史时点查询必须传带时区的 `cutoff_utc`，早于文件验收即拒绝。成交时间不能证明盘中可见性，文件不进入实时信号或持仓报价路径。
+
 ## 离线研究归档、额度预估与 SPX 因果回放（Phase A–C & 复审加固）
 
 在不改动任何现有策略 Alpha 参数、四本独立影子账本、风控上限、脱敏分享站及自动调度路径的前提下，提供以下零副作用离线研究模块与实盘默认旁路归档：

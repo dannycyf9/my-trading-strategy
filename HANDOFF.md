@@ -1,5 +1,12 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-26 PST · TD-007 夜航社逐笔归档
+
+- `state/research/flow_files/` 的 12/16–24 七份 Parquet 已登记至 `index.sqlite3.flow_files`，76,780,917 行，4.979 GiB。只增独立表，未迁移旧归档。用 `work/flow-parquet-env/bin/python` 和 `ResearchIndexReader.iter_flow_trades` 事后查询。容量报告无漏登、失效或缺失。七日 SPX 首分钟与原文件一致，相关 119 测试通过。
+- 本机 `flow-files` LaunchAgent 已安装，目录变动触发验证成功，另有每小时补查。新增下载须原子发布文件及 verified 回执。月底脚本逐份同步，已更新自动任务解释器和脚本校验值。离线模拟验证入库和防重复，未新增扣点。
+- 12/26 晚余额 81,601 → 53,601。一次性 `research_flat_files` 28,000 点未计入旧分页补录表，评估盘中消耗时须单列。详见本地 `review/td-007-2026-12-nightwatch.md`。12/28 起核对全日遥测，下一次联网先重新 discover。
+- 已按用户授权安排本机 12/31 17:30 PST 单次补录，脚本 `work/nightwatch-monthend-202612/close31.py`。限当晚 20:30 PST 前领取，可超过原研究预算，至少保留 3,000 点。优先 12/28–31 已发布缺口。离线预算、窗口及跳过已有日期检查通过。待以新增回执核账，勿重复启动。
+
 ## 2026-12-26 PST · TD-015 结案与研究核账（ADR-044）
 
 - `work/optimization-release` 仍为 `74bc16f`。核实旧基线后 OPT-0026 已 RETIRED，审批文件未变，双审计与 quick_check 正常。内存副本可重新排队，未改变其他任务、部署或采集配置。

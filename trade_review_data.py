@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
 from flow_strategy import FlowConfig, LEGACY_STRATEGY_VERSION, STRATEGY_VERSION, evaluate_flow_exit
@@ -1154,6 +1154,19 @@ class ResearchIndexReader:
         if self.conn is not None:
             self.conn.close()
             self.conn = None
+
+    def iter_flow_trades(
+        self, session_date_et: str, *, ticker: str | None = None, contract_symbol: str | None = None,
+        start_utc: datetime | None = None, end_utc: datetime | None = None,
+        cutoff_utc: datetime | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Retrospective Parquet rows only. Pass cutoff_utc to enforce file availability."""
+        from flow_file_archive import iter_trades
+        if self.conn is None:
+            raise LookupError("research index unavailable")
+        return iter_trades(self.conn, self.root_dir, session_date_et, ticker=ticker,
+                           contract_symbol=contract_symbol, start_utc=start_utc,
+                           end_utc=end_utc, cutoff_utc=cutoff_utc)
 
     def _read_shard_line(self, rel_path: str, line_index: int) -> dict[str, Any] | None:
         if rel_path not in self._shard_cache:
