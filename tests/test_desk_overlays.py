@@ -363,6 +363,176 @@ class TestDeskOverlays(unittest.TestCase):
         self.assertTrue(qt["by_time"][t_lunch]["ny_lunch_chop"])
         self.assertFalse(qt["by_time"][t_early_lunch]["ny_lunch_chop"])
 
+    def test_10_intraday_refs_or30_and_causal_session_mid(self) -> None:
+        from desk_overlays import compute_intraday_refs
+
+        # Empty input
+        empty = compute_intraday_refs([], session_date_et="2026-12-03")
+        self.assertFalse(empty["available"])
+        self.assertEqual(empty["session_mid_series"], [])
+
+        t_0929 = _et_ts("2026-12-03", "09:29")
+        t_0930 = _et_ts("2026-12-03", "09:30")
+        t_0945 = _et_ts("2026-12-03", "09:45")
+        t_0959 = _et_ts("2026-12-03", "09:59")
+        t_1000 = _et_ts("2026-12-03", "10:00")
+        t_1015 = _et_ts("2026-12-03", "10:15")
+        bars = [
+            # Premarket bar must NOT affect OR30 or RTH running mid
+            {"time": t_0929, "open": 7000.0, "high": 7200.0, "low": 6800.0, "close": 7000.0},
+            {"time": t_0930, "open": 7000.0, "high": 7010.0, "low": 6990.0, "close": 7005.0},
+            {"time": t_0945, "open": 7005.0, "high": 7020.0, "low": 6995.0, "close": 7015.0},
+            {"time": t_0959, "open": 7015.0, "high": 7018.0, "low": 6980.0, "close": 7010.0},
+        ]
+        # Before 10:00 bar arrives -> or30_complete is False
+        partial = compute_intraday_refs(bars, session_date_et="2026-12-03")
+        self.assertTrue(partial["available"])
+        self.assertFalse(partial["or30_complete"])
+        self.assertEqual(partial["or30_bars"], 3)
+        self.assertAlmostEqual(partial["or30_high"], 7020.0)
+        self.assertAlmostEqual(partial["or30_low"], 6980.0)
+        self.assertAlmostEqual(partial["or30_mid"], 7000.0)
+
+        # Add 10:00 (closes OR30) and 10:15 breakout bar (extends session_mid, NOT OR30)
+        bars.extend([
+            {"time": t_1000, "open": 7010.0, "high": 7060.0, "low": 7005.0, "close": 7050.0},
+            {"time": t_1015, "open": 7050.0, "high": 7100.0, "low": 7040.0, "close": 7090.0},
+        ])
+        full = compute_intraday_refs(bars, session_date_et="2026-12-03")
+        self.assertTrue(full["or30_complete"])
+        self.assertAlmostEqual(full["or30_high"], 7020.0)
+        self.assertAlmostEqual(full["or30_low"], 6980.0)
+        self.assertAlmostEqual(full["or30_mid"], 7000.0)
+        self.assertAlmostEqual(full["session_high"], 7100.0)
+        self.assertAlmostEqual(full["session_low"], 6980.0)
+        self.assertAlmostEqual(full["session_mid"], 7040.0)
+
+        # Running mid series is strictly causal (first bar = 0.5*(7010+6990)=7000, second = 0.5*(7020+6990)=7005)
+        mids = {p["time"]: p["value"] for p in full["session_mid_series"]}
+        self.assertNotIn(t_0929, mids)
+        self.assertAlmostEqual(mids[t_0930], 7000.0)
+        self.assertAlmostEqual(mids[t_0945], 7005.0)
+        self.assertAlmostEqual(mids[t_0959], 7000.0)
+        self.assertAlmostEqual(mids[t_1000], 7020.0)
+        self.assertAlmostEqual(mids[t_1015], 7040.0)
+
+    def test_11_gex_diagnostics_snapshot_timestamp_and_count(self) -> None:
+        gex = {
+            "generated_at": "2026-12-03T20:59:12Z",  # 15:59 ET (EST)
+            "spot_usd": 7010.0,
+            "summary": {"total_gex_usd": 500_000_000.0, "king_strike_usd": 7020.0},
+            "strikes": [
+                {"rank": 1, "strike_usd": 7020.0, "net_gex_usd": 300_000_000.0, "node_type": "king"},
+                {"rank": 2, "strike_usd": 7000.0, "net_gex_usd": -120_000_000.0},
+            ],
+        }
+        diag = compute_gex_diagnostics(gex, 7010.0)
+        self.assertEqual(diag["snapshot_et"], "15:59 ET")
+        self.assertEqual(diag["snapshot_ts_utc"], "2026-12-03T20:59:12+00:00")
+        self.assertEqual(diag["strike_count"], 2)
+
+        # Missing timestamp -> None, never fabricated
+        diag_no_ts = compute_gex_diagnostics({"spot_usd": 7010.0, "strikes": []}, 7010.0)
+        self.assertIsNone(diag_no_ts["snapshot_et"])
+        self.assertIsNone(diag_no_ts["snapshot_ts_utc"])
+        self.assertEqual(diag_no_ts["strike_count"], 0)
+
+    def test_12_flow_overview_aggregation_streak_coverage_and_filters(self) -> None:
+        from datetime import datetime, timezone
+        from desk_overlays import compute_flow_overview
+
+        # Empty coverage
+        empty = compute_flow_overview([], spot=7421.04, ticker="SPX", session_date_et="2026-12-03")
+        self.assertEqual(empty["side_coverage"], "EMPTY")
+        self.assertFalse(empty["streak"]["active"])
+        self.assertEqual(empty["strikes"], [])
+
+        base_ts = _et_ts("2026-12-03", "09:40")
+        def _iso(offset_sec: int) -> str:
+            return datetime.fromtimestamp(base_ts + offset_sec, tz=timezone.utc).isoformat()
+
+        # Mix of LIVE normalized dicts and raw SQLite/REST dicts (SPXW normalized to SPX)
+        orders = [
+            # Old order (>5m before last order) -> excluded in 5m, included in all
+            {"ts_utc": _iso(0), "contract_symbol": "SPXW261203C07400000", "right": "C", "strike": 7400.0, "side": "B", "premium_usd": 50_000.0, "contracts": 50, "is_0dte": True},
+            # Wrong ticker -> always filtered out
+            {"occurred_at": _iso(340), "contract_symbol": "SPY261203C00740000", "side": "A", "premium_usd": 999_999.0, "size": 500},
+            # Non-order row -> filtered out
+            {"kind": "sweep_summary", "occurred_at": _iso(345), "contract_symbol": "SPXW261203C07420000", "side": "A", "premium_usd": 999_999.0, "size": 10},
+            # Within 5m window (max_ts = base+400):
+            # Put sell (B) -> SELL (makes side_coverage TWO_SIDED)
+            {"occurred_at": _iso(320), "contract_symbol": "SPXW261203P07415000", "side": "BB", "premium_usd": 200_000.0, "size": 200, "has_sweep": False},
+            # Non-0DTE Call below $10K -> filtered out by min_prem
+            {"occurred_at": _iso(330), "contract_symbol": "SPXW261210C07420000", "side": "A", "premium_usd": 5_000.0, "size": 5},
+            # Non-0DTE Put >= $10K -> included when only_0dte=False
+            {"occurred_at": _iso(335), "contract_symbol": "SPXW261210P07415000", "side": "A", "premium_usd": 60_000.0, "size": 40, "has_sweep": True},
+            # Far-OTM Call (outside ATM band) -> in ladder, NOT in ATM chip tape
+            {"occurred_at": _iso(350), "contract_symbol": "SPXW261203C07550000", "side": "A", "premium_usd": 80_000.0, "size": 30},
+            # 3 consecutive ATM Call active buys (latest 3 orders inside ±22pt of 7421.04) -> triggers streak!
+            {"ts_utc": _iso(380), "contract_symbol": "SPXW261203C07415000", "right": "C", "strike": 7415.0, "side": "A", "premium_usd": 30_000.0, "contracts": 20, "has_sweep": True, "is_0dte": True},
+            {"ts_utc": _iso(390), "contract_symbol": "SPXW261203C07420000", "right": "C", "strike": 7420.0, "side": "AA", "premium_usd": 40_000.0, "contracts": 25, "has_sweep": True, "is_0dte": True},
+            {"ts_utc": _iso(400), "contract_symbol": "SPXW261203C07425000", "right": "C", "strike": 7425.0, "side": "ABOVE_ASK", "premium_usd": 20_000.0, "contracts": 15, "has_sweep": False, "is_0dte": True},
+        ]
+        gex_live = {"summary": {"king_strike_usd": 7420.0, "call_wall_strike_usd": 7425.0, "put_wall_strike_usd": 7415.0}}
+
+        ov = compute_flow_overview(
+            orders,
+            spot=7421.04,
+            ticker="SPX",
+            session_date_et="2026-12-03",
+            gex_live=gex_live,
+            window="5m",
+            min_prem=10_000.0,
+            now_utc=datetime.fromtimestamp(base_ts + 410, tz=timezone.utc),
+            anchor_mode="AUTO",
+        )
+        self.assertEqual(ov["window_anchor_mode"], "LIVE_CLOCK")
+        self.assertEqual(ov["side_coverage"], "TWO_SIDED")
+        self.assertEqual(ov["filtered_count"], 6)
+        self.assertTrue(ov["streak"]["active"])
+        self.assertEqual(ov["streak"]["right"], "C")
+        self.assertEqual(ov["streak"]["count"], 3)
+        self.assertEqual(ov["streak"]["strikes"], ["7415C", "7420C", "7425C"])
+        self.assertAlmostEqual(ov["streak"]["total_usd"], 90_000.0)
+        # Newest chip is index 0
+        self.assertEqual(ov["atm_tape"][0]["strike"], 7425.0)
+        self.assertEqual(ov["atm_tape"][0]["side_cls"], "BUY")
+        # Ladder sorted descending with max flags and GEX wall tags
+        strikes_desc = [r["strike"] for r in ov["strikes"]]
+        self.assertEqual(strikes_desc, sorted(strikes_desc, reverse=True))
+        by_k = {r["strike"]: r for r in ov["strikes"]}
+        self.assertTrue(by_k[7550.0]["is_max_call"])
+        self.assertTrue(by_k[7415.0]["is_max_put"])
+        self.assertIn("KING", by_k[7420.0]["gex_tags"])
+        self.assertIn("CW", by_k[7425.0]["gex_tags"])
+        self.assertIn("PW", by_k[7415.0]["gex_tags"])
+
+        # only_0dte + only_sweep filters
+        ov_sw = compute_flow_overview(
+            orders,
+            spot=7421.04,
+            ticker="SPX",
+            session_date_et="2026-12-03",
+            window="5m",
+            min_prem=10_000.0,
+            only_0dte=True,
+            only_sweep=True,
+            now_utc=datetime.fromtimestamp(base_ts + 410, tz=timezone.utc),
+        )
+        self.assertEqual(ov_sw["filtered_count"], 2)
+
+        # ASK_ONLY detection when no SELL/MID orders exist in window
+        ask_only_orders = [o for o in orders if o.get("side") in ("A", "AA", "ABOVE_ASK")]
+        ov_ask = compute_flow_overview(
+            ask_only_orders,
+            spot=7421.04,
+            ticker="SPX",
+            session_date_et="2026-12-03",
+            window="all",
+        )
+        self.assertEqual(ov_ask["side_coverage"], "ASK_ONLY")
+        self.assertEqual(ov_ask["window_anchor_mode"], "FULL_SESSION")
+
 
 if __name__ == "__main__":
     unittest.main()

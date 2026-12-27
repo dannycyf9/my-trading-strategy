@@ -1,5 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-26 PST · 12/28 首日验收与 TD-026
+
+- 已核对本机周一调度，12/28 当日证据尚未产生。旧索引两张新表与 Pulse T3 版本列待启动后验证。见本地 `review/fractal-ultra-pro-spx-preflight-2026-12-27.md`。
+- 12/28 14:30 PST 已安排一次本机续办，勿重复调度。先验首日主线，再按 `review/fractal-ultra-pro-spx-codex-cross-review-2026-12-27.md` 第 5 节独立修复扫位回标、通过测试后做 Phase-0A/B。保留在改的 Pulse／Flow 文件，TD-014 仍冻结，不接在线或前端。
+
 ## 2026-12-26 PST · TD-007 夜航社逐笔归档
 
 - `state/research/flow_files/` 的 12/16–24 七份 Parquet 已登记至 `index.sqlite3.flow_files`，76,780,917 行，4.979 GiB。只增独立表，未迁移旧归档。用 `work/flow-parquet-env/bin/python` 和 `ResearchIndexReader.iter_flow_trades` 事后查询。容量报告无漏登、失效或缺失。七日 SPX 首分钟与原文件一致，相关 119 测试通过。

@@ -25,6 +25,7 @@ TD-015 已结案。TD-004/006/019/023/030 核验明细见本地 `review/td-resea
 ### 近期到期事项
 
 - **2026-12-28 13:55 PST** · **TD-020** 已安排首轮盘后补数只读核验。
+- **2026-12-28 14:30 PST** · **TD-016／017／018／002／005 → TD-026** 已安排本机单次续办。先核对首日证据，主线无阻塞后独立修复扫位 CISD 回标，测试通过再做 Fractal Phase-0A/B 离线诊断。前置检查见本地 `review/fractal-ultra-pro-spx-preflight-2026-12-27.md`。在线接入未授权。
 - **新版首个有合格平仓样本的日报** · **TD-005 / TD-002** 核对 Flow 1.4 的窄价差标签、入场凭证、A/B/K/M 各组笔数、跳过原因与扣费净差。无合格样本时保留待验状态。**TD-030** 单独核对 GEX 1.2 分组。
 - **修复 TD-002 后首个有 Flow 入场交易日收盘** · **TD-002**：检查 `flow_heatmap_5m` 分片、精确绑定与扫描覆盖。
 - **2027-01-15 ET 前（`1/18` 切分前最后交易日）** · **TD-007**：交付 Pro vs Pro+ 决策资料包。
@@ -84,7 +85,7 @@ TD-015 已结案。TD-004/006/019/023/030 核验明细见本地 `review/td-resea
 | **TD-008** | P3 · 待评审 · 研究假设 | 主动买 Call 与主动卖 Put 双侧方向确认 | 等待同标的双侧与可见时间覆盖 | 已核实 `flow_trades_poll`（6,057 条）因请求侧默认筛选 `A/AA` 仅含 `at_ask`/`above_ask`（Bid 为 `0`）；`flow_ws_revision`（14.67M 条）含 Bid/Ask 但仅覆盖 SPX/流订阅，不能替代个股历史。覆盖到位前暂缓。 | `flow_monitor.py:394`、`flow_strategy.py`、`state/research/index.sqlite3` |
 | **TD-009** | P3 · 待评审 · 研究假设 | 触墙后的拒绝、站稳、回踩和假突破区分 | 多日因果证据到位后 | `12/24 QQQ` 仅作单日回放例，避免单日过拟合；结合 `desk_overlays.py` 与 Contour 标出当时可见墙与确认时刻，验证无未来 K 线。 | `desk_overlays.py`、`TODO.md` 原稿 |
 | **TD-010** | P3 · 待评审 · 研究假设 | 慢行情中选 ATM 能否改善 Flow 期权净收益 | 限 Flow；须有同到期同步合格 ATM 报价 | Pulse T3 已买 ATM，GEX Buyer 已限 `<=0.5%` OTM，本项仅限 Flow；固定信号、资金与退出，分开报告方向、合约与退出影响。 | `pulse_t3_paper.py:114`、`gex_buyer_strategy.py:1357` |
-| **TD-026** | P3 · 待评审 · 研究假设 | Junkman 与历史 ICT 回测备选假设池 | P0/P1 主线稳定后再单选 1 项初筛 | 保留未复核来源供后续查阅（**未复核结果一律标待核实**）：① 尾盘 Put-Ask 对冲陷阱与 Put-Wall 意图流确认；② `12:00 ET` 破前高分水岭 + `15m` 平顶 + HTF CISD；③ 跨指巨量正 Gamma 否决；④ 等距伪墙安慰剂与 `<$75k` 小单簇；⑤ 历史 Artifact `ict_factor_backtest_72d.md` 中 `AM_1ST_1M_IFVG_INV × NEG_GEX` 与 `AMT_BOX_JUDAS` 护栏。 | `knowledge_hub/distilled/2026-12-11..12.json`、`knowledge_hub/bundles/`、历史 `ict_factor_backtest_72d.md` |
+| **TD-026** | P3 · 待评审 · 研究假设 | Junkman 与历史 ICT 回测备选假设池 | P0/P1 主线稳定后再单选 1 项初筛 | 保留未复核来源供后续查阅（**未复核结果一律标待核实**）：① 尾盘 Put-Ask 对冲陷阱与 Put-Wall 意图流确认；② `12:00 ET` 破前高分水岭 + `15m` 平顶 + HTF CISD；③ 跨指巨量正 Gamma 否决；④ 等距伪墙安慰剂与 `<$75k` 小单簇；⑤ 历史 Artifact `ict_factor_backtest_72d.md` 中 `AM_1ST_1M_IFVG_INV × NEG_GEX` 与 `AMT_BOX_JUDAS` 护栏；⑥ SPX 1m 价格 10m OLS 斜率与 SPX 原生期权主动净流 10m 斜率的过去 20 日同 15m 桶严格因果百分位差（>=30pp + 中轴/极值吸收）+ VWAP 方向半空间 + 1–3 根收盘 K 线结构/VWAP 缓冲确认 + 最小标的波动空间门槛（不采用 SPY CLV 代理与现货 2R 假设，仅以本地零成本归档的 SPX 1m K 线、原生期权流与真实 Bid/Ask 扣 $0.65/边 费用及压力滑点离线验证，须过 strategy_eval_gate.py）。 | `knowledge_hub/distilled/2026-12-11..12.json`、`knowledge_hub/bundles/`、历史 `ict_factor_backtest_72d.md`、`spx_cvd_v2.pine` 方法论拆解（外部脚本，未入库） |
 
 ---
 

@@ -1508,6 +1508,78 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_flow_overview_http_and_state_extensions(self) -> None:
+        import json
+        import threading
+        from http.server import ThreadingHTTPServer
+        from urllib.request import urlopen
+        from spx_pulse_desk import make_http_handler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "spx_pulse_desk.sqlite3"
+            base_dt = datetime(2026, 12, 3, 9, 45, 0, tzinfo=ET)
+            now_dt = (base_dt + timedelta(seconds=30)).astimezone(timezone.utc)
+            svc = PulseDeskService(db_path=db_path, now_fn=lambda: now_dt)
+            try:
+                t_0930 = int(datetime(2026, 12, 3, 9, 30, 0, tzinfo=ET).timestamp())
+                with svc._lock:
+                    svc.mode = "LIVE"
+                    svc.ticker = "SPX"
+                    svc.session_date_et = "2026-12-03"
+                    svc._manual_historical = False
+                    svc.spot = 7421.04
+                    svc._last_spot_ts = now_dt
+                    svc.bars_1m = [
+                        {"time": t_0930, "open": 7410.0, "high": 7425.0, "low": 7405.0, "close": 7420.0, "volume": 0.0},
+                        {"time": t_0930 + 60, "open": 7420.0, "high": 7424.0, "low": 7418.0, "close": 7421.04, "volume": 0.0},
+                    ]
+                    svc.sibling_bars_1m = [
+                        {"time": t_0930 + 60, "open": 635.0, "high": 637.0, "low": 634.5, "close": 636.57, "volume": 0.0},
+                    ]
+                    svc._last_sibling_ts = now_dt
+                    svc.gex_live = {
+                        "generated_at": now_dt.isoformat(),
+                        "spot_usd": 7421.04,
+                        "summary": {"total_gex_usd": 1e8, "king_strike_usd": 7420.0},
+                        "strikes": [{"rank": 1, "strike_usd": 7420.0, "net_gex_usd": 1e8, "node_type": "king"}],
+                    }
+                    svc.cached_flow_orders = [
+                        {"ts_utc": (base_dt + timedelta(seconds=5)).astimezone(timezone.utc).isoformat(), "contract_symbol": "SPXW261203C07420000", "right": "C", "strike": 7420.0, "side": "A", "premium_usd": 25_000.0, "contracts": 10, "has_sweep": True, "is_0dte": True},
+                        {"ts_utc": (base_dt + timedelta(seconds=10)).astimezone(timezone.utc).isoformat(), "contract_symbol": "SPXW261203C07420000", "right": "C", "strike": 7420.0, "side": "AA", "premium_usd": 35_000.0, "contracts": 14, "has_sweep": True, "is_0dte": True},
+                        {"ts_utc": (base_dt + timedelta(seconds=15)).astimezone(timezone.utc).isoformat(), "contract_symbol": "SPXW261203C07425000", "right": "C", "strike": 7425.0, "side": "A", "premium_usd": 20_000.0, "contracts": 8, "has_sweep": False, "is_0dte": True},
+                        {"ts_utc": (base_dt + timedelta(seconds=20)).astimezone(timezone.utc).isoformat(), "contract_symbol": "SPXW261203P07415000", "right": "P", "strike": 7415.0, "side": "B", "premium_usd": 15_000.0, "contracts": 6, "has_sweep": False, "is_0dte": True},
+                    ]
+                with patch("spx_pulse_desk._latest_trading_date_et", return_value="2026-12-03"):
+                    st = svc.get_state()
+                    self.assertTrue(st["intraday_refs"]["available"])
+                    self.assertAlmostEqual(st["intraday_refs"]["or30_high"], 7425.0)
+                    self.assertAlmostEqual(st["intraday_refs"]["or30_low"], 7405.0)
+                    hud_map = {r["ticker"]: r for r in st["watchlist_spots"]}
+                    self.assertAlmostEqual(hud_map["SPX"]["price"], 7421.04)
+                    self.assertAlmostEqual(hud_map["QQQ"]["price"], 636.57)
+                    self.assertTrue(hud_map["QQQ"]["fresh"])
+                    self.assertEqual(st["flow_badge"]["total_count_5m"], 4)
+                    self.assertEqual(st["flow_badge"]["side_coverage"], "TWO_SIDED")
+                    self.assertIsNotNone(st["gex_diag"]["snapshot_et"])
+
+                    server = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(svc))
+                    port = server.server_address[1]
+                    th = threading.Thread(target=server.serve_forever, daemon=True)
+                    th.start()
+                    try:
+                        with urlopen(f"http://127.0.0.1:{port}/api/flow-overview?window=5m&min_prem=10000&only_sweep=1", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            payload = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(payload["filtered_count"], 2)
+                        self.assertEqual(payload["side_coverage"], "TWO_SIDED")
+                        self.assertEqual(payload["summary"]["call_count"], 2)
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+                        th.join(timeout=2)
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

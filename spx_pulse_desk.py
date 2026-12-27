@@ -37,8 +37,10 @@ from desk_overlays import (
     aggregate_candles,
     compute_cross_index_smt,
     compute_cumulative_flow,
+    compute_flow_overview,
     compute_gex_diagnostics,
     compute_ict_overlays,
+    compute_intraday_refs,
     compute_qt_and_climax_state,
     compute_resonance_signals,
     compute_vwap_bands,
@@ -3873,7 +3875,126 @@ class PulseDeskService:
                 return {"status": "STALE", "reason": "WRITER_DELAY"}
         return report
 
+    def _active_flow_orders_locked(self) -> list[dict[str, Any]]:
+        if self.cached_flow_orders:
+            return list(self.cached_flow_orders)
+        if self.generations:
+            return [tr for g in self.generations for tr in (g.get("trades") or [])]
+        return []
+
+    def _get_watchlist_spots_locked(self, now_dt: datetime) -> list[dict[str, Any]]:
+        """Return strictly in-memory spots for the compact multi-ticker HUD without scaling across symbols."""
+        hud_order: list[str] = ["SPX", "SPY", "QQQ", "IWM"]
+        if self.ticker and self.ticker not in hud_order:
+            hud_order.append(self.ticker)
+
+        is_live_session = (self.mode == "LIVE" and not self._manual_historical)
+        sess = self.session_date_et
+        out: list[dict[str, Any]] = []
+
+        for sym in hud_order:
+            px: float | None = None
+            ts_ref: datetime | None = None
+            if sym == self.ticker:
+                if isinstance(self.spot, (int, float)) and not isinstance(self.spot, bool) and math.isfinite(self.spot) and self.spot > 0:
+                    px = float(self.spot)
+                    ts_ref = self._last_spot_ts
+                elif self.bars_1m:
+                    try:
+                        c = float(self.bars_1m[-1]["close"])
+                        if math.isfinite(c) and c > 0:
+                            px = c
+                    except (KeyError, TypeError, ValueError):
+                        px = None
+            elif sym == "QQQ" and is_live_session and self.sibling_bars_1m:
+                try:
+                    c = float(self.sibling_bars_1m[-1]["close"])
+                    if math.isfinite(c) and c > 0:
+                        px = c
+                        ts_ref = self._last_sibling_ts
+                except (KeyError, TypeError, ValueError):
+                    px = None
+
+            if px is None and is_live_session:
+                slot = self._live_states.get(sym)
+                if slot and slot.get("session_date_et") == sess:
+                    sp = slot.get("spot")
+                    if isinstance(sp, (int, float)) and not isinstance(sp, bool) and math.isfinite(sp) and sp > 0:
+                        px = float(sp)
+                        ts_ref = slot.get("last_spot_ts")
+                    elif slot.get("bars_1m"):
+                        try:
+                            c = float(slot["bars_1m"][-1]["close"])
+                            if math.isfinite(c) and c > 0:
+                                px = c
+                                ts_ref = slot.get("last_spot_ts")
+                        except (KeyError, TypeError, ValueError):
+                            px = None
+
+            if px is None:
+                continue
+            age_sec: float | None = None
+            if ts_ref is not None:
+                age_sec = max(0.0, (now_dt - ts_ref).total_seconds())
+            fresh = (age_sec is not None and age_sec <= 60.0) if is_live_session else True
+            out.append({
+                "ticker": sym,
+                "price": round(px, 2),
+                "fresh": fresh,
+                "age_sec": round(age_sec, 1) if age_sec is not None else None,
+                "active": sym == self.ticker,
+            })
+        return out
+
+    def get_flow_overview(
+        self,
+        *,
+        window: str = "5m",
+        min_prem: float = 10000.0,
+        right_filter: str = "ALL",
+        direction: str = "ALL",
+        only_0dte: bool = False,
+        only_sweep: bool = False,
+    ) -> dict[str, Any]:
+        """Compute right-sidebar 大单全景 payload strictly from in-memory orders (0 REST calls)."""
+        now_dt = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        with self._lock:
+            orders = self._active_flow_orders_locked()
+            spot = self.spot
+            tk = self.ticker
+            sess = self.session_date_et
+            gex_live = dict(self.gex_live)
+            mode = self.mode
+            manual_hist = self._manual_historical
+            ws_flow_status = self.ws_status.get("flow_ws")
+        is_hist = manual_hist or (sess != _latest_trading_date_et())
+        anchor_mode = "AUTO" if (mode == "LIVE" and not is_hist) else "LAST_ORDER"
+        overview = compute_flow_overview(
+            orders,
+            spot=spot,
+            ticker=tk,
+            session_date_et=sess,
+            gex_live=gex_live,
+            window=window,
+            min_prem=min_prem,
+            right_filter=right_filter,
+            direction=direction,
+            only_0dte=only_0dte,
+            only_sweep=only_sweep,
+            now_utc=now_dt,
+            anchor_mode=anchor_mode,
+        )
+        overview.update({
+            "ticker": tk,
+            "session_date_et": sess,
+            "mode": mode,
+            "is_historical": is_hist,
+            "ws_flow_status": ws_flow_status,
+        })
+        return overview
+
     def get_state(self) -> dict[str, Any]:
+        now_dt = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
         with self._lock:
             tk = self.ticker
             is_spx = tk == "SPX"
@@ -3884,8 +4005,10 @@ class PulseDeskService:
             flow_1m = list(self.flow_bars_1m[-500:])
             vwap = compute_vwap_bands(bars_1m, flow_1m, is_index=is_spx)
             ict = compute_ict_overlays(bars_1m, prev_close=self.prev_close, session_date_et=self.session_date_et)
+            intraday_refs = compute_intraday_refs(bars_1m, session_date_et=self.session_date_et)
             gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
             flow_cum = compute_cumulative_flow(flow_1m, step_sec=60)
+            watchlist_spots = self._get_watchlist_spots_locked(now_dt)
             micro_snap = self.micro.snapshot()
             if self._cached_micro_signals:
                 live_micro = list(micro_snap.get("signals") or [])
@@ -3896,11 +4019,35 @@ class PulseDeskService:
             nday_base = dict(self._nday_skew_baseline) if self._nday_skew_baseline else None
             if nday_base is not None:
                 micro_snap["nday_skew_baseline"] = nday_base
-            orders_for_res = list(self.cached_flow_orders)
-            if not orders_for_res and self.generations:
-                orders_for_res = [tr for g in self.generations for tr in (g.get("trades") or [])]
+            orders_for_res = self._active_flow_orders_locked()
+            last_order_ts = (
+                orders_for_res[-1].get("ts_utc")
+                or orders_for_res[-1].get("occurred_at")
+                or orders_for_res[-1].get("timestamp")
+                or ""
+            ) if orders_for_res else ""
+            is_hist = self.session_date_et != _latest_trading_date_et()
+            badge_ov = compute_flow_overview(
+                orders_for_res,
+                spot=self.spot,
+                ticker=tk,
+                session_date_et=self.session_date_et,
+                gex_live=self.gex_live,
+                window="5m",
+                min_prem=10000.0,
+                now_utc=now_dt,
+                anchor_mode=("AUTO" if (self.mode == "LIVE" and not is_hist) else "LAST_ORDER"),
+            )
+            flow_badge = {
+                "rev": f"{len(orders_for_res)}:{last_order_ts}:{tk}:{self.session_date_et}:{self.mode}",
+                "order_count": len(orders_for_res),
+                "call_pct_5m": badge_ov["summary"]["call_pct"],
+                "total_count_5m": badge_ov["summary"]["total_count"],
+                "side_coverage": badge_ov["side_coverage"],
+                "streak": badge_ov["streak"],
+            }
             pulse_markers = list(self.tracker.markers)
-            sib_bars = self._fresh_sibling_locked(datetime.now(timezone.utc)) if is_spx else []
+            sib_bars = self._fresh_sibling_locked(now_dt) if is_spx else []
             cross_smt = compute_cross_index_smt(bars_1m, sib_bars) if (is_spx and sib_bars) else {"events": [], "latest": None, "dual_sweep": {"pools": {}, "events": [], "latest": None}}
             qt_state = compute_qt_and_climax_state(bars_1m)
             resonance_signals = compute_resonance_signals(
@@ -3925,8 +4072,9 @@ class PulseDeskService:
                 "mode": self.mode,
                 "ticker": tk,
                 "watchlist": list(self.watchlist),
+                "watchlist_spots": watchlist_spots,
                 "is_spx": is_spx,
-                "is_historical": self.session_date_et != _latest_trading_date_et(),
+                "is_historical": is_hist,
                 "session_date_et": self.session_date_et,
                 "spot": self.spot,
                 "prev_close": self.prev_close,
@@ -3949,10 +4097,12 @@ class PulseDeskService:
                 "flow_bars_1m": flow_1m,
                 "flow_summary": flow_cum["summary"],
                 "flow_cum_1m": flow_cum["bars"],
+                "flow_badge": flow_badge,
                 "gex_live": dict(self.gex_live),
                 "gex_diag": gex_diag,
                 "vwap": vwap,
                 "ict": ict,
+                "intraday_refs": intraday_refs,
                 "cross_index_smt": {
                     "latest": cross_smt.get("latest"),
                     "events": cross_smt.get("events") or [],
@@ -3975,7 +4125,7 @@ class PulseDeskService:
                 "recent_tape": list(self.recent_tape)[:40],
                 "safety": SAFETY_TEXT,
                 "safety_code": OBSERVATION_SAFETY,
-                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "generated_at": now_dt.isoformat(),
             }
 
     def _load_causal_archived_morning_5m(self, ds: str, now_dt: datetime) -> dict[int, dict[str, Any]]:
@@ -4304,6 +4454,32 @@ def make_http_handler(service: PulseDeskService) -> type[BaseHTTPRequestHandler]
                 return
             if parsed.path == "/api/state":
                 self._send_json(HTTPStatus.OK, service.get_state())
+                return
+            if parsed.path == "/api/flow-overview":
+                qs = parse_qs(parsed.query or "")
+                window_q = (qs.get("window") or ["5m"])[0]
+                raw_min = (qs.get("min_prem") or ["10000"])[0]
+                try:
+                    min_prem_q = float(raw_min)
+                    if not math.isfinite(min_prem_q) or min_prem_q < 0:
+                        min_prem_q = 10000.0
+                except ValueError:
+                    min_prem_q = 10000.0
+                right_q = (qs.get("right") or ["ALL"])[0]
+                dir_q = (qs.get("direction") or ["ALL"])[0]
+                only_0dte_q = (qs.get("only_0dte") or ["0"])[0].lower() in ("1", "true", "yes")
+                only_sweep_q = (qs.get("only_sweep") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._send_json(
+                    HTTPStatus.OK,
+                    service.get_flow_overview(
+                        window=window_q,
+                        min_prem=min_prem_q,
+                        right_filter=right_q,
+                        direction=dir_q,
+                        only_0dte=only_0dte_q,
+                        only_sweep=only_sweep_q,
+                    ),
+                )
                 return
             if parsed.path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"status": "ok", "mode": service.mode, "ticker": service.ticker, "safety": SAFETY_TEXT, "t3_shadow": service.enable_t3_shadow})

@@ -14,6 +14,7 @@ Safety: OBSERVATION_ONLY — strictly causal (no future bars used).
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -21,6 +22,532 @@ from zoneinfo import ZoneInfo
 from market_calendar import is_nyse_early_close
 
 ET = ZoneInfo("America/New_York")
+_OCC_RE = re.compile(r"^([A-Z]+?)(\d{6})([CP])(\d{8})$")
+_FLOW_BUY_SIDES = frozenset({"A", "AA", "ASK", "AT_ASK", "ABOVE_ASK"})
+_FLOW_SELL_SIDES = frozenset({"B", "BB", "BID", "AT_BID", "BELOW_BID"})
+_FLOW_WINDOWS: dict[str, int | None] = {
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "all": None,
+}
+
+
+def _parse_ts_utc(raw: Any) -> datetime | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if not math.isfinite(v) or v <= 0:
+            return None
+        sec = v / 1000.0 if v > 1e11 else v
+        try:
+            return datetime.fromtimestamp(sec, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_occ_symbol_safe(sym: Any) -> tuple[str, str, str, float] | None:
+    s = str(sym or "").strip().upper().split(":")[-1]
+    if not s:
+        return None
+    m = _OCC_RE.match(s)
+    if not m:
+        return None
+    raw_tk, yymmdd, right, strike_raw = m.groups()
+    yy, mm, dd = int(yymmdd[:2]), int(yymmdd[2:4]), int(yymmdd[4:6])
+    exp = f"20{yy:02d}-{mm:02d}-{dd:02d}"
+    strike = int(strike_raw) / 1000.0
+    if not math.isfinite(strike) or strike <= 0:
+        return None
+    tk = "SPX" if raw_tk in ("SPX", "SPXW") else raw_tk
+    return tk, exp, right, strike
+
+
+def _classify_flow_side(side_raw: Any) -> str:
+    s = str(side_raw or "").strip().upper()
+    if s in _FLOW_BUY_SIDES:
+        return "BUY"
+    if s in _FLOW_SELL_SIDES:
+        return "SELL"
+    return "MID"
+
+
+def compute_intraday_refs(
+    bars_1m: list[dict[str, Any]],
+    *,
+    session_date_et: str | None = None,
+) -> dict[str, Any]:
+    """Compute strictly causal OR30 (09:30–10:00 ET) high/low/mid and running session H/L midpoint."""
+    empty = {
+        "available": False,
+        "or30_high": None,
+        "or30_low": None,
+        "or30_mid": None,
+        "or30_complete": False,
+        "or30_bars": 0,
+        "session_high": None,
+        "session_low": None,
+        "session_mid": None,
+        "session_mid_series": [],
+    }
+    if not bars_1m:
+        return empty
+
+    dedup: dict[int, dict[str, Any]] = {}
+    for b in bars_1m:
+        try:
+            t = int(b["time"])
+            hi = float(b["high"])
+            lo = float(b["low"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(hi) and math.isfinite(lo) and hi > 0 and lo > 0):
+            continue
+        dedup[t] = {"time": t, "high": max(hi, lo), "low": min(hi, lo)}
+    if not dedup:
+        return empty
+
+    ordered = [dedup[t] for t in sorted(dedup)]
+    sess = session_date_et or datetime.fromtimestamp(ordered[0]["time"], tz=timezone.utc).astimezone(ET).date().isoformat()
+    try:
+        rth_start = int(datetime.fromisoformat(f"{sess}T09:30:00").replace(tzinfo=ET).astimezone(timezone.utc).timestamp())
+        or30_end = int(datetime.fromisoformat(f"{sess}T10:00:00").replace(tzinfo=ET).astimezone(timezone.utc).timestamp())
+    except ValueError:
+        return empty
+
+    or30_bars = [b for b in ordered if rth_start <= b["time"] < or30_end]
+    if or30_bars:
+        or30_high: float | None = round(max(b["high"] for b in or30_bars), 4)
+        or30_low: float | None = round(min(b["low"] for b in or30_bars), 4)
+        or30_mid: float | None = round(0.5 * (or30_high + or30_low), 4)
+        or30_complete = any(b["time"] >= or30_end for b in ordered)
+    else:
+        or30_high = or30_low = or30_mid = None
+        or30_complete = False
+
+    rth_bars = [b for b in ordered if b["time"] >= rth_start]
+    walk = rth_bars if rth_bars else ordered
+    run_hi = walk[0]["high"]
+    run_lo = walk[0]["low"]
+    mid_series: list[dict[str, Any]] = []
+    for b in walk:
+        if b["high"] > run_hi:
+            run_hi = b["high"]
+        if b["low"] < run_lo:
+            run_lo = b["low"]
+        mid_series.append({"time": b["time"], "value": round(0.5 * (run_hi + run_lo), 4)})
+
+    return {
+        "available": True,
+        "or30_high": or30_high,
+        "or30_low": or30_low,
+        "or30_mid": or30_mid,
+        "or30_complete": or30_complete,
+        "or30_bars": len(or30_bars),
+        "session_high": round(run_hi, 4),
+        "session_low": round(run_lo, 4),
+        "session_mid": round(0.5 * (run_hi + run_lo), 4),
+        "session_mid_series": mid_series,
+    }
+
+
+def normalize_flow_order(
+    row: dict[str, Any],
+    *,
+    default_ticker: str = "SPX",
+    session_date_et: str | None = None,
+) -> dict[str, Any] | None:
+    """Normalize a live or historical flow order row for the right-sidebar overview."""
+    if not isinstance(row, dict):
+        return None
+    if row.get("kind") not in (None, "order"):
+        return None
+
+    raw_sym = str(row.get("contract_symbol") or row.get("option_symbol") or "").strip().upper().split(":")[-1]
+    parsed = _parse_occ_symbol_safe(raw_sym)
+    want_tk = str(default_ticker or "").strip().upper()
+    if want_tk in ("SPX", "SPXW"):
+        want_tk = "SPX"
+
+    if parsed is not None:
+        tk, occ_exp, occ_right, occ_strike = parsed
+    else:
+        raw_tk = str(row.get("ticker") or want_tk or "").strip().upper()
+        tk = "SPX" if raw_tk in ("SPX", "SPXW") else raw_tk
+        occ_exp = str(row.get("expiration") or "").strip()
+        occ_right = str(row.get("right") or "").strip().upper()
+        try:
+            occ_strike = float(row.get("strike")) if row.get("strike") is not None else 0.0
+        except (TypeError, ValueError):
+            return None
+
+    if want_tk and tk and tk != want_tk:
+        return None
+
+    right = str(row.get("right") or occ_right).strip().upper()
+    if right not in ("C", "P"):
+        return None
+    try:
+        strike = float(row.get("strike") if row.get("strike") is not None else occ_strike)
+        prem = float(row.get("premium_usd") or 0.0)
+        cts = float(row.get("contracts") if row.get("contracts") is not None else (row.get("size") or 0.0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(strike) and strike > 0 and math.isfinite(prem) and prem > 0 and math.isfinite(cts) and cts > 0):
+        return None
+
+    dt = _parse_ts_utc(
+        row.get("ts_utc")
+        or row.get("occurred_at")
+        or row.get("occurredAt")
+        or row.get("timestamp")
+    )
+    if dt is None:
+        return None
+
+    exp = str(row.get("expiration") or occ_exp).strip() or None
+    side_raw = str(row.get("side") or "").strip().upper()
+    side_cls = _classify_flow_side(side_raw)
+    if isinstance(row.get("is_0dte"), bool):
+        is_0dte = row["is_0dte"]
+    elif exp and session_date_et:
+        is_0dte = (exp == session_date_et)
+    else:
+        is_0dte = False
+
+    et_dt = dt.astimezone(ET)
+    return {
+        "ts_sec": dt.timestamp(),
+        "ts_utc": dt.isoformat(),
+        "et_time": et_dt.strftime("%H:%M:%S"),
+        "ticker": tk or want_tk,
+        "contract_symbol": raw_sym,
+        "expiration": exp,
+        "right": right,
+        "strike": round(strike, 4),
+        "side": side_raw,
+        "side_cls": side_cls,
+        "premium_usd": prem,
+        "contracts": cts,
+        "has_sweep": bool(row.get("has_sweep")),
+        "is_0dte": is_0dte,
+    }
+
+
+def _fmt_strike_label(strike: float, right: str) -> str:
+    s = str(int(round(strike))) if abs(strike - round(strike)) < 1e-6 else f"{strike:g}"
+    return f"{s}{right}"
+
+
+def compute_flow_overview(
+    orders: list[dict[str, Any]],
+    *,
+    spot: float | None = None,
+    ticker: str = "SPX",
+    session_date_et: str | None = None,
+    gex_live: dict[str, Any] | None = None,
+    window: str = "5m",
+    min_prem: float = 10000.0,
+    right_filter: str = "ALL",
+    direction: str = "ALL",
+    only_0dte: bool = False,
+    only_sweep: bool = False,
+    atm_band_pts: float | None = None,
+    now_utc: datetime | None = None,
+    anchor_mode: str = "AUTO",
+) -> dict[str, Any]:
+    """Aggregate in-memory option flow orders into ratio bar, ATM chip tape, streak banner, and strike ladder."""
+    tk = str(ticker or "SPX").strip().upper()
+    if tk in ("SPX", "SPXW"):
+        tk = "SPX"
+    win_key = str(window or "5m").strip().lower()
+    if win_key not in _FLOW_WINDOWS:
+        win_key = "5m"
+    win_sec = _FLOW_WINDOWS[win_key]
+
+    try:
+        min_prem_f = float(min_prem)
+    except (TypeError, ValueError):
+        min_prem_f = 10000.0
+    if not math.isfinite(min_prem_f) or min_prem_f < 0:
+        min_prem_f = 10000.0
+
+    rf = str(right_filter or "ALL").strip().upper()
+    if rf not in ("ALL", "C", "P"):
+        rf = "ALL"
+    dir_f = str(direction or "ALL").strip().upper()
+    if dir_f not in ("ALL", "BUY", "SELL"):
+        dir_f = "ALL"
+
+    norm: list[dict[str, Any]] = []
+    for row in (orders or []):
+        item = normalize_flow_order(row, default_ticker=tk, session_date_et=session_date_et)
+        if item is not None:
+            norm.append(item)
+    norm.sort(key=lambda o: o["ts_sec"])
+
+    max_ts = norm[-1]["ts_sec"] if norm else None
+    if win_sec is None:
+        win_orders = norm
+        resolved_anchor_mode = "FULL_SESSION"
+        anchor_ts = max_ts
+    elif max_ts is None:
+        win_orders = []
+        resolved_anchor_mode = "EMPTY"
+        anchor_ts = now_utc.timestamp() if now_utc is not None else None
+    else:
+        if anchor_mode == "LIVE_CLOCK" and now_utc is not None:
+            anchor_ts = now_utc.timestamp()
+            resolved_anchor_mode = "LIVE_CLOCK"
+        elif anchor_mode == "AUTO" and now_utc is not None and 0 <= (now_utc.timestamp() - max_ts) <= 900:
+            anchor_ts = now_utc.timestamp()
+            resolved_anchor_mode = "LIVE_CLOCK"
+        else:
+            anchor_ts = max_ts
+            resolved_anchor_mode = "LAST_ORDER"
+        cutoff = anchor_ts - win_sec
+        win_orders = [o for o in norm if cutoff <= o["ts_sec"] <= anchor_ts]
+
+    # Compute side coverage BEFORE direction filter so ASK_ONLY sources are explicitly disclosed.
+    if not win_orders:
+        side_coverage = "EMPTY"
+    else:
+        n_buy = sum(1 for o in win_orders if o["side_cls"] == "BUY")
+        n_sell = sum(1 for o in win_orders if o["side_cls"] == "SELL")
+        n_mid = len(win_orders) - n_buy - n_sell
+        if n_buy > 0 and n_sell > 0:
+            side_coverage = "TWO_SIDED"
+        elif n_buy > 0 and n_sell == 0 and n_mid == 0:
+            side_coverage = "ASK_ONLY"
+        else:
+            side_coverage = "PARTIAL"
+
+    filtered: list[dict[str, Any]] = []
+    for o in win_orders:
+        if o["premium_usd"] < min_prem_f:
+            continue
+        if rf != "ALL" and o["right"] != rf:
+            continue
+        if dir_f != "ALL" and o["side_cls"] != dir_f:
+            continue
+        if only_0dte and not o["is_0dte"]:
+            continue
+        if only_sweep and not o["has_sweep"]:
+            continue
+        filtered.append(o)
+
+    call_usd = call_cts = put_usd = put_cts = 0.0
+    call_cnt = put_cnt = 0
+    for o in filtered:
+        if o["right"] == "C":
+            call_usd += o["premium_usd"]
+            call_cts += o["contracts"]
+            call_cnt += 1
+        else:
+            put_usd += o["premium_usd"]
+            put_cts += o["contracts"]
+            put_cnt += 1
+    total_usd = call_usd + put_usd
+    call_pct = round(call_usd / total_usd * 100.0, 1) if total_usd > 0 else None
+    put_pct = round(100.0 - call_pct, 1) if call_pct is not None else None
+
+    ref_spot = float(spot) if (isinstance(spot, (int, float)) and not isinstance(spot, bool) and math.isfinite(spot) and spot > 0) else None
+    if atm_band_pts is not None and math.isfinite(atm_band_pts) and atm_band_pts > 0:
+        band = float(atm_band_pts)
+    elif ref_spot is not None:
+        band = max(20.0, round(ref_spot * 0.003, 1)) if tk == "SPX" else max(1.0, round(ref_spot * 0.005, 2))
+    else:
+        band = None
+
+    atm_candidates = (
+        [o for o in filtered if abs(o["strike"] - ref_spot) <= band]
+        if (ref_spot is not None and band is not None)
+        else filtered
+    )
+    atm_tape = [
+        {
+            "et_time": o["et_time"],
+            "ts_sec": o["ts_sec"],
+            "strike": o["strike"],
+            "right": o["right"],
+            "side": o["side"],
+            "side_cls": o["side_cls"],
+            "premium_usd": round(o["premium_usd"], 2),
+            "contracts": round(o["contracts"], 2),
+            "has_sweep": o["has_sweep"],
+            "is_0dte": o["is_0dte"],
+        }
+        for o in reversed(atm_candidates[-36:])
+    ]
+
+    streak: dict[str, Any] = {"active": False}
+    if atm_tape and atm_tape[0]["side_cls"] == "BUY":
+        lead_right = atm_tape[0]["right"]
+        run: list[dict[str, Any]] = []
+        for item in atm_tape:
+            if item["side_cls"] == "BUY" and item["right"] == lead_right:
+                run.append(item)
+            else:
+                break
+        if len(run) >= 3:
+            seen_lbls: list[str] = []
+            for item in sorted(run, key=lambda x: x["strike"]):
+                lbl = _fmt_strike_label(item["strike"], item["right"])
+                if lbl not in seen_lbls:
+                    seen_lbls.append(lbl)
+            streak = {
+                "active": True,
+                "right": lead_right,
+                "count": len(run),
+                "strikes": seen_lbls,
+                "total_usd": round(sum(x["premium_usd"] for x in run), 2),
+                "latest_et": run[0]["et_time"],
+                "latest_ts_sec": run[0]["ts_sec"],
+            }
+
+    # GEX wall tag lookup
+    gex_summary = (gex_live or {}).get("summary") or {}
+    wall_defs = (
+        ("KING", gex_summary.get("king_strike_usd")),
+        ("CW", gex_summary.get("call_wall_strike_usd")),
+        ("PW", gex_summary.get("put_wall_strike_usd")),
+    )
+    valid_walls: list[tuple[str, float]] = []
+    for tag, val in wall_defs:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            valid_walls.append((tag, float(val)))
+
+    by_strike: dict[float, dict[str, Any]] = {}
+    for o in filtered:
+        k = o["strike"]
+        row = by_strike.get(k)
+        if row is None:
+            tags = [tag for tag, wpx in valid_walls if abs(k - wpx) < 1e-6]
+            row = {
+                "strike": k,
+                "call_usd": 0.0,
+                "call_contracts": 0.0,
+                "call_count": 0,
+                "call_buy_usd": 0.0,
+                "put_usd": 0.0,
+                "put_contracts": 0.0,
+                "put_count": 0,
+                "put_buy_usd": 0.0,
+                "total_usd": 0.0,
+                "is_max_call": False,
+                "is_max_put": False,
+                "gex_tags": tags,
+            }
+            by_strike[k] = row
+        if o["right"] == "C":
+            row["call_usd"] += o["premium_usd"]
+            row["call_contracts"] += o["contracts"]
+            row["call_count"] += 1
+            if o["side_cls"] == "BUY":
+                row["call_buy_usd"] += o["premium_usd"]
+        else:
+            row["put_usd"] += o["premium_usd"]
+            row["put_contracts"] += o["contracts"]
+            row["put_count"] += 1
+            if o["side_cls"] == "BUY":
+                row["put_buy_usd"] += o["premium_usd"]
+        row["total_usd"] += o["premium_usd"]
+
+    max_call_usd = 0.0
+    max_call_strike: float | None = None
+    max_put_usd = 0.0
+    max_put_strike: float | None = None
+    for row in by_strike.values():
+        if row["call_usd"] > max_call_usd:
+            max_call_usd = row["call_usd"]
+            max_call_strike = row["strike"]
+        if row["put_usd"] > max_put_usd:
+            max_put_usd = row["put_usd"]
+            max_put_strike = row["strike"]
+    if max_call_strike is not None and max_call_usd > 0:
+        by_strike[max_call_strike]["is_max_call"] = True
+    if max_put_strike is not None and max_put_usd > 0:
+        by_strike[max_put_strike]["is_max_put"] = True
+
+    total_strikes = len(by_strike)
+    rows = list(by_strike.values())
+    if len(rows) > 45:
+        keep_keys: set[float] = set()
+        if max_call_strike is not None:
+            keep_keys.add(max_call_strike)
+        if max_put_strike is not None:
+            keep_keys.add(max_put_strike)
+        if ref_spot is not None:
+            ranked = sorted(rows, key=lambda r: abs(r["strike"] - ref_spot))
+        else:
+            ranked = sorted(rows, key=lambda r: r["total_usd"], reverse=True)
+        for r in ranked:
+            if len(keep_keys) >= 45:
+                break
+            keep_keys.add(r["strike"])
+        rows = [r for r in rows if r["strike"] in keep_keys]
+    rows.sort(key=lambda r: r["strike"], reverse=True)
+
+    for r in rows:
+        for fld in ("call_usd", "call_contracts", "call_buy_usd", "put_usd", "put_contracts", "put_buy_usd", "total_usd"):
+            r[fld] = round(r[fld], 2)
+
+    anchor_et = (
+        datetime.fromtimestamp(anchor_ts, tz=timezone.utc).astimezone(ET).strftime("%H:%M:%S ET")
+        if anchor_ts is not None
+        else None
+    )
+
+    return {
+        "window_anchor_et": anchor_et,
+        "window_anchor_mode": resolved_anchor_mode,
+        "side_coverage": side_coverage,
+        "atm_band_pts": band,
+        "summary": {
+            "call_usd": round(call_usd, 2),
+            "call_count": call_cnt,
+            "call_contracts": round(call_cts, 2),
+            "put_usd": round(put_usd, 2),
+            "put_count": put_cnt,
+            "put_contracts": round(put_cts, 2),
+            "total_usd": round(total_usd, 2),
+            "total_count": call_cnt + put_cnt,
+            "call_pct": call_pct,
+            "put_pct": put_pct,
+        },
+        "atm_tape": atm_tape,
+        "streak": streak,
+        "strikes": rows,
+        "total_strikes": total_strikes,
+        "max_call_usd": round(max_call_usd, 2),
+        "max_put_usd": round(max_put_usd, 2),
+        "max_call_strike": max_call_strike,
+        "max_put_strike": max_put_strike,
+        "spot": ref_spot,
+        "filtered_count": len(filtered),
+        "raw_count": len(norm),
+        "filters": {
+            "window": win_key,
+            "min_prem": min_prem_f,
+            "right": rf,
+            "direction": dir_f,
+            "only_0dte": bool(only_0dte),
+            "only_sweep": bool(only_sweep),
+        },
+    }
 
 
 def aggregate_candles(bars_1m: list[dict[str, Any]], step_sec: int) -> list[dict[str, Any]]:
@@ -820,6 +1347,16 @@ def compute_gex_diagnostics(gex_live: dict[str, Any] | None, spot: float | None)
             "dist_pct": round(dist_pct, 3),
         })
 
+    snap_raw = (
+        gex.get("generated_at")
+        or gex.get("as_of")
+        or gex.get("timestamp")
+        or gex.get("bucket_at")
+    )
+    snap_dt = _parse_ts_utc(snap_raw)
+    snapshot_ts_utc = snap_dt.isoformat() if snap_dt is not None else None
+    snapshot_et = snap_dt.astimezone(ET).strftime("%H:%M ET") if snap_dt is not None else None
+
     return {
         "available": True,
         "regime": regime,
@@ -833,6 +1370,9 @@ def compute_gex_diagnostics(gex_live: dict[str, Any] | None, spot: float | None)
         "king": king,
         "flip": flip,
         "top_strikes": top_rows,
+        "snapshot_ts_utc": snapshot_ts_utc,
+        "snapshot_et": snapshot_et,
+        "strike_count": len(strikes),
     }
 
 
