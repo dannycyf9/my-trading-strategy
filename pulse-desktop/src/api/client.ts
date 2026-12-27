@@ -63,10 +63,14 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export async function getCapabilities(): Promise<Capabilities> {
+export async function fetchCapabilitiesStrict(): Promise<Capabilities> {
   if (isMockRequested()) return READONLY_CAPABILITIES;
+  return fetchJson<Capabilities>('/api/v2/capabilities');
+}
+
+export async function getCapabilities(): Promise<Capabilities> {
   try {
-    return await fetchJson<Capabilities>('/api/v2/capabilities');
+    return await fetchCapabilitiesStrict();
   } catch {
     // Fail-closed: default to read-only if backend endpoint is unavailable.
     return READONLY_CAPABILITIES;

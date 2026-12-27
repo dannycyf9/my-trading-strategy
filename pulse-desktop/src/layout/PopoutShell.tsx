@@ -32,7 +32,13 @@ export function PopoutShell({ panel, ticker, date, asOf }: PopoutShellProps) {
 
   useEffect(() => {
     const resolvedDate = date || (isMockRequested() ? '2026-12-15' : '');
-    ensurePane(paneId, { ticker, date: resolvedDate, tf: '1m', asOf });
+    ensurePane(paneId, {
+      ticker,
+      date: resolvedDate,
+      tf: '1m',
+      asOf,
+      autoFollowDate: !asOf,
+    });
   }, [ensurePane, paneId, ticker, date, asOf]);
 
   useEffect(() => {

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import {
   READONLY_CAPABILITIES,
-  getCapabilities,
+  fetchCapabilitiesStrict,
   getPulseView,
   isMockRequested,
   normalizeAsOf,
@@ -26,6 +26,7 @@ export interface PaneContextState {
   paneId: string;
   ticker: string;
   date: string;
+  autoFollowDate: boolean;
   tf: Timeframe;
   asOf: string | null;
   data: PulseViewResponse | null;
@@ -64,6 +65,7 @@ export function makePaneContextKey(
 }
 
 const paneAbortControllers = new Map<string, AbortController>();
+let sessionSyncInFlight = false;
 
 function abortPaneFetch(paneId: string): void {
   const prev = paneAbortControllers.get(paneId);
@@ -113,12 +115,17 @@ function canAcceptRealtimePatch(
 
 interface PulseStoreState {
   capabilities: Capabilities;
+  capabilitiesLoaded: boolean;
   panesById: Record<string, PaneContextState>;
   loadCapabilities: () => Promise<void>;
-  ensurePane: (paneId: string, seed?: Partial<Pick<PaneContextState, 'ticker' | 'date' | 'tf' | 'asOf'>>) => void;
+  syncLatestSession: () => Promise<void>;
+  ensurePane: (
+    paneId: string,
+    seed?: Partial<Pick<PaneContextState, 'ticker' | 'date' | 'autoFollowDate' | 'tf' | 'asOf'>>
+  ) => void;
   setPaneContext: (
     paneId: string,
-    patch: Partial<Pick<PaneContextState, 'ticker' | 'date' | 'tf' | 'asOf'>>
+    patch: Partial<Pick<PaneContextState, 'ticker' | 'date' | 'autoFollowDate' | 'tf' | 'asOf'>>
   ) => void;
   setAllPanesAsOf: (asOf: string | null) => void;
   toggleOverlay: (paneId: string, key: keyof OverlayOptions) => void;
@@ -136,17 +143,80 @@ interface PulseStoreState {
 
 export const usePulseStore = create<PulseStoreState>((set, get) => ({
   capabilities: READONLY_CAPABILITIES,
+  capabilitiesLoaded: false,
   panesById: {},
 
   loadCapabilities: async () => {
-    const caps = await getCapabilities();
-    set({ capabilities: caps });
+    try {
+      const caps = await fetchCapabilitiesStrict();
+      set({ capabilities: caps, capabilitiesLoaded: true });
+    } catch {
+      set({ capabilities: READONLY_CAPABILITIES, capabilitiesLoaded: false });
+    }
+  },
+
+  syncLatestSession: async () => {
+    if (isMockRequested() || sessionSyncInFlight) return;
+    const allPanes = Object.values(get().panesById);
+    const candidates = allPanes.filter(
+      (p) => p.asOf === null && (p.autoFollowDate || p.lastError !== null || !p.data)
+    );
+    if (!candidates.length && get().capabilitiesLoaded) return;
+
+    sessionSyncInFlight = true;
+    try {
+      const probeTicker = candidates[0]?.ticker ?? 'SPX';
+      const { data } = await getPulseView({ ticker: probeTicker, tf: '1d' });
+      if (!get().capabilitiesLoaded) {
+        void get().loadCapabilities();
+      }
+      const latestDate = data.session_date_et;
+      const latestIsHistorical = Boolean(data.is_historical);
+      const snapshot = get().panesById;
+      for (const [id, p] of Object.entries(snapshot)) {
+        if (p.asOf !== null) continue;
+        if (p.autoFollowDate && latestDate && p.date !== latestDate) {
+          abortPaneFetch(id);
+          set((s) => {
+            const cur = s.panesById[id];
+            if (!cur || cur.asOf !== null || !cur.autoFollowDate) return s;
+            return {
+              panesById: {
+                ...s.panesById,
+                [id]: {
+                  ...cur,
+                  date: latestDate,
+                  autoFollowDate: true,
+                  data: null,
+                  dataContextKey: null,
+                  requestSeq: cur.requestSeq + 1,
+                  lastError: null,
+                  loading: false,
+                },
+              },
+            };
+          });
+          void get().fetchPaneView(id);
+        } else if (
+          p.lastError !== null ||
+          !p.data ||
+          (p.data.is_historical && !latestIsHistorical)
+        ) {
+          void get().fetchPaneView(id);
+        }
+      }
+    } catch {
+      // Backend offline (e.g. after --auto-exit-close): keep existing view intact silently.
+    } finally {
+      sessionSyncInFlight = false;
+    }
   },
 
   ensurePane: (paneId, seed) => {
     if (get().panesById[paneId]) return;
     const defaultDate = seed?.date ?? (isMockRequested() ? '2026-12-15' : '');
     const initAsOf = normalizeAsOf(seed?.asOf ?? null);
+    const autoFollowDate = seed?.autoFollowDate ?? !seed?.date;
     set((s) => ({
       panesById: {
         ...s.panesById,
@@ -154,6 +224,7 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
           paneId,
           ticker: seed?.ticker ?? 'SPX',
           date: defaultDate,
+          autoFollowDate,
           tf: seed?.tf ?? '1m',
           asOf: initAsOf,
           data: null,
@@ -177,11 +248,14 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
     if (!cur) return;
     const nextTicker = patch.ticker ?? cur.ticker;
     const nextDate = patch.date ?? cur.date;
+    const nextAutoFollow =
+      'date' in patch ? (patch.autoFollowDate ?? !patch.date) : cur.autoFollowDate;
     const nextTf = patch.tf ?? cur.tf;
     const nextAsOf = 'asOf' in patch ? normalizeAsOf(patch.asOf ?? null) : cur.asOf;
     const changed =
       nextTicker !== cur.ticker ||
       nextDate !== cur.date ||
+      nextAutoFollow !== cur.autoFollowDate ||
       nextTf !== cur.tf ||
       nextAsOf !== cur.asOf;
 
@@ -198,6 +272,7 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
             ...latest,
             ticker: nextTicker,
             date: nextDate,
+            autoFollowDate: nextAutoFollow,
             tf: nextTf,
             asOf: nextAsOf,
             data: null,

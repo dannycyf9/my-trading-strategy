@@ -236,6 +236,7 @@ export function ChartWorkspacePane({
     pane?.tf,
     pane?.asOf,
     pane?.dataSource,
+    pane?.data?.is_historical,
     paneId,
     throttleMs,
     setStreamStatus,

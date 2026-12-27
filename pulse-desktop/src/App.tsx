@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { normalizeAsOf } from './api/client';
+import { isMockRequested, normalizeAsOf } from './api/client';
 import type { PopoutPanelKind } from './api/runtime';
 import { DesktopWorkspace } from './layout/DesktopWorkspace';
 import { PopoutShell } from './layout/PopoutShell';
@@ -30,6 +30,7 @@ function getViewOverride(): 'mobile' | 'desktop' | null {
 
 export function App() {
   const loadCapabilities = usePulseStore((s) => s.loadCapabilities);
+  const syncLatestSession = usePulseStore((s) => s.syncLatestSession);
   const [popout] = useState(() => getPopoutParams());
   const [override, setOverride] = useState<'mobile' | 'desktop' | null>(() => getViewOverride());
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
@@ -39,6 +40,35 @@ export function App() {
   useEffect(() => {
     void loadCapabilities();
   }, [loadCapabilities]);
+
+  // Always-on session watcher: silently probes the backend for day rollovers,
+  // offline-to-online restarts (06:26 PT launchd), and HISTORICAL -> LIVE transitions.
+  useEffect(() => {
+    if (isMockRequested()) return;
+    let lastWakeAt = Date.now();
+    const wakeCheck = () => {
+      const now = Date.now();
+      if (now - lastWakeAt < 5_000) return;
+      lastWakeAt = now;
+      void syncLatestSession();
+    };
+    const timer = window.setInterval(() => {
+      lastWakeAt = Date.now();
+      void syncLatestSession();
+    }, 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') wakeCheck();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', wakeCheck);
+    window.addEventListener('online', wakeCheck);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', wakeCheck);
+      window.removeEventListener('online', wakeCheck);
+    };
+  }, [syncLatestSession]);
 
   useEffect(() => {
     const mq = window.matchMedia('(max-width: 767px)');
