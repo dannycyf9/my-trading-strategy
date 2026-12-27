@@ -470,3 +470,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 - S 级日报按开仓日分期后再按原始 GEX 版本分 A–E。总计供历史对账，缺版本归 unknown，交易明细只存一次。Lab 从相同 sections 读取分组。保留 ADR-025 的原账费用和时间证据要求。
 - GEX 全账归因独立使用 Lab 标准和压力成本。先按原开仓时间判定同日同标的同向再入，再按版本、10:30 ET、原张数 1–3/4+ 与评分 80 交叉分层。只删选原单，比较避损、错失盈利、日均净差、回撤与 ADR-034 同风险匹配。历史已观察，未重放账户，不能用于晋级或推算缩仓成交。
 - 试验登记按已查看的变体去重补记，未验证版本留空，禁止回填冻结参数。单笔核验按原 observation 统计失败原因，入场特征可用性单列。跨日、部分平仓、超时、决策绑定与整日资金路径的正式要求不变。保留 ADR-032/034 固定 90 日、G0–G9 和人工审批，未启用提前淘汰或扩大自动候选白名单。
+
+### 2026-12-27 PST · ADR-045 · Pulse Desktop v2 多窗格终端、统一因果回放与 Tauri 2 原生 macOS 壳（M0–M6）
+
+- **背景**　旧版单页监控台 `spx_pulse_ui.html` 在非零 Flow 场景下存在时间轴/价格轴偏移、跨日热力图缓存串日与无统一 `as_of` 回放边界等隐患，且无法在不干扰桌面主上下文的情况下支持多显示器与手机只读看盘。
+- **架构决策**　保留旧 `/` 与 `/forecast` 零停机回退，新增独立前端 `pulse-desktop/`（React 19 + Lightweight Charts 5.4 Apache-2.0 + Dockview 4.13 MIT + Zustand 5，0 AGPL/GPL 依赖）及 Tauri 2 原生 macOS 壳（`src-tauri/`），通过本地托管与严格回环只读契约 `docs/pulse_v2_api_contract.md` 对接后端：
+  - **后端只读多上下文中枢 (`pulse_view_hub.py`)**：`/api/v2/view`、`stream`、`flow-overview`、`heatmap`、`volatility`（严格本地接收时间白名单 `_VOL_RECEIPT_KEYS`）、`capabilities` 与独立工作区存储 `pulse_drawings_store.py`（`state/pulse_workspace.sqlite3`，WAL + `BEGIN IMMEDIATE`）。零额外 Nightwatch REST，不调用 `switch_context()` 或 `_poll_single_gex()`，不受 T3 持仓 HTTP `409` 阻塞。
+  - **统一因果回放与缺失诚实**：所有面板共用规范化 `as_of` 截止时刻；`bucket_start` 标注的 5m 快照仅在 `bucket_end <= as_of` 且发布/接收凭证 `<= as_of` 时可见；缺失格统一显示 `--`/`MISSING`，禁止补 `0` 或自动回退 Mock；真实模式禁止访问旧 `/api/volatility`。
+  - **原生图层与画线（D1）**：4 个 LWC 5.4 `IPanePrimitive`（Radar、ICT、三级点火气泡、9 类交互画线含 7 档 `fib_retracement`），通过 `ResizeObserver(panes()[0].getHTMLElement())` 实时对齐 `GexPriceRail`（实测误差 `0.00px`）；`useDrawingController` 按 `(ticker, id)` 串行化写入并隔离失败、支持重试与回滚。
+  - **安全与权限边界（D2 / D3）**：远程/手机端默认 `remote_readonly`（写接口 `403`，`throttle_ms=800`）；Tauri 2 强制严格 CSP（`connect-src 'self' http://127.0.0.1:* http://localhost:*`，`withGlobalTauri: false`），后端 `_allowed_local_origin()` 仅放行回环对端的 `tauri://localhost` 与 `127.0.0.1`/`localhost` 源；独立副屏窗口（`popout_*`）严格校验面板白名单与标的代码，并持久化窗口位置/尺寸。
+- **冻结边界**　本架构仅服务只读研究观察与展示，不触碰 `pulse_t3_paper.py`（`TD-014`）、`spx_forecast_v2.py`（`TD-029`）与券商执行路径（`TD-027`）。不产生任何新增实盘或自动下单路径。

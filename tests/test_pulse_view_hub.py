@@ -473,6 +473,47 @@ class HubTests(unittest.TestCase):
                     self.assertIsNone(res["as_of"])
                     self.assertIsNone(res["iv_rank"])
 
+    def test_tauri_loopback_cors_and_remote_rejection(self):
+        def call(path, method, addr, origin):
+            h = object.__new__(self.handler)
+            h.path, h.command, h.client_address = path, method, (addr, 4321)
+            h.headers = {"Origin": origin, "Content-Length": "0"}
+            h.rfile, h.wfile = io.BytesIO(b""), io.BytesIO()
+            sent_headers = {}
+            h.send_response = Mock()
+            h.send_header = Mock(side_effect=lambda k, v: sent_headers.__setitem__(k, v))
+            h.end_headers = Mock()
+            getattr(h, "do_" + method)()
+            return h.send_response.call_args.args[0], sent_headers
+
+        # Loopback + tauri://localhost allowed
+        code, hdrs = call("/api/v2/drawings", "OPTIONS", LOCAL, "tauri://localhost")
+        self.assertEqual(code, 204)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "tauri://localhost")
+        self.assertIn("PUT", hdrs.get("Access-Control-Allow-Methods", ""))
+
+        code, hdrs = call("/api/v2/capabilities", "GET", LOCAL, "tauri://localhost")
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "tauri://localhost")
+
+        # Loopback + arbitrary remote origin denied
+        code, hdrs = call("/api/v2/drawings", "OPTIONS", LOCAL, "https://evil.example")
+        self.assertEqual(code, 403)
+        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+        code, hdrs = call("/api/v2/capabilities", "GET", LOCAL, "https://evil.example")
+        self.assertEqual(code, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+        # Remote peer + tauri://localhost denied
+        code, hdrs = call("/api/v2/drawings", "OPTIONS", REMOTE, "tauri://localhost")
+        self.assertEqual(code, 403)
+        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+        code, hdrs = call("/api/v2/capabilities", "GET", REMOTE, "tauri://localhost")
+        self.assertEqual(code, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
 
 if __name__ == "__main__":
     unittest.main()

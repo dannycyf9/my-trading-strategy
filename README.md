@@ -131,10 +131,12 @@ python3 -B -m unittest tests.test_spx_radar
 
 可选浏览器回归需本机 Node、Playwright、Chromium 和 Lightweight Charts 4.2.1 standalone 文件。运行 `CHART_JS=/path/to/lightweight-charts.standalone.production.js node tests/test_spx_radar_ui.cjs`，可用 `CHROME_PATH` 指定 Chrome。浏览器请求全部由本地夹具响应，合成截图写到 `review/spx-radar/`。Pulse 前端已改为本地托管 `static/vendor/lightweight-charts-4.2.1.standalone.production.js`（附 `LICENSE`、`NOTICE` 与 `SHA256SUMS.txt`）并在页脚保留 TradingView 署名链接；历史模式查看热力图禁止触发付费 REST，切换上下文遇 T3 持仓 HTTP `409` 时前端显式提示而不清图（见 `tests/test_pulse_safety_m0.py` 与 `docs/pulse_v2_api_contract.md`）。
 
-**新版多窗口桌面/移动端前端 (`pulse-desktop/`, M0–M5 自动化正式验收通过 · 待拍板 M6)**：基于 React 19 + Lightweight Charts 5.4（Apache-2.0）+ Dockview 4.13（MIT）+ Zustand 5，桌面端支持三种预设布局（`SPX 盘中主力`、`多标的联动`、`复盘+预测并排`）、工作区布局持久化、4 个原生 `IPanePrimitive` 图层、9 种画线工具（含 7 档斐波那契回撤、串行持久化与失败重试/回滚）、统一因果回放条及只读 `GET /api/v2/volatility` 波动率接口（严格校验本地接收时间白名单、零外呼、严禁真实模式混入 Mock 或调用旧 `/api/volatility`；旧版 `/` 与 `/forecast` 页面兼容保留）；窄屏（`<= 767px`）或 `?view=mobile` 自动切换紧凑只读移动壳（底部 4 Tab：`看盘 / 大单 / GEX / SPX 预测`，权限受 `/api/v2/capabilities` 控制，断流置顶人工核查条）。本地构建与离线 Chrome CDP 回归（含 Mock 双壳、8 阶段真实 v2 HTTP 联调与 7 项 M5 正式验收门禁）：
+**新版多窗口桌面/移动端前端与 Tauri 2 原生 macOS 壳 (`pulse-desktop/`, M0–M6 · ADR-045)**：基于 React 19 + Lightweight Charts 5.4（Apache-2.0）+ Dockview 4.13（MIT）+ Zustand 5 + Tauri 2（MIT/Apache-2.0），桌面端支持三种预设布局（`SPX 盘中主力`、`多标的联动`、`复盘+预测并排`）、多屏独立副屏弹窗（`?popout=<panel>` / Tauri 原生窗口位置记忆）、快捷键（`1–4` 切周期、`r`/`0` 重置、`Shift+R` 开关回放、`Cmd/Ctrl+S` 保存布局）、工作区布局持久化、4 个原生 `IPanePrimitive` 图层、9 种画线工具（含 7 档斐波那契回撤、串行持久化与失败重试/回滚）、统一因果回放条及只读 `GET /api/v2/volatility` 波动率接口（严格校验本地接收时间白名单、零外呼、严禁真实模式混入 Mock 或调用旧 `/api/volatility`；旧版 `/` 与 `/forecast` 页面兼容保留）；窄屏（`<= 767px`）或 `?view=mobile` 自动切换紧凑只读移动壳（底部 4 Tab：`看盘 / 大单 / GEX / SPX 预测`，权限受 `/api/v2/capabilities` 控制，断流置顶人工核查条）。本地构建、原生 macOS `.app` 打包与回归：
 
 ```bash
 npm --prefix pulse-desktop run typecheck && npm --prefix pulse-desktop run build
+cargo test --manifest-path pulse-desktop/src-tauri/Cargo.toml
+npm --prefix pulse-desktop run tauri:build   # 产物：pulse-desktop/src-tauri/target/release/bundle/macos/Pulse Desktop.app
 node tests/test_pulse_desktop_ui.cjs
 node tests/test_pulse_desktop_v2_e2e.cjs
 node tests/test_pulse_m5_acceptance.cjs

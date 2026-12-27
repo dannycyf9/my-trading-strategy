@@ -9,6 +9,7 @@ import type {
   VolatilityResponse,
   WorkspaceRecord,
 } from '../types/pulse';
+import { apiUrl } from './runtime';
 import {
   buildMockFlowOverview,
   buildMockForecastV2,
@@ -48,7 +49,7 @@ export function normalizeAsOf(asOf?: string | null): string | null {
 }
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { cache: 'no-store', ...init });
+  const res = await fetch(apiUrl(url), { cache: 'no-store', ...init });
   let body: unknown = null;
   try {
     body = await res.json();

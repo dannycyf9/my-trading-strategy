@@ -4397,7 +4397,15 @@ class PulseDeskService:
 
 def make_http_handler(service: PulseDeskService, *, capability_policy=capabilities) -> type[BaseHTTPRequestHandler]:
     hub = PulseViewHub(service)
-    workspace = PulseDrawingsStore(service.store.path.parent / "pulse_workspace.sqlite3")
+    workspace_holder: list[PulseDrawingsStore] = []
+
+    def _get_workspace() -> PulseDrawingsStore:
+        if not workspace_holder:
+            store_path = getattr(getattr(service, "store", None), "path", None)
+            if not isinstance(store_path, (Path, str)):
+                raise sqlite3.OperationalError("workspace store unavailable")
+            workspace_holder.append(PulseDrawingsStore(Path(store_path).parent / "pulse_workspace.sqlite3"))
+        return workspace_holder[0]
 
     class DeskHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -4405,11 +4413,31 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return  # silence noisy HTTP access logs
 
+        def _allowed_local_origin(self) -> str | None:
+            addr = getattr(self, "client_address", None)
+            if not addr or addr[0] not in ("127.0.0.1", "::1"):
+                return None
+            hdrs = getattr(self, "headers", None)
+            if not hdrs:
+                return None
+            origin = (hdrs.get("Origin") or "").strip()
+            if not origin:
+                return None
+            if origin in ("tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"):
+                return origin
+            if re.match(r"^http://(?:127\.0\.0\.1|localhost):\d{1,5}$", origin):
+                return origin
+            return None
+
         def _send_json(self, code: int, obj: dict[str, Any]) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            origin = self._allowed_local_origin()
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             if getattr(self, "_v2_unread_body", False):
                 self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(raw)))
@@ -4459,6 +4487,10 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Accel-Buffering", "no")
+                origin = self._allowed_local_origin()
+                if origin:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
                 self.end_headers()
                 event, data = first
                 while True:
@@ -4497,12 +4529,12 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
                     body = json.loads(raw.decode("utf-8"))
                     if not isinstance(body, dict):
                         raise ValueError("expected JSON object")
-                    saved = workspace.put_drawing(body) if name == "drawings" else workspace.put_workspace(body)
+                    saved = _get_workspace().put_drawing(body) if name == "drawings" else _get_workspace().put_workspace(body)
                     return self._send_json(200, {"ok": True, **saved})
                 if method == "DELETE":
                     key = args.get("id")
-                    removed = (workspace.delete_drawing(args.get("ticker"), key) if name == "drawings"
-                               else workspace.delete_workspace(key))
+                    removed = (_get_workspace().delete_drawing(args.get("ticker"), key) if name == "drawings"
+                               else _get_workspace().delete_workspace(key))
                     if not removed:
                         return self._v2_error(404, "NOT_FOUND", "Resource not found")
                     return self._send_json(200, {"ok": True})
@@ -4512,10 +4544,10 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
                 if name == "capabilities":
                     result = caps
                 elif name == "drawings":
-                    result = {"ticker": tk, "drawings": workspace.list_drawings(tk)}
+                    result = {"ticker": tk, "drawings": _get_workspace().list_drawings(tk)}
                 elif name == "workspaces":
                     device = args.get("device_kind", "desktop")
-                    result = {"device_kind": device, "workspaces": workspace.list_workspaces(device)}
+                    result = {"device_kind": device, "workspaces": _get_workspace().list_workspaces(device)}
                 elif name == "view":
                     result = hub.build_view(tk, day, tf, cutoff)
                 elif name == "heatmap":
@@ -4541,6 +4573,23 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
             except (sqlite3.Error, OSError, ra.ResearchArchiveError):
                 return self._v2_error(503, "ARCHIVE_UNAVAILABLE", "Local storage unavailable")
             self._send_json(200, result)
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if not (parsed.path.startswith("/api/v2/") or parsed.path == "/api/forecast/v2"):
+                self._v2_error(404, "NOT_FOUND", "Unknown endpoint")
+                return
+            origin = self._allowed_local_origin()
+            if not origin:
+                self._v2_error(403, "ORIGIN_DENIED", "Cross-origin access denied")
+                return
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, PUT, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Vary", "Origin")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_PUT(self) -> None:  # noqa: N802
             self._v2(urlparse(self.path), "PUT")

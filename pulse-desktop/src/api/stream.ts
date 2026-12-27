@@ -1,3 +1,4 @@
+import { apiUrl } from './runtime';
 import type {
   BarTickPayload,
   FlowPatchPayload,
@@ -58,7 +59,7 @@ class PulseStreamManager {
         retryCount: 0,
         retryTimer: null,
         closed: false,
-        url: `/api/v2/stream?${qs.toString()}`,
+        url: apiUrl(`/api/v2/stream?${qs.toString()}`),
       };
       this.topics.set(key, entry);
       this.open(entry);

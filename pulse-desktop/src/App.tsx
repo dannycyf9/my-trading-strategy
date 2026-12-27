@@ -1,7 +1,25 @@
 import { useEffect, useState } from 'react';
+import { normalizeAsOf } from './api/client';
+import type { PopoutPanelKind } from './api/runtime';
 import { DesktopWorkspace } from './layout/DesktopWorkspace';
+import { PopoutShell } from './layout/PopoutShell';
 import { MobileShell } from './mobile/MobileShell';
 import { usePulseStore } from './store/pulseStore';
+
+const POPOUT_KINDS: readonly PopoutPanelKind[] = ['chart', 'flow', 'ignition', 'forecast', 'volatility'];
+
+function getPopoutParams(): { panel: PopoutPanelKind; ticker: string; date: string; asOf: string | null } | null {
+  if (typeof window === 'undefined') return null;
+  const qs = new URLSearchParams(window.location.search);
+  const rawPanel = qs.get('popout');
+  if (!rawPanel || !POPOUT_KINDS.includes(rawPanel as PopoutPanelKind)) return null;
+  const rawTicker = (qs.get('ticker') || 'SPX').toUpperCase();
+  const ticker = /^[A-Z]{1,6}$/.test(rawTicker) ? rawTicker : 'SPX';
+  const rawDate = qs.get('date') || '';
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '';
+  const asOf = normalizeAsOf(qs.get('as_of'));
+  return { panel: rawPanel as PopoutPanelKind, ticker, date, asOf };
+}
 
 function getViewOverride(): 'mobile' | 'desktop' | null {
   if (typeof window === 'undefined') return null;
@@ -12,6 +30,7 @@ function getViewOverride(): 'mobile' | 'desktop' | null {
 
 export function App() {
   const loadCapabilities = usePulseStore((s) => s.loadCapabilities);
+  const [popout] = useState(() => getPopoutParams());
   const [override, setOverride] = useState<'mobile' | 'desktop' | null>(() => getViewOverride());
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false
@@ -28,6 +47,17 @@ export function App() {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, []);
+
+  if (popout) {
+    return (
+      <PopoutShell
+        panel={popout.panel}
+        ticker={popout.ticker}
+        date={popout.date}
+        asOf={popout.asOf}
+      />
+    );
+  }
 
   const mode: 'mobile' | 'desktop' = override ?? (isNarrow ? 'mobile' : 'desktop');
 

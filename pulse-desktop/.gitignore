@@ -3,3 +3,5 @@ dist/
 .vite/
 *.tsbuildinfo
 .DS_Store
+src-tauri/target/
+src-tauri/gen/

@@ -16,6 +16,7 @@ import {
   type MutableRefObject,
 } from 'react';
 import { getWorkspaces, isMockRequested, normalizeAsOf, putWorkspace } from '../api/client';
+import { openPopoutPanel } from '../api/runtime';
 import type { CoreChartHandle } from '../charts/CoreChartPane';
 import { GlobalReplayBar } from '../components/GlobalReplayBar';
 import {
@@ -316,6 +317,7 @@ export function DesktopWorkspace({ onSwitchView }: DesktopWorkspaceProps) {
   const capabilities = usePulseStore((s) => s.capabilities);
   const mainPane = usePulseStore((s) => s.panesById.main);
   const setAllPanesAsOf = usePulseStore((s) => s.setAllPanesAsOf);
+  const setPaneContext = usePulseStore((s) => s.setPaneContext);
 
   const setGlobalAsOf = useCallback(
     (iso: string | null) => {
@@ -379,6 +381,45 @@ export function DesktopWorkspace({ onSwitchView }: DesktopWorkspaceProps) {
 
   const activeTicker = mainPane?.ticker ?? 'SPX';
   const activeDate = mainPane?.date ?? (isMockRequested() ? '2026-12-15' : '');
+
+  // M6 native desktop keyboard shortcuts (ignored while typing in form controls)
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+        if (capabilities.can_write_workspaces) {
+          ev.preventDefault();
+          void handleSaveLayout();
+        }
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+      if (ev.key === '1') setPaneContext('main', { tf: '1m' });
+      else if (ev.key === '2') setPaneContext('main', { tf: '5m' });
+      else if (ev.key === '3') setPaneContext('main', { tf: '15m' });
+      else if (ev.key === '4') setPaneContext('main', { tf: '1d' });
+      else if (ev.key === 'r' || ev.key === '0') {
+        syncBus.getPaneHandle('main')?.resetViewport();
+      } else if (ev.key === 'R' && ev.shiftKey) {
+        if (globalAsOf) {
+          setGlobalAsOf(null);
+        } else {
+          const bars = mainPane?.data?.bars_1m ?? [];
+          const last = bars.length ? bars[bars.length - 1] : null;
+          if (last && typeof last.time === 'number') {
+            const start = Math.max(Number(bars[0].time), last.time + 60 - 1800);
+            setGlobalAsOf(new Date(start * 1000).toISOString().replace('.000Z', 'Z'));
+          }
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [capabilities.can_write_workspaces, handleSaveLayout, setPaneContext, globalAsOf, setGlobalAsOf, mainPane?.data?.bars_1m]);
 
   const wsCtx = useMemo<WorkspaceCtxValue>(
     () => ({
@@ -521,6 +562,40 @@ export function DesktopWorkspace({ onSwitchView }: DesktopWorkspaceProps) {
                 {saveNotice ?? '保存布局'}
               </button>
             )}
+            <button
+              type="button"
+              className="pd-btn"
+              data-testid="popout-forecast-btn"
+              title="在新窗口打开 SPX 预测（多屏）"
+              onClick={() =>
+                void openPopoutPanel({
+                  panel: 'forecast',
+                  title: 'SPX 预测 · 副屏',
+                  ticker: activeTicker,
+                  date: activeDate,
+                  asOf: globalAsOf,
+                })
+              }
+            >
+              预测副屏
+            </button>
+            <button
+              type="button"
+              className="pd-btn"
+              data-testid="popout-flow-btn"
+              title="在新窗口打开大单全景（多屏）"
+              onClick={() =>
+                void openPopoutPanel({
+                  panel: 'flow',
+                  title: `${activeTicker} 大单全景 · 副屏`,
+                  ticker: activeTicker,
+                  date: activeDate,
+                  asOf: globalAsOf,
+                })
+              }
+            >
+              大单副屏
+            </button>
           </div>
 
           <div className="pd-group">

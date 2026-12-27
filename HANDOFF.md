@@ -1,12 +1,15 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
-## 2026-12-27 PST · Pulse Desktop M0–M5 正式验收通过（PASSED），待拍板安装 Rust 启动 M6
+## 2026-12-27 PST · Pulse Desktop M0–M6 全部完成（含 Tauri 2 原生 macOS `.app` 与 ADR-045）
 
-- **M5 正式验收判定：`PASSED`**（报告见 [M5 正式验收报告](review/pulse-desktop-m5-acceptance-report.md)，M4 已关闭见 [M4 最终关闭报告](review/pulse-desktop-m4-antigravity-closure.md)）。
-  - 本轮修复 3 处细节：[CoreChartPane.tsx](pulse-desktop/src/charts/CoreChartPane.tsx) 同步上报 `emitPane0Metrics()`（防后台标签页 `rAF` 节流致 GEX 高度滞留 360px）；[MobileShell.tsx](pulse-desktop/src/mobile/MobileShell.tsx) 补充断流紧急人工核查条 `[data-testid="mobile-disconnect-warning"]` 与显式预览返回按钮；[DesktopWorkspace.tsx](pulse-desktop/src/layout/DesktopWorkspace.tsx) 恢复布局自动同步预设高亮并暴露 `linkGroup` 调试钩子。
-  - 新增永久验收套件 [tests/test_pulse_m5_acceptance.cjs](tests/test_pulse_m5_acceptance.cjs)（双回环服务：`127.0.0.1` 桌面 + 模拟远端 `192.0.2.42` 手机，含 T3 持仓 409 免疫、`$14.8M` Flow 多周期/缩放/拖拽/`1080×800` `0.00px` 对齐、`tick p95=0.30ms`、`multi_ticker` 隔离与 `linkGroup` 同步、工作区保存重载恢复、`replay_forecast` 并排、手机 `390×844` `head=73px / chartH=707px` 只读 `403` 与 `throttle_ms=800`、断流告警、124 包 `0` AGPL/GPL 与 `0` CDN）。
-- **最新全量验证**：`typecheck && build` 通过（`535ms`）；`test_pulse_m5_acceptance.cjs`（**7/7**）、`test_pulse_desktop_v2_e2e.cjs`（**8/8**）、`test_pulse_desktop_ui.cjs`、`test_pulse_flow_ui.cjs`（7/7）、`test_ignition_ui.cjs`（8/8）全绿；隔离六组 Python **`94/94 OK`**（`3.955s`）；`git diff --check` 通过；冻结模块与 `tests/test_pulse_replay_e2e.py` 哈希未变。
-- **下一步（D2）**：等待用户确认是否顺手做真机 Safari / 双屏抽检，并拍板安装 Rust/Cargo 以启动 **M6（Tauri 2 原生 macOS 封装 + 架构 ADR 闭环）**。
+- **M6 已完成**（未 commit/push，基线 `main@ae3cfd3`，详情见 [M6 交付报告](review/pulse-desktop-m6-antigravity-report.md) 与 `TRADING_SYSTEM_DESIGN.md ADR-045`）：
+  - 工具链：Homebrew `rustc 1.101.0` / `cargo 1.101.0`、`@tauri-apps/api` + `@tauri-apps/cli`。
+  - 原生壳 [pulse-desktop/src-tauri/](pulse-desktop/src-tauri/)：严格 CSP（仅 `http://127.0.0.1:*` / `http://localhost:*`，`withGlobalTauri: false`）、最小能力权限、多屏独立副屏弹窗（白名单校验 + `window_bounds.json` 位置记忆）、本地生成 `.icns` 图标。产物：`pulse-desktop/src-tauri/target/release/bundle/macos/Pulse Desktop.app`（`9.91 MiB` arm64，已 `.gitignore`）。
+  - 前端扩展：[runtime.ts](pulse-desktop/src/api/runtime.ts)（浏览器同源、Tauri 仅回环）、[PopoutShell.tsx](pulse-desktop/src/layout/PopoutShell.tsx)、[DesktopWorkspace.tsx](pulse-desktop/src/layout/DesktopWorkspace.tsx)（「预测副屏 / 大单副屏」按钮与 `1–4` / `r` / `Shift+R` / `Cmd+S` 快捷键）。
+  - 后端加固：[spx_pulse_desk.py](spx_pulse_desk.py) `_allowed_local_origin()` 严格回环 CORS（缺失 `client_address` fail-closed，拒绝外域与远端 `OPTIONS -> 403`）；`_get_workspace()` 懒初始化修复了既有 3 项 mock service 单测兼容性。
+- **全量验证（全绿）**：`cargo test` **5/5**；`tauri:build` **PASS**（`34.50s`）；`typecheck && build` **PASS**（`554ms`）；隔离全量 Python **`742/742 OK`（`skipped=3`，`23.692s`）**；`test_pulse_m5_acceptance.cjs` **7/7**（`0.00px` 对齐、`tick p95=0.10ms`）；`test_pulse_desktop_v2_e2e.cjs` **8/8**；Mock 双壳与旧 UI 全绿；**137 npm 包 + 380 Rust crates 零 AGPL/GPL-only**、**`secret_hits=0`**、`git diff --check` 通过；冻结模块哈希未变。
+- **使用方式**：先起 `python3 -B spx_pulse_desk.py --host 127.0.0.1 --port 8765`（休市加 `--no-stream --no-research-archive --no-radar`），再执行 `open "pulse-desktop/src-tauri/target/release/bundle/macos/Pulse Desktop.app"`（或继续用浏览器 `/app/` 与手机端）。
+- **下一步**：如需提交推送本次 M6 改动，或让 Codex 按 [M6 终审任务单](review/pulse-desktop-codex-m6-final-review-task.md) 做只读终审，请用户确认。
 
 ## 2026-12-26 PST · 12/28 首日验收与 TD-026
 
