@@ -1,10 +1,16 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-26 PST · TD-015 结案与研究核账（ADR-044）
+
+- `work/optimization-release` 仍为 `74bc16f`。核实旧基线后 OPT-0026 已 RETIRED，审批文件未变，双审计与 quick_check 正常。内存副本可重新排队，未改变其他任务、部署或采集配置。
+- TD-030 日报与 Lab 已按版本分 GEX A–E，等 1.2 样本验收。TD-004 `gex_entry_review.py` 历史 62 笔标准 −$3,008.80，四项过滤压力后仍负，均无充分匹配日。TD-019 `trial_audit.py` 核对 233 笔，仅 50 笔有版本且通过单笔检查。四家族 G8 均缺完整冻结记录，继续阻断晋级。
+- TD-006 四个时点均无合格平仓后 WS Bid，等待 TD-016 稳态与授权。TD-023 观察模块质量表见本地 `review/td-research-audit-2026-12-26.md`，Ignition 待第 5 日复查。12/28 验收顺序见 TODO 首页。全量 Python 704 项，702 项直接通过，macOS 隔离与回环 HTTP 两项单独通过。Pulse UI 原改动保留，Node 四项通过。
+
 ## 2026-12-26 PST · TD-005 入场质量研究已接线
 
-- ADR-043。主工作区新增 `flow_entry_quality.py`、MAIN 价差观察标签与每日 RSI 第九节。原交易规则未改。全量 695 项（694 通过，1 项 macOS 隔离单独通过），历史 1.2 / 1.3 版 A、B 与原价差报告一致。新增试验登记后 Flow 共 12 项，G8 仍未通过。
+- ADR-043。主工作区新增 `flow_entry_quality.py`、MAIN 价差观察标签与每日 RSI 第九节。原交易规则未改。全量 695 项（694 通过，1 项 macOS 隔离单独通过），历史 1.2 / 1.3 版 A、B 与原价差报告一致。后续登记以 TD-019 为准。
 - 1.2 窄价差净差 +$1,085.80，但压力净额 −$4.10。额外 +$738.20 来自剔除 4 笔过早的 Put，未证实 SPY 方向优势。见本地 `review/td-005-flow-entry-quality-2026-12-26.md`。下一步以 1.4 首批样本核对精确绑定、市场覆盖和日报第九节。盘中与日报读取主工作区，独立优化实例仍为 `74bc16f`，暂不晋级。
-- 四引擎对照范围见 README。TD-030 待评审，`s_tier_review.py` 的 GEX 前向 A 组截至 12/24 混合 16 笔无版本与 2 笔 1.1。1.2 须独立核验。
+- 四引擎对照范围见 README。TD-030 已分版，GEX 前向 A 组截至 12/24 包含 16 笔无版本与 2 笔 1.1。1.2 须独立核验。
 
 ## 2026-12-26 PST · TD-020 手工补齐 Flow 47 笔，待周一自动调度验收
 
@@ -17,17 +23,12 @@
 
 - 07:00 漏跑，09:49 在 `work/optimization-release`（基线 `6cd2f64`）补跑周评。11:16 经授权单独运行 `--scheduled --develop`。临时 launchd 作业重复唤起一次，仅多做本地检查，已注销。核对 `state/optimization/loop.sqlite3` 的 launches 当日仅 1 次，周末 1/1，全周 3/3，quick_check 正常。原调度未改，早先周报（研发前快照）和 OPT-0030 提醒均 PENDING。
 - OPT-0030（Flow）→ REVIEW。候选修正 `lab_events.py` 峰值分钟舍入误判，合成数据复现，隔离回归通过。对照原研究指纹回放 2,370 条事件、另查 SPX 37,564 个有效窗口均无变化。未批准或部署。0029（SPX）仍排队，Pulse 策略排队数为 0。
-- OPT-0025、0028 → SUPERSEDED，0027 → STALE。0026 仍为 APPROVED，核对 `OPT-0026/review.json` 仍绑定 `139ea51`。TD-015 待授权后人工结案，勿重绑。
+- OPT-0025、0028 → SUPERSEDED，0027 → STALE。0026 旧审批已由 TD-015 结案。
 
 ## 2026-12-25 PST · TD-007 被动 REST 遥测与决策包工具落地
 
 - `nightwatch_client.py` 与 `nightwatch_stream.py`（`stream_token`/`dealer_gex_live`）接入无密钥被动遥测 `logs/nightwatch_rest_telemetry.jsonl`（安全解析 `X-Quota-Remaining`/`X-Quota-Cost`，仅记无参数路径、状态码、耗时与错误码，单测自定义 `opener` 不落盘）。
 - 新增只读 `rest_quota_report.py` 分离 `[实测]`/`[估算]`/`[缺测]`，已生成基线包 `review/td-007-pro-vs-pro-plus-decision-package-2026-12-25.md`（本地忽略）。`12/28` 起累积 ADR-037+ 全日实测，于 `2027-01-15` 前重跑拍板 Pro vs Pro+。
-
-## 2026-12-25 PST · TD-015 优化闭环阻断修复（代码已修，待 `12/26` 后结案 `OPT-0026`）
-
-- `optimization_loop.py` 仅放行 `flow_book` 中带合法 `closed_at` 与非空 `exit_reason` 的 `F1_SHADOW EXPIRED_NO_QUOTE` 终态（其余非 `CLOSED` / 缺字段 / 旧表结构一律 fail-closed），并新增保留审计轨迹的 `--control retire`（`APPROVED → RETIRED`）；`junkman_web_ui.html` 补 `RETIRED` 归档标签。
-- 真实只读 `state/` 通过 `check_release_window` 校验（`72` 条均合规）；未修改实时 `loop.sqlite3`。`12/26` 周评后可人工执行 `OPT-0026` `--control retire` 解除 `repair/gex_buyer` 入队阻塞。
 
 ## 2026-12-25 PST · 第二批治理完成（TD-017，ADR-041）
 
@@ -91,11 +92,6 @@
 
 - 离线核对 `knowledge_hub/rsi_reviews/strategy_lab/2026-12-22.json`，12/18、21、22 开仓的 37 笔均有 15 分钟标的路径。12/21–22 的 GEX 和 Pulse 平仓样本中，`lab_events.post_bid` 返回 10/10 missing_bid，无法据此估计延后退出收益。
 - `state/research/index.sqlite3` 中 12/22 的 pulse_option_quote 记录 22,234,281 次 QUEUE_DROP 消息损失，不能推断实时策略漏信号率。下一步核查 `research_archive.py` 写入吞吐，优先验证持仓合约及退出后 5/15/30 分钟报价连续性，再评估是否需加订阅。
-
-## 2026-12-22 ET · OPT-0026
-
-- 已登记 APPROVED。提交 `1ad13cf` 的 `lab_events.py` 修复分位数平局，源文件指纹与审批一致。后续提交增加 `tests/test_strategy_lab.py` 回归测试，测试也计入指纹。独立服务仍在 `139ea51`，未部署。若另获上线授权，按 `1ad13cf` 核验。OPT-0027 仍待审，涉及同一问题。
-- 相关 12 项通过。全量 568 项含单独补跑的隔离测试，共 567 项通过。原基线同样在 `tests/test_research_archive_compaction.py:1255` 失败。后续核查测试写入缺口的创建时间与固定查询截止时间，保留正式回放的时间限制。
 
 # SPX 点火观察 · 2026-12-18 ET
 

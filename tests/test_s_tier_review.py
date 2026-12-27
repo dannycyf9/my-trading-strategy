@@ -1,4 +1,5 @@
 """Offline fixtures for ADR-025. No operational accounts or market calls."""
+import json
 import sqlite3
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import s_tier_review as s
+import strategy_lab
 import daily_rsi_review as daily
 
 START = datetime(2026, 12, 18, 15, tzinfo=timezone.utc)
@@ -83,9 +85,54 @@ class TierTests(unittest.TestCase):
             r = s.build_report(root, "2026-12-18", now=START + timedelta(hours=4))
             self.assertFalse(r["promotion_ready"])
             self.assertEqual(r["sections"]["GEX/历史"]["groups"]["A"]["closed_trades"],1)
+            self.assertEqual(r["sections"]["GEX/历史/unknown"], r["sections"]["GEX/历史"])
+            self.assertIn(f"{s.GEX_VERSION} 暂无合格前向样本", s.render(r))
             self.assertEqual(r["excluded"]["gex/unverified_time"],1)
             self.assertEqual(len(r["exits"]),1)
             self.assertNotIn("delta_usd", r["exits"][0]["probe"])
+
+    def test_gex_mixed_versions_reconcile_with_lab(self):
+        day = "2026-12-18"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = sqlite3.connect(root / "gex_buyer_book.sqlite3")
+            db.execute("""CREATE TABLE positions (id, status, session_date_et, ticker, initial_qty,
+              entry_option_price, exit_option_price, fees_usd, realized_pnl_usd, opened_at, closed_at,
+              is_0dte, expiration, score, structure_type, close_reason, open_quote_at, close_quote_at,
+              strategy_version)""")
+            for i, (version, score, zero, net) in enumerate([
+                    (None, 70, 0, -20), ("gex-buyer-1.1", 90, 1, 10),
+                    (s.GEX_VERSION, 90, 0, 30), (s.GEX_VERSION, 70, 0, -40)]):
+                start, end = day+"T15:00:00Z", day+"T15:05:00Z"
+                db.execute("INSERT INTO positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (i,"CLOSED",day,"META",1,10,10+(net+2)/100,2,net,start,end,
+                            zero,day if zero else "2026-12-21",score,"SHORT_GAMMA_VACUUM_SQUEEZE",
+                            "TEST",start,end,version))
+            db.commit()
+            db.close()
+            with patch.object(s, "archive_probe", return_value={"status":"MISSING"}):
+                r = s.build_report(root, day, now=START + timedelta(hours=4))
+            self.assertEqual(len(r["entries"]["GEX/前向"]), 4)
+            self.assertEqual(len(r["exits"]), 4)
+            self.assertNotIn("暂无合格前向样本", s.render(r))
+            path = root/"rsi_reviews"/"s_tier"
+            path.mkdir(parents=True)
+            (path/f"{day}.json").write_text(json.dumps(r))
+            with patch.object(strategy_lab, "render", return_value=""):
+                strategy_lab.run(root,root,day,report=dict(warnings={},engines={},events=[]))
+            lab = json.loads((path.parent/"strategy_lab"/f"{day}.web.json").read_text())
+            for version, counts, nets in [
+                    ("", [4,2,3,1,1], [-20,40,-30,30,30]),
+                    ("/unknown", [1,0,1,0,0], [-20,0,-20,0,0]),
+                    ("/gex-buyer-1.1", [1,1,0,0,0], [10,10,0,0,0]),
+                    ("/"+s.GEX_VERSION, [2,1,2,1,1], [-10,30,-10,30,30])]:
+                key = "GEX/前向"+version
+                for arm, n, net in zip("ABCDE", counts, nets):
+                    group = r["sections"][key]["groups"][arm]
+                    actual = lab["comparisons"]["s_tier/"+key][arm]
+                    self.assertEqual(actual, {k:group[k] for k in actual})
+                    self.assertEqual(actual, dict(closed_trades=n, skipped=counts[0]-n,
+                        total_net_pnl_usd=net, delta_vs_a_usd=net-nets[0], stressed_net_pnl_usd=net-10*n))
 
     def test_daily_failure_isolated(self):
         with TemporaryDirectory() as root, patch.object(s, "run", side_effect=OSError):

@@ -13,7 +13,7 @@ from pathlib import Path
 import flow_entry_review as entry
 from daily_trade_review import _atomic_write_text
 from flow_strategy import ET
-from gex_buyer_strategy import EW, compute_continuous_option_ratchet, is_index
+from gex_buyer_strategy import EW, STRATEGY_VERSION as GEX_VERSION, compute_continuous_option_ratchet, is_index
 from trade_investigation import _valid_pulse_quote
 from trade_review_data import ResearchIndexReader, parse_ts_strict
 
@@ -237,7 +237,9 @@ def buyer_rows(root, engine, day, cutoff, excluded, exits):
             if r["session_date_et"] >= FORWARD and entry._quote_flags(r, opened, closed):
                 excluded["gex/unverified_time"] += 1
                 continue
-            yield dict(**base, keep=keep, score=r["score"], zero=zero, structure=r["structure_type"])
+            version = r.get("strategy_version")
+            yield dict(**base, keep=keep, score=r["score"], zero=zero, structure=r["structure_type"],
+                       strategy_version=version if isinstance(version, str) and version.strip() else "unknown")
 
 
 def build_report(state_dir, day, *, now=None):
@@ -273,6 +275,13 @@ def build_report(state_dir, day, *, now=None):
     for key, rows in grouped.items():
         rows.sort(key=lambda r: (r["closed_at_et"], r["position_id"]))
         sections[key] = entry.compare_entries(rows, tuple(rows[0]["keep"]))
+        if key.startswith("GEX/"):
+            # Keep one entry per trade. Only the summary gets an additional version split.
+            versions = defaultdict(list)
+            for row in rows:
+                versions[row["strategy_version"]].append(row)
+            for version, subset in versions.items():
+                sections[f"{key}/{version}"] = entry.compare_entries(subset, tuple(subset[0]["keep"]))
         if key.startswith("Flow/"):
             breakdown = {}
             for structure in ("无序", "跳板", "悬崖"):
@@ -284,7 +293,7 @@ def build_report(state_dir, day, *, now=None):
                             "n": len(pnls), "losses": sum(v < 0 for v in pnls), "net_usd": round(sum(pnls), 2)}
             sections[key]["directions"] = breakdown
     return dict(date_et=day, experiment="s-tier-v1", forward_from_et=FORWARD, promotion_ready=False,
-                sections=sections, excluded=dict(excluded), entries=dict(grouped), exits=exits)
+                gex_version=GEX_VERSION, sections=sections, excluded=dict(excluded), entries=dict(grouped), exits=exits)
 
 
 def render(report, brief=False):
@@ -292,9 +301,13 @@ def render(report, brief=False):
         f"RSI S 级研究 · {report['date_et']} ET · 仅本地观察",
         "",
         "A 保留原样。GEX B 要求评分 ≥80，C 跳过个股 0DTE 真空挤压，D 同时满足 B/C，E 要求评分 ≥80 且非当日到期。",
+        "GEX 分期总计仅供对账，版本分别比较，unknown 为版本缺失。金额沿用原账费用。",
         "Flow B 跳过无序 Call，C 跳过无序 Put，D 跳过全部无序。按版本分组，未知结构排除。",
         f"自 {FORWARD} 开仓起单列前向。只对已实现交易做删选，不模拟补位。金额 USD，压力每张另扣 $10。",
     ]
+    version = report.get("gex_version")
+    if version and f"GEX/前向/{version}" not in report["sections"]:
+        lines.append(f"GEX {version} 暂无合格前向样本。")
     for key, sec in sorted(report["sections"].items()):
         lines += ["", f"### {key} · {sec['paired_days']} 个配对日", "", *entry.entry_table(sec)]
         if "directions" in sec:

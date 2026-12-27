@@ -316,7 +316,8 @@ def run(state_dir, hub_dir, day, *, report=None):
             src = json.loads((base/name/f"{day}.json").read_text())
             for section, data in src["sections"].items():
                 report["comparisons"][name+"/"+section] = {
-                    arm:{k:m.get(k) for k in ("closed_trades","delta_vs_a_usd","stressed_net_pnl_usd")}
+                    arm:{k:m.get(k) for k in ("closed_trades","skipped","total_net_pnl_usd",
+                                               "delta_vs_a_usd","stressed_net_pnl_usd")}
                     for arm,m in data["groups"].items()}
         except (OSError,ValueError,KeyError,TypeError,AttributeError):
             report["warnings"][name+" 对照不完整"] = 1

@@ -41,7 +41,7 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
 | 引擎 | 盘中额外模拟 | 每日 RSI 的规则对照 |
 |---|---|---|
 | Flow | `F1_SHADOW` 单列因满仓或同标的同向已有仓而拒绝的信号 | MAIN 按时段、到期日、结构、价差、Contour 和 Put 入场前 SPY 走势等分别回放 |
-| GEX Buyer | 无额外账本 | A–E 入场筛选与初始止损退出回放。入场按历史、前向分期，尚未按版本拆分（TD-030） |
+| GEX Buyer | 无额外账本 | A–E 入场筛选与初始止损退出回放。入场按历史、前向分期并按版本拆分，缺失版本单列（TD-030） |
 | Pulse T3 | 无额外账本 | 保留逐笔移动锁利退出检查，新策略开发暂停（TD-014） |
 | SPX Vertical | 无额外账本 | 暂无每日入场或退出规则配对，强平时间研究仅检查数据覆盖 |
 
@@ -439,7 +439,8 @@ python3 -B -m unittest tests.test_flow_entry_review tests.test_daily_rsi_review
 
 默认随每日 RSI 本地复盘运行。单独执行 `python3 -B s_tier_review.py --date 2026-12-17` 可复核指定日期。可指定 `--state-dir` 和 `--hub-dir`。结果位于 `knowledge_hub/rsi_reviews/s_tier/YYYY-MM-DD.{md,json}`。不新增网络请求、定时器、订单或 Discord 通知。运行 `python3 -B -m unittest tests.test_s_tier_review tests.test_flow_entry_review tests.test_daily_rsi_review` 验证。
 
-- GEX 比较评分 ≥80、过滤个股 0DTE 真空挤压、两项合并、评分 ≥80 且 1DTE+。Flow 按入场 GEX 结构与 Call/Put 拆分，独立比较跳过无序 Call、无序 Put 和两者。统计包含盈利单，未知结构排除。A–D 标签仅在各自实验内有效。累计结果按 2026-12-18 ET 开仓界线区分历史与前向，Flow 另按版本分组。只做成交过滤，不模拟补位。
+- GEX 比较评分 ≥80、过滤个股 0DTE 真空挤压、两项合并、评分 ≥80 且 1DTE+。Flow 按入场 GEX 结构与 Call/Put 拆分，独立比较跳过无序 Call、无序 Put 和两者。统计包含盈利单，未知结构排除。A–D 标签仅在各自实验内有效。累计结果按 2026-12-18 ET 开仓界线区分历史与前向，GEX 与 Flow 均按版本分组。GEX 原总计仅供对账，缺版本单列 unknown，原始 entries 仍只保存一份。日报与 Lab 的 comparisons 按相同分组保留笔数、跳过、原账净额、相对 A 净差和压力净额。只做成交过滤，不模拟补位。
+- TD-004 全账归因可运行 `python3 -B gex_entry_review.py --date 2026-12-24`。按同日同标的同向首笔或再入、10:30 ET 前后、1–3 或更多张、评分 80 分层，输出分版本交叉表和同风险匹配诊断。使用 Lab 标准费用，压力每张另扣 $10。与有报价时间门槛的 S 级日报分开。遇未结、跨日、分批或无法核对合约的路径中止。未重放资金约束，不代表新版收益。
 - 退出检查仅覆盖指定平仓日。Pulse 以可见 Bid 重建连续移动锁利线，GEX 观察首次跌到初始止损线。须在原退出前收到触发后新生成的合格双边报价，按下一 Bid 扣原费用。GEX 使用既有轮询数据，下一报价可能已相隔一分钟以上。单列线差和间隔，不推断必然成交或可节省金额。报价修订、断档、超时及不完整路径不评分。同源时刻相同价去重，Pulse 修订路径仅另列首版触发诊断。缺归档仍可做账本统计。
 - 实验仅用于本地研究，不能改变 MAIN、锁利线、止损确认次数或自动晋级。真实变更仍需独立验证资金路径与成本后样本外表现。
 
@@ -542,6 +543,7 @@ python3 -B -m unittest tests.test_strategy_lab tests.test_strategy_eval_gate
 - 5/15/30/60 分钟标的收益、最大有利/不利波动与峰值时间详见逐事件 JSON。15 分钟为主，按日等权；同日同半小时不重叠对照抽样 500 次，30/60 分钟仅描述。退出后标的 15 分钟走势、报告日 Pulse/GEX 退出后 5 分钟附近 Bid 仅作观察。缺完整合约链和资金路径时不提供随机期权收益。SPX 三种强平时刻只估索引缺口，不回补、不计算假设成交。
 - 计算分位数时，事件和对照的收益都按基点保留四位小数，平局计半票。所有对照收益都与事件相同时，分位数为 50%。对照均值和超额收益仍使用未取整的对照样本计算。
 - 成本情景与组合风险定义见 ADR-028。组合只覆盖可核验已平仓区间，不能代替实时敞口或净 Delta。历史 A/B、S 级、O2、ICT 统计不改变交易规则。
+- TD-019 用 `python3 -B trial_audit.py --date 2026-12-24` 核对当前试验登记、冻结参数集和截至指定交易日收盘的分版本单笔证据。价差、结构、评分和 0DTE 的字段可用数独立统计，不代表原始决策已绑定。仅输出汇总 JSON。两个核账命令均支持 `--state-dir`，只读本地资料。运行 `python3 -B -m unittest tests.test_research_audit tests.test_s_tier_review tests.test_strategy_lab` 验证。
 - strategy_trials.json 按引擎登记已查看结果的变体。--trials 只能提高默认值和登记数的较大者。历史未补齐、缺版本或参数指纹均阻断晋级。单账本用 --oos 提供 folds，主账本及样本外各需至少 60 个交易日，至少三段各 10 日，逐笔与冻结版本、参数和原账本核对。不得给旧记录事后补造出处。
 
 ### Pulse 观察台 · SPX 路径预测推送
