@@ -20,7 +20,23 @@ import {
   type Timeframe,
 } from '../types/pulse';
 
-export const PULSE_TICKERS = ['SPX', 'SPY', 'QQQ', 'IWM', 'NVDA'] as const;
+export const PULSE_TICKERS = [
+  'SPX',
+  'SPY',
+  'QQQ',
+  'IWM',
+  'NVDA',
+  'TSLA',
+  'AAPL',
+  'MSFT',
+  'META',
+  'AMD',
+  'GOOGL',
+  'AMZN',
+  'MU',
+  'SNDK',
+] as const;
+export const TICKER_PATTERN = /^[A-Z]{1,6}$/;
 export const PULSE_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1d'];
 
 const TOOL_BUTTONS: Array<{ id: ActiveTool; label: string; title: string }> = [
@@ -93,6 +109,8 @@ export function ChartWorkspacePane({
   const [invalidateToken, setInvalidateToken] = useState(0);
   const [radarMode, setRadarMode] = useState<'fixed' | 'rolling' | 'manual'>('fixed');
   const [radarCursorTime, setRadarCursorTime] = useState<number | null>(null);
+  const [tickerQuery, setTickerQuery] = useState('');
+  const [tickerInvalid, setTickerInvalid] = useState(false);
 
   const dragStateRef = useRef<{ id: string; handleIndex: number } | null>(null);
   const draftStartRef = useRef<DrawingPoint | null>(null);
@@ -121,6 +139,34 @@ export function ChartWorkspacePane({
   }, [ensurePane, paneId, initialTicker, resolvedInitialDate, initialTf, globalAsOf]);
 
   const pane = panesById[paneId];
+
+  const availableTickers = Array.from(
+    new Set([
+      ...(pane?.data?.watchlist ?? []),
+      ...PULSE_TICKERS,
+      ...(pane?.ticker ? [pane.ticker] : []),
+    ])
+  );
+
+  const submitTickerSearch = useCallback(
+    (rawValue: string) => {
+      const normalized = rawValue.trim().toUpperCase();
+      if (!normalized) {
+        setTickerInvalid(false);
+        return;
+      }
+      if (!TICKER_PATTERN.test(normalized)) {
+        setTickerInvalid(true);
+        return;
+      }
+      setTickerInvalid(false);
+      setTickerQuery('');
+      if (normalized !== pane?.ticker) {
+        setPaneContext(paneId, { ticker: normalized });
+      }
+    },
+    [pane?.ticker, paneId, setPaneContext]
+  );
 
   // Sync unified workspace replay cutoff into this pane
   useEffect(() => {
@@ -419,12 +465,55 @@ export function ChartWorkspacePane({
               value={pane.ticker}
               onChange={(e) => setPaneContext(paneId, { ticker: e.target.value })}
             >
-              {PULSE_TICKERS.map((tk) => (
+              {availableTickers.map((tk) => (
                 <option key={tk} value={tk}>
                   {tk}
                 </option>
               ))}
             </select>
+            <form
+              className="pd-ticker-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitTickerSearch(tickerQuery);
+              }}
+            >
+              <input
+                type="text"
+                className={`pd-ticker-search${tickerInvalid ? ' is-invalid' : ''}`}
+                list={`ticker-list-${paneId}`}
+                placeholder="搜代码…"
+                aria-label="搜索标的"
+                data-testid="ticker-search-input"
+                maxLength={8}
+                autoComplete="off"
+                spellCheck={false}
+                value={tickerQuery}
+                onChange={(e) => {
+                  const next = e.target.value.toUpperCase();
+                  setTickerQuery(next);
+                  if (tickerInvalid) setTickerInvalid(false);
+                  if (availableTickers.includes(next) && TICKER_PATTERN.test(next) && next !== pane.ticker) {
+                    const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+                    if (!inputType || inputType === 'insertReplacementText') {
+                      submitTickerSearch(next);
+                    }
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setTickerQuery('');
+                    setTickerInvalid(false);
+                    (e.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
+              />
+              <datalist id={`ticker-list-${paneId}`}>
+                {availableTickers.map((tk) => (
+                  <option key={tk} value={tk} />
+                ))}
+              </datalist>
+            </form>
             <span className="pd-pane-spot">
               {pane.data?.spot != null ? pane.data.spot.toFixed(2) : '--'}
             </span>

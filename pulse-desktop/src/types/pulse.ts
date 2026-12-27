@@ -474,12 +474,16 @@ export interface ForecastV2Path {
   id: 'UP' | 'RANGE' | 'DOWN' | string;
   weight: number;
   targets: Array<number | null>;
+  band_low?: Array<number | null>;
+  band_high?: Array<number | null>;
 }
 
 export interface ForecastV2Frame {
   date?: string;
   anchor_hm: string;
   anchor_et?: string;
+  horizon_end_et?: string;
+  horizon_steps?: number[];
   issued?: string | null;
   status?: string;
   price: number | null;

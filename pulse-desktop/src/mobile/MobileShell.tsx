@@ -5,6 +5,7 @@ import {
   ChartWorkspacePane,
   PULSE_TICKERS,
   PULSE_TIMEFRAMES,
+  TICKER_PATTERN,
 } from '../panels/ChartWorkspacePane';
 import { FlowOverviewPanel } from '../panels/FlowOverviewPanel';
 import { SpxForecastPanel } from '../panels/SpxForecastPanel';
@@ -23,6 +24,8 @@ export interface MobileShellProps {
 export function MobileShell({ onSwitchView }: MobileShellProps = {}) {
   const [tab, setTab] = useState<MobileTab>('chart');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [tickerQuery, setTickerQuery] = useState('');
+  const [tickerInvalid, setTickerInvalid] = useState(false);
 
   const capabilities = usePulseStore((s) => s.capabilities);
   const pane = usePulseStore((s) => s.panesById[MOBILE_PANE_ID]);
@@ -62,6 +65,25 @@ export function MobileShell({ onSwitchView }: MobileShellProps = {}) {
   }, [setPaneContext]);
 
   const ticker = pane?.ticker ?? 'SPX';
+  const availableTickers = Array.from(
+    new Set([...(pane?.data?.watchlist ?? []), ...PULSE_TICKERS, ticker])
+  );
+  const submitTickerSearch = (rawValue: string) => {
+    const normalized = rawValue.trim().toUpperCase();
+    if (!normalized) {
+      setTickerInvalid(false);
+      return;
+    }
+    if (!TICKER_PATTERN.test(normalized)) {
+      setTickerInvalid(true);
+      return;
+    }
+    setTickerInvalid(false);
+    setTickerQuery('');
+    if (normalized !== ticker) {
+      setPaneContext(MOBILE_PANE_ID, { ticker: normalized });
+    }
+  };
   const date = pane?.date ?? '';
   const tf: Timeframe = pane?.tf ?? '1m';
   const spot = pane?.data?.spot ?? null;
@@ -100,12 +122,48 @@ export function MobileShell({ onSwitchView }: MobileShellProps = {}) {
               value={ticker}
               onChange={(e) => setPaneContext(MOBILE_PANE_ID, { ticker: e.target.value })}
             >
-              {PULSE_TICKERS.map((tk) => (
+              {availableTickers.map((tk) => (
                 <option key={tk} value={tk}>
                   {tk}
                 </option>
               ))}
             </select>
+            <form
+              className="pd-ticker-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitTickerSearch(tickerQuery);
+              }}
+            >
+              <input
+                type="text"
+                className={`mob-ticker-search${tickerInvalid ? ' is-invalid' : ''}`}
+                list="mob-ticker-list"
+                placeholder="搜代码"
+                aria-label="搜索标的"
+                data-testid="mobile-ticker-search-input"
+                maxLength={8}
+                autoComplete="off"
+                spellCheck={false}
+                value={tickerQuery}
+                onChange={(e) => {
+                  const next = e.target.value.toUpperCase();
+                  setTickerQuery(next);
+                  if (tickerInvalid) setTickerInvalid(false);
+                  if (availableTickers.includes(next) && TICKER_PATTERN.test(next) && next !== ticker) {
+                    const inputType = (e.nativeEvent as InputEvent | undefined)?.inputType;
+                    if (!inputType || inputType === 'insertReplacementText') {
+                      submitTickerSearch(next);
+                    }
+                  }
+                }}
+              />
+              <datalist id="mob-ticker-list">
+                {availableTickers.map((tk) => (
+                  <option key={tk} value={tk} />
+                ))}
+              </datalist>
+            </form>
             <span className="mob-spot">{spot != null ? spot.toFixed(2) : '--'}</span>
           </div>
           <div className="mob-head-right">
