@@ -469,27 +469,42 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
 
     // Markers (v5 API)
     const nextMarkers: SeriesMarker<Time>[] = [];
-    if (data && tf !== '1d' && overlayOpts.showPulseMarkers) {
-      const step = tf === '15m' ? 900 : tf === '5m' ? 300 : 60;
-      const ignList = overlayOpts.showIgnition ? (data.ignitions ?? null) : null;
-      for (const m of data.pulse_markers ?? []) {
-        if (
-          ignList &&
-          m.state === 'TREND_IGNITION' &&
-          ignList.some((e) => e.ts_ms === m.ts_ms && (Number(e.level) || 0) >= 2)
-        ) {
-          continue;
+    if (data && tf !== '1d') {
+      const markerStep = tf === '15m' ? 900 : tf === '5m' ? 300 : 60;
+      if (overlayOpts.showPulseMarkers) {
+        const ignList = overlayOpts.showIgnition ? (data.ignitions ?? null) : null;
+        for (const m of data.pulse_markers ?? []) {
+          if (
+            ignList &&
+            m.state === 'TREND_IGNITION' &&
+            ignList.some((e) => e.ts_ms === m.ts_ms && (Number(e.level) || 0) >= 2)
+          ) {
+            continue;
+          }
+          const rawSec = Math.floor(m.ts_ms / 1000);
+          const bt = rawSec - (rawSec % markerStep);
+          const bull = m.direction === 'BULL';
+          nextMarkers.push({
+            time: bt as Time,
+            position: bull ? 'belowBar' : 'aboveBar',
+            color: bull ? '#10b981' : '#ef4444',
+            shape: bull ? 'arrowUp' : 'arrowDown',
+            text: overlayOpts.showText ? m.label : '',
+          });
         }
-        const rawSec = Math.floor(m.ts_ms / 1000);
-        const bt = rawSec - (rawSec % step);
-        const bull = m.direction === 'BULL';
-        nextMarkers.push({
-          time: bt as Time,
-          position: bull ? 'belowBar' : 'aboveBar',
-          color: bull ? '#10b981' : '#ef4444',
-          shape: bull ? 'arrowUp' : 'arrowDown',
-          text: overlayOpts.showText ? m.label : '',
-        });
+      }
+      if (overlayOpts.showIct) {
+        for (const sw of data.ict?.sweeps ?? []) {
+          const isBull = sw.kind === 'SSL_SWEEP';
+          nextMarkers.push({
+            time: (sw.time - (sw.time % markerStep)) as Time,
+            position: isBull ? 'belowBar' : 'aboveBar',
+            color: '#a78bfa',
+            shape: 'circle',
+            text: overlayOpts.showText ? sw.label : '',
+            size: 1,
+          });
+        }
       }
       nextMarkers.sort((a, b) => Number(a.time) - Number(b.time));
     }
@@ -511,6 +526,11 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
         addLine(gs?.gamma_flip_usd, 'Flip', '#f59e0b', 1, LineStyle.Dashed);
         addLine(gs?.call_wall_strike_usd, 'CW', '#ef4444', 1, LineStyle.Dashed);
         addLine(gs?.put_wall_strike_usd, 'PW', '#10b981', 1, LineStyle.Dashed);
+      }
+      if (overlayOpts.showIct && data.ict) {
+        addLine(data.ict.ibh, 'IBH', '#60a5fa', 1, LineStyle.Dotted);
+        addLine(data.ict.ibl, 'IBL', '#60a5fa', 1, LineStyle.Dotted);
+        addLine(data.ict.gap_mid, '开盘缺口中轴', '#c084fc', 1, LineStyle.Dashed);
       }
       if (overlayOpts.showOr30) {
         const refs = data.intraday_refs;

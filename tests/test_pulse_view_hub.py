@@ -514,6 +514,110 @@ class HubTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertNotIn("Access-Control-Allow-Origin", hdrs)
 
+    def test_tailscale_proxy_headers_force_remote_readonly_and_remote_v2_only(self):
+        def call_with(handler_cls, path, method="GET", address=LOCAL, headers=None, body=b""):
+            h = object.__new__(handler_cls)
+            h.path, h.client_address = path, (address, 42)
+            h.headers = {"Content-Length": str(len(body)), **(headers or {})}
+            h.rfile, h.wfile = io.BytesIO(body), io.BytesIO()
+            sent_headers = {}
+            h.send_response = Mock()
+            h.send_header = lambda k, v: sent_headers.__setitem__(k, v)
+            h.end_headers = Mock()
+            getattr(h, "do_" + method)()
+            raw = h.wfile.getvalue()
+            payload = json.loads(raw.decode("utf-8")) if raw else None
+            return h.send_response.call_args.args[0], sent_headers, payload
+
+        # Direct loopback (no proxy headers) stays desktop_local
+        code, _, caps = call_with(self.handler, "/api/v2/capabilities")
+        self.assertEqual(code, 200)
+        self.assertEqual(caps["device_scope"], "desktop_local")
+        self.assertTrue(caps["can_write_drawings"])
+
+        code, _, _ = call_with(self.handler, "/api/state")
+        self.assertEqual(code, 200)
+
+        code, _, _ = call_with(
+            self.handler,
+            "/api/v2/drawings",
+            "PUT",
+            body=json.dumps(dict(id="local1", ticker="SPX", kind="ray", payload={})).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+
+        # Loopback WITH Tailscale / non-loopback proxy headers forces remote_readonly and denies CORS
+        for proxy_hdrs in (
+            {"Tailscale-User-Login": "friend@example.com"},
+            {"Tailscale-User-Name": "Friend"},
+            {"X-Forwarded-For": "100.89.235.124, 127.0.0.1"},
+            {"X-Real-IP": "100.89.235.124"},
+        ):
+            code, _, caps = call_with(self.handler, "/api/v2/capabilities", headers=proxy_hdrs)
+            self.assertEqual(code, 200)
+            self.assertEqual(caps["device_scope"], "remote_readonly")
+            self.assertFalse(caps["can_write_drawings"])
+            self.assertFalse(caps["can_write_workspaces"])
+
+            code, _, err = call_with(
+                self.handler,
+                "/api/v2/drawings",
+                "PUT",
+                headers=proxy_hdrs,
+                body=json.dumps(dict(id="p1", ticker="SPX", kind="ray", payload={})).encode("utf-8"),
+            )
+            self.assertEqual(code, 403)
+            self.assertEqual(err["code"], "READ_ONLY")
+
+            code, hdrs, _ = call_with(
+                self.handler,
+                "/api/v2/drawings",
+                "OPTIONS",
+                headers={**proxy_hdrs, "Origin": "tauri://localhost"},
+            )
+            self.assertEqual(code, 403)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+
+        # With remote_v2_only=True, legacy / REST-spending routes are blocked for remote/proxied peers
+        locked_handler = desk.make_http_handler(self.s, remote_v2_only=True)
+        proxy_hdr = {"Tailscale-User-Login": "friend@example.com"}
+
+        # Even bare loopback X-Forwarded-For is treated as proxied when remote_v2_only=True
+        code, _, caps = call_with(locked_handler, "/api/v2/capabilities", headers={"X-Forwarded-For": "127.0.0.1"})
+        self.assertEqual(code, 200)
+        self.assertEqual(caps["device_scope"], "remote_readonly")
+
+        # Root redirects to /app/
+        code, hdrs, _ = call_with(locked_handler, "/", headers=proxy_hdr)
+        self.assertEqual(code, 302)
+        self.assertEqual(hdrs.get("Location"), "/app/")
+
+        # Allowed read-only endpoints still work
+        code, _, caps = call_with(locked_handler, "/api/v2/capabilities", headers=proxy_hdr)
+        self.assertEqual(code, 200)
+        self.assertEqual(caps["device_scope"], "remote_readonly")
+
+        code, _, _ = call_with(locked_handler, f"/api/radar?date={DAY}", headers=proxy_hdr)
+        self.assertNotEqual(code, 403)
+
+        # Legacy GET and all POST endpoints are denied with 403 REMOTE_V2_ONLY
+        for path in ("/api/volatility", "/api/heatmap", "/api/state", "/forecast"):
+            code, _, err = call_with(locked_handler, path, headers=proxy_hdr)
+            self.assertEqual(code, 403, path)
+            self.assertEqual(err["code"], "REMOTE_V2_ONLY")
+
+        for path in ("/api/context", "/api/demo/replay"):
+            code, _, err = call_with(locked_handler, path, "POST", headers=proxy_hdr, body=b"{}")
+            self.assertEqual(code, 403, path)
+            self.assertEqual(err["code"], "REMOTE_V2_ONLY")
+
+        # Direct local client still has full access even when remote_v2_only=True
+        code, _, caps = call_with(locked_handler, "/api/v2/capabilities")
+        self.assertEqual(code, 200)
+        self.assertEqual(caps["device_scope"], "desktop_local")
+        code, _, _ = call_with(locked_handler, "/api/state")
+        self.assertEqual(code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

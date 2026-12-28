@@ -651,6 +651,9 @@ class PulseDeskService:
         self._forecast_gex_ring: deque[tuple[datetime, datetime, dict[str, Any]]] = deque(maxlen=96)
         self._forecast_v2_captured: set[tuple[str, str]] = set()
         self._archived_morning_5m_cache: dict[str, dict[int, dict[str, Any]]] = {}
+        self._afternoon_5m_repair_cache: dict[str, dict[int, dict[str, Any]]] = {}
+        self._afternoon_5m_repair_last_fetch: float = 0.0
+        self._afternoon_5m_repair_calls: dict[str, int] = {}
 
         self.quotes_by_symbol: dict[str, dict[str, Any]] = {}
         self._flow_heads: dict[str, tuple] = {}
@@ -4249,6 +4252,53 @@ class PulseDeskService:
         self._archived_morning_5m_cache = {ds: out}
         return out
 
+    def _load_causal_rest_5m_repair(
+        self,
+        ds: str,
+        now_dt: datetime,
+        needed_start_sec: int,
+    ) -> tuple[dict[int, dict[str, Any]], datetime | None]:
+        """Low-frequency strictly causal REST fallback to patch missing completed 5m SPX buckets."""
+        cached = self._afternoon_5m_repair_cache.get(ds, {})
+        if needed_start_sec in cached:
+            return cached, None
+        if self.client is None or getattr(self, "offline_mode", False) or self.mode != "LIVE":
+            return cached, None
+        mono_now = time.monotonic()
+        if self._afternoon_5m_repair_last_fetch > 0.0 and (mono_now - self._afternoon_5m_repair_last_fetch) < 60.0:
+            return cached, None
+        calls = self._afternoon_5m_repair_calls.get(ds, 0)
+        if calls >= 10:
+            return cached, None
+        self._afternoon_5m_repair_last_fetch = mono_now
+        self._afternoon_5m_repair_calls[ds] = calls + 1
+        try:
+            raw = self.client.spx_five_minute_bars(ds)
+            import market_monitor as mm
+            normalized = mm.normalize_bars(raw, now_dt)
+        except Exception:
+            return cached, None
+        updated = dict(cached)
+        for b in normalized:
+            try:
+                end_dt = spx_forecast_v2.ts(b["end_at"]).astimezone(ET)
+                if end_dt.date().isoformat() != ds or end_dt > now_dt:
+                    continue
+                start_sec = int(end_dt.timestamp()) - 300
+                updated[start_sec] = {
+                    "ticker": "SPX",
+                    "end_at": end_dt.isoformat(),
+                    "open": float(b["open"]),
+                    "high": float(b["high"]),
+                    "low": float(b["low"]),
+                    "close": float(b["close"]),
+                }
+            except Exception:
+                continue
+        self._afternoon_5m_repair_cache[ds] = updated
+        fetch_dt = self.now_fn() if self.now_fn is not None else datetime.now(timezone.utc)
+        return updated, fetch_dt
+
     def _maybe_capture_afternoon_forecast_v2(self, now_dt: datetime) -> None:
         """Passively archive completed afternoon V2 rolling frames from live Pulse SPX bars & GEX."""
         if self.archive_tap is None or self.mode != "LIVE":
@@ -4283,6 +4333,8 @@ class PulseDeskService:
                     grouped.setdefault(t_sec - (t_sec % 300), []).append(b)
             morning_fallback: dict[int, dict[str, Any]] | None = None
             bars_5m: list[dict[str, Any]] = []
+            _, cur_recv, cur_body = ring[-1]
+            latest_bars_recv = max(anchor_et, cur_recv)
             for start_sec in range(open_sec, anchor_sec, 300):
                 grp = sorted(grouped.get(start_sec, []), key=lambda item: int(item["time"]))
                 if len(grp) == 5 and [int(item["time"]) for item in grp] == [start_sec + 60 * m for m in range(5)]:
@@ -4300,10 +4352,14 @@ class PulseDeskService:
                         morning_fallback = self._load_causal_archived_morning_5m(ds, now_dt)
                     fb_bar = morning_fallback.get(start_sec)
                     if fb_bar is None:
+                        rest_fallback, fetch_dt = self._load_causal_rest_5m_repair(ds, now_dt, start_sec)
+                        if fetch_dt is not None:
+                            latest_bars_recv = max(latest_bars_recv, fetch_dt)
+                        fb_bar = rest_fallback.get(start_sec)
+                    if fb_bar is None:
                         return
                     bars_5m.append(fb_bar)
 
-            _, cur_recv, cur_body = ring[-1]
             old_snap = None
             target_old = anchor_et - timedelta(minutes=30)
             for _, _, snap_body in ring:
@@ -4322,7 +4378,7 @@ class PulseDeskService:
                 cur_body,
                 anchor_et=anchor_et,
                 snapshot_received=max(anchor_et, cur_recv),
-                bars_received=max(anchor_et, cur_recv),
+                bars_received=latest_bars_recv,
                 clock=self.now_fn or (lambda: datetime.now(timezone.utc)),
                 horizon_end_et=close_dt,
                 gex_source="pulse_gex_live",
@@ -4395,7 +4451,12 @@ class PulseDeskService:
                     self._sse_clients.remove(q)
 
 
-def make_http_handler(service: PulseDeskService, *, capability_policy=capabilities) -> type[BaseHTTPRequestHandler]:
+def make_http_handler(
+    service: PulseDeskService,
+    *,
+    capability_policy=capabilities,
+    remote_v2_only: bool = False,
+) -> type[BaseHTTPRequestHandler]:
     hub = PulseViewHub(service)
     workspace_holder: list[PulseDrawingsStore] = []
 
@@ -4413,9 +4474,48 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return  # silence noisy HTTP access logs
 
-        def _allowed_local_origin(self) -> str | None:
+        def _effective_client_address(self) -> str:
             addr = getattr(self, "client_address", None)
-            if not addr or addr[0] not in ("127.0.0.1", "::1"):
+            raw = addr[0] if addr else ""
+            if raw in ("127.0.0.1", "::1"):
+                hdrs = getattr(self, "headers", None)
+                if hdrs:
+                    for key in ("Tailscale-User-Login", "Tailscale-User-Name", "Forwarded", "X-Real-IP", "X-Forwarded-For"):
+                        raw_val = hdrs.get(key)
+                        if not isinstance(raw_val, str):
+                            continue
+                        val = raw_val.strip()
+                        if not val:
+                            continue
+                        if key == "X-Forwarded-For":
+                            for part in val.split(","):
+                                ip = part.strip()
+                                if ip and ip not in ("127.0.0.1", "::1"):
+                                    return ip
+                            if remote_v2_only:
+                                return "tailscale_proxy"
+                            continue
+                        if key == "X-Real-IP":
+                            if val not in ("127.0.0.1", "::1"):
+                                return val
+                            if remote_v2_only:
+                                return "tailscale_proxy"
+                            continue
+                        return "tailscale_proxy"
+            return raw
+
+        def _is_remote_client(self) -> bool:
+            return self._effective_client_address() not in ("127.0.0.1", "::1")
+
+        def _send_redirect(self, location: str) -> None:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _allowed_local_origin(self) -> str | None:
+            if self._effective_client_address() not in ("127.0.0.1", "::1"):
                 return None
             hdrs = getattr(self, "headers", None)
             if not hdrs:
@@ -4505,7 +4605,7 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
 
         def _v2(self, parsed, method):
             name = parsed.path.removeprefix("/api/v2/")
-            caps = capability_policy(self.client_address[0])
+            caps = capability_policy(self._effective_client_address())
             if method != "GET":
                 # Close only when rejecting a request with an unconsumed body.
                 self._v2_unread_body = (self.headers.get("Content-Length", "0") != "0"
@@ -4599,6 +4699,19 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if remote_v2_only and self._is_remote_client():
+                if parsed.path in ("/", "/index.html", "/app"):
+                    return self._send_redirect("/app/")
+                if not (
+                    parsed.path.startswith("/app/")
+                    or parsed.path.startswith("/api/v2/")
+                    or parsed.path in ("/api/forecast/v2", "/api/radar")
+                ):
+                    return self._v2_error(
+                        403,
+                        "REMOTE_V2_ONLY",
+                        "Remote access is restricted to read-only /app/ and /api/v2/*",
+                    )
             if parsed.path.startswith("/api/v2/"):
                 return self._v2(parsed, "GET")
             if parsed.path.startswith("/app/"):
@@ -4794,6 +4907,16 @@ def make_http_handler(service: PulseDeskService, *, capability_policy=capabiliti
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if remote_v2_only and self._is_remote_client():
+                self._v2_unread_body = (
+                    self.headers.get("Content-Length", "0") != "0"
+                    or bool(self.headers.get("Transfer-Encoding"))
+                )
+                return self._v2_error(
+                    403,
+                    "REMOTE_V2_ONLY",
+                    "Remote write and legacy POST endpoints are disabled",
+                )
             if parsed.path == "/api/demo/replay":
                 state = service.run_demo_replay()
                 self._send_json(HTTPStatus.OK, {"ok": True, "mode": state["mode"], "markers": len(state["pulse_markers"]), "micro_signals": len(state["micro"]["signals"])})
@@ -4868,6 +4991,7 @@ def main() -> int:
     parser.add_argument("--tail-observer-db", default=str(ra.DEFAULT_RESEARCH_DIR / "spx_tail_observer.sqlite3"), help="Isolated SQLite path for --tail-observe")
     parser.add_argument("--tail-discord", action="store_true", help="Enable strict Discord `tail` channel delivery for tail observer cards (default OFF)")
     parser.add_argument("--tail-discord-reversals", action="store_true", help="Include Section 7.1 A/V reversal observation cards on `tail` channel (default OFF)")
+    parser.add_argument("--remote-v2-only", action="store_true", help="Restrict remote/proxied clients to read-only /app/, /api/v2/*, /api/forecast/v2, and /api/radar")
     args = parser.parse_args()
 
     if args.auto_exit_close:
@@ -5086,7 +5210,7 @@ def main() -> int:
         t_gex = threading.Thread(target=_bg_gex_loop, name="pulse-30s-gex", daemon=True)
         t_gex.start()
 
-    server = ThreadingHTTPServer((args.host, args.port), make_http_handler(service))
+    server = ThreadingHTTPServer((args.host, args.port), make_http_handler(service, remote_v2_only=args.remote_v2_only))
     server_box.append(server)
 
     def _shutdown(*_a: Any) -> None:

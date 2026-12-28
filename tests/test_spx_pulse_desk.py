@@ -1036,6 +1036,115 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 service.store.close()
 
+    def test_afternoon_forecast_v2_repairs_single_missing_1m_bar_and_caches_repair(self) -> None:
+        import spx_pulse_desk as desk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "spx_pulse_desk.sqlite3"
+            arch_dir = root / "research"
+            ds = "2026-12-16"
+            open_dt = datetime(2026, 12, 16, 9, 30, tzinfo=desk.ET)
+            anchor_1335 = datetime(2026, 12, 16, 13, 35, tzinfo=desk.ET)
+            anchor_1340 = datetime(2026, 12, 16, 13, 40, tzinfo=desk.ET)
+            now_box = {"dt": (anchor_1335 + timedelta(seconds=5)).astimezone(timezone.utc)}
+
+            captured_records = []
+
+            class _FakeTap:
+                def tap_record(self, **kwargs):
+                    captured_records.append(kwargs)
+                    return True
+
+            class _FakeClient:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def spx_five_minute_bars(self, session_date_et: str) -> dict:
+                    self.calls += 1
+                    raw_bars = []
+                    for m in range(250):  # 09:30..13:39 ET
+                        t_et = open_dt + timedelta(minutes=m)
+                        px = 6900.0 + m * 0.1
+                        raw_bars.append({
+                            "bar_at": t_et.astimezone(timezone.utc).isoformat(),
+                            "open_usd": px - 0.1,
+                            "high_usd": px + 0.5,
+                            "low_usd": px - 0.4,
+                            "close_usd": px,
+                        })
+                    return {"data": {"interval": "1m", "bars": raw_bars}}
+
+            service = PulseDeskService(db_path=db_path, now_fn=lambda: now_box["dt"], archive_tap=_FakeTap())
+            service.forecast_root = arch_dir
+            service.session_date_et = ds
+            try:
+                # 09:30..13:39 ET minus 13:31 ET (minute 241), reproducing the exact 13:30-13:35 gap
+                bars_1m = []
+                for m in range(250):
+                    if m == 241:
+                        continue
+                    t_et = open_dt + timedelta(minutes=m)
+                    px = 6900.0 + m * 0.1
+                    bars_1m.append({
+                        "time": int(t_et.timestamp()),
+                        "open": px - 0.1,
+                        "high": px + 0.5,
+                        "low": px - 0.4,
+                        "close": px,
+                        "volume": 50.0,
+                    })
+                service.bars_1m = bars_1m
+                gex_snap_1335 = {
+                    "data": {
+                        "ticker": "SPX",
+                        "session_date_et": ds,
+                        "snapshot_at": anchor_1335.astimezone(timezone.utc).isoformat(),
+                        "spot_usd": 6924.0,
+                        "strikes": [
+                            {"strike_usd": 6915, "net_gex_usd": -2_000_000.0},
+                            {"strike_usd": 6930, "net_gex_usd": 3_000_000.0},
+                        ],
+                    }
+                }
+                service._forecast_gex_ring.append((anchor_1335, now_box["dt"], gex_snap_1335))
+
+                # Offline (client=None): must NOT fabricate missing 13:31 bar
+                service._maybe_capture_afternoon_forecast_v2(now_box["dt"])
+                self.assertEqual(len(captured_records), 0)
+
+                # With fake client: fetches once at 13:35, captures 13:35 OK
+                fake = _FakeClient()
+                service.client = fake
+                service._maybe_capture_afternoon_forecast_v2(now_box["dt"])
+                self.assertEqual(fake.calls, 1)
+                self.assertEqual(len(captured_records), 1)
+                self.assertEqual(captured_records[0]["payload"]["anchor_hm"], "13:35")
+                self.assertEqual(captured_records[0]["payload"]["status"], "OK")
+
+                # At 13:40: reuses cached repair (0 extra REST calls), captures 13:40 OK
+                now_box["dt"] = (anchor_1340 + timedelta(seconds=5)).astimezone(timezone.utc)
+                gex_snap_1340 = {
+                    "data": {
+                        "ticker": "SPX",
+                        "session_date_et": ds,
+                        "snapshot_at": anchor_1340.astimezone(timezone.utc).isoformat(),
+                        "spot_usd": 6925.0,
+                        "strikes": [
+                            {"strike_usd": 6915, "net_gex_usd": -2_100_000.0},
+                            {"strike_usd": 6930, "net_gex_usd": 3_200_000.0},
+                        ],
+                    }
+                }
+                service._forecast_gex_ring.append((anchor_1340, now_box["dt"], gex_snap_1340))
+                service._maybe_capture_afternoon_forecast_v2(now_box["dt"])
+                self.assertEqual(fake.calls, 1)
+                self.assertEqual(len(captured_records), 2)
+                self.assertEqual(captured_records[1]["payload"]["anchor_hm"], "13:40")
+                self.assertEqual(captured_records[1]["payload"]["status"], "OK")
+            finally:
+                service.store.close()
+
     def test_watchlist_includes_new_tickers_and_pinned_spx_ws_manager(self) -> None:
         import spx_pulse_desk as desk
         from nightwatch_stream import NightwatchStreamManager
