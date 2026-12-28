@@ -519,12 +519,13 @@ export function ChartWorkspacePane({
     { key: 'showMagnet', label: 'GEX线' },
     { key: 'showRadar', label: 'Radar' },
     { key: 'showIct', label: 'ICT' },
+    { key: 'showIgnition', label: 'V2点火' },
+    { key: 'showPulseMarkers', label: '原始Pulse' },
     { key: 'showFlowPane', label: 'Flow' },
     { key: 'showMicroPane', label: 'Micro' },
     { key: 'showText', label: '标签' },
   ];
 
-  const m = pane.pane0Metrics;
   const selectedFib = drawCtrl.selectedDrawing?.kind === 'fib_retracement' ? drawCtrl.selectedDrawing : null;
   const selectedFibPayload = (selectedFib?.payload ?? {}) as DrawingPayload;
   const selectedFibHidden = new Set(selectedFibPayload.hidden_levels ?? []);
@@ -665,11 +666,6 @@ export function ChartWorkspacePane({
             >
               {showGexRail ? '☑' : '☐'} GEX侧栏
             </button>
-            {m && paneId === 'main' && (
-              <span className="pd-pill" data-testid="pane0-metrics-pill">
-                Pane0 {m.width}×{m.height}
-              </span>
-            )}
           </div>
         </div>
       )}

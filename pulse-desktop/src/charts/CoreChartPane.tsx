@@ -469,9 +469,17 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
 
     // Markers (v5 API)
     const nextMarkers: SeriesMarker<Time>[] = [];
-    if (data && tf !== '1d') {
+    if (data && tf !== '1d' && overlayOpts.showPulseMarkers) {
       const step = tf === '15m' ? 900 : tf === '5m' ? 300 : 60;
+      const ignList = overlayOpts.showIgnition ? (data.ignitions ?? null) : null;
       for (const m of data.pulse_markers ?? []) {
+        if (
+          ignList &&
+          m.state === 'TREND_IGNITION' &&
+          ignList.some((e) => e.ts_ms === m.ts_ms && (Number(e.level) || 0) >= 2)
+        ) {
+          continue;
+        }
         const rawSec = Math.floor(m.ts_ms / 1000);
         const bt = rawSec - (rawSec % step);
         const bull = m.direction === 'BULL';
@@ -615,7 +623,7 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
       candles: bars,
       ict: data?.ict ?? null,
       resonanceSignals: overlayOpts.resMinTier === 0 ? [] : (data?.resonance_signals ?? []),
-      ignitions: data?.ignitions ?? null,
+      ignitions: overlayOpts.showIgnition ? (data?.ignitions ?? null) : null,
       showText: overlayOpts.showText,
       showIct: overlayOpts.showIct,
       foldSame: true,

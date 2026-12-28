@@ -467,6 +467,8 @@ export interface OverlayOptions {
   showIct: boolean;
   showRadar: boolean;
   showText: boolean;
+  showIgnition: boolean;
+  showPulseMarkers: boolean;
   gexFullRange: boolean;
   resMinTier: 2 | 3 | 0;
 }

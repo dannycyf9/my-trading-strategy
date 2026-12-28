@@ -55,6 +55,8 @@ export const DEFAULT_OVERLAY_OPTIONS: OverlayOptions = {
   showIct: true,
   showRadar: true,
   showText: true,
+  showIgnition: true,
+  showPulseMarkers: false,
   gexFullRange: false,
   resMinTier: 2,
 };
