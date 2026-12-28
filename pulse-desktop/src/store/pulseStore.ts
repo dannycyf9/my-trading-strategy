@@ -9,6 +9,7 @@ import {
 import type { StreamConnectionState } from '../api/stream';
 import type {
   BarTickPayload,
+  BooleanOverlayKey,
   CandleBar,
   Capabilities,
   FlowPatchPayload,
@@ -18,6 +19,8 @@ import type {
   Pane0Metrics,
   PulseViewResponse,
   RadarPatchPayload,
+  RadarReport,
+  RadarVersion,
   StatusPatchPayload,
   Timeframe,
 } from '../types/pulse';
@@ -53,6 +56,7 @@ export const DEFAULT_OVERLAY_OPTIONS: OverlayOptions = {
   showRadar: true,
   showText: true,
   gexFullRange: false,
+  resMinTier: 2,
 };
 
 export function makePaneContextKey(
@@ -65,7 +69,48 @@ export function makePaneContextKey(
 }
 
 const paneAbortControllers = new Map<string, AbortController>();
+const overlayRefreshInFlight = new Set<string>();
 let sessionSyncInFlight = false;
+
+function collectRadarVersions(report: RadarReport | null | undefined): RadarVersion[] {
+  if (!report) return [];
+  const list: RadarVersion[] = [];
+  for (const v of [...(report.versions ?? []), report.fixed, report.rolling, report.manual]) {
+    if (v && v.version_id) list.push(v);
+  }
+  return list;
+}
+
+function mergeRadarVersions(
+  prev: RadarReport | null | undefined,
+  next: RadarReport | null | undefined
+): RadarReport | null {
+  if (!next) return null;
+  const byId = new Map<string, RadarVersion>();
+  if (prev && prev.session_date === next.session_date) {
+    for (const v of collectRadarVersions(prev)) byId.set(v.version_id, v);
+  }
+  for (const v of collectRadarVersions(next)) byId.set(v.version_id, v);
+  return {
+    ...next,
+    versions: Array.from(byId.values()).sort(
+      (a, b) => Date.parse(a.available_at) - Date.parse(b.available_at)
+    ),
+  };
+}
+
+function mergeBarSeries(prev: CandleBar[], next: CandleBar[]): CandleBar[] {
+  if (!next.length) return prev;
+  if (!prev.length) return next;
+  const byTime = new Map<string | number, CandleBar>();
+  for (const b of prev) byTime.set(b.time, b);
+  for (const b of next) byTime.set(b.time, b);
+  return Array.from(byTime.values()).sort((a, b) =>
+    typeof a.time === 'number' && typeof b.time === 'number'
+      ? a.time - b.time
+      : String(a.time).localeCompare(String(b.time))
+  );
+}
 
 function abortPaneFetch(paneId: string): void {
   const prev = paneAbortControllers.get(paneId);
@@ -128,7 +173,10 @@ interface PulseStoreState {
     patch: Partial<Pick<PaneContextState, 'ticker' | 'date' | 'autoFollowDate' | 'tf' | 'asOf'>>
   ) => void;
   setAllPanesAsOf: (asOf: string | null) => void;
-  toggleOverlay: (paneId: string, key: keyof OverlayOptions) => void;
+  toggleOverlay: (paneId: string, key: BooleanOverlayKey) => void;
+  cycleResMinTier: (paneId: string) => void;
+  refreshPaneDerivedOverlays: (paneId: string) => Promise<void>;
+  mergeRadarHistory: (paneId: string, report: RadarReport | null) => void;
   setPane0Metrics: (paneId: string, metrics: Pane0Metrics) => void;
   setStreamStatus: (paneId: string, status: StreamConnectionState) => void;
   fetchPaneView: (paneId: string) => Promise<void>;
@@ -203,6 +251,8 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
           (p.data.is_historical && !latestIsHistorical)
         ) {
           void get().fetchPaneView(id);
+        } else if (p.dataSource === 'v2' && !p.data.is_historical) {
+          void get().refreshPaneDerivedOverlays(id);
         }
       }
     } catch {
@@ -323,6 +373,137 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
           [paneId]: {
             ...cur,
             overlayOpts: { ...cur.overlayOpts, [key]: !cur.overlayOpts[key] },
+          },
+        },
+      };
+    });
+  },
+
+  cycleResMinTier: (paneId) => {
+    set((s) => {
+      const cur = s.panesById[paneId];
+      if (!cur) return s;
+      const nextTier: 2 | 3 | 0 =
+        cur.overlayOpts.resMinTier === 2 ? 3 : cur.overlayOpts.resMinTier === 3 ? 0 : 2;
+      return {
+        panesById: {
+          ...s.panesById,
+          [paneId]: {
+            ...cur,
+            overlayOpts: { ...cur.overlayOpts, resMinTier: nextTier },
+          },
+        },
+      };
+    });
+  },
+
+  refreshPaneDerivedOverlays: async (paneId) => {
+    const cur = get().panesById[paneId];
+    if (
+      !cur ||
+      cur.asOf !== null ||
+      cur.dataSource !== 'v2' ||
+      !cur.data ||
+      cur.data.is_historical ||
+      cur.loading ||
+      overlayRefreshInFlight.has(paneId)
+    ) {
+      return;
+    }
+    const seq = cur.requestSeq;
+    const reqTicker = cur.ticker;
+    const reqDate = cur.date;
+    const reqTf = cur.tf;
+    overlayRefreshInFlight.add(paneId);
+    try {
+      const { data } = await getPulseView({
+        ticker: reqTicker,
+        date: reqDate || undefined,
+        tf: reqTf,
+      });
+      if (data.ticker !== reqTicker) return;
+      if (reqDate && data.session_date_et && data.session_date_et !== reqDate) return;
+      set((s) => {
+        const latest = s.panesById[paneId];
+        if (
+          !latest ||
+          !latest.data ||
+          latest.requestSeq !== seq ||
+          latest.asOf !== null ||
+          latest.ticker !== reqTicker ||
+          latest.tf !== reqTf ||
+          (reqDate && latest.date !== reqDate)
+        ) {
+          return s;
+        }
+        const prev = latest.data;
+        const mergedRadar = data.radar ? mergeRadarVersions(prev.radar, data.radar) : prev.radar;
+        const nextFlow =
+          data.flow_cum_1m.length >= prev.flow_cum_1m.length ? data.flow_cum_1m : prev.flow_cum_1m;
+        return {
+          panesById: {
+            ...s.panesById,
+            [paneId]: {
+              ...latest,
+              data: {
+                ...prev,
+                bars_1m: mergeBarSeries(prev.bars_1m, data.bars_1m),
+                bars_5m: mergeBarSeries(prev.bars_5m, data.bars_5m),
+                bars_15m: mergeBarSeries(prev.bars_15m, data.bars_15m),
+                flow_cum_1m: nextFlow,
+                flow_summary: data.flow_summary ?? prev.flow_summary,
+                flow_badge: data.flow_badge ?? prev.flow_badge,
+                gex_live: data.gex_live ?? prev.gex_live,
+                gex_diag: data.gex_diag ?? prev.gex_diag,
+                vwap: data.vwap ?? prev.vwap,
+                ict: data.ict ?? prev.ict,
+                intraday_refs: data.intraday_refs ?? prev.intraday_refs,
+                resonance_signals: data.resonance_signals ?? prev.resonance_signals,
+                pulse_markers: data.pulse_markers ?? prev.pulse_markers,
+                ignitions: data.ignitions ?? prev.ignitions,
+                micro: data.micro ?? prev.micro,
+                pulse: data.pulse ?? prev.pulse,
+                watchlist_spots: data.watchlist_spots ?? prev.watchlist_spots,
+                radar: mergedRadar,
+                panel_timestamps: data.panel_timestamps
+                  ? { ...prev.panel_timestamps, ...data.panel_timestamps }
+                  : prev.panel_timestamps,
+                generated_at: data.generated_at ?? prev.generated_at,
+              },
+            },
+          },
+        };
+      });
+    } catch {
+      // Keep existing live chart intact if background refresh fails transiently.
+    } finally {
+      overlayRefreshInFlight.delete(paneId);
+    }
+  },
+
+  mergeRadarHistory: (paneId, report) => {
+    if (!report || report.status === 'UNAVAILABLE') return;
+    set((s) => {
+      const cur = s.panesById[paneId];
+      if (!cur || cur.ticker !== 'SPX' || cur.dataSource !== 'v2' || !cur.data) return s;
+      if (report.session_date !== cur.date) return s;
+      if (cur.asOf) {
+        const repMs = Date.parse(report.as_of);
+        const cutMs = Date.parse(cur.asOf);
+        if (!Number.isFinite(repMs) || !Number.isFinite(cutMs) || repMs > cutMs) return s;
+      }
+      const existing = cur.data.radar;
+      const existingMs = existing ? Date.parse(existing.as_of) : NaN;
+      const repMs = Date.parse(report.as_of);
+      const primary =
+        existing && Number.isFinite(existingMs) && existingMs >= repMs ? existing : report;
+      const secondary = primary === existing ? report : existing;
+      return {
+        panesById: {
+          ...s.panesById,
+          [paneId]: {
+            ...cur,
+            data: { ...cur.data, radar: mergeRadarVersions(secondary, primary) },
           },
         },
       };
@@ -482,7 +663,10 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
           [paneId]: {
             ...cur,
             date: resolvedDate,
-            data: payload,
+            data: {
+              ...payload,
+              radar: mergeRadarVersions(cur.data?.radar, payload.radar),
+            },
             dataSource: source,
             dataContextKey: makePaneContextKey(cur.ticker, resolvedDate, cur.tf, cur.asOf),
             flowRev: cur.flowRev + 1,
@@ -602,7 +786,10 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
             ...cur,
             data: {
               ...cur.data,
-              radar: 'radar' in payload ? payload.radar : cur.data.radar,
+              radar:
+                'radar' in payload
+                  ? mergeRadarVersions(cur.data.radar, payload.radar)
+                  : cur.data.radar,
               panel_timestamps:
                 'as_of' in payload
                   ? {

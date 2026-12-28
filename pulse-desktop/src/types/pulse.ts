@@ -468,7 +468,10 @@ export interface OverlayOptions {
   showRadar: boolean;
   showText: boolean;
   gexFullRange: boolean;
+  resMinTier: 2 | 3 | 0;
 }
+
+export type BooleanOverlayKey = Exclude<keyof OverlayOptions, 'resMinTier'>;
 
 export interface ForecastV2Path {
   id: 'UP' | 'RANGE' | 'DOWN' | string;

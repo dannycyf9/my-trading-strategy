@@ -614,12 +614,12 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
       tf,
       candles: bars,
       ict: data?.ict ?? null,
-      resonanceSignals: data?.resonance_signals ?? [],
+      resonanceSignals: overlayOpts.resMinTier === 0 ? [] : (data?.resonance_signals ?? []),
       ignitions: data?.ignitions ?? null,
       showText: overlayOpts.showText,
       showIct: overlayOpts.showIct,
       foldSame: true,
-      minTier: 2,
+      minTier: overlayOpts.resMinTier || 2,
     });
     emitPane0Metrics();
     requestAnimationFrame(() => {

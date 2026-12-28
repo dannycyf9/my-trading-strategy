@@ -38,8 +38,9 @@ export function useDrawingController(options: {
   ticker: string;
   canWrite: boolean;
   allowMockWrite?: boolean;
+  backendOnline?: boolean;
 }) {
-  const { ticker, canWrite, allowMockWrite = true } = options;
+  const { ticker, canWrite, allowMockWrite = true, backendOnline = false } = options;
   const mockMode = isMockRequested();
   const editable = canWrite || (mockMode && allowMockWrite);
 
@@ -254,6 +255,13 @@ export function useDrawingController(options: {
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
   }, [retryFailedOps]);
+
+  // Auto-clear drawing load error once backend comes back online (e.g. 06:26 PT launchd restart)
+  useEffect(() => {
+    if (backendOnline && loadError && !mockMode) {
+      void rollbackToServer();
+    }
+  }, [backendOnline, loadError, mockMode, rollbackToServer]);
 
   // Load drawings when ticker changes
   useEffect(() => {

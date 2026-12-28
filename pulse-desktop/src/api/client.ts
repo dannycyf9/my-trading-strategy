@@ -5,6 +5,7 @@ import type {
   ForecastV2Response,
   HeatmapResponse,
   PulseViewResponse,
+  RadarReport,
   Timeframe,
   VolatilityResponse,
   WorkspaceRecord,
@@ -223,4 +224,34 @@ export async function putWorkspace(record: WorkspaceRecord): Promise<WorkspaceRe
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(record),
   });
+}
+
+const etDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+export async function getRadarHistory(params: {
+  date: string;
+  asOf?: string | null;
+  signal?: AbortSignal;
+}): Promise<RadarReport | null> {
+  if (isMockRequested() || !/^\d{4}-\d{2}-\d{2}$/.test(params.date)) return null;
+  const qs = new URLSearchParams({ date: params.date });
+  const normAsOf = normalizeAsOf(params.asOf);
+  if (normAsOf) {
+    const ms = Date.parse(normAsOf);
+    if (!Number.isFinite(ms)) return null;
+    if (etDateFmt.format(new Date(ms)) !== params.date) return null;
+    qs.set('as_of', normAsOf);
+  }
+  try {
+    return await fetchJson<RadarReport>(`/api/radar?${qs.toString()}`, {
+      signal: params.signal,
+    });
+  } catch {
+    return null;
+  }
 }

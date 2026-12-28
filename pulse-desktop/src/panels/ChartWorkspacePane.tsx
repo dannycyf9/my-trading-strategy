@@ -1,6 +1,6 @@
 import type { AutoscaleInfo, LogicalRange } from 'lightweight-charts';
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
-import { isMockRequested } from '../api/client';
+import { getRadarHistory, isMockRequested } from '../api/client';
 import { pulseStreamManager } from '../api/stream';
 import { CoreChartPane, type CoreChartHandle } from '../charts/CoreChartPane';
 import { GexPriceRail, type GexRailRow } from '../components/gex/GexPriceRail';
@@ -15,8 +15,8 @@ import { usePulseStore } from '../store/pulseStore';
 import { syncBus } from '../store/syncBus';
 import {
   DEFAULT_FIB_LEVELS,
+  type BooleanOverlayKey,
   type DrawingRecord,
-  type OverlayOptions,
   type Timeframe,
 } from '../types/pulse';
 
@@ -115,13 +115,19 @@ export function ChartWorkspacePane({
   const dragStateRef = useRef<{ id: string; handleIndex: number } | null>(null);
   const draftStartRef = useRef<DrawingPoint | null>(null);
   const applyingRemoteRangeRef = useRef(false);
+  const lastTickBarTimeRef = useRef<string | number | null>(null);
+  const overlayRefreshTimerRef = useRef<number | null>(null);
 
   const {
     capabilities,
+    capabilitiesLoaded,
     panesById,
     ensurePane,
     setPaneContext,
     toggleOverlay,
+    cycleResMinTier,
+    refreshPaneDerivedOverlays,
+    mergeRadarHistory,
     setPane0Metrics,
     setStreamStatus,
     fetchPaneView,
@@ -180,6 +186,7 @@ export function ChartWorkspacePane({
     ticker: pane?.ticker ?? initialTicker,
     canWrite: !readOnlyMode && capabilities.can_write_drawings,
     allowMockWrite: !readOnlyMode,
+    backendOnline: capabilitiesLoaded,
   });
 
   useEffect(() => {
@@ -213,15 +220,33 @@ export function ChartWorkspacePane({
 
   // Connect multiplexed SSE only when running against live v2 backend (not mock / replay / historical)
   useEffect(() => {
+    lastTickBarTimeRef.current = null;
+    if (overlayRefreshTimerRef.current !== null) {
+      window.clearTimeout(overlayRefreshTimerRef.current);
+      overlayRefreshTimerRef.current = null;
+    }
     if (!pane || pane.dataSource !== 'v2' || pane.asOf || pane.data?.is_historical) return;
-    return pulseStreamManager.subscribe(
+    const unsub = pulseStreamManager.subscribe(
       { ticker: pane.ticker, date: pane.date, tf: pane.tf, throttleMs },
       {
         onState: (st) => setStreamStatus(paneId, st),
         onSnapshot: (snap) => applySnapshot(paneId, snap, 'v2'),
         onBarTick: (ev) => {
           applyBarTick(paneId, ev);
-          if (ev.tf === pane.tf) chartRef.current?.updateBarTick(ev.bar);
+          if (ev.tf === pane.tf) {
+            chartRef.current?.updateBarTick(ev.bar);
+            // When a new candle opens, refresh derived overlays (V1 resonance / VWAP / OR30 / ICT / pulse_markers)
+            if (lastTickBarTimeRef.current !== null && ev.bar.time !== lastTickBarTimeRef.current) {
+              if (overlayRefreshTimerRef.current !== null) {
+                window.clearTimeout(overlayRefreshTimerRef.current);
+              }
+              overlayRefreshTimerRef.current = window.setTimeout(() => {
+                overlayRefreshTimerRef.current = null;
+                void refreshPaneDerivedOverlays(paneId);
+              }, 2000);
+            }
+            lastTickBarTimeRef.current = ev.bar.time;
+          }
         },
         onFlowPatch: (ev) => applyFlowPatch(paneId, ev),
         onGexPatch: (ev) => applyGexPatch(paneId, ev),
@@ -230,6 +255,13 @@ export function ChartWorkspacePane({
         onStatusPatch: (ev) => applyStatusPatch(paneId, ev),
       }
     );
+    return () => {
+      if (overlayRefreshTimerRef.current !== null) {
+        window.clearTimeout(overlayRefreshTimerRef.current);
+        overlayRefreshTimerRef.current = null;
+      }
+      unsub();
+    };
   }, [
     pane?.ticker,
     pane?.date,
@@ -247,7 +279,49 @@ export function ChartWorkspacePane({
     applyIgnitionEvent,
     applyRadarPatch,
     applyStatusPatch,
+    refreshPaneDerivedOverlays,
   ]);
+
+  // Fetch full 30-minute Radar rolling staircase history from /api/radar (read-only local archive)
+  useEffect(() => {
+    if (
+      !pane ||
+      pane.ticker !== 'SPX' ||
+      pane.dataSource !== 'v2' ||
+      !pane.data ||
+      pane.lastError ||
+      !pane.date ||
+      pane.tf === '1d' ||
+      !pane.overlayOpts.showRadar
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    void getRadarHistory({ date: pane.date, asOf: pane.asOf, signal: controller.signal }).then(
+      (report) => {
+        if (!controller.signal.aborted && report) {
+          mergeRadarHistory(paneId, report);
+        }
+      }
+    );
+    return () => controller.abort();
+  }, [
+    paneId,
+    pane?.ticker,
+    pane?.date,
+    pane?.asOf,
+    pane?.tf,
+    pane?.dataSource,
+    Boolean(pane?.data),
+    pane?.lastError,
+    pane?.overlayOpts.showRadar,
+    mergeRadarHistory,
+  ]);
+
+  // Rescale Y-axis immediately when switching Radar mode (fixed <-> rolling)
+  useEffect(() => {
+    chartRef.current?.refreshPriceScale();
+  }, [radarMode]);
 
   // Disable chart pan-drag while placing/dragging a drawing tool
   useEffect(() => {
@@ -438,7 +512,7 @@ export function ChartWorkspacePane({
 
   if (!pane) return null;
 
-  const overlayButtons: Array<{ key: keyof OverlayOptions; label: string }> = [
+  const overlayButtons: Array<{ key: BooleanOverlayKey; label: string }> = [
     { key: 'showVwap', label: 'VWAP' },
     { key: 'showMa', label: '均线9/20' },
     { key: 'showOr30', label: 'OR30' },
@@ -572,6 +646,19 @@ export function ChartWorkspacePane({
             ))}
             <button
               type="button"
+              className={`pd-btn${pane.overlayOpts.resMinTier > 0 ? ' active' : ''}`}
+              data-testid="toggle-res-tier"
+              title="切换 V1 多指标共振过滤级别 (≥2 → ≥3 → 关)"
+              onClick={() => cycleResMinTier(paneId)}
+            >
+              {pane.overlayOpts.resMinTier === 2
+                ? '☑ V1共振≥2'
+                : pane.overlayOpts.resMinTier === 3
+                  ? '☑ V1共振≥3'
+                  : '☐ V1共振'}
+            </button>
+            <button
+              type="button"
               className={`pd-btn${showGexRail ? ' active' : ''}`}
               data-testid="toggle-gex-rail"
               onClick={() => setShowGexRail((v) => !v)}
@@ -606,6 +693,17 @@ export function ChartWorkspacePane({
                 {pane.overlayOpts[b.key] ? '☑' : '☐'} {b.label}
               </button>
             ))}
+            <button
+              type="button"
+              className={`pd-btn${pane.overlayOpts.resMinTier > 0 ? ' active' : ''}`}
+              onClick={() => cycleResMinTier(paneId)}
+            >
+              {pane.overlayOpts.resMinTier === 2
+                ? '☑ V1共振≥2'
+                : pane.overlayOpts.resMinTier === 3
+                  ? '☑ V1共振≥3'
+                  : '☐ V1共振'}
+            </button>
             <button
               type="button"
               className="pd-btn"
