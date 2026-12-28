@@ -1023,6 +1023,49 @@ body,
   box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35);
 }
 
+.pd-date-picker {
+  width: 114px;
+  color-scheme: dark;
+  background: var(--panel2);
+  color: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  outline: none;
+}
+
+.pd-date-picker:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.35);
+}
+
+.pd-date-picker:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mob-date-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mob-date-picker {
+  width: 104px;
+  color-scheme: dark;
+  background: var(--panel2);
+  color: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  outline: none;
+}
+
 .pd-pane-spot {
   font-size: 13px;
   font-weight: 700;

@@ -851,6 +851,69 @@ class TestPulseDesk(unittest.TestCase):
         self.assertEqual(rc4, 0)
         self.assertEqual(sent4, [])
 
+    def test_standby_after_close_handoff_dt_and_offline_startup(self) -> None:
+        import spx_pulse_desk as desk
+
+        # Weekday post-close -> next trading day 09:24 ET
+        wed_post = datetime(2026, 12, 16, 16, 10, tzinfo=desk.ET)
+        self.assertEqual(
+            desk._next_standby_handoff_dt(wed_post),
+            datetime(2026, 12, 17, 9, 24, tzinfo=desk.ET),
+        )
+        # Friday post-close -> skips weekend to Monday 09:24 ET
+        fri_post = datetime(2026, 12, 18, 16, 10, tzinfo=desk.ET)
+        self.assertEqual(
+            desk._next_standby_handoff_dt(fri_post),
+            datetime(2026, 12, 21, 9, 24, tzinfo=desk.ET),
+        )
+        # Holiday/Sunday morning -> Monday 09:24 ET
+        sun_am = datetime(2026, 12, 27, 9, 0, tzinfo=desk.ET)
+        self.assertEqual(
+            desk._next_standby_handoff_dt(sun_am),
+            datetime(2026, 12, 28, 9, 24, tzinfo=desk.ET),
+        )
+
+        # Holiday startup with --auto-exit-close --standby-after-close starts offline HTTP server (0 REST calls)
+        captured_service = {}
+
+        class _FakeServer:
+            def __init__(self, addr, handler_cls):
+                self.addr = addr
+                self.handler_cls = handler_cls
+
+            def serve_forever(self):
+                return None
+
+            def shutdown(self):
+                return None
+
+        def _fake_hydrate(self):
+            captured_service["offline_mode"] = self.offline_mode
+            captured_service["enable_discord"] = self.enable_discord
+            captured_service["market_ws"] = self.ws_status.get("market_ws")
+            return {"ticker": "SPX", "bars_loaded": 0}
+
+        import contextlib
+
+        today_et = datetime.now(desk.ET).date()
+        with tempfile.TemporaryDirectory() as tmp, \
+             contextlib.redirect_stdout(io.StringIO()), \
+             patch("sys.argv", ["spx_pulse_desk.py", "--auto-exit-close", "--standby-after-close", "--discord"]), \
+             patch("spx_pulse_desk.DEFAULT_DB_PATH", Path(tmp) / "spx_pulse_desk.sqlite3"), \
+             patch("spx_pulse_desk.DEFAULT_T3_DB_PATH", Path(tmp) / "t3.sqlite3"), \
+             patch("spx_pulse_desk.is_nyse_trading_day", side_effect=lambda d: d != today_et), \
+             patch("spx_pulse_desk.NightwatchClient", side_effect=AssertionError("must not create REST client in standby")), \
+             patch("spx_pulse_desk.ThreadingHTTPServer", _FakeServer), \
+             patch("spx_pulse_desk.ra.create_engine_archive_tap", return_value=(None, None)), \
+             patch("spx_pulse_desk.deliver_event"), \
+             patch.object(PulseDeskService, "hydrate_local_session", _fake_hydrate):
+            rc = desk.main()
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured_service.get("offline_mode"))
+        self.assertFalse(captured_service.get("enable_discord"))
+        self.assertEqual(captured_service.get("market_ws"), "OFFLINE_STANDBY")
+
     def test_hydrate_local_session_loads_bars_and_archived_gex_zero_api(self) -> None:
         import spx_pulse_desk as desk
 

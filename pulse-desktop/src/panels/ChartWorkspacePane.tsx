@@ -590,6 +590,30 @@ export function ChartWorkspacePane({
                 ))}
               </datalist>
             </form>
+            <input
+              type="date"
+              className="pd-date-picker"
+              aria-label="选择交易日"
+              data-testid="pane-date-picker"
+              value={pane.date}
+              disabled={Boolean(globalAsOf)}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (/^\d{4}-\d{2}-\d{2}$/.test(next)) {
+                  setPaneContext(paneId, { date: next, autoFollowDate: false });
+                }
+              }}
+            />
+            {!pane.autoFollowDate && !globalAsOf && (
+              <button
+                type="button"
+                className="pd-btn"
+                data-testid="pane-date-latest"
+                onClick={() => setPaneContext(paneId, { date: '', autoFollowDate: true })}
+              >
+                最新
+              </button>
+            )}
             <span className="pd-pane-spot">
               {pane.data?.spot != null ? pane.data.spot.toFixed(2) : '--'}
             </span>

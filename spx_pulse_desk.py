@@ -4967,6 +4967,18 @@ def _safe_deliver_ops(event: dict[str, Any], *, db_path: Path | str) -> None:
         pass
 
 
+def _next_standby_handoff_dt(now_et: datetime) -> datetime:
+    """Earliest 09:24 ET on an NYSE trading day strictly after `now_et` (2m before 09:26 ET launchd start)."""
+    cur = now_et.astimezone(ET)
+    d = cur.date()
+    while True:
+        if is_nyse_trading_day(d):
+            cand = datetime(d.year, d.month, d.day, 9, 24, tzinfo=ET)
+            if cand > cur:
+                return cand
+        d += timedelta(days=1)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SPX 0DTE Pulse & Microstructure Read-Only Desk")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
@@ -4983,6 +4995,7 @@ def main() -> int:
     parser.add_argument("--discord-min-tier", type=int, default=2, choices=(2, 3), help="Min resonance tier for Discord alerts (2 or 3, default 2)")
     parser.add_argument("--t3-shadow", action="store_true", help="Simulate buying 1 ATM 0DTE SPXW Call/Put on T3+ SPX signals with GEX-0DTE ratchet exits")
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
+    parser.add_argument("--standby-after-close", action="store_true", help="Transition to zero-quota offline read-only standby after close/holidays until 09:24 ET next trading day")
     parser.add_argument("--no-research-archive", action="store_true", help="Disable automatic passive research archive tap")
     parser.add_argument("--observe-exits", action="store_true",
                         help="Archive GEX/T3 quotes for 30 minutes after exit in spare WS slots (default OFF)")
@@ -4994,10 +5007,17 @@ def main() -> int:
     parser.add_argument("--remote-v2-only", action="store_true", help="Restrict remote/proxied clients to read-only /app/, /api/v2/*, /api/forecast/v2, and /api/radar")
     args = parser.parse_args()
 
+    now_et_start = datetime.now(ET)
+    standby_mode = False
+    standby_exit_dt: datetime | None = None
+    standby_reason: str | None = None
     if args.auto_exit_close:
-        today_et = datetime.now(ET).date()
-        if not is_nyse_trading_day(today_et):
-            print(json.dumps({"status": "MARKET_CLOSED_HOLIDAY", "session_date_et": today_et.isoformat()}, ensure_ascii=False), flush=True)
+        today_et = now_et_start.date()
+        is_holiday = not is_nyse_trading_day(today_et)
+        ch, cm = nyse_close_hm(today_et)
+        close_exit_dt = datetime(today_et.year, today_et.month, today_et.day, ch, cm, tzinfo=ET) + timedelta(minutes=5)
+        post_close_today = (not is_holiday) and now_et_start >= close_exit_dt
+        if is_holiday:
             if args.discord:
                 _safe_deliver_ops(
                     {
@@ -5005,29 +5025,47 @@ def main() -> int:
                         "title_prefix": "Pulse 观察台",
                         "signal_id": "pulse-desk-market-closed",
                         "session_date_et": today_et.isoformat(),
-                        "reason": "周末或 NYSE 法定假日，今日休市跳过 Pulse 观察台",
+                        "reason": (
+                            "周末或 NYSE 法定假日，今日休市跳过 Pulse 观察台"
+                            + ("（转离线只读待机）" if args.standby_after_close else "")
+                        ),
                         "embed_username": "Nightwatch 多指标点火观察台",
                     },
                     db_path=DEFAULT_DB_PATH.parent / "discord_events.sqlite3",
                 )
-            return 0
+            if not args.standby_after_close:
+                print(json.dumps({"status": "MARKET_CLOSED_HOLIDAY", "session_date_et": today_et.isoformat()}, ensure_ascii=False), flush=True)
+                return 0
+            standby_mode = True
+            standby_reason = "MARKET_CLOSED_HOLIDAY"
+            standby_exit_dt = _next_standby_handoff_dt(now_et_start)
+        elif post_close_today and args.standby_after_close:
+            standby_mode = True
+            standby_reason = "POST_CLOSE_STANDBY"
+            standby_exit_dt = _next_standby_handoff_dt(now_et_start)
 
+    effective_no_stream = bool(args.no_stream or standby_mode)
     research_arch, research_tap = ra.create_engine_archive_tap(
         "spx_pulse_desk",
         root_dir=args.research_archive_dir,
-        enabled=not args.no_research_archive,
+        enabled=not args.no_research_archive and not standby_mode,
     )
     service = PulseDeskService(
-        enable_discord=args.discord,
+        enable_discord=False if standby_mode else args.discord,
         enable_ignition=args.ignition,
-        ignition_discord=False if args.no_stream or args.demo else args.ignition_discord,
+        ignition_discord=False if effective_no_stream or args.demo else args.ignition_discord,
         discord_min_tier=args.discord_min_tier,
-        enable_t3_shadow=args.t3_shadow,
+        enable_t3_shadow=False if standby_mode else args.t3_shadow,
         now_fn=lambda: datetime.now(timezone.utc),
         archive_tap=research_tap,
     )
     service.forecast_root = Path(args.research_archive_dir)
-    service.offline_mode = bool(args.no_stream)
+    service.offline_mode = effective_no_stream
+    if standby_mode:
+        with service._lock:
+            service.ws_status["market_ws"] = "OFFLINE_STANDBY"
+            service.ws_status["flow_ws"] = "OFFLINE_STANDBY"
+            service.ws_status["last_error"] = None
     if research_arch is not None:
         try:
             service.low_freq_cache = ra.LowFreqMetadataCache(research_arch.root_dir / "low_freq_cache.sqlite3")
@@ -5044,7 +5082,7 @@ def main() -> int:
     startup_error: str | None = None
 
     def ensure_radar():
-        if args.no_radar or args.no_research_archive or args.no_stream or args.demo:
+        if args.no_radar or args.no_research_archive or effective_no_stream or args.demo:
             return
         day = datetime.now(ET).date().isoformat()
         if service.radar is not None and service.radar.day == day:
@@ -5057,7 +5095,7 @@ def main() -> int:
             service.radar = None
             print(f"Radar unavailable ({type(exc).__name__})", file=sys.stderr)
 
-    if args.tail_observe and not args.no_stream and not args.demo:
+    if args.tail_observe and not effective_no_stream and not args.demo:
         try:
             from tail_observer import TailObserverRuntime
             tail_obs = TailObserverRuntime(
@@ -5074,7 +5112,7 @@ def main() -> int:
             tail_obs = None
             print(json.dumps({"tail_observer_init_error": str(exc)[:140]}, ensure_ascii=False), file=sys.stderr, flush=True)
 
-    if not args.no_stream:
+    if not effective_no_stream:
         try:
             client = NightwatchClient()
             service.client = client
@@ -5136,10 +5174,107 @@ def main() -> int:
     if args.demo:
         service.run_demo_replay()
 
+    runtime_state: dict[str, Any] = {
+        "standby": standby_mode,
+        "handoff_et": standby_exit_dt,
+        "tap_ok": True,
+        "ws_manager": ws_manager,
+        "tail_obs": tail_obs,
+        "research_tap": research_tap,
+        "research_arch": research_arch,
+        "client": client,
+    }
+    if standby_mode:
+        print(
+            json.dumps(
+                {
+                    "status": "OFFLINE_STANDBY",
+                    "reason": standby_reason,
+                    "handoff_et": standby_exit_dt.isoformat() if standby_exit_dt else None,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+
+    def _enter_offline_standby(now_et: datetime) -> None:
+        if runtime_state["standby"]:
+            return
+        handoff_dt = _next_standby_handoff_dt(now_et)
+        runtime_state["standby"] = True
+        runtime_state["handoff_et"] = handoff_dt
+        service.offline_mode = True
+        service.enable_discord = False
+        service.ignition_discord = False
+        service.client = None
+        runtime_state["client"] = None
+        wm = runtime_state["ws_manager"]
+        runtime_state["ws_manager"] = None
+        if wm is not None:
+            try:
+                wm.stop()
+            except Exception:
+                pass
+        service.ws_manager = None
+        if service.radar is not None:
+            try:
+                service.radar.close()
+            except Exception:
+                pass
+            service.radar = None
+        to = runtime_state["tail_obs"]
+        runtime_state["tail_obs"] = None
+        if to is not None:
+            try:
+                to.close()
+            except Exception:
+                pass
+            service.tail_observer = None
+        rt = runtime_state["research_tap"]
+        runtime_state["research_tap"] = None
+        if rt is not None:
+            try:
+                runtime_state["tap_ok"] = bool(rt.close(timeout=20.0))
+            except Exception:
+                runtime_state["tap_ok"] = False
+            service.archive_tap = None
+        ra_obj = runtime_state["research_arch"]
+        runtime_state["research_arch"] = None
+        if ra_obj is not None:
+            try:
+                ra_obj.close()
+            except Exception:
+                pass
+        with service._lock:
+            service.ws_status["market_ws"] = "OFFLINE_STANDBY"
+            service.ws_status["flow_ws"] = "OFFLINE_STANDBY"
+            service.ws_status["last_error"] = None
+        print(
+            json.dumps(
+                {
+                    "status": "OFFLINE_STANDBY",
+                    "reason": "POST_CLOSE_STANDBY",
+                    "et": now_et.isoformat(),
+                    "handoff_et": handoff_dt.isoformat(),
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+
     def _bg_5s_loop() -> None:
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=5.0):
                 break
+            if runtime_state["standby"]:
+                handoff_dt = runtime_state["handoff_et"]
+                if handoff_dt is not None and datetime.now(ET) >= handoff_dt:
+                    print(json.dumps({"status": "STANDBY_HANDOFF_EXIT", "et": datetime.now(ET).isoformat()}, ensure_ascii=False), flush=True)
+                    stop_ev.set()
+                    if server_box:
+                        threading.Thread(target=server_box[0].shutdown, daemon=True).start()
+                    break
+                continue
             if args.auto_exit_close:
                 now_et = datetime.now(ET)
                 ch, cm = nyse_close_hm(now_et.date())
@@ -5147,11 +5282,15 @@ def main() -> int:
                 if now_et >= exit_dt:
                     if args.t3_shadow and args.discord:
                         service.publish_t3_daily_report(now_et.date().isoformat())
-                    if tail_obs is not None and getattr(tail_obs, "enable_discord", False):
+                    to = runtime_state["tail_obs"]
+                    if to is not None and getattr(to, "enable_discord", False):
                         try:
-                            tail_obs.enqueue_post_close_summary(timeout_sec=2.0)
+                            to.enqueue_post_close_summary(timeout_sec=2.0)
                         except Exception:
                             pass
+                    if args.standby_after_close:
+                        _enter_offline_standby(now_et)
+                        continue
                     print(json.dumps({"status": "AUTO_EXIT_POST_CLOSE", "et": now_et.isoformat()}, ensure_ascii=False), flush=True)
                     stop_ev.set()
                     if server_box:
@@ -5159,15 +5298,16 @@ def main() -> int:
                     break
             try:
                 latest_sess = _latest_trading_date_et()
+                cur_client = runtime_state["client"]
                 if (
                     service.mode == "LIVE"
                     and not service._manual_historical
-                    and client is not None
+                    and cur_client is not None
                     and preflight_ok
-                    and not args.no_stream
+                    and not effective_no_stream
                     and service.session_date_et != latest_sess
                 ):
-                    service.switch_context(client, service.ticker, latest_sess)
+                    service.switch_context(cur_client, service.ticker, latest_sess)
                 if service.radar is not None:
                     ensure_radar()
                 service.step_5s_frame()
@@ -5181,6 +5321,8 @@ def main() -> int:
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=5.0):
                 break
+            if runtime_state["standby"]:
+                break
             if service.t3_book is None or service.t3_book.open_position() is None:
                 continue
             try:
@@ -5192,10 +5334,11 @@ def main() -> int:
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=30.0):
                 break
-            if client is None or args.no_stream or not preflight_ok:
-                continue
+            cur_client = runtime_state["client"]
+            if runtime_state["standby"] or cur_client is None or effective_no_stream or not preflight_ok:
+                break
             try:
-                service.poll_gex_once(client._key)
+                service.poll_gex_once(cur_client._key)
             except Exception as exc:
                 err_txt = f"bg_gex_loop: {str(exc)[:120]}"
                 with service._lock:
@@ -5203,10 +5346,10 @@ def main() -> int:
 
     t_eval = threading.Thread(target=_bg_5s_loop, name="pulse-5s-eval", daemon=True)
     t_eval.start()
-    if service.t3_book is not None:
+    if service.t3_book is not None and not effective_no_stream:
         t_t3 = threading.Thread(target=_bg_t3_mark_loop, name="pulse-t3-mark", daemon=True)
         t_t3.start()
-    if preflight_ok and not args.no_stream:
+    if preflight_ok and not effective_no_stream:
         t_gex = threading.Thread(target=_bg_gex_loop, name="pulse-30s-gex", daemon=True)
         t_gex.start()
 
@@ -5224,13 +5367,13 @@ def main() -> int:
         json.dumps({"listening": f"http://{args.host}:{args.port}", "mode": service.mode, "safety": SAFETY_TEXT}, ensure_ascii=False),
         flush=True,
     )
-    if (args.discord and preflight_ok and not args.demo and not args.no_stream
-            and not args.no_research_archive and research_arch is not None):
+    if (args.discord and preflight_ok and not args.demo and not effective_no_stream
+            and not args.no_research_archive and runtime_state["research_arch"] is not None):
         import forecast_discord
         threading.Thread(target=forecast_discord.watch, name="pulse-forecast-discord", daemon=True,
                          args=(service.forecast_root, service.store.path.parent/"discord_events.sqlite3", stop_ev)).start()
 
-    if args.discord and not args.no_stream and preflight_ok:
+    if args.discord and not effective_no_stream and preflight_ok:
         _safe_deliver_ops(
             {
                 "event_type": "ops",
@@ -5250,13 +5393,15 @@ def main() -> int:
         server.serve_forever()
     finally:
         stop_ev.set()
-        if ws_manager is not None:
-            ws_manager.stop()
+        wm = runtime_state["ws_manager"]
+        if wm is not None:
+            wm.stop()
         if service.radar is not None:
             service.radar.close()
-        if tail_obs is not None:
+        to = runtime_state["tail_obs"]
+        if to is not None:
             try:
-                tail_obs.close()
+                to.close()
             except Exception:
                 pass
         if service.t3_book is not None:
@@ -5264,11 +5409,13 @@ def main() -> int:
         service.store.close()
         if service.low_freq_cache is not None:
             service.low_freq_cache.close()
-        tap_ok = True
-        if research_tap is not None:
-            tap_ok = research_tap.close(timeout=20.0)
-        if research_arch is not None:
-            research_arch.close()
+        tap_ok = bool(runtime_state["tap_ok"])
+        rt = runtime_state["research_tap"]
+        if rt is not None:
+            tap_ok = rt.close(timeout=20.0)
+        ra_obj = runtime_state["research_arch"]
+        if ra_obj is not None:
+            ra_obj.close()
     return 0 if tap_ok else 3
 
 

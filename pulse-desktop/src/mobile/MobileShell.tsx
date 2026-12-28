@@ -205,6 +205,31 @@ export function MobileShell({ onSwitchView }: MobileShellProps = {}) {
               </button>
             ))}
           </div>
+          <div className="mob-date-group">
+            <input
+              type="date"
+              className="mob-date-picker"
+              aria-label="选择交易日"
+              data-testid="mobile-date-picker"
+              value={date}
+              onChange={(e) => {
+                const next = e.target.value;
+                if (/^\d{4}-\d{2}-\d{2}$/.test(next)) {
+                  setPaneContext(MOBILE_PANE_ID, { date: next, autoFollowDate: false });
+                }
+              }}
+            />
+            {pane && !pane.autoFollowDate && (
+              <button
+                type="button"
+                className="mob-tf-btn"
+                data-testid="mobile-date-latest"
+                onClick={() => setPaneContext(MOBILE_PANE_ID, { date: '', autoFollowDate: true })}
+              >
+                最新
+              </button>
+            )}
+          </div>
           <span className="pd-pill" data-testid="mobile-permission-badge">
             {readOnly ? '只读' : '可写'}
           </span>

@@ -202,7 +202,8 @@ class PulseViewHub:
         if cutoff is None or cutoff > now:
             raise ValueError("as_of must include timezone and cannot be in the future")
         historical = (as_of is not None or day != now.astimezone(ET).date().isoformat()
-                      or not is_nyse_trading_day(Date.fromisoformat(day)))
+                      or not is_nyse_trading_day(Date.fromisoformat(day))
+                      or bool(getattr(svc, "offline_mode", False)))
         return _Query(ticker, day, now, cutoff, as_of is not None, historical)
 
     def _capture(self, q, *, details=False):
