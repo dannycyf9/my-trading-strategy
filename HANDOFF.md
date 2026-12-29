@@ -4,7 +4,8 @@
 
 - `equity_swing/` 与 `tests/test_equity_swing/` 后续在 `main` 维护，合入点 `2f8afd9`。见 README、ADR-048 至 ADR-052。Moomoo 仅做只读诊断，五票历史 7,800 根完整，盘中 110 根同源对照一致。主仓本地记录见 `review/td-031-equity-swing/moomoo-phase1-2-2026-12-29.md`。
 - [Alpaca 恢复记录](review/td-031-equity-swing/alpaca-recovery-2026-12-29.md)。两个 LaunchAgent 已改用 main，仍使用 `work/equity-swing-dev/state/equity_swing`，勿清理、重复启动或另建账。空仓迁移已核验，备份在该目录的 `recovery-20261229/`。预算锁与固定优化器协调，授权止于 2028-01-01 00:00 ET，账户调用方改变时须提前重新核实。
-- 盘中任务运行，130 项正股测试通过。待确认 13:37 PT 盘后任务和每日证据。12/29 当天恢复时零只股票取得股本与正常开盘证明，禁止推断入场或将缺监控的时段纳入完整样本。TD-016/017 与晋级限制不变。
+- [状态通知](review/td-031-equity-swing/ops-notifications-2026-12-29.md) 已接入严格 ops 路由。140 项正股与 2 项共享通知测试通过。当日进程未重启，下一次 06:25 PT 启动核对系统频道，不要重复启动。
+- 盘中任务运行。待确认 13:37 PT 盘后任务和每日证据。12/29 当天恢复时零只股票取得股本与正常开盘证明，禁止推断入场或将缺监控的时段纳入完整样本。TD-016/017 与晋级限制不变。
 
 ## 2026-12-28 PST · OPT-0031 已批准，主工作区已修复
 

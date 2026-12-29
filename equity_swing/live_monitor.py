@@ -7,7 +7,7 @@ Design invariants:
 - Exact `Fraction` accounting persisted via `journal.save_portfolio_step`.
 - Delayed feed (`LABEL_ONLY_TTL_EXPIRED`) blocks new shadow entries while preserving
   existing position stop protection.
-- Dedicated `#qullamaggie-setup` Discord notifier with SQLite dedup; never falls back to SPX.
+- Strategy cards stay in `#qullamaggie-setup`. Watch health uses the dedicated ops channel.
 """
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ from .notify import (
     event_from_long_signal,
     event_from_portfolio_event,
 )
+from .ops import WatchOps
 from .portfolio import Print
 from .short_obs import VWAPBar
 from .snapshot import Revision, Source, Split, Unverified, aware
@@ -745,6 +746,7 @@ class EquitySwingMonitor:
         sources: dict[str, Source] = premarket["sources"]
         if now < session.start:
             return {"status": "WAITING_FOR_OPEN", "day": day.isoformat(), "positions": sorted(port.positions),
+                    "reservations": sorted(port.reservations), "entry_locked": port.is_entry_locked(),
                     "nightwatch_quota_used": 0, "broker_orders_placed": 0}
         verified, normal, actions = self._session_evidence(session, now)
         split_ids = {a.security for a in actions}
@@ -966,6 +968,11 @@ class EquitySwingMonitor:
             "status": "HELD_DATA_LOCK" if port.unknown_mark_lock else "OK",
             "verified_securities": len(verified),
             "normal_opens": len(normal),
+            "pool_basis": len(verified.intersection(premarket["ep_pool"])),
+            "pool_normal": len(normal.intersection(premarket["ep_pool"])),
+            "entry_locked": port.is_entry_locked(),
+            "stale_symbols": sum(ttl_by_sym.get(sym) != "ELIGIBLE" for sym in active_syms)
+                             if expected_last_start is not None else 0,
             "feed": self.feed_label,
             "regime": premarket["regime"],
             "day": day.isoformat(),
@@ -1041,7 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", default=DEFAULT_RUN_ID)
     parser.add_argument("--universe-file", default=None)
     parser.add_argument("--date", default=None, help="Target ET trading date YYYY-MM-DD")
-    parser.add_argument("--discord", action="store_true", help="Enable #qullamaggie-setup notifier")
+    parser.add_argument("--discord", action="store_true", help="Enable setup cards and --watch ops notices")
     parser.add_argument("--send", action="store_true", help="Send live HTTPS cards (requires --discord)")
     parser.add_argument("--with-short-obs", action="store_true", help="Reserve isolated short_obs DB path")
     parser.add_argument("--refresh-premarket", action="store_true", help="Ignore same-day premarket cache and re-fetch")
@@ -1053,6 +1060,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.send and not args.discord:
         parser.error("--send requires --discord")
 
+    day = None
+    ops = None
+    if args.watch or args.once or args.eod:
+        day = date.fromisoformat(args.date) if args.date else datetime.now(ET).date()
+    if args.watch and args.discord:
+        ops = WatchOps(day, args.feed, send=args.send)
+    try:
+        if day and not is_trading_day(day):
+            if ops:
+                ops.closed()
+            print(json.dumps({"status": "NON_TRADING_DAY", "date": day.isoformat(), "nightwatch_quota_used": 0}))
+            return 0
+        return _run(args, day, ops)
+    except Exception as exc:
+        if ops:
+            ops.failure(exc)
+        raise
+
+
+def _run(args, target_date: date | None, ops: WatchOps | None) -> int:
     state_dir = Path(args.state_dir)
     budget_path = args.account_budget_db or state_dir / "alpaca_budget.sqlite3"
     if args.print_launchd:
@@ -1093,10 +1120,6 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(client.probe_permissions(), ensure_ascii=False, indent=2))
         return 0
 
-    target_date = date.fromisoformat(args.date) if args.date else datetime.now(ET).date()
-    if not is_trading_day(target_date):
-        print(json.dumps({"status": "NON_TRADING_DAY", "date": target_date.isoformat(), "nightwatch_quota_used": 0}))
-        return 0
     session = session_for(target_date)
     universe, meta = load_universe(args.universe_file)
     notifier = EquitySwingNotifier(
@@ -1120,9 +1143,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         premarket = mon.prepare_premarket(session, now=now, use_cache=not args.refresh_premarket)
     except Exception as exc:
-        with WriterLock(mon.lock_path), closing(mon._connect_portfolio()) as conn:
-            mon._record_failure(conn, session, exc)
-        mon._drain_outbox(now)
+        try:
+            with WriterLock(mon.lock_path), closing(mon._connect_portfolio()) as conn:
+                mon._record_failure(conn, session, exc)
+            mon._drain_outbox(now)
+        finally:
+            if ops:
+                ops.failure(exc)
         return 1
 
     if args.once or args.eod:
@@ -1149,8 +1176,18 @@ def main(argv: list[str] | None = None) -> int:
             msg = str(exc)
             if "HTTP_401" in msg or "HTTP_403" in msg or "AUTH_HALT" in msg:
                 last_out = {"status": "AUTH_HALT", "error": msg, "nightwatch_quota_used": 0, "broker_orders_placed": 0}
+                if ops:
+                    ops.failure(exc)
                 break
             last_out = {"status": "RETRYABLE_BLOCK", "error": msg, "nightwatch_quota_used": 0, "broker_orders_placed": 0}
+            if ops:
+                ops.failure(exc, retrying=True)
+        else:
+            if ops:
+                try:
+                    ops.observe(premarket, last_out, lambda: mon._session_evidence(session, now)[0])
+                except Exception:
+                    print("equity_swing ops STATUS_UNAVAILABLE", file=sys.stderr, flush=True)
         cycles += 1
         if stop_requested or now >= session.close + LAG or (args.max_cycles > 0 and cycles >= args.max_cycles):
             break

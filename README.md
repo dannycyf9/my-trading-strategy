@@ -57,6 +57,12 @@ python3 -B -m unittest tests.test_equity_swing.test_moomoo_client
 python3 -B -m equity_swing.live_monitor --status --feed iex --state-dir "$PWD/work/equity-swing-dev/state/equity_swing"
 ```
 
+**Qullamaggie 盘前状态通知**（`equity_swing/ops.py`）。本机周一至周五 06:25 PT 的 `--watch --discord --send` 任务使用系统专用 `DISCORD_OPS_WEBHOOK_URL`（`#系统监控与报错`），缺失时不回退。沿用其他引擎的 `discord_notifier` 和主仓 `state/discord_events.sqlite3`，按美东日期、行情源和通知类型去重。原选股、模拟事件、持仓告警和盘后卡仍走 `#qullamaggie-setup`。
+
+- 🟢 首轮盘前取数、模拟账本检查通过后报告启动和覆盖数。正常开盘证明等到开盘后核实。🟡 历史覆盖不足、仅使用缓存、股本证明不足、账本锁定等会标为降级。开盘后新发现的证据缺失、行情过期等另报。同一问题不逐轮重复。启动成功不保证允许新开。
+- 🔴 启动失败或监控异常退出，即使空仓也尝试告警。可重试的阻断单独提示。⚪ 休市直接通知并退出。通知仅在程序运行后可用。未收到通知时核对 launchd 和本机日志，投递不确定时勿盲目重发。
+- 仅 `--discord` 不加 `--send` 时，系统卡只预览。离线示例 `python3 -B -m equity_swing.live_monitor --watch --discord --date 2026-12-25` 走休市路径，不请求行情。测试 `python3 -B -m unittest tests.test_equity_swing.test_ops`。
+
 日线与单日五分钟线每批最多 50 票，跨美东日期的五分钟线每批最多 5 票。各批独立追踪游标，达到默认 20 页仍有续页就拒绝该次结果。离线回归可运行 `python3 -B -m unittest tests.test_equity_swing.test_recovery tests.test_equity_swing.test_phase4_live_monitor`。
 
 Phase 4 新增模块（仅离线/本地影子模拟盘研究，零夜航社配额、零券商下单路径）：`equity_swing/alpaca_client.py`（严格只读 `data.alpaca.markets` GET 客户端、禁交易端点、同源 `iex`/`sip` 校验、50 票分批、`30%` 限流余量、`1 GiB` RSS 守卫与 `10 MiB × 5` 轮转日志）、`equity_swing/universe.py`（冻结 L1 普通股名单与资产分类过滤，显式披露幸存者偏差与 `pit_verified=false`）、`equity_swing/live_monitor.py`（单写者 `WriterLock` + SQLite 持久化影子账本与盘中/盘后监控，默认关闭外发，显式 `--discord --send` 才推送至 `#qullamaggie-setup`；dry-run 独立记录至 `equity_swing_dry_run_log` 不占用真实 `--send` 去重键，当日盘前 5Min 轮廓精确缓存秒启，`--watch` 对齐 5Min 边界并支持优雅退出与限流退避；延迟 feed `LABEL_ONLY_TTL_EXPIRED` 禁新开，持仓缺柱立即锁账并推故障告警）。遵循仓库 `AGENTS.md` 与 `TD-027` 硬冻结边界，未接入 Alpaca Paper Trade 或实盘下单 API。
