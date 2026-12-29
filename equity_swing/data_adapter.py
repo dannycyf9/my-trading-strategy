@@ -4,7 +4,7 @@ Zero network imports, zero API calls, zero secret reads.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import fcntl
@@ -263,15 +263,62 @@ class AlpacaBudgetCoordinator:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         return self.state()
 
-    def _access_valid(self, now: float, timeout: float) -> bool:
+    @contextmanager
+    def live_request(self, timeout: float):
+        """Keep the optional optimizer interlock through HTTP completion, not just reservation."""
+        path = self.db_path.with_suffix(".access.json")
+        try:
+            proof = json.loads(path.read_text(encoding="utf-8"))
+            guarded = proof["mode"] == "optimizer_exclusive_window"
+        except (OSError, ValueError, TypeError, KeyError):
+            raise Unverified("BUDGET_BLOCKED:ACCOUNT_BUDGET_UNVERIFIED") from None
+        if not guarded:
+            yield self.acquire(live_timeout=timeout)
+            return
+
+        # The pinned optimization loop owns LOCK_EX for its whole run. Never create
+        # a missing lock or database: a new inode would give false exclusivity.
+        try:
+            directory = Path(proof["optimizer_dir"]).resolve(strict=True)
+            if str(directory) != proof["optimizer_dir"]:
+                raise ValueError("noncanonical optimizer path")
+            lock = (directory / "loop.lock").open("rb")
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            raise Unverified("BUDGET_BLOCKED:OPTIMIZER_UNVERIFIED") from None
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Unverified("BUDGET_BLOCKED:OPTIMIZER_ACTIVE") from None
+            try:
+                uri = (directory / "loop.sqlite3").as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                    db.execute("PRAGMA trusted_schema=OFF")
+                    now = time.time()
+                    busy = db.execute(
+                        "SELECT 1 FROM requests WHERE at IS NULL OR at >= ? OR retry > ? LIMIT 1",
+                        (now - 60, now),
+                    ).fetchone()
+            except sqlite3.Error:
+                raise Unverified("BUDGET_BLOCKED:OPTIMIZER_UNVERIFIED") from None
+            if busy:
+                raise Unverified("BUDGET_BLOCKED:OPTIMIZER_RECENT_OR_COOLDOWN")
+            yield self._acquire(live_timeout=timeout, guarded_dir=str(directory))
+
+    def _access_valid(self, now: float, timeout: float, guarded_dir: str | None = None) -> bool:
         # Local operator evidence, not an inference from a historical HTTP success.
         try:
             path = self.db_path.with_suffix(".access.json")
             proof = json.loads(path.read_text(encoding="utf-8"))
             start = aware(datetime.fromisoformat(proof["start"])).timestamp()
             end = aware(datetime.fromisoformat(proof["end"])).timestamp()
+            if guarded_dir is None:
+                valid_mode = proof["mode"] in ("all_clients_shared", "exclusive_window")
+            else:
+                valid_mode = (proof["mode"] == "optimizer_exclusive_window"
+                              and proof["optimizer_dir"] == guarded_dir)
             return (proof["database"] == str(self.db_path.resolve())
-                    and proof["mode"] in ("all_clients_shared", "exclusive_window")
+                    and valid_mode
                     and proof["prior_requests_drained"] is True
                     and type(proof["rpm"]) is int and 0 < proof["rpm"] <= 200
                     and self.effective_rpm * 10 <= proof["rpm"] * 7
@@ -280,13 +327,17 @@ class AlpacaBudgetCoordinator:
             return False
 
     def acquire(self, *, now_epoch: float | None = None, live_timeout: float | None = None) -> tuple[bool, str]:
+        return self._acquire(now_epoch=now_epoch, live_timeout=live_timeout)
+
+    def _acquire(self, *, now_epoch: float | None = None, live_timeout: float | None = None,
+                 guarded_dir: str | None = None) -> tuple[bool, str]:
         with open(self.lock_path, "a+") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
                 with closing(self._connect()) as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     now = time.time() if now_epoch is None or live_timeout is not None else float(now_epoch)
-                    if live_timeout is not None and not self._access_valid(now, live_timeout):
+                    if live_timeout is not None and not self._access_valid(now, live_timeout, guarded_dir):
                         conn.rollback()
                         return False, "ACCOUNT_BUDGET_UNVERIFIED"
                     row = conn.execute(

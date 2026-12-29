@@ -51,7 +51,13 @@ python3 -B -m unittest tests.test_equity_swing.test_moomoo_client
 
 ### Alpaca 影子监控
 
-合并代码不会迁移旧工作目录中的账本、预算、锁或调度。已有定时任务的机器应先核实任务目录和运行状态，避免在不同目录重复启动监控或发送通知。
+本机两项定时任务从主仓运行，继续共用原目录 `work/equity-swing-dev/state/equity_swing`。不要删除该目录或另起同日监控。下方通用示例默认使用当前工作目录下的状态，检查本机现有账本请在主仓运行以下只读命令。
+
+```sh
+python3 -B -m equity_swing.live_monitor --status --feed iex --state-dir "$PWD/work/equity-swing-dev/state/equity_swing"
+```
+
+日线与单日五分钟线每批最多 50 票，跨美东日期的五分钟线每批最多 5 票。各批独立追踪游标，达到默认 20 页仍有续页就拒绝该次结果。离线回归可运行 `python3 -B -m unittest tests.test_equity_swing.test_recovery tests.test_equity_swing.test_phase4_live_monitor`。
 
 Phase 4 新增模块（仅离线/本地影子模拟盘研究，零夜航社配额、零券商下单路径）：`equity_swing/alpaca_client.py`（严格只读 `data.alpaca.markets` GET 客户端、禁交易端点、同源 `iex`/`sip` 校验、50 票分批、`30%` 限流余量、`1 GiB` RSS 守卫与 `10 MiB × 5` 轮转日志）、`equity_swing/universe.py`（冻结 L1 普通股名单与资产分类过滤，显式披露幸存者偏差与 `pit_verified=false`）、`equity_swing/live_monitor.py`（单写者 `WriterLock` + SQLite 持久化影子账本与盘中/盘后监控，默认关闭外发，显式 `--discord --send` 才推送至 `#qullamaggie-setup`；dry-run 独立记录至 `equity_swing_dry_run_log` 不占用真实 `--send` 去重键，当日盘前 5Min 轮廓精确缓存秒启，`--watch` 对齐 5Min 边界并支持优雅退出与限流退避；延迟 feed `LABEL_ONLY_TTL_EXPIRED` 禁新开，持仓缺柱立即锁账并推故障告警）。遵循仓库 `AGENTS.md` 与 `TD-027` 硬冻结边界，未接入 Alpaca Paper Trade 或实盘下单 API。
 
@@ -67,7 +73,8 @@ python3 -B -m equity_swing.live_monitor --print-launchd --feed iex --discord --s
 #### 影子模拟的证据和恢复要求
 
 - `--status` 只读。两种 `--print-launchd` 模板默认不带 `--send`。探测和行情共用本地预算库，默认滚动 60 秒最多 140 次。401/403 触发停机，包括探测返回的 403。历史探测成功不能证明实时权限。
-- 真实 GET 逐页检查本地账户预算凭据。缺证、超期或窗口不足以覆盖超时，均在读取凭证前拒绝。监控与 EOD 可用 `--account-budget-db` 指定同一预算库，默认使用 `<state-dir>/alpaca_budget.sqlite3`。同目录的同名 `.access.json` 文件（默认为 `alpaca_budget.access.json`）须由操作员核实，含 `database` 绝对规范路径、整数 `rpm`、含时区的 ISO 时间 `start` 和 `end`、确认在途清零的 `prior_requests_drained=true`。模式字段 `mode` 只能是所有调用方确实共用该库时的 `all_clients_shared` 或已验证独占窗口的 `exclusive_window`。根优化器使用其他预算库，未完成统一接入时只能在已核实独占窗口运行。代码不生成授权文件。
+- 真实 GET 逐页检查本地账户预算凭据。缺证、超期或窗口不足以覆盖超时，均在读取凭证前拒绝。监控与 EOD 可用 `--account-budget-db` 指定同一预算库，默认使用 `<state-dir>/alpaca_budget.sqlite3`。同目录的同名 `.access.json` 文件（默认为 `alpaca_budget.access.json`）须由操作员核实，含 `database` 绝对规范路径、整数 `rpm`、含时区的 ISO 时间 `start` 和 `end`、确认在途清零的 `prior_requests_drained=true`。只有所有客户端共用同一预算库时才能选 `all_clients_shared`。已核实独占时段可用 `exclusive_window`。代码不自动生成授权文件。
+- 本机另有固定版本优化器使用独立计数，采用 `mode=optimizer_exclusive_window`。必须核实其他调用方已排除，指定实际优化器状态目录的规范绝对路径 `optimizer_dir`。逐页读取凭证前，尝试对已有 `loop.lock` 加共享锁，核查 `loop.sqlite3` 中最近 60 秒无请求且没有未到期冷却，再复查授权与正股预算。保持锁至 HTTP 完成或异常退出。锁忙、证据不全或超期时禁止请求。两侧的锁不替代账户独占确认。引入其他设备、外部脚本、手动补数或更换优化器时，应先停用当前授权并重新核查。
 - 每日从 `<state-dir>/evidence/YYYY-MM-DD-iex.json` 读取人工核实的证据。日期使用美东交易日。下例展示字段格式，禁止用示例代替核实。时间必须含时区。`from` 覆盖至少此前 275 个自然日，`known_at` 在开盘前 24 小时至本次观察时点之间。`unchanged` 只列已核实区间股本口径一致的证券 ID。`normal_open_at` 只列已核实正常开盘的证券及 09:30 ET 时点。证据需要在当天各次运行时可读。
 - 缺证时相应股票禁止新开。EP 另需正常开盘证明。持仓换基不明、持仓缺柱或取数故障时锁账并撤销待开，操作员需立即核对持仓、缺失区间和资金。禁止删除状态或另起运行绕过锁。没有自动公司行动源。持仓可用人工核实的完整 `splits` 列表换基。每项须有 `security`、唯一 `action_id`、交易日 `effective`、含时区的已知时点 `known`、精确比例字符串 `ratio`（新股数/旧股数）及 `version=raw-unadjusted-v1`。该证券不得同时列入 `unchanged`。每个后续交易日继续提供覆盖期内的完整链。开盘后才知、零股、换基链改变均拒绝。持仓退出均线统一换基，涉及拆股的证券暂停新开，排名池证据不全时暂停 BO。SIP 在在线监控中禁新开，EOD 的 SIP 截止为收盘且收盘后至少 20 分钟才可查询。
 - 旧检查点缺少运行身份或费用摘要时拒绝自动续跑。先在离线副本核对旧仓、资金、事件与费用，未完成迁移不得直接切换。有快照库时 QQQ 首次连续 159 个交易日固定种子，之后延续。日线冲突或缺日使门控失效。盘中同一证券同一时间的已见柱出现冲突会阻断处理。已有预留按严格后续槽模拟，过期信号不追补。

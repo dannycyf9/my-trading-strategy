@@ -65,6 +65,30 @@ class AlpacaClientAndUniverseTests(unittest.TestCase):
             with self.assertRaisesRegex(Unverified, "DISALLOWED_ALPACA_ENDPOINT"):
                 validate_readonly_url(bad_url, method)
 
+    def test_multiday_profiles_split_without_suppressing_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            budget = AlpacaBudgetCoordinator(Path(tmp) / "budget.sqlite3")
+            batches = []
+            def transport(url, headers, timeout):
+                params = parse_qs(urlparse(url).query)
+                names = params["symbols"][0].split(",")
+                batches.append((len(names), "page_token" in params))
+                return 200, {}, {"bars": {}, "next_page_token": None if "page_token" in params else "next"}
+            client = AlpacaDataClient(budget=budget, credentials_resolver=lambda: ("a", "b"),
+                                      transport=transport, rss_bytes_fn=lambda: 0)
+            symbols = [f"T{i:02}" for i in range(11)]
+            start = datetime(2026, 11, 25, 9, 30, tzinfo=ET)
+            end = datetime(2026, 12, 28, 16, tzinfo=ET)
+            bars = client.fetch_bars(symbols, timeframe="5Min", start=start, end=end)
+            self.assertEqual(sorted(bars), symbols)
+            self.assertEqual(batches, [(5, False), (5, True)] * 2 + [(1, False), (1, True)])
+            batches.clear()
+            client.fetch_bars(symbols, timeframe="5Min", start=end-STEP, end=end)
+            self.assertEqual(batches, [(11, False), (11, True)])
+            client.max_pages_per_batch = 1
+            with self.assertRaisesRegex(Unverified, "PAGINATION_TRUNCATED"):
+                client.fetch_bars(symbols, timeframe="5Min", start=start, end=end)
+
     def test_batch_chunking_headroom_rss_and_feed_homogeneity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

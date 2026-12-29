@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from fractions import Fraction as F
 from hashlib import sha256
+import fcntl
 import json
 from pathlib import Path
 import sqlite3
@@ -169,3 +170,67 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(coord.acquire(live_timeout=10)[0])
         with patch("equity_swing.data_adapter.time.time", return_value=(self.a + STEP).timestamp()):
             self.assertFalse(coord.acquire(live_timeout=10)[0])
+
+    def _guarded_budget(self):
+        coord = AlpacaBudgetCoordinator(self.root / "shared.db")
+        proof = {"mode": "optimizer_exclusive_window", "database": str(coord.db_path.resolve()),
+                 "optimizer_dir": str(self.root.resolve()), "prior_requests_drained": True, "rpm": 200,
+                 "start": self.a.isoformat(), "end": (self.a + STEP).isoformat()}
+        coord.db_path.with_suffix(".access.json").write_text(json.dumps(proof))
+        (self.root / "loop.lock").touch()
+        with closing(sqlite3.connect(self.root / "loop.sqlite3")) as db:
+            db.execute("CREATE TABLE requests(at REAL, retry REAL)")
+        return coord
+
+    def test_optimizer_guard_holds_through_transport_and_releases_after_error(self):
+        coord = self._guarded_budget()
+        client = AlpacaDataClient(feed="iex", budget=coord, credentials_resolver=lambda: ("a", "b"),
+                                  rss_bytes_fn=lambda: 0)
+        with (self.root / "loop.lock").open("a") as writer:
+            def transport(*args):
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise TimeoutError
+            with patch("equity_swing.data_adapter.time.time", return_value=self.a.timestamp()), \
+                    patch("equity_swing.alpaca_client._default_http_transport", transport):
+                self.assertFalse(coord.acquire(live_timeout=10)[0])
+                with self.assertRaisesRegex(Unverified, "ALPACA_TRANSPORT_ERROR"):
+                    client._get_json("/v2/stocks/bars", {})
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_active_optimizer_recent_requests_and_cooldown_block_before_credentials(self):
+        coord = self._guarded_budget()
+        client = AlpacaDataClient(feed="sip", budget=coord, credentials_resolver=lambda: self.fail("secret read"),
+                                  rss_bytes_fn=lambda: 0)
+        now = self.a.timestamp()
+        with patch("equity_swing.data_adapter.time.time", return_value=now):
+            with (self.root / "loop.lock").open("a") as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(Unverified, "OPTIMIZER_ACTIVE"):
+                    client._get_json("/v2/stocks/bars", {})
+            for ts, retry in ((now - 20, 0), (now - 600, now + 10)):
+                with closing(sqlite3.connect(self.root / "loop.sqlite3")) as db:
+                    db.execute("DELETE FROM requests")
+                    db.execute("INSERT INTO requests VALUES(?,?)", (ts, retry))
+                    db.commit()
+                with self.assertRaisesRegex(Unverified, "OPTIMIZER_RECENT_OR_COOLDOWN"):
+                    client._get_json("/v2/stocks/bars", {})
+            with closing(sqlite3.connect(coord.db_path)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM request_times").fetchone()[0], 0)
+
+    def test_guarded_budget_requires_existing_optimizer_and_valid_window(self):
+        coord = self._guarded_budget()
+        with patch("equity_swing.data_adapter.time.time", return_value=(self.a + STEP).timestamp()-1):
+            with coord.live_request(10) as status:
+                self.assertEqual(status, (False, "ACCOUNT_BUDGET_UNVERIFIED"))
+        with patch("equity_swing.data_adapter.time.time", return_value=self.a.timestamp()):
+            with coord.live_request(10) as status:
+                self.assertEqual(status, (True, "ACQUIRED"))
+            coord.record_response(403)
+            with coord.live_request(10) as status:
+                self.assertEqual(status, (False, "HTTP_403_AUTH_HALT"))
+        for name in ("loop.sqlite3", "loop.lock"):
+            (self.root / name).unlink()
+            with self.assertRaisesRegex(Unverified, "OPTIMIZER_UNVERIFIED"), coord.live_request(10):
+                self.fail("missing optimizer")
+            self.assertFalse((self.root / name).exists())

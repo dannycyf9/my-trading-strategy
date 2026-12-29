@@ -13,6 +13,7 @@ Enforces strict safety guards:
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 from decimal import Decimal
@@ -25,7 +26,7 @@ import urllib.error
 from urllib.parse import urlencode, urlparse
 import urllib.request
 
-from .data import LAG, STEP, Session
+from .data import ET, LAG, STEP, Session
 from .data_adapter import (
     AlpacaBudgetCoordinator,
     SnapshotStore,
@@ -47,6 +48,7 @@ ALLOWED_PATHS = (
 ALLOWED_FEEDS = frozenset({"iex", "sip"})
 ALLOWED_TIMEFRAMES = frozenset({"1Day", "5Min"})
 MAX_BATCH_SYMBOLS = 50
+MAX_MULTIDAY_5MIN_SYMBOLS = 5
 MAX_RSS_BYTES = 1024**3  # 1 GiB
 DEFAULT_HEADROOM_PCT = 0.30  # V2.1 §1: reserve >= 30% headroom
 LOG_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -208,23 +210,24 @@ class AlpacaDataClient:
 
         if self._transport is None:
             now_epoch = None
-            ok, reason = self.budget.acquire(live_timeout=self.timeout_s)
+            slot = self.budget.live_request(self.timeout_s)
         else:
-            ok, reason = self.budget.acquire(now_epoch=now_epoch)
-        if not ok:
-            self._log(f"budget_blocked path={path} reason={reason}")
-            raise Unverified(f"BUDGET_BLOCKED:{reason}")
+            slot = nullcontext(self.budget.acquire(now_epoch=now_epoch))
+        with slot as (ok, reason):
+            if not ok:
+                self._log(f"budget_blocked path={path} reason={reason}")
+                raise Unverified(f"BUDGET_BLOCKED:{reason}")
 
-        headers = self._auth_headers()
-        transport = _default_http_transport if self._transport is None else self._transport
-        try:
-            status, resp_headers, payload = transport(url, headers, self.timeout_s)
-        except (TimeoutError, urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-            self._log(f"transport_error path={path} err={type(exc).__name__}")
-            raise Unverified(f"ALPACA_TRANSPORT_ERROR:{type(exc).__name__}") from exc
+            headers = self._auth_headers()
+            transport = _default_http_transport if self._transport is None else self._transport
+            try:
+                status, resp_headers, payload = transport(url, headers, self.timeout_s)
+            except (TimeoutError, urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+                self._log(f"transport_error path={path} err={type(exc).__name__}")
+                raise Unverified(f"ALPACA_TRANSPORT_ERROR:{type(exc).__name__}") from exc
 
-        lower_headers = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
-        self.budget.record_response(status, lower_headers.get("retry-after"), now_epoch=now_epoch)
+            lower_headers = {str(k).lower(): str(v) for k, v in (resp_headers or {}).items()}
+            self.budget.record_response(status, lower_headers.get("retry-after"), now_epoch=now_epoch)
         self._log(f"get path={path} feed={self.feed} status={status}")
 
         if status in (401, 403):
@@ -262,8 +265,12 @@ class AlpacaDataClient:
             return {}
 
         out: dict[str, list[dict]] = {}
-        for i in range(0, len(unique_syms), MAX_BATCH_SYMBOLS):
-            chunk = unique_syms[i : i + MAX_BATCH_SYMBOLS]
+        # Multi-day 5m profiles can exceed 20 pages across a large universe.
+        # Split before paging, preserving both the per-batch cap and cursor checks.
+        multi_day = start.astimezone(ET).date() != end.astimezone(ET).date()
+        size = MAX_MULTIDAY_5MIN_SYMBOLS if timeframe == "5Min" and multi_day else MAX_BATCH_SYMBOLS
+        for i in range(0, len(unique_syms), size):
+            chunk = unique_syms[i : i + size]
             per_sym_pages: dict[str, list[dict]] = {sym: [] for sym in chunk}
             token: str | None = None
             seen_tokens: set[str] = set()
