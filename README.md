@@ -2,6 +2,23 @@
 
 当前代码**只输出候选信号和退出判断，不会连接 Robinhood 下单**。尚未完成真实行情与订单接口验收，也没有可证明的胜率或日收益。`$100–200/天`不是系统保证或仓位目标。系统架构蓝图、正数学期望门禁、每日闭环 RSI 方法论、Junkman 拆解路线图及架构变更记录见 [TRADING_SYSTEM_DESIGN.md](TRADING_SYSTEM_DESIGN.md)。
 
+## 独立正股研究原型 · TD-031
+
+在包含 `equity_swing/` 的开发工作区根目录运行。只使用 Python 标准库和 TC-30 衍生的合成数据，输出 JSON 到标准输出。无网络、账户或外发。多票示例的 SQLite 检查仅在临时目录运行。仅供验证 BREAKOUT 计算，不能用于交易判断。
+
+```sh
+python3 -B -m equity_swing.backtest
+python3 -B -m equity_swing.backtest --scenario hold-and-gap
+python3 -B -m equity_swing.backtest --scenario stop
+python3 -B -m equity_swing.backtest --scenario missing-mark
+python3 -B -m equity_swing.basket_demo
+python3 -B -m unittest discover -s tests/test_equity_swing -t .
+```
+
+默认 `entry` 停在第一个可执行开盘价，不生成日终估值。其余场景分别续接预设的分批退出与隔夜跳空、入场柱止损、收盘标价缺失。查看 `runs` 中独立的 5 / 15 bps 单边成本情景、`position`、`events` 和 `daily`。价格与损益以十进制字符串显示，柱内退出只记录可确认入账时间和触发区间起点。零规费、虚拟本金 25,000 美元仅用于夹具。无真实证券池、真实账户收益或晋级结论。正式历史研究仍受 TD-016/017 和输入审查约束。
+
+多票命令 `equity_swing.basket_demo` 复现一个开盘后撮合槽和首根保护柱。123 个合成代码中 121 个参与排名，7 个入选，6 笔模拟入场、1 笔止损。每个成本档查看 `orders` 的预留与拒绝原因、`opening_cash` 的撮合后余额、`events` 的现金变动及 `verified_event_count` 的重开复核条数。原始行情与拆股全部虚构，不代表真实成分、成交能力或组合业绩。日历是测试用时间轴，不支持导入正式历史数据。
+
 ## Antigravity 与 Codex 协作
 
 Codex 的每份报告都保存在本仓库的 `review/` 目录下，Antigravity 直接从该目录读取完整报告。该目录由 Git 忽略，报告仅保存在本地。
