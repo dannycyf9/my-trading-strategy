@@ -63,6 +63,14 @@ python3 -B -m equity_swing.live_monitor --status --feed iex --state-dir "$PWD/wo
 - 🔴 启动失败或监控异常退出，即使空仓也尝试告警。可重试的阻断单独提示。⚪ 休市直接通知并退出。通知仅在程序运行后可用。未收到通知时核对 launchd 和本机日志，投递不确定时勿盲目重发。
 - 仅 `--discord` 不加 `--send` 时，系统卡只预览。离线示例 `python3 -B -m equity_swing.live_monitor --watch --discord --date 2026-12-25` 走休市路径，不请求行情。测试 `python3 -B -m unittest tests.test_equity_swing.test_ops`。
 
+**盘前 EP 候选卡片**（`equity_swing/premarket_ep.py`）：默认观察池 `equity_swing/universe.py` 已扩充至 220 只高流动性美股普通股。每个交易日 `05:55 PT`（`08:55 ET`）使用免费延迟 `sip`（严格截断至 `now - 20 分钟` 避开 15 分钟禁查）扫描盘前跳空与成交额，按 `QQQ` 状态（`RISK_ON >= 10%` / `RISK_OFF >= 15%`）+ 流动性 + 前期被忽视条件输出合格候选、漏斗及未达门槛但放量异动 Top 3 至 `#qullamaggie-setup`。仅只读观察，不写影子账本或下单。
+
+```sh
+python3 -B -m equity_swing.premarket_ep --feed sip --discord
+python3 -B -m equity_swing.premarket_ep --feed sip --discord --send
+python3 -B -m equity_swing.premarket_ep --print-launchd --feed sip --discord --send  # 周一至周五 05:55 PT (08:55 ET)
+```
+
 日线与单日五分钟线每批最多 50 票，跨美东日期的五分钟线每批最多 5 票。各批独立追踪游标，达到默认 20 页仍有续页就拒绝该次结果。离线回归可运行 `python3 -B -m unittest tests.test_equity_swing.test_recovery tests.test_equity_swing.test_phase4_live_monitor`。
 
 Phase 4 新增模块（仅离线/本地影子模拟盘研究，零夜航社配额、零券商下单路径）：`equity_swing/alpaca_client.py`（严格只读 `data.alpaca.markets` GET 客户端、禁交易端点、同源 `iex`/`sip` 校验、50 票分批、`30%` 限流余量、`1 GiB` RSS 守卫与 `10 MiB × 5` 轮转日志）、`equity_swing/universe.py`（冻结 L1 普通股名单与资产分类过滤，显式披露幸存者偏差与 `pit_verified=false`）、`equity_swing/live_monitor.py`（单写者 `WriterLock` + SQLite 持久化影子账本与盘中/盘后监控，默认关闭外发，显式 `--discord --send` 才推送至 `#qullamaggie-setup`；dry-run 独立记录至 `equity_swing_dry_run_log` 不占用真实 `--send` 去重键，当日盘前 5Min 轮廓精确缓存秒启，`--watch` 对齐 5Min 边界并支持优雅退出与限流退避；延迟 feed `LABEL_ONLY_TTL_EXPIRED` 禁新开，持仓缺柱立即锁账并推故障告警）。遵循仓库 `AGENTS.md` 与 `TD-027` 硬冻结边界，未接入 Alpaca Paper Trade 或实盘下单 API。
