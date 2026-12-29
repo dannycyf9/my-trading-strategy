@@ -1,5 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-29 PST · TD-031 · Moomoo 接入第 1–2 步
+
+- `b365757` 上新增 `equity_swing/moomoo_client.py` 与 `moomoo_probe.py`，见 README、ADR-051 和主仓 `review/td-031-equity-swing/moomoo-phase1-2-2026-12-29.md`。126 项正股测试通过。五票实测历史 7,800 根完整，盘中 110 根同源对照一致。临时订阅已释放。
+- 仅诊断，未部署。Alpaca 入口不变。保留小数股原量，现有输入取整。后续先验证跨日量能与公司行动，再评估信号差异；全池历史额度仍不足。
+
 ## 2026-12-28 PST · TD-031 · 隔离开发树
 
 - 在 `td-031-equity-swing` 的 `f9a5a69` 上完成交叉评审修复。110 项正股和 124 项既有引擎及优化器离线回归通过，根源码指纹不变。涉及 `equity_swing/`、`tests/test_equity_swing/` 和配套文档。主仓本地记录见 `review/td-031-equity-swing/release-codex-2026-12-28.md`。

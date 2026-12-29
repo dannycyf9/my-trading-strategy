@@ -43,6 +43,7 @@ from .journal import (
     restore_latest_portfolio,
     save_portfolio_step,
 )
+from .moomoo_client import MoomooDataClient
 from .notify import (
     EquitySwingNotifier,
     NotificationEvent,
@@ -277,7 +278,7 @@ def _source_for(snapshot_id: str, member: UniverseMember, feed_label: str) -> So
         frame="5Min",
         feed=feed_label,
         session="RTH",
-        filtering="alpaca-raw-v1",
+        filtering="moomoo-raw-end-v1" if feed_label == "MOOMOO" else "alpaca-raw-v1",
         basis="RAW",
         factors="raw-unadjusted-v1",
     )
@@ -304,7 +305,7 @@ class EquitySwingMonitor:
         state_dir: Path | str = DEFAULT_STATE_DIR,
         run_id: str = DEFAULT_RUN_ID,
         feed: str = "iex",
-        client: AlpacaDataClient | None = None,
+        client: AlpacaDataClient | MoomooDataClient | None = None,
         universe: tuple[UniverseMember, ...] = (),
         universe_meta: dict | None = None,
         notifier: EquitySwingNotifier | None = None,
@@ -317,6 +318,8 @@ class EquitySwingMonitor:
         self.run_id = run_id
         self.feed = str(feed).strip().lower()
         self.feed_label = self.feed.upper()
+        if isinstance(client, MoomooDataClient) and self.feed_label != client.feed_label:
+            raise Unverified("MOOMOO_FEED_MISMATCH")
         self.client = client
         self.universe = tuple(universe)
         self.universe_meta = dict(universe_meta or {})
@@ -695,6 +698,8 @@ class EquitySwingMonitor:
             self._save_portfolio(conn, port, "DATA_FAULT", [(alert, None)])
 
     def run_cycle(self, session: Session, premarket: dict, *, now: datetime) -> dict:
+        if self.feed == "moomoo" or isinstance(self.client, MoomooDataClient):
+            raise Unverified("MOOMOO_DIAGNOSTICS_ONLY")
         if self.client is None:
             raise Unverified("ALPACA_CLIENT_REQUIRED")
         aware(now)

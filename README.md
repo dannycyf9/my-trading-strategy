@@ -34,6 +34,23 @@ python3 -B -m equity_swing.notify --test-discord         # 仅预览 JSON，不�
 python3 -B -m equity_swing.notify --test-discord --send  # 显式发送无交易测试卡到 #qullamaggie-setup
 ```
 
+### Moomoo 行情验证（TD-031 接入第 1–2 步）
+
+独立于下方的 Alpaca 监控。先在本机登录 OpenD，保持默认回环端口 11111。当前 Mac 的隔离环境已装 `moomoo-api==10.14.7408`。在隔离工作树根目录使用下列命令。离线测试无需安装 SDK。
+
+```sh
+python3 -B -m unittest tests.test_equity_swing.test_moomoo_client
+~/.codex/venvs/moomoo/bin/python -B -m equity_swing.moomoo_probe --history
+~/.codex/venvs/moomoo/bin/python -B -m equity_swing.moomoo_probe --live
+```
+
+- `--history` 仅查 QQQ、SPY、IWM、AAPL、NVDA。核对截至上一交易日的最近 159 个日线日期、20 个完整交易日各 78 个五分钟时段。盘前和盘后模块从同一内存快照读取 AAPL、NVDA 和相应基准。小池仅验输入，关闭新闻。
+- `--live` 在美东常规交易时段运行，需至少一次非收盘换柱。订阅五只标的的五分钟推送，到下个换柱点后等待至少 5 秒，读取未复权已收柱，与当日历史逐根核对。预计最多约 6 分钟。两种参数可合用，都会查询历史数据。两类配额分别预留 30%，检查失败即停。退出只关闭本次连接。详见 [Moomoo 行情额度](https://openapi.moomoo.com/moomoo-api-doc/en/intro/authority.html)。
+- 结果在标准输出，`before` 和 `before_disconnect` 各项按已用、剩余排列。后者在断开前采样。新柱首推相对边界的秒数为 `next_bar_seconds`，与读取上一根已收柱的 `read_seconds` 分列。检查 `ohlc_diffs`、`volume_diffs` 和缺口，差异不覆盖首次观测。结果仅为 `DIAGNOSTIC_ONLY`。
+- `moomoo_client.py` 将美东五分钟结束标签转成起点，保留结束和实际接收时间。保留 SDK 返回的小数股量 `volume_shares`，只在现有整股字段 `v` 向下取整。原生柱 VWAP 缺失时保留空值。只用独立锁 `state/equity_swing/moomoo/probe.lock`，不写行情、持仓或通知账本。未启用 `live_monitor --feed moomoo`，禁止用此数据运行交易循环。
+
+### Alpaca 影子监控
+
 Phase 4 新增模块（仅离线/本地影子模拟盘研究，零夜航社配额、零券商下单路径）：`equity_swing/alpaca_client.py`（严格只读 `data.alpaca.markets` GET 客户端、禁交易端点、同源 `iex`/`sip` 校验、50 票分批、`30%` 限流余量、`1 GiB` RSS 守卫与 `10 MiB × 5` 轮转日志）、`equity_swing/universe.py`（冻结 L1 普通股名单与资产分类过滤，显式披露幸存者偏差与 `pit_verified=false`）、`equity_swing/live_monitor.py`（单写者 `WriterLock` + SQLite 持久化影子账本与盘中/盘后监控，默认关闭外发，显式 `--discord --send` 才推送至 `#qullamaggie-setup`；dry-run 独立记录至 `equity_swing_dry_run_log` 不占用真实 `--send` 去重键，当日盘前 5Min 轮廓精确缓存秒启，`--watch` 对齐 5Min 边界并支持优雅退出与限流退避；延迟 feed `LABEL_ONLY_TTL_EXPIRED` 禁新开，持仓缺柱立即锁账并推故障告警）。遵循仓库 `AGENTS.md` 与 `TD-027` 硬冻结边界，未接入 Alpaca Paper Trade 或实盘下单 API。
 
 ```sh
