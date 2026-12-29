@@ -19,6 +19,40 @@ python3 -B -m unittest discover -s tests/test_equity_swing -t .
 
 多票命令 `equity_swing.basket_demo` 复现一个开盘后撮合槽和首根保护柱。123 个合成代码中 121 个参与排名，7 个入选，6 笔模拟入场、1 笔止损。每个成本档查看 `orders` 的预留与拒绝原因、`opening_cash` 的撮合后余额、`events` 的现金变动及 `verified_event_count` 的重开复核条数。原始行情与拆股全部虚构，不代表真实成分、成交能力或组合业绩。日历是测试用时间轴，不支持导入正式历史数据。
 
+Stage 2 新增模块（仅离线合成验证，零网络/零实盘）：`equity_swing/calendar.py`（冻结 NYSE 2019–2027 交易日与半日市，修正 `2021-12-31` 开市与 `2025-01-09` 休市，支持基准日历交叉核验）、`equity_swing/engine.py`（连续多票/多槽/跨日 `Portfolio` 引擎：因果结算 `unsettled_credits`、精确有理数三视图、`-$750` 日损锁、跨日持久 `UNKNOWN_MARK` 锁、尾盘 `>30%` 压仓至 `<=28%`、原子换基与无损序列化）、`equity_swing/journal.py` 扩展（`WriterLock` 非阻塞写锁与 `save_portfolio_step`/`restore_latest_portfolio` 全状态事务检查点），并修复 `strategy.signal` 与 `portfolio.reserve` 在 `RISK_OFF` 下阻止 `BREAKOUT` 新开的门控。
+
+Stage 3 新增模块（仅离线合成验证，零网络/零实盘）：`equity_swing/fees.py`（显式生效区间规费表 `SCENARIO_US_EQUITY_REG_2026` 与 `SYNTHETIC_ZERO_FEES`，缺口/重叠 fail-closed）、`equity_swing/trials.py` 与 `equity_swing/trials.json`（独立于根登记的规范有理数 SHA-256 试验键与 `n_trials` 计数）、`equity_swing/eval_gate.py`（独立股票评估适配器，禁止调用期权 `$10/unit` 硬钳的 `evaluate_promotion_gate`，仅复用纯数学函数，强判 `G0–G9` 与 `2022` 20% 停止线，未批前硬禁 `PROMOTE_READY`）以及端到端 5 日连续演练命令 `python3 -B -m equity_swing.continuous_demo`。
+
+Stage 4 新增模块（仅离线合成验证，零网络/零实盘/零密钥读取）：`equity_swing/strategy.py`、`execution.py`、`portfolio.py`、`engine.py` 扩展 Setup 2（`EP` 跳空放量代理：`RISK_OFF` 允许且风险上限严格收紧为 `0.25%` 即 `1/3`、`11:00 ET` 截止、固定 3 根开盘量窗口 `[09:30, 09:45)`、`SMA20` 退出、同票冲突 `merge_long_signals` 保留 `EP` 并合并标签、优先于 `BREAKOUT` 排队）；`equity_swing/short_obs.py`（物理隔离的 `PARABOLIC_SHORT` 观察账本 `qstock_short_obs`，含原生 VWAP、确定性柱内顺序与 `sub_bars` 细化、隔夜借券费与 5 日强平、5 类尾部逼空压力报告且不截断亏损）；`equity_swing/data_adapter.py`（分页/冲突校验、同源 feed 与延迟 TTL 守卫、`20 GiB` 原子快照存储、跨进程 `flock` + SQLite 限流与 `401/403/429` 冷却协调器）；`equity_swing/notify.py`（专属 `#qullamaggie-setup` 通知适配器：默认硬关闭、仅白名单 `equity_swing` -> `DISCORD_EQUITY_SWING_WEBHOOK_URL` 且严禁回退 `spx`、强制 `broker_order_id`、独立 SQLite 去重键与 `UNCERTAIN` 防重发、含信号/模拟开平仓/日终卡片构建器与 opt-in HTTPS 投递）；以及多策略离线汇总入口 `python3 -B -m equity_swing.runner`。
+
+`#qullamaggie-setup` 专属 Webhook 配置与连通测试（切勿把 Webhook URL 粘贴进聊天或提交到 Git）：
+
+```sh
+python3 -B -m equity_swing.notify --check
+python3 -B -m equity_swing.notify --setup
+python3 -B -m equity_swing.notify --test-discord         # 仅预览 JSON，不联网
+python3 -B -m equity_swing.notify --test-discord --send  # 显式发送无交易测试卡到 #qullamaggie-setup
+```
+
+Phase 4 新增模块（仅离线/本地影子模拟盘研究，零夜航社配额、零券商下单路径）：`equity_swing/alpaca_client.py`（严格只读 `data.alpaca.markets` GET 客户端、禁交易端点、同源 `iex`/`sip` 校验、50 票分批、`30%` 限流余量、`1 GiB` RSS 守卫与 `10 MiB × 5` 轮转日志）、`equity_swing/universe.py`（冻结 L1 普通股名单与资产分类过滤，显式披露幸存者偏差与 `pit_verified=false`）、`equity_swing/live_monitor.py`（单写者 `WriterLock` + SQLite 持久化影子账本与盘中/盘后监控，默认关闭外发，显式 `--discord --send` 才推送至 `#qullamaggie-setup`；dry-run 独立记录至 `equity_swing_dry_run_log` 不占用真实 `--send` 去重键，当日盘前 5Min 轮廓精确缓存秒启，`--watch` 对齐 5Min 边界并支持优雅退出与限流退避；延迟 feed `LABEL_ONLY_TTL_EXPIRED` 禁新开，持仓缺柱立即锁账并推故障告警）。遵循仓库 `AGENTS.md` 与 `TD-027` 硬冻结边界，未接入 Alpaca Paper Trade 或实盘下单 API。
+
+```sh
+python3 -B -m equity_swing.live_monitor --probe
+python3 -B -m equity_swing.live_monitor --status --state-dir state/equity_swing
+python3 -B -m equity_swing.live_monitor --once --feed iex --discord
+python3 -B -m equity_swing.live_monitor --once --feed iex --discord --refresh-premarket
+python3 -B -m equity_swing.live_monitor --watch --feed iex --discord --send
+python3 -B -m equity_swing.live_monitor --print-launchd --feed iex --discord --send
+```
+
+盘后选股与跟踪股诊断卡片（`equity_swing/eod_watchlist.py`）：`universe.py` 已扩展至约 110 只高流动性 NYSE/NASDAQ 普通股；盘后默认用同源 `sip` 1Day 拉取全池并输出 `QQQ` 主门控 + `SPY/IWM` 诊断对照、「已突破（含涨远提示与可选新闻/并购标签）」「临近突破（现价 → 突破位 +X%）」「我的跟踪（按卡点自动分组）」卡片至 `#qullamaggie-setup`。
+
+```sh
+python3 -B -m equity_swing.eod_watchlist --feed sip --track PANW,SHOP,RBLX --discord
+python3 -B -m equity_swing.eod_watchlist --feed sip --track PANW,SHOP,RBLX --discord --send
+python3 -B -m equity_swing.eod_watchlist --print-launchd --feed sip --discord --send  # 周一至周五 13:37 PT (16:37 ET)
+```
+
 ## Antigravity 与 Codex 协作
 
 Codex 的每份报告都保存在本仓库的 `review/` 目录下，Antigravity 直接从该目录读取完整报告。该目录由 Git 忽略，报告仅保存在本地。

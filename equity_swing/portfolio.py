@@ -16,8 +16,11 @@ class Print:
 
 
 def priority(selection, key):
+    intent = selection["signals"][key]
+    if getattr(intent, "setup", "BREAKOUT") == "EP":
+        return 0, -intent.open_vol_ratio, -intent.gap_pct, key
     rank = min(selection["ranks"][key])
-    return F(rank, selection["population"]), -selection["signals"][key].pace, key
+    return 1, F(rank, selection["population"]), -intent.pace, key
 
 
 def reserve(selection, costs, cash):
@@ -27,6 +30,8 @@ def reserve(selection, costs, cash):
     signals = selection["signals"]
     if selection["regime"] not in {"RISK_ON", "RISK_OFF"}:
         raise Unverified("UNKNOWN_REGIME")
+    if selection["regime"] == "RISK_OFF":
+        return []
     if len({(i.decision, i.slot) for i in signals.values()}) > 1:
         raise Unverified("DIFFERENT_AUCTIONS")
     for key in sorted(signals, key=lambda k: priority(selection, k)):

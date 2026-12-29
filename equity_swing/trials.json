@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "scope": "TD-031 equity_swing isolated trial registry (never mixes with root option strategy_trials.json)",
+  "metric": "after_cost_daily_equity_net_pnl_usd",
+  "families": {
+    "qullamaggie_stock": {
+      "complete": false,
+      "entries": [
+        {
+          "variant_id": "bo-v2.1-proposed-frozen",
+          "status": "HYPOTHESIS",
+          "hypothesis": "V2.1 PROPOSED_FROZEN BREAKOUT offline synthetic verification baseline; no real historical or forward evaluation performed yet.",
+          "frozen_at_utc": null,
+          "spec": {
+            "family": "qullamaggie_stock",
+            "strategy_version": "qullamaggie-stock-1.0-bo",
+            "setups": ["BREAKOUT"],
+            "params": {
+              "rs_top_pct": "1/20",
+              "prior_swing_min": "3/10",
+              "consol_min_days": 5,
+              "consol_max_days": 45,
+              "sma10_dist_max_adr": "3/2",
+              "pivot_pullback_max": "1/4",
+              "hl_segments": 3,
+              "contraction_days": 5,
+              "contraction_adr_ratio": "3/4",
+              "vol_pace_min": "3/2",
+              "stop_dist_max_adr": 1,
+              "risk_pct": "3/400",
+              "single_cap_pct": "1/5",
+              "overnight_cap_breach_pct": "3/10",
+              "overnight_cap_trim_target_pct": "7/25",
+              "daily_loss_lock_usd": -750,
+              "capital_usd": 25000,
+              "scale_day": 3,
+              "exit_sma_len": 10
+            },
+            "universe_protocol": {
+              "min_price_usd": 5,
+              "min_dollar_vol_20": 20000000,
+              "min_adr_pct_20": "1/25",
+              "min_warmup_days": 150,
+              "qqq_ema_warmup_days": 159,
+              "feed": "SYNTHETIC_SIP"
+            },
+            "execution_mode": "BAR_CLOSE_CONFIRM",
+            "cost_model": {
+              "std_bps": 5,
+              "stress_bps": 15,
+              "fee_profile_id": "scenario-us-equity-reg-2026-v1"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

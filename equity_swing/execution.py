@@ -32,7 +32,9 @@ def size(intent, ref, costs, budget, cash, reserved=None):
     if type(ref) not in (F, int) or ref <= 0:
         return 0
     entry = costs.fill(ref, buy=True)
-    if (budget <= 0 or cash <= 0 or not 0 < entry - intent.stop <= intent.adr * entry
+    stop_dist_max = getattr(intent, "stop_dist_max_adr", F(1))
+    risk_pct = getattr(intent, "risk_pct", F(3, 400))
+    if (budget <= 0 or cash <= 0 or not 0 < entry - intent.stop <= stop_dist_max * intent.adr * entry
             or ref <= intent.stop):
         return 0
     capacity = min(F(25000), budget)
@@ -46,7 +48,7 @@ def size(intent, ref, costs, budget, cash, reserved=None):
         q = (low + high + 1) // 2
         fee = costs.fee(q)
         after = budget - fee - q * (entry - ref)
-        if (q * loss + 2 * fee <= capacity * F(3, 400)
+        if (q * loss + 2 * fee <= capacity * risk_pct
                 and q * entry + fee <= cash and q * ref <= after):
             low = q
         else:
