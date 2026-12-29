@@ -1,6 +1,7 @@
 """Phase 4 offline mocked unit tests for AlpacaDataClient, universe, and EquitySwingMonitor."""
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction as F
 import json
@@ -20,9 +21,12 @@ from equity_swing.calendar import session_for, trading_days_between
 from equity_swing.data import ET, LAG, STEP, Bar, Session
 from equity_swing.data_adapter import AlpacaBudgetCoordinator, SnapshotStore
 from equity_swing.execution import Costs
+from equity_swing.portfolio import Print
+from .test_portfolio_continuous import _intent, _sel
 from equity_swing.journal import WriterLock
 from equity_swing.live_monitor import (
     EquitySwingMonitor,
+    benchmark_closes,
     render_launchd_plist,
     seconds_until_next_bar_check,
 )
@@ -180,7 +184,7 @@ class AlpacaClientAndUniverseTests(unittest.TestCase):
             _, ttl_map = c_delay.fetch_intraday_5min(["AAPL"], sess, as_of=b0930 + timedelta(minutes=11))
             self.assertEqual(ttl_map["AAPL"], "LABEL_ONLY_TTL_EXPIRED")
 
-            # Probe permissions: IEX ok, SIP 403 -> recommended_free_feed="iex", no global halt.
+            # Probe uses the shared halt on SIP 403, including future probes.
             def _probe_tx(url: str, h: dict, t: float):
                 feed_q = parse_qs(urlparse(url).query)["feed"][0]
                 if feed_q == "sip":
@@ -200,6 +204,9 @@ class AlpacaClientAndUniverseTests(unittest.TestCase):
             self.assertTrue(probe["iex"]["accessible"])
             self.assertFalse(probe["sip"]["accessible"])
             self.assertEqual(probe["recommended_free_feed"], "iex")
+            self.assertEqual(c_probe.budget.state()["global_halt_reason"], "HTTP_403_AUTH_HALT")
+            c_probe._transport = lambda *args: self.fail("probe bypassed halt")
+            self.assertIsNone(c_probe.probe_permissions()["recommended_free_feed"])
 
     def test_universe_filters_non_common_and_discloses_l1(self) -> None:
         members, meta = load_universe()
@@ -228,6 +235,17 @@ class AlpacaClientAndUniverseTests(unittest.TestCase):
             self.assertEqual(fmeta["exclusion_reasons"]["DISALLOWED_KIND:ETF"], 1)
             self.assertEqual(fmeta["exclusion_reasons"]["DISALLOWED_KIND:ADR"], 1)
             self.assertEqual(fmeta["exclusion_reasons"]["DISALLOWED_EXCHANGE:OTC"], 1)
+
+
+def attest(state_dir, sess):
+    directory = state_dir / "evidence"
+    directory.mkdir(exist_ok=True, parents=True)
+    day = sess.start.date()
+    (directory / f"{day}-iex.json").write_text(json.dumps({
+        "day": str(day), "feed": "IEX", "from": str(day - timedelta(days=275)),
+        "known_at": sess.start.isoformat(), "unchanged": ["US:NASDAQ:EP1"],
+        "normal_open_at": {"US:NASDAQ:EP1": sess.start.isoformat()},
+    }))
 
 
 class EquitySwingMonitorTests(unittest.TestCase):
@@ -273,6 +291,168 @@ class EquitySwingMonitorTests(unittest.TestCase):
             return 200, {}, {"bars": bars_out, "next_page_token": None}
 
         return _transport
+
+    def _review_monitor(self, root, sess, rows, *, clock=None, drop_qqq=False):
+        tx = self._build_ep_mock_transport(sess, rows)
+
+        def mocked(url, headers, timeout):
+            status, response, data = tx(url, headers, timeout)
+            if drop_qqq and "QQQ" in data["bars"]:
+                data["bars"]["QQQ"] = data["bars"]["QQQ"][:-1]
+            return status, response, data
+
+        client = AlpacaDataClient(feed="iex", budget=AlpacaBudgetCoordinator(root / "budget.db"),
+                                  credentials_resolver=lambda: ("mock", "mock"), transport=mocked)
+        uni = (UniverseMember("US:NASDAQ:EP1", "EP1", "NASDAQ", "COMMON_STOCK"),)
+        mon = EquitySwingMonitor(state_dir=root, client=client, universe=uni, now_fn=clock,
+                                 costs=Costs(0), fee_schedule=None)
+        return mon, mon.prepare_premarket(sess, now=sess.start - STEP)
+
+    def _seed(self, mon, pre, sess, *, close=False):
+        sec = "US:NASDAQ:EP1"
+        with closing(mon._connect_portfolio()) as db:
+            port = mon._load_or_init_portfolio(db)
+            port.start_session(sess)
+            a = sess.start + 3 * STEP
+            d = a - STEP + LAG
+            selection = _sel("RISK_ON", {sec: _intent(d, a, 100, 98)}, {sec: (1, 1, 1)})
+            selection["sources"] = pre["sources"]
+            port.reserve_slot(selection, d)
+            port.execute_slot(sess, a, {sec: Print(pre["sources"][sec], a, F(100))})
+            if close:
+                port.mark_close(sess, {sec: F(101)}, {sec: F(102)})
+            mon._save_portfolio(db, port, "seed")
+
+    def test_review_restart_without_buy_executes_open_exit(self):
+        s = session_for(datetime(2026, 12, 28).date())
+        nxt = session_for(s.start.date() + timedelta(days=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mon, pre = self._review_monitor(root, s, [])
+            self._seed(mon, pre, s, close=True)
+            mon, pre = self._review_monitor(root, nxt, [_bar_dict(nxt.start, "101", "102", "100", "101", 100)])
+            attest(root, nxt)
+            out = mon.run_cycle(nxt, pre, now=nxt.start + STEP + LAG)
+            self.assertEqual(out["positions"], [])
+            with closing(mon._connect_portfolio()) as db:
+                restored = mon._load_or_init_portfolio(db)
+                self.assertEqual([e["reason"] for e in restored.events], ["OPEN", "SMA10"])
+
+    def test_verified_split_rebases_before_open_and_never_applies_twice(self):
+        s = session_for(datetime(2026, 12, 28).date())
+        nxt = session_for(s.start.date() + timedelta(days=1))
+        sec = "US:NASDAQ:EP1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mon, pre = self._review_monitor(root, s, [])
+            self._seed(mon, pre, s, close=True)
+            mon, pre = self._review_monitor(root, nxt, [_bar_dict(nxt.start, "51", "52", "50", "51", 100)])
+            attest(root, nxt)
+            path = root / "evidence" / f"{nxt.start.date()}-iex.json"
+            evidence = json.loads(path.read_text())
+            evidence.update(unchanged=[], splits=[{
+                "security": sec, "action_id": "A2", "effective": str(nxt.start.date()),
+                "known": (nxt.start - STEP).isoformat(), "version": "raw-unadjusted-v1", "ratio": "2/1",
+            }])
+            path.write_text(json.dumps(evidence))
+            now = nxt.start + STEP + LAG
+            _, _, splits = mon._session_evidence(nxt, now)
+            self.assertEqual(mon._exit_closes(nxt.start.date(), sec, (F(100), F(102)), splits), (50, 51))
+            for _ in range(2):
+                self.assertEqual(mon.run_cycle(nxt, pre, now=now)["positions"], [])
+            with closing(mon._connect_portfolio()) as db:
+                restored = mon._load_or_init_portfolio(db)
+                self.assertEqual([e["reason"] for e in restored.events], ["OPEN", "REBASE", "SMA10"])
+                self.assertEqual(restored.events[-1]["qty"], -100)
+                self.assertEqual(restored.equity(), 25100)
+
+    def test_review_crash_after_commit_recovers_only_unsent_fault(self):
+        s = session_for(datetime(2026, 12, 28).date())
+        now = s.start + 4 * STEP + LAG
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mon, pre = self._review_monitor(root, s, [])
+            self._seed(mon, pre, s)
+            attest(root, s)
+            mon._notifier = EquitySwingNotifier(mon.discord_db, send_enabled=True)
+            with WriterLock(mon.lock_path), closing(mon._connect_portfolio()) as db:
+                mon._run_cycle_locked(db, s, pre, now=now)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM portfolio_outbox").fetchone()[0], 1)
+            restarted, pre = self._review_monitor(root, s, [])
+            restarted._notifier = EquitySwingNotifier(mon.discord_db, send_enabled=True)
+            out = restarted.run_cycle(s, pre, now=now)
+            self.assertEqual([n["status"] for n in out["notifications"]], ["RECORDED_DRY_RUN"])
+            self.assertEqual(restarted.run_cycle(s, pre, now=now)["notifications"], [])
+
+    def test_review_middle_gap_and_failed_transport_lock_on_disk(self):
+        s = session_for(datetime(2026, 12, 28).date())
+        rows = [_bar_dict(s.start + i * STEP, "100", "101", "99", "100", 100) for i in (3, 5)]
+        for failure in ("gap", "transport", "basis"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                mon, pre = self._review_monitor(root, s, rows)
+                self._seed(mon, pre, s)
+                if failure != "basis":
+                    attest(root, s)
+                if failure == "transport":
+                    mon.client._transport = lambda *args: (403, {}, {})
+                if failure == "gap":
+                    result = mon.run_cycle(s, pre, now=s.start + 6 * STEP + LAG)
+                    self.assertEqual(result["status"], "HELD_DATA_LOCK")
+                    self.assertTrue(result["notifications"])
+                else:
+                    with self.assertRaises(Unverified):
+                        mon.run_cycle(s, pre, now=s.start + 6 * STEP + LAG)
+                self.assertTrue(mon.status_report()["portfolio"]["locks"]["unknown_mark_lock"])
+
+    def test_review_no_late_entry_and_no_compressed_qqq(self):
+        s = session_for(datetime(2026, 12, 28).date())
+        rows = [_bar_dict(s.start + i * STEP, str(o), str(h), str(l), str(c), v, str(c))
+                for i, (o,h,l,c,v) in enumerate([
+                    (112,114,110,113,300000), (113,113,111,112,250000),
+                    (112,114,111,113,250000), (113,116,113,115,200000)])]
+        deadline = s.start + 5 * STEP
+        for case in ("late", "slow", "no_proof", "missing_qqq", "on_time"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                now = deadline if case == "late" else deadline - timedelta(seconds=1)
+                root = Path(tmp)
+                mon, pre = self._review_monitor(root, s, rows, clock=lambda: deadline if case == "slow" else now,
+                                                drop_qqq=case == "missing_qqq")
+                if case != "no_proof":
+                    attest(root, s)
+                if case == "missing_qqq":
+                    self.assertEqual(pre["regime"], "UNKNOWN")
+                out = mon.run_cycle(s, pre, now=now)
+                self.assertEqual(bool(out["reservations"]), case == "on_time")
+                self.assertEqual(out["signals_emitted"], out["reservations"])
+                if case == "on_time":
+                    with closing(mon._connect_portfolio()) as db:
+                        port = mon._load_or_init_portfolio(db)
+                        self.assertEqual(port.reservations["US:NASDAQ:EP1"].intent.decision, now)
+
+    def test_review_benchmark_seed_is_stable_and_revisions_fail_closed(self):
+        days = [s.start.date() for s in trading_days_between(datetime(2026, 1, 2).date(),
+                                                             datetime(2026, 12, 28).date())]
+        prices = {day: F(i + 100) for i, day in enumerate(days)}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = AlpacaDataClient(feed="iex", budget=AlpacaBudgetCoordinator(root / "budget.db"),
+                                      snapshot_store=SnapshotStore(root, min_free_bytes=1))
+            first = benchmark_closes(client, days[:-1], prices)
+            second = benchmark_closes(client, days[1:], prices)
+            self.assertEqual(second, (*first, prices[days[-1]]))
+            prices[days[-2]] += 1
+            self.assertEqual(benchmark_closes(client, days[1:], prices), ())
+
+    def test_review_status_and_template_are_passive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mon = EquitySwingMonitor(state_dir=root)
+            self.assertFalse(mon.status_report()["portfolio"]["exists"])
+            self.assertNotIn("--send", render_launchd_plist(workdir=root, feed="iex", state_dir=root))
+            self.assertEqual(list(root.iterdir()), [])
+            with self.assertRaises(Unverified):
+                validate_readonly_url("https://data.alpaca.markets/v2/stocks/bars-extra")
 
     def test_full_intraday_lifecycle_dedup_writer_lock_and_status(self) -> None:
         sess = session_for(datetime(2026, 12, 28, 9, 30, tzinfo=ET).date())
@@ -324,6 +504,7 @@ class EquitySwingMonitorTests(unittest.TestCase):
                 notifier=notifier,
                 costs=Costs(bps=5),
             )
+            attest(state_dir, sess)
             pre = mon.prepare_premarket(sess, now=sess.start - timedelta(minutes=10))
             self.assertEqual(pre["regime"], "RISK_ON")
             self.assertEqual(pre["funnel"]["ep_pool"], 1)
@@ -410,6 +591,7 @@ class EquitySwingMonitorTests(unittest.TestCase):
                 state_dir=state_dir, run_id="p4-fault", feed="iex",
                 client=client_ok, universe=uni, universe_meta={"observed": 1}, notifier=notifier,
             )
+            attest(state_dir, sess)
             pre = mon.prepare_premarket(sess, now=sess.start - timedelta(minutes=10))
             mon.run_cycle(sess, pre, now=sess.start + 4 * STEP + LAG + timedelta(seconds=5))
             mon.run_cycle(sess, pre, now=sess.start + 6 * STEP + LAG + timedelta(seconds=5))

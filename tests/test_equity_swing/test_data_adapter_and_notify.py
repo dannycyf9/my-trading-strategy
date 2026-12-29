@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 import urllib.error
 
 from equity_swing.data import ET, LAG, STEP, Bar, Session
@@ -60,6 +61,10 @@ class DataAdapterNotifyAndRunnerTests(unittest.TestCase):
             {"bars": [b1], "next_page_token": "tok1"},
             {"bars": [b1, b2], "next_page_token": None},  # exact duplicate deduplicates cleanly
         ]
+        with self.assertRaisesRegex(Unverified, "PAGINATION_TRUNCATED"):
+            parse_alpaca_bars_pages(pages[:1], expected_feed="SIP")
+        with self.assertRaisesRegex(Unverified, "MIXED_FEED"):
+            parse_alpaca_bars_pages([{"bars": [{**b1, "feed": "IEX"}]}], expected_feed="SIP")
         merged = parse_alpaca_bars_pages(pages, expected_feed="SIP")
         self.assertEqual(len(merged), 2)
 
@@ -98,6 +103,12 @@ class DataAdapterNotifyAndRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(Unverified, "LOW_DISK_SPACE"):
                 tiny_guard.write_json("day/b.json", {"ok": False})
 
+            rolling = AlpacaBudgetCoordinator(Path(tmp) / "rolling.sqlite3", rpm_limit=10)
+            self.assertEqual(rolling.effective_rpm, 7)
+            for _ in range(7):
+                self.assertTrue(rolling.acquire(now_epoch=59.9)[0])
+            self.assertFalse(rolling.acquire(now_epoch=60.1)[0])
+            self.assertTrue(rolling.acquire(now_epoch=120)[0])
             coord = AlpacaBudgetCoordinator(Path(tmp) / "budget.sqlite3", rpm_limit=200, headroom_pct=0.20)
             self.assertEqual(coord.effective_rpm, 160)
             t_now = 1_800_000_000.0
@@ -312,6 +323,9 @@ class DataAdapterNotifyAndRunnerTests(unittest.TestCase):
             self.assertEqual(r429["status"], "RATE_LIMITED")
             self.assertEqual(r429["retry_after_s"], 12)
             self.assertFalse(r429["sent"])
+            self.assertEqual(n_429.dispatch(_ev("e429"))["status"], "DUPLICATE_SUPPRESSED")
+            with patch("equity_swing.notify.time.time", return_value=10**10):
+                self.assertEqual(n_429.dispatch(_ev("e429"))["status"], "RATE_LIMITED")
 
             # 5. 400 FAILED_HTTP.
             n_400 = EquitySwingNotifier(

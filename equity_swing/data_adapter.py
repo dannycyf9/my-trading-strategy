@@ -55,19 +55,25 @@ def parse_alpaca_bars_pages(pages, *, expected_feed: str) -> list[dict]:
     """
     if not expected_feed or not isinstance(expected_feed, str):
         raise Unverified("MISSING_FEED")
+    assert_homogeneous_feed([expected_feed])
+    complete = False
     seen_tokens: set[str] = set()
     by_ts: dict[datetime, dict] = {}
     ordered_ts: list[datetime] = []
 
     for page in pages:
+        if complete:
+            raise Unverified("EXTRA_PAGE")
         if not isinstance(page, dict) or "bars" not in page:
             raise Unverified("MALFORMED_PAGE")
+        assert_homogeneous_feed([expected_feed, page.get("feed")])
         bars = page["bars"]
         if not isinstance(bars, list):
             raise Unverified("MALFORMED_BARS")
         for row in bars:
             if not isinstance(row, dict):
                 raise Unverified("MALFORMED_BAR")
+            assert_homogeneous_feed([expected_feed, row.get("feed")])
             ts = _parse_aware_ts(row.get("t"))
             v = row.get("v")
             if type(v) is not int or v < 0:
@@ -91,13 +97,16 @@ def parse_alpaca_bars_pages(pages, *, expected_feed: str) -> list[dict]:
 
         token = page.get("next_page_token")
         if token is None:
-            break
+            complete = True
+            continue
         if not isinstance(token, str) or not token:
             raise Unverified("INVALID_PAGE_TOKEN")
         if token in seen_tokens:
             raise Unverified("PAGINATION_CYCLE")
         seen_tokens.add(token)
 
+    if not complete:
+        raise Unverified("PAGINATION_TRUNCATED")
     return [by_ts[ts] for ts in sorted(ordered_ts)]
 
 
@@ -137,20 +146,20 @@ class SnapshotStore:
         self.root = Path(root)
         self.min_free_bytes = int(min_free_bytes)
 
-    def _check_disk(self) -> None:
+    def _check_disk(self, required: int = 0) -> None:
         probe = self.root if self.root.exists() else self.root.parent
         while not probe.exists() and probe != probe.parent:
             probe = probe.parent
         free = shutil.disk_usage(probe).free
-        if free < self.min_free_bytes:
+        if free - required < self.min_free_bytes:
             raise Unverified(f"LOW_DISK_SPACE:{free}<{self.min_free_bytes}")
 
     def write_json(self, rel_path: str, payload: dict) -> Path:
-        self._check_disk()
         target = self.root / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(target.suffix + f".tmp.{os.getpid()}")
         data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self._check_disk(len(data))
         with open(tmp, "wb") as fh:
             fh.write(data)
             fh.flush()
@@ -192,7 +201,7 @@ class AlpacaBudgetCoordinator:
         db_path: Path | str,
         *,
         rpm_limit: int = 200,
-        headroom_pct: float = 0.20,
+        headroom_pct: float = 0.30,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -222,12 +231,7 @@ class AlpacaBudgetCoordinator:
                             cooldown_until REAL NOT NULL DEFAULT 0
                         )"""
                     )
-                    conn.execute(
-                        """CREATE TABLE IF NOT EXISTS minute_usage (
-                            minute_bucket INTEGER PRIMARY KEY,
-                            count INTEGER NOT NULL
-                        )"""
-                    )
+                    conn.execute("CREATE TABLE IF NOT EXISTS request_times (ts REAL NOT NULL)")
                     conn.execute(
                         "INSERT OR IGNORE INTO budget_state (id, global_halt_reason, cooldown_until) VALUES (1, NULL, 0)"
                     )
@@ -259,14 +263,32 @@ class AlpacaBudgetCoordinator:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         return self.state()
 
-    def acquire(self, *, now_epoch: float | None = None) -> tuple[bool, str]:
-        now = time.time() if now_epoch is None else float(now_epoch)
-        bucket = int(now // 60)
+    def _access_valid(self, now: float, timeout: float) -> bool:
+        # Local operator evidence, not an inference from a historical HTTP success.
+        try:
+            path = self.db_path.with_suffix(".access.json")
+            proof = json.loads(path.read_text(encoding="utf-8"))
+            start = aware(datetime.fromisoformat(proof["start"])).timestamp()
+            end = aware(datetime.fromisoformat(proof["end"])).timestamp()
+            return (proof["database"] == str(self.db_path.resolve())
+                    and proof["mode"] in ("all_clients_shared", "exclusive_window")
+                    and proof["prior_requests_drained"] is True
+                    and type(proof["rpm"]) is int and 0 < proof["rpm"] <= 200
+                    and self.effective_rpm * 10 <= proof["rpm"] * 7
+                    and start <= now < now + timeout <= end)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            return False
+
+    def acquire(self, *, now_epoch: float | None = None, live_timeout: float | None = None) -> tuple[bool, str]:
         with open(self.lock_path, "a+") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
                 with closing(self._connect()) as conn:
                     conn.execute("BEGIN IMMEDIATE")
+                    now = time.time() if now_epoch is None or live_timeout is not None else float(now_epoch)
+                    if live_timeout is not None and not self._access_valid(now, live_timeout):
+                        conn.rollback()
+                        return False, "ACCOUNT_BUDGET_UNVERIFIED"
                     row = conn.execute(
                         "SELECT global_halt_reason, cooldown_until FROM budget_state WHERE id = 1"
                     ).fetchone()
@@ -276,18 +298,15 @@ class AlpacaBudgetCoordinator:
                     if now < float(row["cooldown_until"]):
                         conn.execute("ROLLBACK")
                         return False, "COOLDOWN_ACTIVE"
-                    cur = conn.execute(
-                        "SELECT count FROM minute_usage WHERE minute_bucket = ?", (bucket,)
-                    ).fetchone()
-                    used = 0 if cur is None else int(cur["count"])
+                    conn.execute("DELETE FROM request_times WHERE ts <= ?", (now - 60,))
+                    used, last = conn.execute("SELECT COUNT(*), MAX(ts) FROM request_times").fetchone()
+                    if last is not None and last > now:
+                        conn.execute("ROLLBACK")
+                        return False, "BUDGET_CLOCK_REGRESSION"
                     if used >= self.effective_rpm:
                         conn.execute("ROLLBACK")
                         return False, "RPM_BUDGET_EXHAUSTED"
-                    conn.execute(
-                        "INSERT INTO minute_usage (minute_bucket, count) VALUES (?, 1) "
-                        "ON CONFLICT(minute_bucket) DO UPDATE SET count = count + 1",
-                        (bucket,),
-                    )
+                    conn.execute("INSERT INTO request_times VALUES (?)", (now,))
                     conn.execute("COMMIT")
                     return True, "ACQUIRED"
             finally:

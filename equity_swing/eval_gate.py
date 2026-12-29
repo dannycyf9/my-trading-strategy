@@ -20,6 +20,9 @@ from strategy_eval_gate import (
 )
 
 from .engine import Portfolio
+from .journal import verify_portfolio_payload
+from .trials import TrialRegistry
+from .calendar import trading_days_between
 
 CANONICAL_TRADE_ID_RE = re.compile(r"^qstock:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
@@ -66,6 +69,7 @@ def _stop_2022_check(daily: list[dict]) -> dict[str, Any]:
     Uses cumulative equity peak starting from the last valid pre-2022 close (or
     first 2022 close if no pre-2022 close exists). Returns NA if 2022 is absent.
     """
+    from datetime import date
     has_2022 = any(d["day"].year == 2022 for d in daily)
     if not has_2022:
         return {"applicable": False, "triggered": None, "max_dd_pct": None, "reason": "NO_2022_COVERAGE"}
@@ -73,6 +77,9 @@ def _stop_2022_check(daily: list[dict]) -> dict[str, Any]:
         return {"applicable": True, "triggered": None, "max_dd_pct": None, "reason": "UNKNOWN_MARK_IN_WINDOW"}
 
     pre_2022 = [d for d in daily if d["day"].year < 2022]
+    expected = [s.start.date() for s in trading_days_between(date(2021, 12, 31), date(2022, 12, 31))]
+    observed = [r["day"] for r in daily if expected[0] <= r["day"] <= expected[-1]]
+    complete = observed == expected
     peak = F(pre_2022[-1]["equity"]) if pre_2022 else None
     max_dd_pct = F(0)
     for d in daily:
@@ -85,11 +92,12 @@ def _stop_2022_check(daily: list[dict]) -> dict[str, Any]:
             dd = (peak - eq) / peak
             if dd > max_dd_pct:
                 max_dd_pct = dd
+    triggered = max_dd_pct >= F(1, 5)
     return {
         "applicable": True,
-        "triggered": bool(max_dd_pct >= F(1, 5)),
+        "triggered": triggered if triggered or complete else None,
         "max_dd_pct": _f_to_str(max_dd_pct),
-        "reason": "OK",
+        "reason": "OK" if complete else "INCOMPLETE_2022",
     }
 
 
@@ -147,13 +155,37 @@ def _summarize_portfolio(pf: Portfolio, eff_trials: int) -> dict[str, Any]:
     # View C: Daily equity path metrics
     closed_days = sorted({c["closed_date_et"] for c in pf.closed_positions})
     valid_daily = [d for d in pf.daily if d["delta"] is not None and d["ret_fixed_base"] is not None]
+    path_ok = bool(valid_daily) and len(valid_daily) == len(pf.daily)
+    if path_ok:
+        dates = [d["day"] for d in valid_daily]
+        path_ok = dates == [s.start.date() for s in trading_days_between(dates[0], dates[-1])]
+        opening = pf.initial_cash
+        for row in valid_daily:
+            if (row.get("prev_close_equity") != opening or row.get("equity") is None
+                    or row["equity"] != opening + row["delta"]
+                    or row["ret_fixed_base"] != F(row["delta"]) / pf.initial_cash
+                    or row.get("mv") is None
+                    or row["equity"] != row["cash"] + row["unsettled"] + row["mv"]):
+                path_ok = False
+                break
+            opening = row["equity"]
     deltas = [F(d["delta"]) for d in valid_daily]
     rets_float = [_f_to_float(d["ret_fixed_base"]) for d in valid_daily]
     daily_cvar = _cvar_95(deltas)
     daily_max_dd = _max_drawdown_usd(deltas) if valid_daily else F(0)
+    if not path_ok:
+        rets_float = []
     dsr_stats = deflated_sharpe_ratio(rets_float, n_trials=eff_trials)
     block_stats = cpcv_contiguous_oos(rets_float)
 
+    # No position summary can stand in for the underlying signed cash events.
+    opened = {e["trade_id"] for e in pf.events if e.get("reason") == "OPEN"}
+    evidence_ok = (opened == seen_ids | {p.trade_id for p in pf.positions.values()}
+                   and len(opened) == sum(e.get("reason") == "OPEN" for e in pf.events))
+    try:
+        verify_portfolio_payload(pf.to_dict())
+    except (ValueError, ArithmeticError, KeyError, TypeError):
+        evidence_ok = False
     # Conservation check across View A / B / C
     cash_ok = (pf.cash + pf.unsettled_total() == pf.initial_cash + sum((e["cash_delta"] for e in pf.events), F(0)))
     daily_sum_ok = (not has_unknown_mark and valid_daily and sum(deltas, F(0)) == total_nav_change) or (
@@ -187,7 +219,7 @@ def _summarize_portfolio(pf: Portfolio, eff_trials: int) -> dict[str, Any]:
         "conservation": {
             "cash_ok": cash_ok,
             "daily_sum_ok": daily_sum_ok,
-            "three_view_ok": bool(cash_ok and daily_sum_ok and not has_unknown_mark),
+            "three_view_ok": bool(path_ok and evidence_ok and cash_ok and daily_sum_ok and not has_unknown_mark),
         },
         "_pnls": pnls,
         "_pf_exact": pf_exact,
@@ -209,12 +241,9 @@ def evaluate_equity_run(
     protocol_approved: bool = False,
     evidence_level: str = "SYNTHETIC_ONLY",
 ) -> dict[str, Any]:
-    """Evaluate paired standard (5 bps) and stress (15 bps) equity runs.
-
-    Hard-bans PROMOTE_READY unless both `protocol_approved=True` and
-    `evidence_level == 'L4_APPROVED_FORWARD'`.
-    """
-    eff_trials = max(4, int(trials_count), int(manual_floor))
+    """Diagnostic only. Caller flags cannot supply OOS, registry or approval evidence."""
+    registry = TrialRegistry.load().family_summary("qullamaggie_stock", manual_floor=manual_floor)
+    eff_trials = max(registry["effective_trials"], int(trials_count))
     std = _summarize_portfolio(portfolio_std, eff_trials)
     stress = _summarize_portfolio(portfolio_stress, eff_trials)
 
@@ -224,26 +253,30 @@ def evaluate_equity_run(
     std_pf_ok = (std["_pf_exact"] is not None and std["_pf_exact"] >= F(5, 4)) or (
         std["_pf_display"] == 999.0 and std["closed_trades"] > 0
     )
+    paired = (portfolio_std.run_id != portfolio_stress.run_id
+              and (std["bps"], stress["bps"]) == (5, 15)
+              and portfolio_std.initial_cash == portfolio_stress.initial_cash == 25000
+              and [d["day"] for d in portfolio_std.daily] == [d["day"] for d in portfolio_stress.daily])
     g1_ok = (
-        not std["has_unknown_mark"]
+        paired and not std["has_unknown_mark"]
         and not stress["has_unknown_mark"]
         and std["_total_nav_change"] is not None
         and stress["_total_nav_change"] is not None
         and std["_total_nav_change"] > 0
         and stress["_total_nav_change"] > 0
     )
-    g5_ok = (
-        std["_trade_cvar"] is not None
-        and std["_daily_cvar"] is not None
-        and abs(std["_trade_cvar"]) <= cvar_limit
-        and abs(std["_daily_cvar"]) <= cvar_limit
+    g5_ok = all(
+        bucket["_trade_cvar"] is not None and bucket["_daily_cvar"] is not None
+        and abs(bucket["_trade_cvar"]) <= cvar_limit and abs(bucket["_daily_cvar"]) <= cvar_limit
+        for bucket in (std, stress)
     )
     dsr_val = float(std["daily_stats"]["dsr"])
     med_sr = std["block_stability"]["median_oos_sharpe_annual"]
     pos_ratio = std["block_stability"]["positive_oos_ratio"]
 
     gates = {
-        "G0_MIN_CLOSED_DAYS": std["valid_closed_days"] >= 60,
+        "G0_MIN_CLOSED_DAYS": all(b["valid_closed_days"] >= 60 and b["conservation"]["three_view_ok"]
+                                  for b in (std, stress)),
         "G1_POSITIVE_STD_AND_STRESS": g1_ok,
         "G2_PROFIT_FACTOR": bool(std_pf_ok),
         "G3_DSR": dsr_val >= 0.85,
@@ -251,13 +284,16 @@ def evaluate_equity_run(
             med_sr is not None and float(med_sr) > 0.0 and pos_ratio is not None and float(pos_ratio) >= 0.60
         ),
         "G5_TAIL_CVAR_BOTH": bool(g5_ok),
-        "G6_TRUE_OOS_CROSS_FOLD_PROTOCOL": bool(protocol_approved and evidence_level == "L4_APPROVED_FORWARD"),
+        "G6_TRUE_OOS_CROSS_FOLD_PROTOCOL": False,
         "G7_THREE_VIEW_CONSERVATION": bool(std["conservation"]["three_view_ok"] and stress["conservation"]["three_view_ok"]),
-        "G8_TRIAL_HISTORY": bool(trials_complete),
-        "G9_FROZEN_FORWARD_COHORT": bool(protocol_approved and evidence_level == "L4_APPROVED_FORWARD"),
+        "G8_TRIAL_HISTORY": False,
+        "G9_FROZEN_FORWARD_COHORT": False,
     }
 
-    if not gates["G0_MIN_CLOSED_DAYS"]:
+    stops = [b["stop_2022"] for b in (std, stress)]
+    if any(x["triggered"] for x in stops):
+        verdict = "STOP_2022_DRAWDOWN"
+    elif not gates["G0_MIN_CLOSED_DAYS"] or any(x["triggered"] is None for x in stops):
         verdict = "INSUFFICIENT_SAMPLE"
     elif not (
         gates["G1_POSITIVE_STD_AND_STRESS"]
@@ -268,8 +304,6 @@ def evaluate_equity_run(
         and gates["G7_THREE_VIEW_CONSERVATION"]
     ):
         verdict = "REJECT_OVERFIT_OR_NEGATIVE"
-    elif protocol_approved and evidence_level == "L4_APPROVED_FORWARD" and all(gates.values()):
-        verdict = "PROMOTE_READY"
     else:
         verdict = "DIAGNOSTIC_ONLY"
 
@@ -282,7 +316,8 @@ def evaluate_equity_run(
         "mode": evidence_level,
         "verdict": verdict,
         "effective_trials": eff_trials,
-        "protocol_approved": bool(protocol_approved),
+        "registry": registry,
+        "protocol_approved": False,
         "gates": gates,
         "standard": std,
         "stress": stress,

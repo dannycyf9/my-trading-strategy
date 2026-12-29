@@ -24,7 +24,7 @@ from .alpaca_client import DEFAULT_HEADROOM_PCT, AlpacaDataClient, configure_rot
 from .calendar import is_trading_day, session_for, trading_days_between
 from .data import ET, Bar
 from .data_adapter import AlpacaBudgetCoordinator, SnapshotStore
-from .live_monitor import DEFAULT_STATE_DIR
+from .live_monitor import DEFAULT_STATE_DIR, benchmark_closes
 from .notify import (
     DISCORD_CHANNEL_LABEL,
     EquitySwingNotifier,
@@ -290,6 +290,8 @@ def build_eod_watchlist(
     now_ref = datetime.now(timezone.utc) if now_utc is None else now_utc
     if client.feed == "sip" and now_ref < end_dt + timedelta(minutes=20):
         raise Unverified("SIP_EMBARGO_WINDOW")
+    if now_ref < end_dt:
+        raise Unverified("INCOMPLETE_EOD_SESSION")
 
     lookback_start = target_date - timedelta(days=275)
     sessions = trading_days_between(lookback_start, target_date)
@@ -323,7 +325,10 @@ def build_eod_watchlist(
     index_closes: dict[str, tuple[F, ...]] = {}
     for idx_sym in MACRO_SYMBOLS:
         by_day = _series_for(idx_sym)
-        index_closes[idx_sym] = tuple(by_day[d].c for d in session_dates if d in by_day)
+        if idx_sym == "QQQ":
+            index_closes[idx_sym] = benchmark_closes(client, session_dates, {d: b.c for d, b in by_day.items()})
+        else:
+            index_closes[idx_sym] = tuple(by_day[d].c for d in session_dates[-159:] if d in by_day)
     macro = evaluate_macro(index_closes)
 
     history_complete = 0
@@ -335,7 +340,7 @@ def build_eod_watchlist(
 
     for sym in sorted(set(uni_syms) | set(tracked_clean)):
         by_day = _series_for(sym)
-        ordered = tuple(by_day[d] for d in session_dates if d in by_day)
+        ordered = tuple(by_day[d] for d in session_dates[-150:] if d in by_day)
         reg_bars = tuple(by_day[d] for d in regular_dates if d in by_day) if len(regular_dates) == 20 else ()
         adr = None
         if len(ordered) >= 150 and len(reg_bars) == 20:
@@ -482,7 +487,8 @@ def render_eod_launchd_plist(
     workdir: Path,
     feed: str = "sip",
     state_dir: Path = DEFAULT_STATE_DIR,
-    with_send: bool = True,
+    with_send: bool = False,
+    account_budget_db: Path | None = None,
 ) -> str:
     """Render a read-only macOS LaunchAgent plist for weekday 13:37 PT (16:37 ET)."""
     work = Path(workdir).resolve()
@@ -501,6 +507,8 @@ def render_eod_launchd_plist(
         str(st),
         "--discord",
     ]
+    if account_budget_db is not None:
+        prog.extend(("--account-budget-db", str(account_budget_db.resolve())))
     if with_send:
         prog.append("--send")
     intervals = [{"Weekday": wd, "Hour": 13, "Minute": 37} for wd in (1, 2, 3, 4, 5)]
@@ -543,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--send", action="store_true", help="Send live HTTPS card to #qullamaggie-setup (requires --discord)")
     parser.add_argument("--print-launchd", action="store_true", help="Print weekday 16:37 ET LaunchAgent plist preview")
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
+    parser.add_argument("--account-budget-db", type=Path, help="Shared Alpaca account budget SQLite path")
     parser.add_argument("--env-file", default=None)
     args = parser.parse_args(argv)
 
@@ -550,13 +559,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--send requires --discord")
 
     state_dir = Path(args.state_dir)
+    budget_path = args.account_budget_db or state_dir / "alpaca_budget.sqlite3"
     if args.print_launchd:
         print(
             render_eod_launchd_plist(
                 workdir=Path.cwd(),
                 feed=args.feed,
                 state_dir=state_dir,
-                with_send=bool(args.send or not args.discord),
+                with_send=args.send,
+                account_budget_db=args.account_budget_db,
             ),
             end="",
         )
@@ -566,7 +577,7 @@ def main(argv: list[str] | None = None) -> int:
     universe_members, universe_meta = load_universe(args.universe_file)
     tracked_symbols = _load_tracked_symbols(args.track, args.track_file)
 
-    budget = AlpacaBudgetCoordinator(state_dir / "alpaca_budget.sqlite3", headroom_pct=DEFAULT_HEADROOM_PCT)
+    budget = AlpacaBudgetCoordinator(budget_path, headroom_pct=DEFAULT_HEADROOM_PCT)
     store = SnapshotStore(state_dir / "snapshots")
     logger = configure_rotating_logger(state_dir / "logs" / "equity_swing.log")
     env_path = Path(args.env_file) if args.env_file else None

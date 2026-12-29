@@ -8,14 +8,15 @@ Strictly separate from the long Portfolio:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from fractions import Fraction as F
 from uuid import NAMESPACE_URL, uuid5
 
 from .data import ET, LAG, STEP, Bar, Session
 from .execution import Costs, cents
-from .snapshot import Unverified, aware
+from .calendar import trading_days_between
+from .snapshot import Revision, Source, Unverified, aware
 
 SHORT_LEDGER = "qstock_short_obs"
 SHORT_INITIAL_CASH = F(25000)
@@ -90,6 +91,7 @@ class ShortPosition:
     scaled_2r: bool = False
     mark: F | None = None
     overdue_unresolved: bool = False
+    halted: bool = False
     exit_qty_total: int = 0
     exit_notional_total: F = F(0)
     total_exit_fees: F = F(0)
@@ -123,7 +125,7 @@ def cumulative_vwap(bars: tuple[VWAPBar, ...] | list[VWAPBar]) -> F | None:
     total_v = 0
     total_pv = F(0)
     for b in bars:
-        if not isinstance(b, VWAPBar) or b.vw is None or b.v < 0:
+        if not isinstance(b, VWAPBar) or b.vw is None or b.v <= 0:
             return None
         total_v += b.v
         total_pv += F(b.vw) * b.v
@@ -198,6 +200,22 @@ def parabolic_short_confirmation(
     )
 
 
+def _verified_minutes(sec, parent, source, start, as_of, rows):
+    """Only a full, same-basis 1Min tape may refine a 5Min protective bar."""
+    if not rows or len(rows) != 5 or source is None or source.security != sec or source.frame != "5Min":
+        return ()
+    minute = timedelta(minutes=1)
+    for i, row in enumerate(rows):
+        if (not isinstance(row, Revision) or row.source != replace(source, frame="1Min")
+                or row.start != start + i * minute or not row.start + minute <= aware(row.seen) <= as_of):
+            return ()
+    bars = tuple(r.bar for r in rows)
+    if (bars[0].o, max(b.h for b in bars), min(b.l for b in bars), bars[-1].c, sum(b.v for b in bars)) != (
+            parent.o, parent.h, parent.l, parent.c, parent.v):
+        return ()
+    return bars
+
+
 @dataclass
 class ShortObservationBook:
     """Physically isolated observation-only short ledger."""
@@ -215,9 +233,20 @@ class ShortObservationBook:
     ambiguity_log: list[dict] = field(default_factory=list)
     daily_loss_locked: bool = False
     unknown_mark_lock: bool = False
+    consumed: set[tuple[str, date]] = field(default_factory=set)
+    borrow_records: dict[date, tuple] = field(default_factory=dict)
+    last_bar: datetime | None = None
+    path: str = "conservative"
+    session_day: date | None = None
+    borrow_blocked: bool = False
+
+    def __post_init__(self):
+        if (not self.run_id or self.ledger != SHORT_LEDGER or self.initial_cash != SHORT_INITIAL_CASH
+                or self.path not in {"conservative", "alternate"}):
+            raise ValueError("invalid short book identity")
 
     def equity(self) -> F | None:
-        if self.unknown_mark_lock:
+        if self.unknown_mark_lock or self.borrow_blocked:
             return None
         liability = F(0)
         for p in self.positions.values():
@@ -232,10 +261,10 @@ class ShortObservationBook:
         at: datetime,
         ref: F,
         *,
-        locate_available: bool = True,
+        locate_available: bool = False,
     ) -> bool:
         aware(at)
-        if not locate_available:
+        if locate_available is not True:
             self.order_log.append({
                 "security": intent.security,
                 "at": at,
@@ -244,9 +273,14 @@ class ShortObservationBook:
             return False
         if (
             self.daily_loss_locked
+            or self.borrow_blocked
             or self.unknown_mark_lock
+            or (self.session_day is not None and at.astimezone(ET).date() != self.session_day)
+            or any(p.halted for p in self.positions.values())
             or at != intent.slot
             or not (LAG <= at - intent.decision <= STEP - LAG)
+            or (intent.security, at.astimezone(ET).date()) in self.consumed
+            or (self.last_bar and at < self.last_bar + STEP)
             or intent.security in self.positions
             or len(self.positions) >= SHORT_MAX_POSITIONS
         ):
@@ -272,8 +306,8 @@ class ShortObservationBook:
             })
             return False
 
-        eq = self.prev_close_equity
-        if eq <= 0:
+        eq = self.equity()
+        if eq is None or eq <= 0:
             return False
         budget = min(self.initial_cash, eq)
         # Short proceeds NEVER expand remaining gross capacity.
@@ -327,6 +361,8 @@ class ShortObservationBook:
             hold_day_count=1,
             mark=F(ref),
         )
+        self.session_day = pos.opened_day
+        self.consumed.add((intent.security, pos.opened_day))
         self.positions[intent.security] = pos
         self.events.append({
             "trade_id": trade_id,
@@ -416,7 +452,7 @@ class ShortObservationBook:
             pos.overdue_unresolved = False
             self._cover(pos, as_of, pos.qty, bar.o, "FORCED_COVER_DAY5_RESUMED")
             return
-        if not is_sub_bar and pos.hold_day_count >= SHORT_MAX_HOLD_DAYS and bar_start == forced_slot:
+        if not is_sub_bar and pos.hold_day_count >= SHORT_MAX_HOLD_DAYS and bar_start >= forced_slot:
             self._cover(pos, as_of, pos.qty, bar.o, "FORCED_COVER_DAY5")
             return
 
@@ -448,6 +484,13 @@ class ShortObservationBook:
         hit_2r = pos.target_2r is not None and not pos.scaled_2r and bar.l <= pos.target_2r
         hit_sma10 = pos.prev_sma10 is not None and bar.l <= pos.prev_sma10
 
+        # Both paths respect deterministic opening gaps and known minute order.
+        # Alternate assumes the favorable threshold first where the order is unknowable.
+        pre_scale_stop = hit_stop
+        if self.path == "alternate" and hit_stop and (hit_sma10 or (hit_2r and pos.qty >= 2)):
+            self.ambiguity_log.append({"trade_id": pos.trade_id, "security": pos.security,
+                                       "bar_start": bar_start.isoformat(), "rule": "TARGET_FIRST"})
+            hit_stop = False
         if hit_stop and (hit_2r or hit_sma10):
             self.ambiguity_log.append({
                 "trade_id": pos.trade_id,
@@ -471,7 +514,11 @@ class ShortObservationBook:
                 self._cover(pos, as_of, scale_qty, pos.target_2r, "TARGET_2R")
                 pos.scaled_2r = True
                 pos.stop = min(pos.stop, pos.basis)
-            if pos.qty > 0:
+            if scale_qty > 0 and bar.h >= pos.stop and self.path == "conservative":
+                self.ambiguity_log.append({"trade_id": pos.trade_id, "security": pos.security,
+                                           "bar_start": bar_start.isoformat(), "rule": "2R_BREAKEVEN_VS_SMA10"})
+                self._cover(pos, as_of, pos.qty, pos.stop, "BREAKEVEN_AMBIGUOUS_AFTER_2R")
+            elif pos.qty > 0:
                 self._cover(pos, as_of, pos.qty, pos.prev_sma10, "SMA10_AFTER_2R")
             return
         if hit_2r:
@@ -480,7 +527,11 @@ class ShortObservationBook:
                 self._cover(pos, as_of, scale_qty, pos.target_2r, "TARGET_2R")
                 pos.scaled_2r = True
                 pos.stop = min(pos.stop, pos.basis)
-                if pos.qty > 0 and bar.h >= pos.stop:
+                # The original stop/high must occur after 2R on the alternate
+                # stop-vs-target path. A closing print above basis also proves a revisit.
+                if pos.qty > 0 and bar.h >= pos.stop and (
+                    self.path == "conservative" or pre_scale_stop or bar.c >= pos.stop
+                ):
                     self.ambiguity_log.append({
                         "trade_id": pos.trade_id,
                         "security": pos.security,
@@ -504,12 +555,28 @@ class ShortObservationBook:
         bars_by_sec: dict[str, VWAPBar | Bar | None],
         as_of: datetime,
         *,
-        sub_bars_by_sec: dict[str, list[VWAPBar | Bar]] | None = None,
+        sub_bars_by_sec: dict[str, list[Revision]] | None = None,
+        sources: dict[str, Source] | None = None,
+        confirmed_halts: frozenset[str] = frozenset(),
+        confirmed_resumptions: frozenset[str] = frozenset(),
     ) -> None:
         aware(bar_start)
         aware(as_of)
         if as_of != bar_start + STEP + LAG:
             raise Unverified("BAR_NOT_AVAILABLE")
+        if (not session.start <= bar_start < session.close or (bar_start - session.start) % STEP
+                or (self.last_bar and bar_start <= self.last_bar)
+                or any(p.opened_at > bar_start for p in self.positions.values())):
+            raise Unverified("BAD_SHORT_BAR_TIME")
+        if self.session_day and self.session_day != session.start.date():
+            raise Unverified("SHORT_ROLLOVER_REQUIRED")
+        for sec, pos in self.positions.items():
+            if sec in confirmed_halts and bars_by_sec.get(sec) is not None:
+                raise Unverified("CONFLICTING_HALT_EVIDENCE")
+            if pos.halted and bars_by_sec.get(sec) is not None and sec not in confirmed_resumptions:
+                raise Unverified("UNVERIFIED_RESUMPTION")
+        self.session_day = session.start.date()
+        self.last_bar = bar_start
         forced_slot = session.close - timedelta(minutes=15)
         for sec in sorted(list(self.positions)):
             pos = self.positions.get(sec)
@@ -517,20 +584,25 @@ class ShortObservationBook:
                 continue
             bar = bars_by_sec.get(sec)
             if bar is None:
-                self.unknown_mark_lock = True
                 pos.mark = None
-                if pos.hold_day_count >= SHORT_MAX_HOLD_DAYS and bar_start >= forced_slot:
-                    pos.overdue_unresolved = True
+                if sec in confirmed_halts:
+                    pos.halted = True
+                    if pos.hold_day_count >= SHORT_MAX_HOLD_DAYS and bar_start >= forced_slot:
+                        pos.overdue_unresolved = True
+                else:
+                    self.unknown_mark_lock = True
                 continue
-            subs = (sub_bars_by_sec or {}).get(sec)
+            pos.halted = False
+            if pos.overdue_unresolved or (pos.hold_day_count >= SHORT_MAX_HOLD_DAYS and bar_start >= forced_slot):
+                self._settle_single_bar(pos, bar_start, as_of, bar, forced_slot)
+                continue
+            subs = _verified_minutes(sec, bar, (sources or {}).get(sec), bar_start, as_of,
+                                     (sub_bars_by_sec or {}).get(sec))
             if subs:
                 for idx, sb in enumerate(subs):
                     if pos.security not in self.positions:
                         break
-                    if idx == 0 and pos.hold_day_count >= SHORT_MAX_HOLD_DAYS and bar_start == forced_slot:
-                        self._cover(pos, as_of, pos.qty, sb.o, "FORCED_COVER_DAY5")
-                        break
-                    self._settle_single_bar(pos, bar_start, as_of, sb, forced_slot, is_sub_bar=True)
+                    self._settle_single_bar(pos, bar_start + timedelta(minutes=idx), as_of, sb, forced_slot, is_sub_bar=True)
             else:
                 self._settle_single_bar(pos, bar_start, as_of, bar, forced_slot, is_sub_bar=False)
 
@@ -544,6 +616,8 @@ class ShortObservationBook:
         next_trading_day: date,
         close_marks: dict[str, F | None],
         annual_rate: F,
+        *,
+        sma10_by_sec: dict[str, F],
     ) -> F:
         calendar_days = (next_trading_day - close_day).days
         if calendar_days <= 0:
@@ -551,13 +625,30 @@ class ShortObservationBook:
         if type(annual_rate) not in (F, int) or annual_rate < 0:
             raise ValueError("invalid annual borrow rate")
         rate = F(annual_rate)
+        record = (next_trading_day, rate, tuple(sorted(close_marks.items())), tuple(sorted(sma10_by_sec.items())))
+        if close_day in self.borrow_records:
+            if record != self.borrow_records[close_day]:
+                raise Unverified("CONFLICTING_BORROW_RECORD")
+            return F(0)
+        days = trading_days_between(close_day, next_trading_day)
+        if (self.session_day is not None and close_day != self.session_day):
+            raise Unverified("BAD_BORROW_SESSION")
+        if ([s.start.date() for s in days] != [close_day, next_trading_day]
+                or (self.borrow_records and self.borrow_records[max(self.borrow_records)][0] != close_day)
+                or any(pos.opened_day > close_day for pos in self.positions.values())):
+            raise Unverified("BAD_BORROW_INTERVAL")
+        if any(type(close_marks.get(sec)) not in (F, int) or close_marks[sec] <= 0 for sec in self.positions):
+            self.borrow_blocked = True
+            raise Unverified("MISSING_BORROW_MARK")
+        if any(type(sma10_by_sec.get(sec)) not in (F, int) or sma10_by_sec[sec] <= 0 for sec in self.positions):
+            self.borrow_blocked = True
+            raise Unverified("MISSING_SHORT_SMA10")
+        # Carry closing equity before charging the next session's borrow.
+        closing = self.cash - sum((pos.qty * close_marks[sec] for sec, pos in self.positions.items()), F(0))
         total = F(0)
         for sec, pos in sorted(self.positions.items()):
-            mark = close_marks.get(sec)
-            if mark is None or type(mark) not in (F, int) or mark <= 0:
-                self.unknown_mark_lock = True
-                pos.mark = None
-                raise Unverified("MISSING_BORROW_MARK")
+            pos.prev_sma10 = F(sma10_by_sec[sec])
+            mark = close_marks[sec]
             pos.mark = F(mark)
             daily_fee = cents(abs(pos.qty * F(mark)) * rate / 360)
             fee = daily_fee * calendar_days
@@ -579,6 +670,12 @@ class ShortObservationBook:
             # Advance trading hold day & expire Day-1 2R target.
             pos.hold_day_count += 1
             pos.target_2r = None
+        self.borrow_blocked = False
+        self.borrow_records[close_day] = record
+        self.session_day = next_trading_day
+        if not self.unknown_mark_lock:
+            self.prev_close_equity = closing
+            self.daily_loss_locked = -total <= SHORT_DAILY_LOSS_LIMIT
         return total
 
 

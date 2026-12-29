@@ -4,7 +4,7 @@
 
 ## 独立正股研究原型 · TD-031
 
-在包含 `equity_swing/` 的开发工作区根目录运行。只使用 Python 标准库和 TC-30 衍生的合成数据，输出 JSON 到标准输出。无网络、账户或外发。多票示例的 SQLite 检查仅在临时目录运行。仅供验证 BREAKOUT 计算，不能用于交易判断。
+在包含 `equity_swing/` 的隔离工作区根目录运行。以下离线命令使用标准库、合成数据和临时 SQLite。Phase 4 的行情与通知命令另见下文。当前版本仅供研究，禁止自动下单或正式晋级。
 
 ```sh
 python3 -B -m equity_swing.backtest
@@ -21,9 +21,9 @@ python3 -B -m unittest discover -s tests/test_equity_swing -t .
 
 Stage 2 新增模块（仅离线合成验证，零网络/零实盘）：`equity_swing/calendar.py`（冻结 NYSE 2019–2027 交易日与半日市，修正 `2021-12-31` 开市与 `2025-01-09` 休市，支持基准日历交叉核验）、`equity_swing/engine.py`（连续多票/多槽/跨日 `Portfolio` 引擎：因果结算 `unsettled_credits`、精确有理数三视图、`-$750` 日损锁、跨日持久 `UNKNOWN_MARK` 锁、尾盘 `>30%` 压仓至 `<=28%`、原子换基与无损序列化）、`equity_swing/journal.py` 扩展（`WriterLock` 非阻塞写锁与 `save_portfolio_step`/`restore_latest_portfolio` 全状态事务检查点），并修复 `strategy.signal` 与 `portfolio.reserve` 在 `RISK_OFF` 下阻止 `BREAKOUT` 新开的门控。
 
-Stage 3 新增模块（仅离线合成验证，零网络/零实盘）：`equity_swing/fees.py`（显式生效区间规费表 `SCENARIO_US_EQUITY_REG_2026` 与 `SYNTHETIC_ZERO_FEES`，缺口/重叠 fail-closed）、`equity_swing/trials.py` 与 `equity_swing/trials.json`（独立于根登记的规范有理数 SHA-256 试验键与 `n_trials` 计数）、`equity_swing/eval_gate.py`（独立股票评估适配器，禁止调用期权 `$10/unit` 硬钳的 `evaluate_promotion_gate`，仅复用纯数学函数，强判 `G0–G9` 与 `2022` 20% 停止线，未批前硬禁 `PROMOTE_READY`）以及端到端 5 日连续演练命令 `python3 -B -m equity_swing.continuous_demo`。
+Stage 3 新增模块（仅离线合成验证，零网络/零实盘）：`equity_swing/fees.py`（显式生效区间规费表 `SCENARIO_US_EQUITY_REG_2026` 与 `SYNTHETIC_ZERO_FEES`，缺口/重叠 fail-closed）、`equity_swing/trials.py` 与 `equity_swing/trials.json`（独立于根登记的规范有理数 SHA-256 试验键与 `n_trials` 计数）、`equity_swing/eval_gate.py`（独立股票评估适配器，禁止调用期权 `$10/unit` 硬钳的 `evaluate_promotion_gate`，仅复用纯数学函数，2022 年回撤达到 20% 即停止，缺全年或上年末覆盖时不放行。G6、G8、G9 维持关闭，任何调用参数都不能产生 `PROMOTE_READY`）以及端到端 5 日连续演练命令 `python3 -B -m equity_swing.continuous_demo`。
 
-Stage 4 新增模块（仅离线合成验证，零网络/零实盘/零密钥读取）：`equity_swing/strategy.py`、`execution.py`、`portfolio.py`、`engine.py` 扩展 Setup 2（`EP` 跳空放量代理：`RISK_OFF` 允许且风险上限严格收紧为 `0.25%` 即 `1/3`、`11:00 ET` 截止、固定 3 根开盘量窗口 `[09:30, 09:45)`、`SMA20` 退出、同票冲突 `merge_long_signals` 保留 `EP` 并合并标签、优先于 `BREAKOUT` 排队）；`equity_swing/short_obs.py`（物理隔离的 `PARABOLIC_SHORT` 观察账本 `qstock_short_obs`，含原生 VWAP、确定性柱内顺序与 `sub_bars` 细化、隔夜借券费与 5 日强平、5 类尾部逼空压力报告且不截断亏损）；`equity_swing/data_adapter.py`（分页/冲突校验、同源 feed 与延迟 TTL 守卫、`20 GiB` 原子快照存储、跨进程 `flock` + SQLite 限流与 `401/403/429` 冷却协调器）；`equity_swing/notify.py`（专属 `#qullamaggie-setup` 通知适配器：默认硬关闭、仅白名单 `equity_swing` -> `DISCORD_EQUITY_SWING_WEBHOOK_URL` 且严禁回退 `spx`、强制 `broker_order_id`、独立 SQLite 去重键与 `UNCERTAIN` 防重发、含信号/模拟开平仓/日终卡片构建器与 opt-in HTTPS 投递）；以及多策略离线汇总入口 `python3 -B -m equity_swing.runner`。
+Stage 4 新增模块（仅离线合成验证，零网络/零实盘/零密钥读取）：`equity_swing/strategy.py`、`execution.py`、`portfolio.py`、`engine.py` 扩展 Setup 2（`EP` 跳空放量代理：`RISK_OFF` 允许且风险上限严格收紧为 `0.25%` 即 `1/3`、`11:00 ET` 截止、固定 3 根开盘量窗口 `[09:30, 09:45)`、`SMA20` 退出、同票冲突 `merge_long_signals` 保留 `EP` 并合并标签、优先于 `BREAKOUT` 排队）；`equity_swing/short_obs.py`（独立的 `PARABOLIC_SHORT` 观察账本 `qstock_short_obs`，含原生 VWAP、确定性柱内顺序与 `sub_bars` 细化、隔夜借券费与 5 日强平、5 类尾部逼空压力报告且不截断亏损）；`equity_swing/data_adapter.py`（分页/冲突校验、同源 feed 与延迟 TTL 守卫、`20 GiB` 原子快照存储、跨进程 `flock` + SQLite 限流与 `401/403/429` 冷却协调器）；`equity_swing/notify.py`（专属 `#qullamaggie-setup` 通知适配器：默认硬关闭、仅白名单 `equity_swing` -> `DISCORD_EQUITY_SWING_WEBHOOK_URL` 且严禁回退 `spx`、强制 `broker_order_id`、独立 SQLite 去重键与 `UNCERTAIN` 防重发、含信号/模拟开平仓/日终卡片构建器与 opt-in HTTPS 投递）；以及多策略离线汇总入口 `python3 -B -m equity_swing.runner`。
 
 `#qullamaggie-setup` 专属 Webhook 配置与连通测试（切勿把 Webhook URL 粘贴进聊天或提交到 Git）：
 
@@ -44,6 +44,40 @@ python3 -B -m equity_swing.live_monitor --once --feed iex --discord --refresh-pr
 python3 -B -m equity_swing.live_monitor --watch --feed iex --discord --send
 python3 -B -m equity_swing.live_monitor --print-launchd --feed iex --discord --send
 ```
+
+#### 影子模拟的证据和恢复要求
+
+- `--status` 只读。两种 `--print-launchd` 模板默认不带 `--send`。探测和行情共用本地预算库，默认滚动 60 秒最多 140 次。401/403 触发停机，包括探测返回的 403。历史探测成功不能证明实时权限。
+- 真实 GET 逐页检查本地账户预算凭据。缺证、超期或窗口不足以覆盖超时，均在读取凭证前拒绝。监控与 EOD 可用 `--account-budget-db` 指定同一预算库，默认使用 `<state-dir>/alpaca_budget.sqlite3`。同目录的同名 `.access.json` 文件（默认为 `alpaca_budget.access.json`）须由操作员核实，含 `database` 绝对规范路径、整数 `rpm`、含时区的 ISO 时间 `start` 和 `end`、确认在途清零的 `prior_requests_drained=true`。模式字段 `mode` 只能是所有调用方确实共用该库时的 `all_clients_shared` 或已验证独占窗口的 `exclusive_window`。根优化器使用其他预算库，未完成统一接入时只能在已核实独占窗口运行。代码不生成授权文件。
+- 每日从 `<state-dir>/evidence/YYYY-MM-DD-iex.json` 读取人工核实的证据。日期使用美东交易日。下例展示字段格式，禁止用示例代替核实。时间必须含时区。`from` 覆盖至少此前 275 个自然日，`known_at` 在开盘前 24 小时至本次观察时点之间。`unchanged` 只列已核实区间股本口径一致的证券 ID。`normal_open_at` 只列已核实正常开盘的证券及 09:30 ET 时点。证据需要在当天各次运行时可读。
+- 缺证时相应股票禁止新开。EP 另需正常开盘证明。持仓换基不明、持仓缺柱或取数故障时锁账并撤销待开，操作员需立即核对持仓、缺失区间和资金。禁止删除状态或另起运行绕过锁。没有自动公司行动源。持仓可用人工核实的完整 `splits` 列表换基。每项须有 `security`、唯一 `action_id`、交易日 `effective`、含时区的已知时点 `known`、精确比例字符串 `ratio`（新股数/旧股数）及 `version=raw-unadjusted-v1`。该证券不得同时列入 `unchanged`。每个后续交易日继续提供覆盖期内的完整链。开盘后才知、零股、换基链改变均拒绝。持仓退出均线统一换基，涉及拆股的证券暂停新开，排名池证据不全时暂停 BO。SIP 在在线监控中禁新开，EOD 的 SIP 截止为收盘且收盘后至少 20 分钟才可查询。
+- 旧检查点缺少运行身份或费用摘要时拒绝自动续跑。先在离线副本核对旧仓、资金、事件与费用，未完成迁移不得直接切换。有快照库时 QQQ 首次连续 159 个交易日固定种子，之后延续。日线冲突或缺日使门控失效。盘中同一证券同一时间的已见柱出现冲突会阻断处理。已有预留按严格后续槽模拟，过期信号不追补。
+- 账本和待发通知同事务落库，按关闭、预演和外发三种模式隔离。显式 429 且有有效 Retry-After 时，冷却到期后由同模式后续周期重试。过期入场提示丢弃。未确认送达的事件请人工对账。空头观察需要显式借券情景，仅接受可核验的同源五根 1Min 修订细化父柱。
+
+```json
+{
+  "day": "2026-12-28",
+  "feed": "IEX",
+  "from": "2026-03-01",
+  "known_at": "2026-12-28T09:30:00-05:00",
+  "unchanged": ["US:NASDAQ:EXAMPLE"],
+  "normal_open_at": {"US:NASDAQ:EXAMPLE": "2026-12-28T09:30:00-05:00"}
+}
+```
+
+#### 离线恢复与验证
+
+`python3 -B -m equity_swing.runner` 从合成数据计算候选、排名和入场，逐柱保护至收盘。空头通过 `short_journal.ShortReplay` 在临时独立 `short_obs.sqlite3` 中记录输入和摘要，重启重放保守与对照路径并分别计算资金。两条路径仅用于诊断。借券费跨日须提供完整收盘价及更新后的 SMA10，停牌复牌要另附证据。在线 `--with-short-obs` 仍只预留路径。
+
+旧版账本只可从独立、无 WAL 的一致备份迁移。例如下列命令只接受已核实的旧版收盘账、费表和名单，另建文件，不安装到监控目录。自定义名单须同时传入 `--universe-file`。无法核实来源、持仓或时序时保持停用。
+
+```sh
+python3 -B -m equity_swing.migrate_legacy "$OFFLINE_COPY" "$NEW_COPY" --sha256 "$VERIFIED_SHA256" --run-id "$RUN_ID" --feed iex
+```
+
+新日表保存实现毛利、浮盈变化、实付费用、借费、其他现金变动和固定本金及复利收益。旧日表按原始字段保留。历史成交身份使用原型的确定性 UUID5，正式身份协议待评审。
+
+盘后标签只用于观察。“已突破”没有验证完整的盘中开盘区间和量能条件，“临近突破”也不保证进入相对强度排名。
 
 盘后选股与跟踪股诊断卡片（`equity_swing/eod_watchlist.py`）：`universe.py` 已扩展至约 110 只高流动性 NYSE/NASDAQ 普通股；盘后默认用同源 `sip` 1Day 拉取全池并输出 `QQQ` 主门控 + `SPY/IWM` 诊断对照、「已突破（含涨远提示与可选新闻/并购标签）」「临近突破（现价 → 突破位 +X%）」「我的跟踪（按卡点自动分组）」卡片至 `#qullamaggie-setup`。
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import json
+from decimal import Decimal
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -37,7 +38,7 @@ from .snapshot import Unverified, aware
 
 ALPACA_DATA_BASE = "https://data.alpaca.markets"
 ALPACA_DATA_HOST = "data.alpaca.markets"
-ALLOWED_PATH_PREFIXES = (
+ALLOWED_PATHS = (
     "/v2/stocks/bars",
     "/v2/stocks/snapshots",
     "/v1/corporate-actions",
@@ -94,7 +95,7 @@ def validate_readonly_url(url: str, method: str = "GET") -> None:
     parsed = urlparse(url)
     if parsed.scheme.lower() != "https" or parsed.netloc.lower() != ALPACA_DATA_HOST:
         raise Unverified(f"DISALLOWED_ALPACA_ENDPOINT:{parsed.netloc}")
-    if not any(parsed.path.startswith(prefix) for prefix in ALLOWED_PATH_PREFIXES):
+    if parsed.path not in ALLOWED_PATHS or parsed.params or parsed.fragment:
         raise Unverified(f"DISALLOWED_ALPACA_ENDPOINT:{parsed.path}")
 
 
@@ -120,8 +121,10 @@ def _default_http_transport(
         with opener.open(req, timeout=timeout_s) as resp:
             status = int(resp.getcode() or 0)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw = resp.read().decode("utf-8")
-            payload = json.loads(raw) if raw else {}
+            raw = resp.read(16 * 1024**2 + 1)
+            if len(raw) > 16 * 1024**2:
+                raise Unverified("RESPONSE_TOO_LARGE")
+            payload = json.loads(raw, parse_float=Decimal) if raw else {}
             return status, resp_headers, payload
     except urllib.error.HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
@@ -203,13 +206,17 @@ class AlpacaDataClient:
         url = f"{ALPACA_DATA_BASE}{path}?{urlencode(params)}"
         validate_readonly_url(url, "GET")
 
-        ok, reason = self.budget.acquire(now_epoch=now_epoch)
+        if self._transport is None:
+            now_epoch = None
+            ok, reason = self.budget.acquire(live_timeout=self.timeout_s)
+        else:
+            ok, reason = self.budget.acquire(now_epoch=now_epoch)
         if not ok:
             self._log(f"budget_blocked path={path} reason={reason}")
             raise Unverified(f"BUDGET_BLOCKED:{reason}")
 
         headers = self._auth_headers()
-        transport = self._transport or _default_http_transport
+        transport = _default_http_transport if self._transport is None else self._transport
         try:
             status, resp_headers, payload = transport(url, headers, self.timeout_s)
         except (TimeoutError, urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
@@ -226,6 +233,7 @@ class AlpacaDataClient:
             raise Unverified("HTTP_429_RATE_LIMITED")
         if status != 200:
             raise Unverified(f"HTTP_{status}_ERROR")
+        self._check_rss()
         if not isinstance(payload, dict):
             raise Unverified("MALFORMED_ALPACA_RESPONSE")
         return payload
@@ -274,6 +282,7 @@ class AlpacaDataClient:
                 if token is not None:
                     params["page_token"] = token
                 data = self._get_json("/v2/stocks/bars", params, now_epoch=now_epoch)
+                assert_homogeneous_feed([self.feed_label, data.get("feed")])
                 bars_map = data.get("bars")
                 if bars_map is None:
                     bars_map = {}
@@ -374,40 +383,24 @@ class AlpacaDataClient:
             return ()
 
     def probe_permissions(self, *, now_epoch: float | None = None) -> dict:
-        """Read-only feed probe (IEX and SIP) for QQQ without triggering global halt on SIP 403."""
-        self._check_rss()
-        headers = self._auth_headers()
-        transport = self._transport or _default_http_transport
+        """Historical samples only. Same budget, cooldown and auth halt as all GETs."""
         now_utc = datetime.now(timezone.utc) if now_epoch is None else datetime.fromtimestamp(now_epoch, tz=timezone.utc)
         start = (now_utc - timedelta(days=7)).isoformat()
         end = (now_utc - timedelta(minutes=20)).isoformat()
 
         results: dict[str, dict] = {}
         for probe_feed in ("iex", "sip"):
-            url = f"{ALPACA_DATA_BASE}/v2/stocks/bars?" + urlencode({
-                "symbols": "QQQ",
-                "timeframe": "1Day",
-                "feed": probe_feed,
-                "adjustment": "raw",
-                "start": start,
-                "end": end,
-                "limit": 1,
-            })
-            validate_readonly_url(url, "GET")
             try:
-                status, _, payload = transport(url, headers, self.timeout_s)
-                bar_count = len((payload.get("bars") or {}).get("QQQ") or []) if isinstance(payload, dict) else 0
-                results[probe_feed] = {
-                    "http_status": status,
-                    "accessible": status == 200,
-                    "sample_bars": bar_count,
-                }
-            except (TimeoutError, urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
-                results[probe_feed] = {
-                    "http_status": None,
-                    "accessible": False,
-                    "error": type(exc).__name__,
-                }
+                payload = self._get_json("/v2/stocks/bars", {
+                    "symbols": "QQQ", "timeframe": "1Day", "feed": probe_feed,
+                    "adjustment": "raw", "start": start, "end": end, "limit": 1,
+                }, now_epoch=now_epoch)
+                assert_homogeneous_feed([probe_feed, payload.get("feed")])
+                rows = (payload.get("bars") or {}).get("QQQ", [])
+                sample = parse_alpaca_bars_pages([{"bars": rows}], expected_feed=probe_feed.upper())
+                results[probe_feed] = {"http_status": 200, "accessible": bool(sample), "sample_bars": len(sample)}
+            except Unverified as exc:
+                results[probe_feed] = {"http_status": None, "accessible": False, "error": str(exc)}
 
         recommended = "sip" if results["sip"]["accessible"] else ("iex" if results["iex"]["accessible"] else None)
         return {

@@ -1,8 +1,10 @@
 """Stage 4 unit tests for Setup 2 (EP) and physically isolated PARABOLIC_SHORT."""
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from fractions import Fraction as F
 import unittest
 
+from equity_swing.calendar import session_for
 from equity_swing.data import ET, LAG, STEP, Bar, Session
 from equity_swing.engine import Portfolio
 from equity_swing.execution import Costs, size
@@ -56,55 +58,56 @@ class EpAndShortObsTests(unittest.TestCase):
         days[-21] = Bar(F(100), F(101), F(99), F(100), 1_000_000)
         days[-1] = Bar(F(119), F(121), F(118), F(120), 1_000_000)
         bars_20 = _ep_bars(F(138))
-        self.assertIsNone(ep_confirmation(self.s1, tuple(days), tuple(days[-20:]), bars_20, F(6, 100), "RISK_ON"))
+        self.assertIsNone(ep_confirmation(self.s1, tuple(days), tuple(days[-20:]), bars_20, F(6, 100), "RISK_ON", normal_open_verified=True))
 
         # Exact boundary R_63 == 0.40 must be rejected (strict <).
         days = list(_ep_days(F(100)))
         days[-64] = Bar(F(100), F(101), F(99), F(100), 1_000_000)
         days[-1] = Bar(F(139), F(141), F(138), F(140), 1_000_000)
         days[-21] = Bar(F(130), F(131), F(129), F(130), 1_000_000)
-        self.assertIsNone(ep_confirmation(self.s1, tuple(days), tuple(days[-20:]), _ep_bars(F(160)), F(6, 100), "RISK_ON"))
+        self.assertIsNone(ep_confirmation(self.s1, tuple(days), tuple(days[-20:]), _ep_bars(F(160)), F(6, 100), "RISK_ON", normal_open_verified=True))
 
         # RISK_ON accepts 10% gap; RISK_OFF requires >= 15% gap.
         clean = _ep_days(F(100))
-        self.assertIsNotNone(ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(110)), F(6, 100), "RISK_ON"))
-        self.assertIsNone(ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(114)), F(6, 100), "RISK_OFF"))
+        self.assertIsNotNone(ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(110)), F(6, 100), "RISK_ON", normal_open_verified=True))
+        self.assertIsNone(ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(114)), F(6, 100), "RISK_OFF", normal_open_verified=True))
         ep_off = ep_confirmation(
             self.s1, clean, clean[-20:], _ep_bars(F(115)), F(6, 100), "RISK_OFF",
-            news_headlines=("BEAT",),
+            normal_open_verified=True, news_headlines=("BEAT",),
         )
         self.assertIsNotNone(ep_off)
         self.assertEqual(ep_off.risk_pct, F(1, 400))  # exact 1/3 of 0.75%
         self.assertEqual(ep_off.news_status, "ATTACHED")
 
-        ep_no_news = ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(110)), F(6, 100), "RISK_ON")
+        ep_no_news = ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(110)), F(6, 100), "RISK_ON", normal_open_verified=True)
         self.assertEqual(ep_no_news.news_status, "MISSING")
 
-        # normal_open_verified=False or UNKNOWN regime fails closed.
+        # Missing normal-open evidence also fails closed.
+        self.assertIsNone(ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(112)), F(6, 100), "RISK_ON"))
         self.assertIsNone(
             ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(112)), F(6, 100), "RISK_ON", normal_open_verified=False)
         )
-        self.assertIsNone(ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(112)), F(6, 100), "UNKNOWN"))
+        self.assertIsNone(ep_confirmation(self.s1, clean, clean[-20:], _ep_bars(F(112)), F(6, 100), "UNKNOWN", normal_open_verified=True))
 
     def test_tc46_ep_fixed_3bar_volume_window_never_extended(self) -> None:
         days = _ep_days(F(100))
         # Only 3 bars visible -> cannot confirm yet (earliest slot 09:55 ET).
         bars = _ep_bars(F(112))
-        self.assertIsNone(ep_confirmation(self.s1, days, days[-20:], bars[:3], F(6, 100), "RISK_ON"))
+        self.assertIsNone(ep_confirmation(self.s1, days, days[-20:], bars[:3], F(6, 100), "RISK_ON", normal_open_verified=True))
 
         # Low 3-bar volume (740k/1M = 0.74 < 0.75) NOT rescued by huge bar 4 volume.
         low_bars = _ep_bars(F(112), v1=250_000, v2=250_000, v3=240_000, v4=5_000_000)
-        self.assertIsNone(ep_confirmation(self.s1, days, days[-20:], low_bars, F(6, 100), "RISK_ON"))
+        self.assertIsNone(ep_confirmation(self.s1, days, days[-20:], low_bars, F(6, 100), "RISK_ON", normal_open_verified=True))
 
         # 4th bar confirmation gives earliest slot 09:55:00 ET.
-        good = ep_confirmation(self.s1, days, days[-20:], bars, F(6, 100), "RISK_ON")
+        good = ep_confirmation(self.s1, days, days[-20:], bars, F(6, 100), "RISK_ON", normal_open_verified=True)
         self.assertIsNotNone(good)
         self.assertEqual(good.slot, self.s1.start.replace(hour=9, minute=55))
         self.assertEqual(good.open_vol_ratio, F(4, 5))
 
     def test_tc32_collision_merge_and_ep_priority(self) -> None:
         days = _ep_days(F(100))
-        ep = ep_confirmation(self.s1, days, days[-20:], _ep_bars(F(112)), F(6, 100), "RISK_ON")
+        ep = ep_confirmation(self.s1, days, days[-20:], _ep_bars(F(112)), F(6, 100), "RISK_ON", normal_open_verified=True)
         bo = Intent(
             decision=ep.decision, slot=ep.slot, ref=F(50), stop=F(48),
             adr=F(6, 100), pivot=F(49), pace=F(3), lengths=(10,),
@@ -113,6 +116,8 @@ class EpAndShortObsTests(unittest.TestCase):
         self.assertEqual(merged["A"].setup, "EP")
         self.assertEqual(merged["A"].tags, ("EP", "BREAKOUT"))
         self.assertEqual(merged["B"].setup, "BREAKOUT")
+        with self.assertRaisesRegex(ValueError, "different signal auctions"):
+            merge_long_signals({"A": replace(bo, slot=bo.slot + STEP)}, {"A": ep})
 
         sel = {"signals": merged, "ranks": {"B": (1, 1, 1)}, "population": 100}
         self.assertLess(priority(sel, "A"), priority(sel, "B"))
@@ -120,7 +125,7 @@ class EpAndShortObsTests(unittest.TestCase):
     def test_tc04_ep_risk_off_and_tc36_stop_cutoff_sma20_roundtrip(self) -> None:
         # TC-36: size allows 1.0 < stop_dist <= 1.5 ADR for EP, blocks for BO.
         days = _ep_days(F(100))
-        ep_raw = ep_confirmation(self.s1, days, days[-20:], _ep_bars(F(115)), F(6, 100), "RISK_OFF")
+        ep_raw = ep_confirmation(self.s1, days, days[-20:], _ep_bars(F(115)), F(6, 100), "RISK_OFF", normal_open_verified=True)
         bo_like = Intent(
             decision=ep_raw.decision, slot=ep_raw.slot, ref=F(100), stop=F(92),
             adr=F(6, 100), pivot=F(99), pace=F(2), lengths=(10,),
@@ -201,12 +206,12 @@ class EpAndShortObsTests(unittest.TestCase):
             VWAPBar(F(114), F(114), F(113), F(113), 100_000, F(113)) for _ in range(13)
         ] + [VWAPBar(F(113), F(116), F(113), F(115), 200_000, F(114))]
         # 18 bars ending at 11:00 -> slot 11:05 -> rejected.
-        self.assertIsNone(ep_confirmation(self.s1, days, days[-20:], late_bars, F(6, 100), "RISK_ON"))
+        self.assertIsNone(ep_confirmation(self.s1, days, days[-20:], late_bars, F(6, 100), "RISK_ON", normal_open_verified=True))
         # 17 bars ending at 10:55 -> slot 11:00 -> allowed.
         ok_1100 = _ep_bars(F(112))[:3] + [
             VWAPBar(F(113), F(113), F(111), F(112), 100_000, F(112)) for _ in range(13)
         ] + [VWAPBar(F(113), F(116), F(113), F(115), 200_000, F(114))]
-        res_1100 = ep_confirmation(self.s1, days, days[-20:], ok_1100, F(6, 100), "RISK_ON")
+        res_1100 = ep_confirmation(self.s1, days, days[-20:], ok_1100, F(6, 100), "RISK_ON", normal_open_verified=True)
         self.assertIsNotNone(res_1100)
         self.assertEqual(res_1100.slot, self.s1.start.replace(hour=11, minute=0))
 
@@ -275,6 +280,16 @@ class EpAndShortObsTests(unittest.TestCase):
         )
         self.assertEqual(bk19.closed_positions[0]["close_reason"], "STOP_AMBIGUOUS_CONSERVATIVE")
         self.assertEqual(len(bk19.ambiguity_log), 1)
+        self.assertFalse(bk19.enter(intent, intent.slot, F(60), locate_available=True))
+        bad = _open_book()
+        bad.settle_bar(self.s1, intent.slot, {"SH1": Bar(60, 64, 53, 60, 100)}, intent.slot + STEP + LAG,
+                       sub_bars_by_sec={"SH1": [Bar(60, 61, 59, 60, 1)]})
+        self.assertEqual(bad.closed_positions[0]["close_reason"], "STOP_AMBIGUOUS_CONSERVATIVE")
+        late = _open_book()
+        late.positions["SH1"].hold_day_count = 5
+        slot = self.s1.close - STEP
+        late.settle_bar(self.s1, slot, {"SH1": Bar(60, 61, 59, 60, 1)}, slot + STEP + LAG)
+        self.assertEqual(late.closed_positions[0]["close_reason"], "FORCED_COVER_DAY5")
 
         # TC-20: Open gap past Day-1 2R scales half at bar.o, tightens stop to basis, checks bar.h.
         bk20 = _open_book()
@@ -305,12 +320,16 @@ class EpAndShortObsTests(unittest.TestCase):
             self.s1, intent.slot,
             {"SH1": VWAPBar(F(60), F(64), F(53), F(63), 100, F(58))},
             intent.slot + STEP + LAG,
-            sub_bars_by_sec={
-                "SH1": [
-                    VWAPBar(F(60), F(60), F(53), F(55), 50, F(55)),
-                    VWAPBar(F(55), F(64), F(55), F(63), 50, F(60)),
-                ]
-            },
+            sources={"SH1": _src("SH1", "SH1")},
+            sub_bars_by_sec={"SH1": [
+                Revision(replace(_src("SH1", "SH1"), frame="1Min"),
+                         intent.slot + timedelta(minutes=i), intent.slot + STEP + LAG,
+                         Bar(F(o), F(h), F(l), F(c), 20))
+                for i, (o, h, l, c) in enumerate([
+                    (60, 60, 53, 55), (55, 56, 55, 56), (56, 57, 56, 56),
+                    (56, 58, 56, 57), (57, 64, 57, 63),
+                ])
+            ]},
         )
         reasons = [e["reason"] for e in bk58.events]
         self.assertIn("TARGET_2R", reasons)
@@ -322,7 +341,8 @@ class EpAndShortObsTests(unittest.TestCase):
             VWAPBar(F(62), F(63), F(61), F(62), 100, F(62)),
             VWAPBar(F(62), F(63), F(59), F(60), 100, F(60)),
         ]
-        intent = parabolic_short_confirmation(self.s1, days, bars, F(10, 100), "RISK_ON", "SH1")
+        friday = session_for(date(2027, 1, 8))
+        intent = parabolic_short_confirmation(friday, days, bars, F(10, 100), "RISK_ON", "SH1")
         assert intent is not None
 
         bk = ShortObservationBook(run_id="sh-borrow", costs=Costs(bps=0))
@@ -336,22 +356,26 @@ class EpAndShortObsTests(unittest.TestCase):
         # Fri -> Mon = 3 calendar days at 15% annual -> $1.04 * 3 = $3.12 exact.
         fri = date(2027, 1, 8)
         mon = date(2027, 1, 11)
-        fee = bk.accrue_overnight_borrow(fri, mon, {"SH1": mark_2500}, F(15, 100))
+        fee = bk.accrue_overnight_borrow(fri, mon, {"SH1": mark_2500}, F(15, 100), sma10_by_sec={"SH1": F(45)})
         self.assertEqual(fee, F(312, 100))
+        self.assertEqual(bk.accrue_overnight_borrow(fri, mon, {"SH1": mark_2500}, F(15, 100), sma10_by_sec={"SH1": F(45)}), 0)
         self.assertEqual(pos.hold_day_count, 2)
         self.assertIsNone(pos.target_2r)
 
         # Advance to Day 5, miss 15:45 bar -> overdue_unresolved -> cover at resumed open.
         pos.hold_day_count = 5
-        t1545 = self.s1.start.replace(hour=15, minute=45)
-        t1550 = self.s1.start.replace(hour=15, minute=50)
-        bk.settle_bar(self.s1, t1545, {"SH1": None}, t1545 + STEP + LAG)
+        monday = session_for(mon)
+        t1545 = monday.close - 3 * STEP
+        t1550 = t1545 + STEP
+        bk.settle_bar(monday, t1545, {"SH1": None}, t1545 + STEP + LAG, confirmed_halts={"SH1"})
         self.assertTrue(pos.overdue_unresolved)
-        bk.unknown_mark_lock = False
+        self.assertEqual(pos.prev_sma10, F(45))
+        with self.assertRaisesRegex(Unverified, "UNVERIFIED_RESUMPTION"):
+            bk.settle_bar(monday, t1550, {"SH1": Bar(120, 121, 119, 120, 100)}, t1550 + STEP + LAG)
         bk.settle_bar(
-            self.s1, t1550,
+            monday, t1550,
             {"SH1": VWAPBar(F(120), F(121), F(119), F(120), 100, F(120))},  # +100% uncapped squeeze!
-            t1550 + STEP + LAG,
+            t1550 + STEP + LAG, confirmed_resumptions={"SH1"},
         )
         self.assertEqual(bk.closed_positions[0]["close_reason"], "FORCED_COVER_DAY5_RESUMED")
         self.assertLess(bk.closed_positions[0]["realized_net"], F(0))

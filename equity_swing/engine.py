@@ -13,6 +13,8 @@ from datetime import date, datetime, timedelta
 from fractions import Fraction as F
 from hashlib import sha256
 import json
+from copy import deepcopy
+from .calendar import trading_days_between
 from uuid import NAMESPACE_URL, uuid5
 
 from .data import ET, LAG, STEP, Session
@@ -21,6 +23,8 @@ from .portfolio import Print, priority
 from .snapshot import History, Revision, Split, Unverified, aware
 from .strategy import Intent
 
+ATTRIBUTION = ("realized_gross", "unrealized_change", "unrealized_gross", "paid_fees",
+               "borrow", "cash_actions", "ret_compound")
 MAX_CAPITAL = F(25000)
 DAILY_LOSS_LIMIT = F(-750)
 MARK_MAX_AGE = timedelta(seconds=305)
@@ -325,11 +329,14 @@ class Portfolio:
     consumed_intents: dict[str, list[str]] = field(default_factory=dict)
     reservations: dict[str, Reservation] = field(default_factory=dict)
     order_log: list[dict] = field(default_factory=list)
+    cash_as_of: datetime | None = None
     last_market_at: datetime | None = None
     last_visible_at: datetime | None = None
     step_seq: int = 0
     leg_counters: dict[str, int] = field(default_factory=dict)
     fee_schedule: object = None
+    feed: str | None = None
+    config_digest: str | None = None
 
     def _entry_fee(self, trade_date: date, qty: int, fill: F) -> F:
         base = self.costs.fee(qty)
@@ -380,6 +387,9 @@ class Portfolio:
 
     def settle_credits(self, now: datetime) -> list[UnsettledCredit]:
         aware(now)
+        if any(t and now < t for t in (self.last_market_at, self.cash_as_of)):
+            raise Unverified("NON_MONOTONIC_CASH_TIME")
+        self.cash_as_of = now
         settled: list[UnsettledCredit] = []
         remaining: list[UnsettledCredit] = []
         for credit in self.unsettled_credits:
@@ -521,19 +531,38 @@ class Portfolio:
         day = session.start.date()
         if self.current_day is not None and day <= self.current_day:
             raise Unverified("NON_MONOTONIC_SESSION")
-        # Daily loss lock resets on a new session ONLY when no unresolved/unknown locks exist.
-        if not self.unknown_mark_lock and not self.cap_breach_unresolved and not self.unresolved_actions:
-            self.daily_loss_locked = False
+        if self.current_day is not None:
+            if not self.daily or self.daily[-1]["day"] != self.current_day:
+                raise Unverified("MISSING_PRIOR_CLOSE")
+            if self.daily[-1]["status"] == "UNKNOWN_MARK" or self.unknown_mark_lock:
+                raise Unverified("UNRECONCILED_PRIOR_MARK")
+            if len(trading_days_between(self.current_day, day)) != 2:
+                raise Unverified("NON_CONTIGUOUS_SESSION")
+
+        relevant = sorted(
+            (a for a in actions if a.security in self.positions and a.effective <= day
+             and (a.effective > self.positions[a.security].opened_day or a.action_id in self.applied_actions)),
+            key=lambda a: (a.effective, a.security, a.action_id),
+        )
+        if self.unresolved_actions:
+            raise Unverified("UNRESOLVED_ACTION")
+        if relevant:
+            staged = deepcopy(self)
+            try:
+                for action in relevant:
+                    if (action.action_id not in staged.applied_actions
+                            and (action.effective != day or aware(action.known) > session.start)):
+                        raise Unverified("LATE_ACTION")
+                    staged._apply_split(session.start, action)
+                staged._verify_invariants()
+            except Unverified as exc:
+                self.unresolved_actions[action.security] = f"{exc}:{action.action_id}"
+                self.step_seq += 1
+                raise
+            self.__dict__.update(staged.__dict__)
+        self.daily_loss_locked = False
         self.reservations.clear()
         self.current_day = day
-
-        relevant = [
-            a for a in actions
-            if a.effective <= day and aware(a.known) <= session.start and a.security in self.positions
-        ]
-        relevant.sort(key=lambda a: (a.effective, a.security, a.action_id))
-        for action in relevant:
-            self._apply_split(session.start, action)
         self._verify_invariants()
         self.step_seq += 1
 
@@ -600,7 +629,6 @@ class Portfolio:
 
     def reserve_slot(self, selection: dict, decision_at: datetime) -> list[dict]:
         aware(decision_at)
-        self.settle_credits(decision_at)
         day = decision_at.astimezone(ET).date()
         if selection["regime"] not in {"RISK_ON", "RISK_OFF"}:
             raise Unverified("UNKNOWN_REGIME")
@@ -613,20 +641,32 @@ class Portfolio:
             signals = {k: v for k, v in signals.items() if v.setup == "EP"}
             if not signals:
                 return []
+        if day != self.current_day or (self.last_visible_at and decision_at < self.last_visible_at):
+            raise Unverified("BAD_TIME")
+        if len({(i.decision, i.slot) for i in signals.values()}) > 1:
+            raise Unverified("DIFFERENT_AUCTIONS")
+        for intent in signals.values():
+            if intent.decision != decision_at or not timedelta(0) < intent.slot - decision_at <= STEP - LAG:
+                raise Unverified("BAD_TIME")
+        if not signals:
+            return []
+        if self.cash_as_of and decision_at < self.cash_as_of:
+            raise Unverified("NON_MONOTONIC_CASH_TIME")
         if not self._marks_fresh(decision_at):
-            self.unknown_mark_lock = True
+            if not self.unknown_mark_lock:
+                self.unknown_mark_lock = True
+                self.step_seq += 1
             return []
         eq = self.equity(decision_at)
         if eq is None:
             return []
         if eq - self.prev_close_equity <= DAILY_LOSS_LIMIT:
-            self.daily_loss_locked = True
+            if not self.daily_loss_locked:
+                self.daily_loss_locked = True
+                self.step_seq += 1
             return []
         if self.is_entry_locked():
             return []
-
-        if len({(i.decision, i.slot) for i in signals.values()}) > 1:
-            raise Unverified("DIFFERENT_AUCTIONS")
 
         results: list[dict] = []
         budget = min(MAX_CAPITAL, eq)
@@ -636,10 +676,11 @@ class Portfolio:
 
         eff_selection = selection if signals is selection["signals"] else {**selection, "signals": signals}
         ordered = sorted(signals, key=lambda k: priority(eff_selection, k))
+        if any(selection["sources"][key].security != key for key in ordered):
+            raise Unverified("BAD_SIGNAL_SOURCE")
+        self.settle_credits(decision_at)
         for seq_idx, key in enumerate(ordered):
             intent = signals[key]
-            if intent.decision != decision_at or not LAG <= intent.slot - intent.decision <= STEP - LAG:
-                raise Unverified("BAD_TIME")
             if key in self.positions or key in self.reservations or self._is_consumed(day, key):
                 results.append({"security": key, "reserved": 0, "status": "SKIP_CONSUMED_OR_HELD"})
                 continue
@@ -723,18 +764,30 @@ class Portfolio:
         aware(at)
         if self.last_market_at is not None and at < self.last_market_at:
             raise Unverified("NON_MONOTONIC_TIME")
-        if not (session.start <= at < session.close):
+        if not (session.start <= at < session.close) or (at - session.start) % STEP:
             raise Unverified("OUTSIDE_SESSION")
         day = session.start.date()
         if self.current_day != day:
             raise Unverified("SESSION_NOT_STARTED")
-        self.settle_credits(at)
 
         records = {h.member.security: h for h in histories}
         if len(records) != len(histories):
             raise Unverified("AMBIGUOUS_SECURITY")
 
         outcomes: list[dict] = []
+
+        self.settle_credits(at)
+        # Mark the entire book at the same instant before sizing any trim.
+        for sec, pos in self.positions.items():
+            p = prints.get(sec)
+            if p is None and at != session.start:
+                continue
+            if (p is None or p.source != pos.source or aware(p.at) != at
+                    or type(p.price) not in (F, int) or p.price <= 0):
+                self.unknown_mark_lock = True
+                pos.mark = pos.mark_at = None
+            else:
+                pos.mark, pos.mark_at = F(p.price), at
 
         # Phase 1: Existing position exits FIRST (sorted deterministically by security).
         is_open_slot = (at == session.start)
@@ -743,17 +796,9 @@ class Portfolio:
             if pos is None:
                 continue
             p = prints.get(sec)
+            if pos.mark is None:
+                continue
             if is_open_slot:
-                if (
-                    p is None or p.source != pos.source or aware(p.at) != at
-                    or type(p.price) not in (F, int) or p.price <= 0
-                ):
-                    self.unknown_mark_lock = True
-                    pos.mark = None
-                    pos.mark_at = None
-                    continue
-                pos.mark = F(p.price)
-                pos.mark_at = at
                 ref = F(p.price)
                 if ref <= pos.stop:
                     if pos.pending_action == "EXIT_SMA20":
@@ -779,6 +824,7 @@ class Portfolio:
                     trim_qty = 0
                     if do_trim:
                         eq_now = self.equity(at)
+                        pos.pending_cap_trim = eq_now is None or eq_now <= 0
                         trim_qty = self._compute_trim_qty(pos, ref, eq_now, day)
                     exec_qty = max(scale_qty, trim_qty)
                     if exec_qty > 0:
@@ -795,23 +841,21 @@ class Portfolio:
                             if pos.qty > 0 and ref <= pos.stop:
                                 self._sell_position(pos, at, at + LAG, pos.qty, ref, "NEW_STOP_MARKETABLE")
             else:
-                if p is not None:
-                    if p.source != pos.source or aware(p.at) != at or type(p.price) not in (F, int) or p.price <= 0:
-                        self.unknown_mark_lock = True
-                        pos.mark = None
-                        pos.mark_at = None
-                        continue
-                    pos.mark = F(p.price)
-                    pos.mark_at = at
+                if p is not None and p.price <= pos.stop:
+                    self._sell_position(pos, at, at + LAG, pos.qty, F(p.price), "STOP_GAP")
+                    continue
                 if pos.pending_cap_trim:
                     if pos.cap_trim_earliest_slot is not None and at < pos.cap_trim_earliest_slot:
                         continue
                     if p is None:
                         self.cap_breach_unresolved = True
                         continue
+                    eq_now = self.equity(at)
+                    if eq_now is None or eq_now <= 0:
+                        self.cap_breach_unresolved = True
+                        continue
                     pos.pending_cap_trim = False
                     pos.cap_trim_earliest_slot = None
-                    eq_now = self.equity(at)
                     trim_qty = self._compute_trim_qty(pos, F(p.price), eq_now, day)
                     if trim_qty > 0:
                         self._sell_position(pos, at, at + LAG, trim_qty, F(p.price), "CAP_TRIM")
@@ -820,6 +864,10 @@ class Portfolio:
         if not self._marks_fresh(at):
             self.unknown_mark_lock = True
         eq_check = self.equity(at)
+        if (self.cap_breach_unresolved and eq_check is not None and eq_check > 0
+                and all(pos.qty * pos.mark <= eq_check * CAP_BREACH_RATIO
+                        and not pos.pending_cap_trim for pos in self.positions.values())):
+            self.cap_breach_unresolved = False
         if eq_check is not None and eq_check - self.prev_close_equity <= DAILY_LOSS_LIMIT:
             self.daily_loss_locked = True
 
@@ -950,6 +998,7 @@ class Portfolio:
                 "at": at,
                 "available_at": at,
                 "reason": "OPEN",
+                "source": _enc_src(r.source),
                 "qty": chosen,
                 "price": fill,
                 "fee": fee,
@@ -999,9 +1048,13 @@ class Portfolio:
         bar_end = bar_start + STEP
         if self.last_market_at is not None and bar_end < self.last_market_at:
             raise Unverified("NON_MONOTONIC_TIME")
-        if self.last_visible_at is not None and as_of < self.last_visible_at:
+        if self.last_visible_at is not None and as_of <= self.last_visible_at:
             raise Unverified("NON_MONOTONIC_VISIBLE_TIME")
-        if not (session.start <= bar_start < session.close and bar_end <= session.close):
+        if self.current_day != session.start.date() or (self.cash_as_of and self.cash_as_of > as_of):
+            raise Unverified("BAD_TIME")
+        if any(pos.opened_at > bar_start for pos in self.positions.values()):
+            raise Unverified("BAR_BEFORE_ENTRY")
+        if not (session.start <= bar_start < session.close and bar_end <= session.close) or (bar_start - session.start) % STEP:
             raise Unverified("OUTSIDE_SESSION")
 
         for sec in sorted(list(self.positions)):
@@ -1072,6 +1125,26 @@ class Portfolio:
             return sma, "EXIT_SMA20"
         return sma10_by_sec.get(pos.security), "EXIT_SMA10"
 
+    def _attribute_day(self, row: dict) -> None:
+        day = row["day"]
+        gross = fees = prior_net = F(0)
+        for event in self.events:
+            if event["at"].astimezone(ET).date() == day:
+                gross += event["gross_pnl"]
+                fees += event["fee"]
+            else:
+                prior_net += event["gross_pnl"] - event["fee"]
+        previous = row["prev_close_equity"]
+        row.update(realized_gross=gross, paid_fees=fees, borrow=F(0), cash_actions=F(0),
+                   unrealized_gross=None, unrealized_change=None, ret_compound=None)
+        if row["delta"] is not None:
+            floating = sum((p.qty * (p.mark - p.basis) for p in self.positions.values()), F(0))
+            change = floating - (previous - self.initial_cash - prior_net)
+            if gross + change - fees != row["delta"]:
+                raise ArithmeticError("daily attribution mismatch")
+            row.update(unrealized_gross=floating, unrealized_change=change,
+                       ret_compound=row["delta"] / previous if previous > 0 else None)
+
     def mark_close(
         self,
         session: Session,
@@ -1080,6 +1153,8 @@ class Portfolio:
         sma20_by_sec: dict[str, F | None] | None = None,
     ) -> dict:
         day = session.start.date()
+        if day != self.current_day:
+            raise Unverified("SESSION_NOT_STARTED")
         if self.daily and day <= self.daily[-1]["day"]:
             raise Unverified("DUPLICATE_OR_REVERSED_SESSION")
         if self.daily and self.daily[-1]["status"] == "UNKNOWN_MARK":
@@ -1111,6 +1186,7 @@ class Portfolio:
                 "delta": None,
                 "ret_fixed_base": None,
             }
+            self._attribute_day(row)
             self.daily.append(row)
             self.last_market_at = session.close
             self.last_visible_at = session.close + LAG
@@ -1144,6 +1220,7 @@ class Portfolio:
             "delta": delta,
             "ret_fixed_base": ret_fixed,
         }
+        self._attribute_day(row)
         self.daily.append(row)
         self.prev_close_equity = eq
 
@@ -1162,6 +1239,9 @@ class Portfolio:
         sma20_by_sec: dict[str, F | None] | None = None,
     ) -> None:
         for sec, pos in sorted(self.positions.items()):
+            if pos.qty * pos.mark > self.prev_close_equity * CAP_BREACH_RATIO:
+                pos.pending_cap_trim = True
+                pos.cap_trim_earliest_slot = None  # next session open
             if day > pos.opened_day:
                 pos.hold_days += 1
             raw_sma, exit_action = self._exit_sma_for(pos, sma10_by_sec, sma20_by_sec)
@@ -1197,7 +1277,8 @@ class Portfolio:
             sma, _ = self._exit_sma_for(pos, sma10_by_sec, sma20_by_sec)
             if c is None or type(c) not in (F, int) or c <= 0 or sma is None or type(sma) not in (F, int) or sma <= 0:
                 raise Unverified("INCOMPLETE_RECONCILE_MARKS")
-            pos.mark = F(c)
+        for sec, pos in self.positions.items():
+            pos.mark = F(close_marks[sec])
             pos.mark_at = session.close
 
         mv = sum((p.qty * p.mark for p in self.positions.values()), F(0))
@@ -1222,6 +1303,7 @@ class Portfolio:
             "delta": delta,
             "ret_fixed_base": ret_fixed,
         }
+        self._attribute_day(reconciled)
         self.daily[-1] = reconciled
         self.prev_close_equity = eq
         self._schedule_eod_actions(day, sma10_by_sec, sma20_by_sec)
@@ -1263,6 +1345,7 @@ class Portfolio:
                 "equity": _enc_f(d["equity"]),
                 "delta": _enc_f(d["delta"]),
                 "ret_fixed_base": _enc_f(d["ret_fixed_base"]),
+                **{k: _enc_f(d[k]) for k in ATTRIBUTION if k in d},
             }
 
         def _enc_order(o: dict) -> dict:
@@ -1299,10 +1382,14 @@ class Portfolio:
             "consumed_intents": {k: sorted(v) for k, v in sorted(self.consumed_intents.items())},
             "reservations": {k: self.reservations[k].to_dict() for k in sorted(self.reservations)},
             "order_log": [_enc_order(o) for o in self.order_log],
+            "cash_as_of": _enc_dt(self.cash_as_of),
             "last_market_at": _enc_dt(self.last_market_at),
             "last_visible_at": _enc_dt(self.last_visible_at),
             "step_seq": self.step_seq,
             "leg_counters": dict(sorted(self.leg_counters.items())),
+            "feed": self.feed,
+            "config_digest": self.config_digest,
+            "fee_schedule_digest": None if self.fee_schedule is None else self.fee_schedule.digest,
             "fee_schedule_id": None if self.fee_schedule is None else self.fee_schedule.profile_id,
         }
 
@@ -1341,6 +1428,7 @@ class Portfolio:
                 "equity": _dec_f(row["equity"]),
                 "delta": _dec_f(row["delta"]),
                 "ret_fixed_base": _dec_f(row["ret_fixed_base"]),
+                **{k: _dec_f(row[k]) for k in ATTRIBUTION if k in row},
             }
 
         def _dec_order(o: dict) -> dict:
@@ -1352,6 +1440,9 @@ class Portfolio:
             return out
 
         from .fees import resolve_fee_schedule
+        schedule = resolve_fee_schedule(d.get("fee_schedule_id"))
+        if d.get("fee_schedule_digest") != (schedule.digest if schedule else None):
+            raise Unverified("FEE_SCHEDULE_MISMATCH")
         return cls(
             run_id=d["run_id"],
             costs=costs,
@@ -1373,9 +1464,12 @@ class Portfolio:
             consumed_intents={k: list(v) for k, v in d["consumed_intents"].items()},
             reservations={k: Reservation.from_dict(v) for k, v in d["reservations"].items()},
             order_log=[_dec_order(o) for o in d["order_log"]],
+            cash_as_of=_dec_dt(d.get("cash_as_of")),
             last_market_at=_dec_dt(d.get("last_market_at")),
             last_visible_at=_dec_dt(d.get("last_visible_at")),
             step_seq=d["step_seq"],
             leg_counters=dict(d["leg_counters"]),
-            fee_schedule=resolve_fee_schedule(d.get("fee_schedule_id")),
+            fee_schedule=schedule,
+            feed=d.get("feed"),
+            config_digest=d.get("config_digest"),
         )

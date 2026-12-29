@@ -6,24 +6,26 @@ Zero Nightwatch quota, zero Alpaca calls, zero broker order paths, zero secret r
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from datetime import datetime
 from fractions import Fraction as F
 import json
 
-from .data import ET, LAG, STEP, Bar, Session
+from .data import ET, LAG, STEP, Bar, Session, load_sample
 from .engine import Portfolio
 from .eval_gate import evaluate_equity_run
 from .execution import Costs
 from .fees import SCENARIO_US_EQUITY_REG_2026
 from .portfolio import Print
 from .short_obs import (
-    ShortObservationBook,
     VWAPBar,
     parabolic_short_confirmation,
     short_tail_stress_report,
 )
+from .short_journal import ShortReplay
 from .snapshot import Revision, Source
-from .strategy import Intent, ep_confirmation, merge_long_signals
+from .strategy import confirmation, ep_confirmation, lengths, merge_long_signals, qualified, rank_pool
 
 
 @dataclass
@@ -49,25 +51,17 @@ def _make_source(sec: str, sym: str) -> Source:
     )
 
 
-def _ep_history(base_close: F, count: int = 70) -> tuple[Bar, ...]:
-    """Synthetic flat/mildly drifting daily history that satisfies EP neglect gates."""
-    return tuple(
-        Bar(base_close, base_close + F(1), base_close - F(1), base_close, 1_000_000)
-        for _ in range(count)
-    )
-
-
 def _short_history(count: int = 155) -> tuple[Bar, ...]:
     """Synthetic parabolic daily history passing parabolic_prescreen even at ADR=10%."""
     rows = [Bar(F(40), F(41), F(39), F(40), 1_000_000) for _ in range(count - 11)]
     closes = [F(40), F(41), F(42), F(43), F(44), F(45), F(46), F(48), F(54), F(62), F(72)]
     for c in closes:
-        rows.append(Bar(c - F(1), c + F(1), c - F(1), c, 2_000_000))
+        rows.append(Bar(c - F(1), c + F(2), c - F(2), c, 2_000_000))
     return tuple(rows)
 
 
 def demo() -> dict:
-    funnel = FunnelCounters(observed=3, classified=3, history_complete=3, liquidity_eligible=3)
+    funnel = FunnelCounters()
     s1 = Session(datetime(2026, 12, 28, 9, 30, tzinfo=ET))
     t0950 = s1.start.replace(hour=9, minute=50)
     d0950 = t0950 + LAG
@@ -76,17 +70,21 @@ def demo() -> dict:
     # 1. Long BREAKOUT signal + EP signal (with same-symbol collision resolved by merge_long_signals).
     src_bo = _make_source("SEC_BO", "BO1")
     src_ep = _make_source("SEC_EP", "EP1")
-    bo_intent = Intent(
-        decision=d0950,
-        slot=t0955,
-        ref=F(50),
-        stop=F(48),
-        adr=F(6, 100),
-        pivot=F(49),
-        pace=F(2),
-        lengths=(10,),
-    )
-    ep_days = _ep_history(F(100))
+    sample = load_sample()
+    bo_days, ep_days = list(sample.history), list(sample.history)
+    # Different names win 126-, 63- and 21-day momentum in this fixture.
+    bo_days[-127] = Bar(40, 41, 39, 40, 1_000_000)
+    ep_days[-64] = Bar(80, 81, 79, 80, 1_000_000)
+    short_days = list(_short_history())
+    short_days[-64] = Bar(65, 66, 64, 65, 1_000_000)
+    histories = {"SEC_BO": bo_days, "SEC_EP": ep_days, "SEC_SH": short_days}
+    funnel.observed = len(histories)
+    members = {s: days for s, days in histories.items() if days and len(days) >= 150}
+    funnel.classified = len(histories)  # explicitly classified synthetic common stocks
+    funnel.history_complete = len(members)
+    pool = {s: days for s, days in members.items() if qualified(days) is not None}
+    funnel.liquidity_eligible = len(pool)
+    ranks = rank_pool(pool)
     ep_regular = ep_days[-20:]
     ep_bars = [
         VWAPBar(F(112), F(114), F(110), F(113), 300_000, F(112)),
@@ -95,14 +93,23 @@ def demo() -> dict:
         VWAPBar(F(113), F(116), F(113), F(115), 200_000, F(114)),  # crosses ORH=114
     ]
     ep_intent = ep_confirmation(
-        s1, ep_days, ep_regular, ep_bars, F(6, 100), "RISK_ON",
+        s1, ep_days, ep_regular, ep_bars, qualified(ep_days), "RISK_ON",
         normal_open_verified=True,
         news_headlines=("SYNTHETIC_EARNINGS_BEAT",),
     )
     assert ep_intent is not None
-    funnel.vol_gate_computable = 3
-
-    bo_map = {"SEC_BO": bo_intent, "SEC_EP": bo_intent}
+    bo_visible = (*sample.bars[:1], *(Bar(101, 102, 100, 101, 15000) for _ in range(2)),
+                  Bar(101, 104, 100, 103, 15000))
+    bo_map = {}
+    for key, bars in (("SEC_BO", bo_visible), ("SEC_EP", ep_bars)):
+        if key in ranks:
+            days = pool[key]
+            adr = qualified(days)
+            intent = confirmation(s1, days, sample.volume_profiles, bars, adr, lengths(days, adr))
+            if intent is not None:
+                bo_map[key] = intent
+    assert set(bo_map) == {"SEC_BO", "SEC_EP"}
+    funnel.vol_gate_computable = sum(s in pool for s in bo_map)
     ep_map = {"SEC_EP": ep_intent}
     merged = merge_long_signals(bo_map, ep_map)
 
@@ -117,34 +124,29 @@ def demo() -> dict:
             "regime": "RISK_ON",
             "signals": merged,
             "sources": {"SEC_BO": src_bo, "SEC_EP": src_ep},
-            "ranks": {"SEC_BO": (1, 2, 3), "SEC_EP": (2, 3, 4)},
-            "population": 100,
+            "ranks": ranks,
+            "population": len(pool),
         }
         port.reserve_slot(selection, d0950)
         outcomes = port.execute_slot(
             s1,
             t0955,
             {
-                "SEC_BO": Print(src_bo, t0955, F(50)),
+                "SEC_BO": Print(src_bo, t0955, F(103)),
                 "SEC_EP": Print(src_ep, t0955, F(115)),
             },
         )
-        t1000 = s1.start.replace(hour=10, minute=0)
-        port.settle_bar(
-            s1,
-            t0955,
-            {
-                "SEC_BO": (Revision(src_bo, t0955, t1000 + LAG, Bar(F(50), F(51), F(49), F(50), 100_000)),),
-                "SEC_EP": (Revision(src_ep, t0955, t1000 + LAG, Bar(F(115), F(117), F(114), F(116), 120_000)),),
-            },
-            t1000 + LAG,
-        )
-        port.mark_close(
-            s1,
-            {"SEC_BO": F(50), "SEC_EP": F(116)},
-            {"SEC_BO": F(48)},
-            sma20_by_sec={"SEC_EP": F(100)},
-        )
+        slot = t0955
+        while slot < s1.close:
+            visible = slot + STEP + LAG
+            ep_open = 115 if slot == t0955 else 116
+            port.settle_bar(s1, slot, {
+                "SEC_BO": (Revision(src_bo, slot, visible, Bar(103, 104, 102, 103, 100_000)),),
+                "SEC_EP": (Revision(src_ep, slot, visible, Bar(ep_open, 117, 114, 116, 120_000)),),
+            }, visible)
+            slot += STEP
+        port.mark_close(s1, {"SEC_BO": F(103), "SEC_EP": F(116)},
+                        {"SEC_BO": F(101)}, sma20_by_sec={"SEC_EP": F(100)})
         return port, outcomes
 
     long_port, exec_out = _run_long(5)
@@ -159,25 +161,29 @@ def demo() -> dict:
     )
 
     # 2. Physically isolated PARABOLIC_SHORT observation book.
-    short_days = _short_history()
     short_bars = [
         VWAPBar(F(72), F(74), F(71), F(72), 500_000, F(72)),
         VWAPBar(F(72), F(72), F(69), F(70), 600_000, F(70)),  # breaks ORL=71
     ]
     short_intent = parabolic_short_confirmation(
-        s1, short_days, short_bars, F(8, 100), "RISK_ON", "SEC_SH",
+        s1, short_days, short_bars, qualified(short_days), "RISK_ON", "SEC_SH",
     )
     assert short_intent is not None
-    short_book = ShortObservationBook(run_id="runner-demo-v1", costs=Costs(bps=5))
-    short_filled = short_book.enter(short_intent, short_intent.slot, F(70), locate_available=True)
-    if short_filled:
-        funnel.executable += 1
-    short_book.settle_bar(
-        s1,
-        short_intent.slot,
-        {"SEC_SH": VWAPBar(F(70), F(70), F(67), F(68), 400_000, F(68))},
-        short_intent.slot + STEP + LAG,
-    )
+    funnel.vol_gate_computable += int("SEC_SH" in pool and all(b.vw and b.v for b in short_bars))
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "short_obs.sqlite3"
+        replay = ShortReplay(path, "runner-demo-v1", Costs(5))
+        replay.record("entry", "enter", short_intent, short_intent.slot, F(70), locate_available=True)
+        funnel.executable += int("SEC_SH" in replay.books["conservative"].positions)
+        slot = short_intent.slot
+        while slot < s1.close:
+            bar = Bar(70, 73, 66, 68, 400_000) if slot == short_intent.slot else Bar(68, 69, 67, 68, 100_000)
+            replay.record(slot.isoformat(), "settle_bar", s1, slot, {"SEC_SH": bar}, slot + STEP + LAG)
+            slot += STEP
+        restored = ShortReplay(path, "runner-demo-v1", Costs(5))
+        isolated = path.is_file() and restored.books == replay.books
+        short_book = restored.books["conservative"]
+        alternate = restored.books["alternate"]
     funnel.closed = len(long_port.closed_positions) + len(short_book.closed_positions)
 
     return {
@@ -198,7 +204,10 @@ def demo() -> dict:
         },
         "short_observation": {
             "ledger": short_book.ledger,
-            "physically_isolated": short_book.ledger != long_port.ledger,
+            "physically_isolated": isolated and short_book.ledger != long_port.ledger,
+            "alternate_equity": str(alternate.equity()),
+            "alternate_minus_primary": str(alternate.equity() - short_book.equity()),
+            "verified_commands": restored.seq,
             "positions": sorted(short_book.positions),
             "cash": str(float(short_book.cash)),
             "equity": str(float(short_book.equity())),

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta, timezone
 from fractions import Fraction as F
 from hashlib import sha256
@@ -30,7 +31,7 @@ from .alpaca_client import (
     AlpacaDataClient,
     configure_rotating_logger,
 )
-from .calendar import is_trading_day, session_for, trading_days_between
+from .calendar import CALENDAR_SHA256, is_trading_day, session_for, trading_days_between
 from .data import ET, LAG, STEP, Bar, Session
 from .data_adapter import AlpacaBudgetCoordinator, SnapshotStore
 from .engine import Portfolio
@@ -52,7 +53,7 @@ from .notify import (
 )
 from .portfolio import Print
 from .short_obs import VWAPBar
-from .snapshot import Revision, Source, Unverified, aware
+from .snapshot import Revision, Source, Split, Unverified, aware
 from .strategy import (
     confirmation,
     ep_confirmation,
@@ -67,7 +68,7 @@ from .universe import BENCHMARK_SYMBOL, UniverseMember, load_universe
 DEFAULT_STATE_DIR = Path("state/equity_swing")
 DEFAULT_RUN_ID = "td031-phase4-shadow-v1"
 SCHEMA_SHORT_OBS = "equity-swing-short-obs-v1"
-PREMARKET_CACHE_SCHEMA = "equity-swing-premarket-cache-v1"
+PREMARKET_CACHE_SCHEMA = "equity-swing-premarket-cache-v2"
 
 
 def _enc_f(val: F | int) -> str:
@@ -111,8 +112,47 @@ def _universe_fingerprint(universe: tuple[UniverseMember, ...]) -> str:
     return sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _digest(data: dict) -> str:
+    return sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def benchmark_closes(client, dates, closes):
+    """Pin the QQQ seed to the first complete 159-day window for this feed/store."""
+    recent = dates[-159:]
+    if len(recent) < 159 or any(day not in closes for day in recent):
+        return ()
+    store = client.snapshot_store
+    if store is None:  # single-snapshot offline fixtures
+        return tuple(closes[d] for d in recent)
+    name = f"benchmark/{CALENDAR_SHA256}-{client.feed_label}.json"
+    with WriterLock(store.root / (name + ".lock")):
+        history = {}
+        if (store.root / name).exists():
+            saved = store.read_json(name)
+            if saved["digest"] != _digest(saved["closes"]):
+                raise Unverified("DAMAGED_BENCHMARK")
+            history = {date.fromisoformat(k): _dec_f(v) for k, v in saved["closes"].items()}
+        start = min(history) if history else recent[0]
+        if dates[-1] < start:
+            return ()
+        window = [s.start.date() for s in trading_days_between(start, dates[-1])]
+        if len(window) < 159:
+            return ()
+        for day in window:
+            if day in closes:
+                if day in history and history[day] != closes[day]:
+                    return ()  # conflicting revision
+                history[day] = closes[day]
+            elif day >= dates[0] or day not in history:
+                return ()
+        encoded = {d.isoformat(): _enc_f(c) for d, c in history.items()}
+        store.write_json(name, {"closes": encoded, "digest": _digest(encoded)})
+        return tuple(history[d] for d in window)
+
+
 def _enc_premarket_cache(premarket: dict, universe_fp: str) -> dict:
-    return {
+    data = {
+        "calendar": CALENDAR_SHA256,
         "schema": PREMARKET_CACHE_SCHEMA,
         "universe_fingerprint": universe_fp,
         "snapshot_id": premarket["snapshot_id"],
@@ -132,6 +172,7 @@ def _enc_premarket_cache(premarket: dict, universe_fp: str) -> dict:
         "sources": {k: _enc_source(v) for k, v in premarket["sources"].items()},
         "funnel": dict(premarket["funnel"]),
     }
+    return {**data, "digest": _digest(data)}
 
 
 def _dec_premarket_cache(raw: dict) -> dict:
@@ -179,7 +220,8 @@ def render_launchd_plist(
     workdir: Path,
     feed: str = "iex",
     state_dir: Path = DEFAULT_STATE_DIR,
-    with_send: bool = True,
+    with_send: bool = False,
+    account_budget_db: Path | None = None,
 ) -> str:
     """Render a read-only macOS LaunchAgent plist preview (never installs or loads it)."""
     work = Path(workdir).resolve()
@@ -199,6 +241,8 @@ def render_launchd_plist(
         str(st),
         "--discord",
     ]
+    if account_budget_db is not None:
+        prog.extend(("--account-budget-db", str(account_budget_db.resolve())))
     if with_send:
         prog.append("--send")
     # 06:25 local PT == 09:25 ET (Mon-Fri).
@@ -279,7 +323,7 @@ class EquitySwingMonitor:
         self.costs = costs
         self.fee_schedule = fee_schedule
         self.with_short_obs = bool(with_short_obs)
-        self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self.now_fn = now_fn
 
         self.portfolio_db = self.state_dir / "portfolio.sqlite3"
         self.lock_path = self.state_dir / "portfolio.lock"
@@ -289,9 +333,67 @@ class EquitySwingMonitor:
         self.snapshots_dir = self.state_dir / "snapshots"
         self.log_path = self.state_dir / "logs" / "equity_swing.log"
 
-        self.notifier = notifier or EquitySwingNotifier(self.discord_db, send_enabled=False)
+        self._notifier = notifier
+        self.config_digest = _digest({
+            "version": "td031-shadow-v2", "calendar": CALENDAR_SHA256, "feed": self.feed_label,
+            "universe": _universe_fingerprint(self.universe),
+        })
         self._member_by_sec = {m.security_id: m for m in self.universe}
         self._sym_by_sec = {m.security_id: m.symbol for m in self.universe}
+
+    @property
+    def notifier(self):
+        if self._notifier is None:
+            self._notifier = EquitySwingNotifier(self.discord_db, send_enabled=False)
+        return self._notifier
+
+    def _session_evidence(self, session: Session, now: datetime) -> tuple[set[str], set[str], tuple[Split, ...]]:
+        """Operator attestations only. Never infer splits or normal opens from OHLCV."""
+        day = session.start.date()
+        path = self.state_dir / "evidence" / f"{day}-{self.feed}.json"
+        if not path.is_file():
+            return set(), set(), ()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (data["day"] != day.isoformat() or data["feed"] != self.feed_label
+                or date.fromisoformat(data["from"]) > day - timedelta(days=275)
+                or not session.start - timedelta(days=1) <= aware(datetime.fromisoformat(data["known_at"])) <= now
+                or not isinstance(data["unchanged"], list)
+                or any(not isinstance(sec, str) for sec in data["unchanged"])
+                or not isinstance(data["normal_open_at"], dict)):
+            raise Unverified("INVALID_SESSION_EVIDENCE")
+        normal = {sec for sec, stamp in data["normal_open_at"].items()
+                  if aware(datetime.fromisoformat(stamp)) == session.start <= now}
+        unchanged = set(data["unchanged"])
+        actions = {}
+        for row in data.get("splits", []):
+            if not isinstance(row["ratio"], str):
+                raise Unverified("INEXACT_SPLIT_RATIO")
+            action = Split(row["security"], row["action_id"], date.fromisoformat(row["effective"]),
+                           aware(datetime.fromisoformat(row["known"])), F(row["ratio"]), row["version"])
+            if (not action.action_id or action.security in unchanged or action.security not in self._member_by_sec
+                    or action.version != "raw-unadjusted-v1" or action.ratio <= 0
+                    or not is_trading_day(action.effective) or action.effective > day
+                    or action.known > session_for(action.effective).start
+                    or action.known > datetime.fromisoformat(data["known_at"])
+                    or action.action_id in actions):
+                raise Unverified("INVALID_SPLIT_EVIDENCE")
+            actions[action.action_id] = action
+        return unchanged, normal, tuple(actions.values())
+
+    @staticmethod
+    def _exit_closes(day, sec, history, actions):
+        # RAW prior closes are not comparable across a split until rebased.
+        prior = history[-19:]
+        if not actions or not prior:
+            return prior
+        sessions = trading_days_between(day - timedelta(days=60), day - timedelta(days=1))[-len(prior):]
+        result = []
+        for session, close in zip(sessions, prior, strict=True):
+            for action in actions:
+                if action.security == sec and session.start.date() < action.effective:
+                    close /= action.ratio
+            result.append(close)
+        return tuple(result)
 
     def _connect_portfolio(self) -> sqlite3.Connection:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -302,21 +404,60 @@ class EquitySwingMonitor:
     def _load_or_init_portfolio(self, conn: sqlite3.Connection) -> Portfolio:
         raw = restore_latest_portfolio(conn, self.run_id)
         if raw is not None:
-            return Portfolio.from_dict(raw)
+            port = Portfolio.from_dict(raw)
+            if (port.config_digest != self.config_digest or port.feed != self.feed_label or port.costs != self.costs
+                    or port.fee_schedule != self.fee_schedule):
+                raise Unverified("RUN_CONFIG_MISMATCH")
+            return port
         return Portfolio(
             run_id=self.run_id,
             costs=self.costs,
             fee_schedule=self.fee_schedule,
+            feed=self.feed_label,
+            config_digest=self.config_digest,
         )
 
-    def _save_portfolio(self, conn: sqlite3.Connection, port: Portfolio, step_kind: str) -> bool:
-        return save_portfolio_step(conn, port.run_id, port.step_seq, step_kind, port.to_dict())
+    def _delivery_mode(self):
+        if not self.notifier.send_enabled:
+            return "disabled"
+        return "live" if self.notifier.live_http else "dry"
 
-    def _emit_new_events(
+    def _save_portfolio(self, conn, port, step_kind, messages=()) -> bool:
+        mode = self._delivery_mode()
+        outbox = [(mode, msg.dedup_key, asdict(msg), expiry.isoformat() if expiry else None)
+                  for msg, expiry in messages]
+        return save_portfolio_step(conn, port.run_id, port.step_seq, step_kind, port.to_dict(), outbox=outbox)
+
+    def _drain_outbox(self, now: datetime) -> list[dict]:
+        """Send only the current mode's messages, outside the portfolio writer lock."""
+        mode = self._delivery_mode()
+        results = []
+        with closing(sqlite3.connect(self.portfolio_db, isolation_level=None)) as conn:
+            rows = conn.execute(
+                "SELECT event_key,payload,expires FROM portfolio_outbox WHERE run_id=? AND mode=? ORDER BY rowid",
+                (self.run_id, mode),
+            ).fetchall()
+            for key, body, expiry in rows:
+                current = max(now, aware(self.now_fn())) if self.now_fn else now
+                event = NotificationEvent(**json.loads(body))
+                if event.run_id != self.run_id or event.dedup_key != key:
+                    raise ValueError("invalid notification identity")
+                if expiry and current >= datetime.fromisoformat(expiry):
+                    result = {"status": "EXPIRED", "dedup_key": key, "sent": False}
+                else:
+                    result = self.notifier.dispatch(event)
+                results.append(result)
+                if result.get("previous_status", result["status"]) in ("RATE_LIMITED", "MISSING_WEBHOOK", "INVALID_WEBHOOK_URL"):
+                    continue
+                conn.execute("DELETE FROM portfolio_outbox WHERE run_id=? AND mode=? AND event_key=?",
+                             (self.run_id, mode, key))
+        return results
+
+    def _queue_new_events(
         self,
         port: Portfolio,
         start_idx: int,
-        emitted: list[dict],
+        messages: list,
     ) -> None:
         for ev in port.events[start_idx:]:
             sec = ev.get("security", "")
@@ -330,9 +471,9 @@ class EquitySwingMonitor:
                 setup=setup,
             )
             if msg is not None:
-                emitted.append(self.notifier.dispatch(msg))
+                messages.append((msg, None))
 
-    def _emit_missing_mark_fault(self, day: date, missing_secs: list[str], bar_start: datetime, emitted: list[dict]) -> None:
+    def _missing_mark_fault(self, day: date, missing_secs: list[str], bar_start: datetime) -> NotificationEvent:
         syms = ",".join(self._sym_by_sec.get(s, s) for s in sorted(missing_secs))
         ev = NotificationEvent(
             run_id=self.run_id,
@@ -349,7 +490,7 @@ class EquitySwingMonitor:
             ),
             footer="故障告警｜需人工核查",
         )
-        emitted.append(self.notifier.dispatch(ev))
+        return ev
 
     def prepare_premarket(self, session: Session, *, now: datetime, use_cache: bool = True) -> dict:
         if self.client is None:
@@ -364,7 +505,9 @@ class EquitySwingMonitor:
                 try:
                     cached = self.client.snapshot_store.read_json(cache_rel)
                     if (
-                        cached.get("schema") == PREMARKET_CACHE_SCHEMA
+                        cached.pop("digest", None) == _digest(cached)
+                        and cached.get("calendar") == CALENDAR_SHA256
+                        and cached.get("schema") == PREMARKET_CACHE_SCHEMA
                         and cached.get("day") == today.isoformat()
                         and cached.get("feed") == self.feed_label
                         and cached.get("universe_fingerprint") == universe_fp
@@ -398,9 +541,7 @@ class EquitySwingMonitor:
             for r in daily_raw.get(BENCHMARK_SYMBOL, [])
             if r["t"].astimezone(ET).date() < today
         }
-        qqq_closes = tuple(
-            F(qqq_by_day[d]["c"]) for d in prior_dates if d in qqq_by_day
-        )
+        qqq_closes = benchmark_closes(self.client, prior_dates, {d: F(r["c"]) for d, r in qqq_by_day.items()})
         regime_name = regime(qqq_closes)
 
         days_by_sec: dict[str, tuple[Bar, ...]] = {}
@@ -418,7 +559,9 @@ class EquitySwingMonitor:
                 for r in daily_raw.get(member.symbol, [])
                 if r["t"].astimezone(ET).date() < today
             }
-            ordered = tuple(_row_to_bar(by_day[d]) for d in prior_dates if d in by_day)
+            if all(d in by_day for d in prior_dates[-19:]):
+                prior_closes_by_sec[member.security_id] = tuple(F(by_day[d]["c"]) for d in prior_dates[-19:])
+            ordered = tuple(_row_to_bar(by_day[d]) for d in prior_dates[-150:] if d in by_day)
             if len(ordered) < 150 or len(reg_dates) != 20 or not all(d in by_day for d in reg_dates):
                 continue
             history_complete += 1
@@ -531,6 +674,26 @@ class EquitySwingMonitor:
             )
         return premarket
 
+    def _record_failure(self, conn, session: Session, exc: Exception) -> None:
+        # Never include transport exceptions, credentials or raw payloads in alerts.
+        print(f"URGENT equity_swing {session.start.date()} {type(exc).__name__}: verify ledger and held positions", file=sys.stderr)
+        raw = restore_latest_portfolio(conn, self.run_id)
+        if raw is None:
+            return
+        port = Portfolio.from_dict(raw)
+        if not (port.positions or port.reservations):
+            return
+        if not port.unknown_mark_lock or port.reservations:
+            port.unknown_mark_lock = True
+            port.reservations.clear()
+            port.step_seq += 1
+            alert = NotificationEvent(
+                self.run_id, port.ledger, f"data-fault:{session.start.date()}:{port.step_seq}",
+                "fault", "equity_swing", "数据或股本证据异常。已锁账并撤销待开，请立即核对持仓与资金。",
+                title="持仓数据故障",
+            )
+            self._save_portfolio(conn, port, "DATA_FAULT", [(alert, None)])
+
     def run_cycle(self, session: Session, premarket: dict, *, now: datetime) -> dict:
         if self.client is None:
             raise Unverified("ALPACA_CLIENT_REQUIRED")
@@ -538,7 +701,11 @@ class EquitySwingMonitor:
         try:
             with WriterLock(self.lock_path):
                 with closing(self._connect_portfolio()) as conn:
-                    return self._run_cycle_locked(conn, session, premarket, now=now)
+                    try:
+                        result = self._run_cycle_locked(conn, session, premarket, now=now)
+                    except Exception as exc:
+                        self._record_failure(conn, session, exc)
+                        raise
         except BlockingIOError:
             return {
                 "status": "WRITER_LOCK_HELD",
@@ -546,6 +713,13 @@ class EquitySwingMonitor:
                 "nightwatch_quota_used": 0,
                 "broker_orders_placed": 0,
             }
+
+        except Exception:
+            if self.portfolio_db.exists():
+                self._drain_outbox(now)
+            raise
+        result["notifications"] = self._drain_outbox(now)
+        return result
 
     def _run_cycle_locked(
         self,
@@ -557,16 +731,53 @@ class EquitySwingMonitor:
     ) -> dict:
         port = self._load_or_init_portfolio(conn)
         day = session.start.date()
-        emitted: list[dict] = []
         signals_emitted: list[str] = []
 
-        if port.current_day != day:
-            port.start_session(session)
-            self._save_portfolio(conn, port, "START_SESSION")
-
+        snapshot = f"{self.feed_label}-{day.isoformat()}"
+        if (premarket["day"] != day.isoformat() or premarket["feed"] != self.feed_label
+                or premarket["snapshot_id"] != snapshot or self.client.feed_label != self.feed_label):
+            raise Unverified("SESSION_SOURCE_MISMATCH")
         sources: dict[str, Source] = premarket["sources"]
-        bo_cands: tuple[str, ...] = premarket["bo_candidates"]
-        ep_pool: tuple[str, ...] = premarket["ep_pool"]
+        if now < session.start:
+            return {"status": "WAITING_FOR_OPEN", "day": day.isoformat(), "positions": sorted(port.positions),
+                    "nightwatch_quota_used": 0, "broker_orders_placed": 0}
+        verified, normal, actions = self._session_evidence(session, now)
+        split_ids = {a.security for a in actions}
+        by_id = {a.action_id: a for a in actions}
+        for aid, existing in port.applied_actions.items():
+            if (existing["security"] in port.positions
+                    and date.fromisoformat(existing["effective"]) >= day - timedelta(days=275)):
+                record = by_id.get(aid)
+                if (record is None or record.security != existing["security"]
+                        or record.effective.isoformat() != existing["effective"]
+                        or record.known != datetime.fromisoformat(existing["known"])
+                        or record.ratio != F(existing["ratio"]) or record.version != existing["version"]):
+                    raise Unverified("CHANGED_SPLIT_CHAIN")
+        for action in actions:
+            pos = port.positions.get(action.security)
+            if (pos and action.effective > pos.opened_day and action.action_id not in port.applied_actions
+                    and (action.effective != day or port.current_day == day)):
+                raise Unverified("LATE_SPLIT_EVIDENCE")
+        for sec, src in sources.items():
+            if sec not in self._member_by_sec or src != _source_for(snapshot, self._member_by_sec[sec], self.feed_label):
+                raise Unverified("BAD_SOURCE")
+        for sec, pos in port.positions.items():
+            if (sec not in verified | split_ids or replace(pos.source, snapshot=snapshot) != sources.get(sec)
+                    or (port.current_day == day and pos.source != sources[sec])):
+                raise Unverified("HELD_BASIS_UNVERIFIED")
+        if port.current_day != day:
+            port.start_session(session, actions)
+            for sec, pos in port.positions.items():
+                pos.source = sources[sec]
+            self._save_portfolio(conn, port, "START_SESSION")
+        for sec, res in port.reservations.items():
+            if sec not in verified or sources.get(sec) != res.source or (res.intent.setup == "EP" and sec not in normal):
+                raise Unverified("RESERVATION_EVIDENCE_CHANGED")
+        allow_entry = self.feed == "iex" and premarket["regime"] in ("RISK_ON", "RISK_OFF")
+        # An unverified peer can change the rank of every other name.
+        rank_verified = set(premarket["ep_pool"]).issubset(verified)
+        bo_cands = premarket["bo_candidates"] if allow_entry and rank_verified and premarket["regime"] == "RISK_ON" else ()
+        ep_pool = sorted(normal.intersection(verified, premarket["ep_pool"])) if allow_entry else ()
         active_secs = sorted(set(port.positions) | set(port.reservations) | set(bo_cands) | set(ep_pool))
         active_syms = [self._sym_by_sec[s] for s in active_secs if s in self._sym_by_sec]
 
@@ -582,64 +793,69 @@ class EquitySwingMonitor:
                 r["t"].astimezone(ET): r for r in bars_by_sym.get(sym, [])
             }
 
-        # 1. Execute any due reservations whose slot bar is now visible.
-        due_slots = sorted({
-            r.intent.slot for r in port.reservations.values()
-            if r.intent.slot <= now and session.start <= r.intent.slot < session.close
-        })
-        for slot in due_slots:
-            if port.last_market_at is not None and slot < port.last_market_at:
-                continue
-            # Require completed slot bar (opening print verified) before executing.
-            prints: dict[str, Print] = {}
-            for sec in sorted(set(port.positions) | {k for k, r in port.reservations.items() if r.intent.slot == slot}):
-                row = bars_by_sec_ts.get(sec, {}).get(slot)
-                if row is not None:
-                    prints[sec] = Print(sources[sec], slot, F(row["o"]))
-            if not prints and now < slot + STEP + LAG:
-                continue
-            prev_n = len(port.events)
-            port.execute_slot(session, slot, prints)
-            self._save_portfolio(conn, port, "EXECUTE_SLOT")
-            self._emit_new_events(port, prev_n, emitted)
+        # First-seen bars are immutable within a run. A revised opening volume
+        # cannot retroactively qualify an earlier signal.
+        received = max(now, aware(self.now_fn())) if self.now_fn else now
+        conn.execute("""CREATE TABLE IF NOT EXISTS observed_bars (
+            run_id TEXT, security TEXT, slot TEXT, received TEXT, digest TEXT,
+            PRIMARY KEY(run_id, security, slot))""")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for sec, tape in bars_by_sec_ts.items():
+                for ts, row in tape.items():
+                    key = (self.run_id, sec, ts.isoformat())
+                    digest = _digest({"bar": _enc_bar(_row_to_bar(row)), "vw": str(row.get("vw"))})
+                    cur = conn.execute("INSERT OR IGNORE INTO observed_bars VALUES (?,?,?,?,?)",
+                                       (*key, received.isoformat(), digest))
+                    if cur.rowcount == 0:
+                        prior, = conn.execute("SELECT digest FROM observed_bars WHERE run_id=? AND security=? AND slot=?",
+                                              key).fetchone()
+                        if digest != prior:
+                            raise Unverified("INTRADAY_BAR_REVISION")
 
-        # 2. Chronologically settle completed 5Min bars for held positions.
-        all_bar_starts = sorted({
-            ts for sec in port.positions for ts in bars_by_sec_ts.get(sec, {})
-        })
-        # Also detect missing latest completed bar for open positions.
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+        # Walk the session grid, including timestamps absent from every response.
+        # Each open and its protective bar commit together, even with no buy queue.
         expected_last_start = None
-        if now >= session.start + STEP + LAG:
-            capped = min(now - LAG, session.close)
-            k = int((capped - session.start) // STEP)
-            if k >= 1:
-                expected_last_start = session.start + (k - 1) * STEP
-        if port.positions and expected_last_start is not None and expected_last_start not in all_bar_starts:
-            all_bar_starts.append(expected_last_start)
-            all_bar_starts.sort()
-
-        for bs in all_bar_starts:
-            bar_end = bs + STEP
-            as_of = bar_end + LAG
-            if port.last_market_at is not None and bar_end <= port.last_market_at:
+        bs = session.start
+        while bs + STEP <= session.close and bs + STEP + LAG <= now:
+            expected_last_start = bs
+            slot = bs
+            bs += STEP
+            if port.last_market_at is not None and bs <= port.last_market_at:
                 continue
-            if as_of > now or not port.positions:
+            due = {sec for sec, r in port.reservations.items() if r.intent.slot == slot}
+            if not port.positions and not due:
                 continue
-            tapes: dict[str, tuple[Revision, ...]] = {}
-            missing_secs: list[str] = []
-            for sec in sorted(port.positions):
-                row = bars_by_sec_ts.get(sec, {}).get(bs)
-                if row is None:
-                    tapes[sec] = ()
-                    missing_secs.append(sec)
-                else:
-                    tapes[sec] = (Revision(sources[sec], bs, as_of, _row_to_bar(row)),)
             prev_n = len(port.events)
-            port.settle_bar(session, bs, tapes, as_of)
-            self._save_portfolio(conn, port, "SETTLE_BAR")
-            self._emit_new_events(port, prev_n, emitted)
-            if missing_secs:
-                self._emit_missing_mark_fault(day, missing_secs, bs, emitted)
+            missing = sorted(sec for sec in port.positions if slot not in bars_by_sec_ts.get(sec, {}))
+            if missing:
+                port.unknown_mark_lock = True
+                port.reservations.clear()
+                due.clear()
+            trim = any(p.pending_cap_trim and (not p.cap_trim_earliest_slot or p.cap_trim_earliest_slot <= slot)
+                       for p in port.positions.values())
+            if slot == session.start or due or trim:
+                prints = {
+                    sec: Print(sources[sec], slot, F(bars_by_sec_ts[sec][slot]["o"]))
+                    for sec in set(port.positions) | due if slot in bars_by_sec_ts.get(sec, {})
+                }
+                port.execute_slot(session, slot, prints)
+            tapes = {
+                sec: (Revision(sources[sec], slot, bs + LAG, _row_to_bar(bars_by_sec_ts[sec][slot])),)
+                for sec in port.positions if slot in bars_by_sec_ts.get(sec, {})
+            }
+            port.settle_bar(session, slot, tapes, bs + LAG)
+            messages = []
+            if missing:
+                print(f"URGENT missing held bar {slot.isoformat()}", file=sys.stderr)
+                messages.append((self._missing_mark_fault(day, missing, slot), None))
+            self._queue_new_events(port, prev_n, messages)
+            self._save_portfolio(conn, port, "SETTLE_BAR", messages)
 
         # 3. Signal generation on latest completed bar (strictly blocked on TTL expiry or lock).
         if expected_last_start is not None and not port.is_entry_locked():
@@ -681,19 +897,20 @@ class EquitySwingMonitor:
                     visible,
                     premarket["adr_by_sec"][sec],
                     premarket["regime"],
-                    normal_open_verified=True,
+                    normal_open_verified=sec in normal,
                 )
                 if sig is not None and sig.decision == decision_at:
                     ep_signals[sec] = sig
 
             merged = merge_long_signals(bo_signals, ep_signals)
+            actual = max(received, aware(self.now_fn())) if self.now_fn else received
+            merged = {
+                sec: replace(intent, decision=actual)
+                for sec, intent in merged.items()
+                if actual < intent.slot <= expected_last_start + 2 * STEP
+                and sec not in port.reservations and sec not in port.positions
+            }
             if merged:
-                for sec, intent in sorted(merged.items()):
-                    ev = event_from_long_signal(
-                        self.run_id, sec, self._sym_by_sec.get(sec, sec), intent
-                    )
-                    emitted.append(self.notifier.dispatch(ev))
-                    signals_emitted.append(sec)
                 selection = {
                     "regime": premarket["regime"],
                     "signals": merged,
@@ -701,11 +918,18 @@ class EquitySwingMonitor:
                     "ranks": premarket["ranks"],
                     "population": premarket["population"],
                 }
-                try:
-                    port.reserve_slot(selection, decision_at)
-                    self._save_portfolio(conn, port, "RESERVE_SLOT")
-                except Unverified:
-                    pass
+                before = port.step_seq
+                results = port.reserve_slot(selection, actual)
+                messages = []
+                for result in results:
+                    if result["status"] != "RESERVED":
+                        continue
+                    sec = result["security"]
+                    ev = event_from_long_signal(self.run_id, sec, self._sym_by_sec[sec], merged[sec])
+                    messages.append((ev, merged[sec].slot))
+                    signals_emitted.append(sec)
+                if port.step_seq != before:
+                    self._save_portfolio(conn, port, "RESERVE_SLOT", messages)
 
         # 4. EOD close marking & daily summary card.
         already_marked = any(d["day"] == day for d in port.daily)
@@ -723,19 +947,20 @@ class EquitySwingMonitor:
                 else:
                     c = F(row["c"])
                     close_marks[sec] = c
-                    prior = premarket["prior_closes_by_sec"].get(sec, ())
+                    prior = self._exit_closes(day, sec, premarket["prior_closes_by_sec"].get(sec, ()), actions)
                     sma10_by_sec[sec] = (sum(prior[-9:], c) / 10) if len(prior) >= 9 else None
                     sma20_by_sec[sec] = (sum(prior[-19:], c) / 20) if len(prior) >= 19 else None
             row_daily = port.mark_close(session, close_marks, sma10_by_sec, sma20_by_sec=sma20_by_sec)
-            self._save_portfolio(conn, port, "MARK_CLOSE")
             daily_ev = event_from_daily_row(
                 self.run_id, port.ledger, row_daily, open_count=len(port.positions)
             )
-            emitted.append(self.notifier.dispatch(daily_ev))
+            self._save_portfolio(conn, port, "MARK_CLOSE", [(daily_ev, None)])
 
         eq = port.equity(now)
         return {
-            "status": "OK",
+            "status": "HELD_DATA_LOCK" if port.unknown_mark_lock else "OK",
+            "verified_securities": len(verified),
+            "normal_opens": len(normal),
             "feed": self.feed_label,
             "regime": premarket["regime"],
             "day": day.isoformat(),
@@ -749,7 +974,6 @@ class EquitySwingMonitor:
                 "cap_breach_unresolved": port.cap_breach_unresolved,
             },
             "signals_emitted": signals_emitted,
-            "notifications": emitted,
             "nightwatch_quota_used": 0,
             "broker_orders_placed": 0,
         }
@@ -780,8 +1004,11 @@ class EquitySwingMonitor:
                     }
         budget_info: dict = {"exists": False}
         if self.budget_db.exists():
-            budget = AlpacaBudgetCoordinator(self.budget_db, headroom_pct=DEFAULT_HEADROOM_PCT)
-            budget_info = {"exists": True, **budget.state()}
+            uri = self.budget_db.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                row = db.execute("SELECT global_halt_reason, cooldown_until FROM budget_state WHERE id=1").fetchone()
+                budget_info = {"exists": True, **dict(row), "effective_rpm": int(200 * (1 - DEFAULT_HEADROOM_PCT))}
         return {
             "state_dir": str(self.state_dir),
             "run_id": self.run_id,
@@ -814,6 +1041,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--with-short-obs", action="store_true", help="Reserve isolated short_obs DB path")
     parser.add_argument("--refresh-premarket", action="store_true", help="Ignore same-day premarket cache and re-fetch")
     parser.add_argument("--max-cycles", type=int, default=0, help="Optional loop limit for --watch")
+    parser.add_argument("--account-budget-db", type=Path, help="Shared Alpaca account budget SQLite path")
     parser.add_argument("--env-file", default=None)
     args = parser.parse_args(argv)
 
@@ -821,27 +1049,30 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--send requires --discord")
 
     state_dir = Path(args.state_dir)
+    budget_path = args.account_budget_db or state_dir / "alpaca_budget.sqlite3"
     if args.print_launchd:
         print(
             render_launchd_plist(
                 workdir=Path.cwd(),
                 feed=args.feed,
                 state_dir=state_dir,
-                with_send=bool(args.send or not args.discord),
+                with_send=args.send,
+                account_budget_db=args.account_budget_db,
             ),
             end="",
         )
         return 0
     if args.clear_halt:
-        budget = AlpacaBudgetCoordinator(state_dir / "alpaca_budget.sqlite3", headroom_pct=DEFAULT_HEADROOM_PCT)
+        budget = AlpacaBudgetCoordinator(budget_path, headroom_pct=DEFAULT_HEADROOM_PCT)
         print(json.dumps({"status": "HALT_CLEARED", "budget": budget.clear_halt()}, ensure_ascii=False, indent=2))
         return 0
     if args.status:
         mon = EquitySwingMonitor(state_dir=state_dir, run_id=args.run_id, feed=args.feed)
+        mon.budget_db = budget_path
         print(json.dumps(mon.status_report(), ensure_ascii=False, indent=2))
         return 0
 
-    budget = AlpacaBudgetCoordinator(state_dir / "alpaca_budget.sqlite3", headroom_pct=DEFAULT_HEADROOM_PCT)
+    budget = AlpacaBudgetCoordinator(budget_path, headroom_pct=DEFAULT_HEADROOM_PCT)
     store = SnapshotStore(state_dir / "snapshots")
     logger = configure_rotating_logger(state_dir / "logs" / "equity_swing.log")
     env_path = Path(args.env_file) if args.env_file else None
@@ -878,13 +1109,21 @@ def main(argv: list[str] | None = None) -> int:
         universe_meta=meta,
         notifier=notifier,
         with_short_obs=args.with_short_obs,
+        now_fn=lambda: datetime.now(timezone.utc),
     )
     now = datetime.now(timezone.utc)
-    premarket = mon.prepare_premarket(session, now=now, use_cache=not args.refresh_premarket)
+    try:
+        premarket = mon.prepare_premarket(session, now=now, use_cache=not args.refresh_premarket)
+    except Exception as exc:
+        with WriterLock(mon.lock_path), closing(mon._connect_portfolio()) as conn:
+            mon._record_failure(conn, session, exc)
+        mon._drain_outbox(now)
+        return 1
 
     if args.once or args.eod:
-        print(json.dumps(mon.run_cycle(session, premarket, now=now), ensure_ascii=False, indent=2))
-        return 0
+        result = mon.run_cycle(session, premarket, now=datetime.now(timezone.utc))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(result["status"] not in ("OK", "WAITING_FOR_OPEN"))
 
     stop_requested = False
 
@@ -918,7 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
     if stop_requested and last_out:
         last_out["stopped_by_signal"] = True
     print(json.dumps(last_out, ensure_ascii=False, indent=2))
-    return 0
+    return int(last_out.get("status") not in ("OK", "WAITING_FOR_OPEN"))
 
 
 if __name__ == "__main__":

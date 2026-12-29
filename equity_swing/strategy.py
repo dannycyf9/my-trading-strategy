@@ -160,7 +160,7 @@ def ep_confirmation(
     adr,
     regime_name: str,
     *,
-    normal_open_verified: bool = True,
+    normal_open_verified: bool = False,
     news_headlines: tuple[str, ...] = (),
 ):
     """V2.1 Setup 2 (EP) deterministic Gap-Volume Proxy confirmation.
@@ -173,7 +173,7 @@ def ep_confirmation(
     - Post-window ORH crossing on visible[-1] (len(visible) >= 4 -> earliest slot 09:55 ET)
     - Slot cutoff <= 11:00 ET inclusive (both regular and half-days)
     """
-    if regime_name not in {"RISK_ON", "RISK_OFF"} or not normal_open_verified:
+    if regime_name not in {"RISK_ON", "RISK_OFF"} or normal_open_verified is not True:
         return None
     if adr is None or type(adr) not in (F, int) or adr <= 0:
         return None
@@ -245,6 +245,8 @@ def merge_long_signals(bo_signals: dict, ep_signals: dict) -> dict:
     merged = dict(bo_signals)
     for key, ep in ep_signals.items():
         if key in merged:
+            if (merged[key].decision, merged[key].slot) != (ep.decision, ep.slot):
+                raise ValueError("different signal auctions")
             merged[key] = Intent(
                 decision=ep.decision,
                 slot=ep.slot,

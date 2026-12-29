@@ -1,5 +1,6 @@
 """Atomic checkpoints for synthetic basket runs only. The caller owns the database."""
 import json
+from datetime import datetime
 from fractions import Fraction as F
 from hashlib import sha256
 
@@ -186,6 +187,11 @@ def initialize_portfolio(db) -> None:
         payload TEXT NOT NULL,
         PRIMARY KEY(run_id, day)
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS portfolio_outbox (
+        run_id TEXT NOT NULL, mode TEXT NOT NULL, event_key TEXT NOT NULL,
+        payload TEXT NOT NULL, expires TEXT,
+        PRIMARY KEY(run_id, mode, event_key)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS portfolio_action (
         run_id TEXT NOT NULL,
         action_id TEXT NOT NULL,
@@ -207,9 +213,29 @@ def verify_portfolio_payload(payload: dict) -> None:
     if any(_parse_exact(c["amount"]) < 0 for c in payload["unsettled_credits"]):
         raise ValueError("negative unsettled credit")
 
+    credits = {c["credit_id"]: c for c in payload["unsettled_credits"]}
+    if len(credits) != len(payload["unsettled_credits"]):
+        raise ValueError("duplicate credit")
+    cutoff = datetime.fromisoformat(payload["cash_as_of"]) if payload.get("cash_as_of") else None
+    from .data import ET
+    from .engine import ATTRIBUTION, make_trade_id
+    from .execution import Costs, cents
+    from .fees import resolve_fee_schedule
+
+    schedule = resolve_fee_schedule(payload.get("fee_schedule_id"))
+    if payload.get("fee_schedule_digest") != (schedule.digest if schedule else None):
+        raise ValueError("fee schedule digest mismatch")
+    costs = Costs(payload["bps"], _parse_exact(payload["fee_per_share"]))
+    trade_ids = {}
+    closed = {}
+    bases = {}
+    net_by_trade = {}
+    legs = {}
+    actions = set()
     holdings: dict[str, int] = {}
     open_fee_rem: dict[str, F] = {}
     event_ids: set[str] = set()
+    daily_totals = {}
     cash_from_events = initial_cash
     for idx, e in enumerate(payload["events"]):
         if e["seq"] != idx:
@@ -224,6 +250,39 @@ def verify_portfolio_payload(payload: dict) -> None:
         delta = _parse_exact(e["cash_delta"])
         fee = _parse_exact(e["fee"])
         alloc = _parse_exact(e["allocated_open_fee"])
+        price = _parse_exact(e["price"])
+        if type(qty) is not int or price <= 0 or delta != -qty * price - fee:
+            raise ValueError("invalid event cash delta")
+        at = datetime.fromisoformat(e["at"])
+        available = datetime.fromisoformat(e["available_at"])
+        if available < at or at.tzinfo is None:
+            raise ValueError("invalid event clock")
+        tid = e["trade_id"]
+        if reason == "OPEN":
+            if tid != make_trade_id(payload["run_id"], payload["ledger"], sec, at) or tid in legs:
+                raise ValueError("trade identity mismatch")
+            trade_ids[sec] = tid
+            net_by_trade[tid] = F(0)
+            bases[sec] = price
+        if tid != trade_ids.get(sec):
+            raise ValueError("trade leg identity mismatch")
+        legs[tid] = legs.get(tid, 0) + 1
+        if eid != f"{tid}#{legs[tid]}":
+            raise ValueError("trade leg sequence mismatch")
+        expected_fee = costs.fee(abs(qty))
+        if schedule and qty:
+            expected_fee += schedule.calculate(at.astimezone(ET).date(), "BUY" if qty > 0 else "SELL", abs(qty), price)
+        if fee != expected_fee:
+            raise ValueError("event fee mismatch")
+        if qty < 0:
+            credit = credits.pop(eid + ":credit", None)
+            if credit is None:
+                if cutoff is None or available > cutoff:
+                    raise ValueError("premature settlement")
+            elif (credit["security"] != sec or credit["reason"] != reason
+                  or _parse_exact(credit["amount"]) != delta or credit["available_at"] != e["available_at"]
+                  or (cutoff and available < cutoff)):
+                raise ValueError("invalid credit")
         if fee < 0 or alloc < 0:
             raise ValueError("negative fee")
         if reason == "OPEN":
@@ -232,15 +291,30 @@ def verify_portfolio_payload(payload: dict) -> None:
             holdings[sec] = qty
             open_fee_rem[sec] = fee
         elif reason == "REBASE":
+            aid = e["action_id"]
+            action = payload["applied_actions"].get(aid)
+            if (not action or aid in actions or action["security"] != sec or action["action_id"] != aid
+                    or action["ratio"] != e["ratio"] or qty != 0):
+                raise ValueError("invalid action")
+            actions.add(aid)
             ratio = _parse_exact(e["ratio"])
             if sec not in holdings or ratio is None or ratio <= 0 or (holdings[sec] * ratio) % 1 != 0:
                 raise ValueError("invalid rebase event")
             holdings[sec] = int(holdings[sec] * ratio)
+            bases[sec] /= ratio
+            if price != bases[sec]:
+                raise ValueError("rebase price mismatch")
             if delta != 0:
                 raise ValueError("rebase must have zero cash delta")
         else:
             if type(qty) is not int or qty >= 0 or holdings.get(sec, 0) < -qty:
                 raise ValueError("invalid exit event")
+            expected_alloc = (open_fee_rem[sec] if holdings[sec] == -qty
+                              else cents(open_fee_rem[sec] * -qty / holdings[sec]))
+            gross = (price - bases[sec]) * -qty
+            if alloc != expected_alloc or _parse_exact(e["gross_pnl"]) != gross or _parse_exact(e["net_pnl"]) != gross - fee - alloc:
+                raise ValueError("exit allocation mismatch")
+            net_by_trade[tid] += gross - fee - alloc
             holdings[sec] += qty
             open_fee_rem[sec] -= alloc
             if open_fee_rem[sec] < 0:
@@ -248,19 +322,64 @@ def verify_portfolio_payload(payload: dict) -> None:
             if holdings[sec] == 0:
                 if open_fee_rem[sec] != 0:
                     raise ValueError("unallocated open fee on closed position")
+                closed[tid] = net_by_trade[tid]
+                del trade_ids[sec]
                 del holdings[sec]
                 del open_fee_rem[sec]
+        if qty >= 0 and (alloc or _parse_exact(e["gross_pnl"]) or _parse_exact(e["net_pnl"])):
+            raise ValueError("unexpected realized amount")
+        day = at.astimezone(ET).date().isoformat()
+        gross_day, fees_day = daily_totals.get(day, (F(0), F(0)))
+        daily_totals[day] = (gross_day + _parse_exact(e["gross_pnl"]), fees_day + fee)
+        if e["remaining"] != holdings.get(sec, 0):
+            raise ValueError("event remainder mismatch")
         cash_from_events += delta
         if delta != 0 and cash_from_events < 0:
             raise ValueError("event stream went negative cash")
 
+    opening = initial_cash
+    prior_day = None
+    prior_floating = F(0)
+    for i, row in enumerate(payload["daily"]):
+        if ((prior_day is not None and row["day"] <= prior_day)
+                or _parse_exact(row["prev_close_equity"]) != opening):
+            raise ValueError("mutated prior daily row or discontinuous balance")
+        prior_day = row["day"]
+        if row["status"] == "UNKNOWN_MARK":
+            if (i + 1 != len(payload["daily"]) or not payload["unknown_mark_lock"]
+                    or any(row[k] is not None for k in ("delta", "equity", "mv", "ret_fixed_base"))):
+                raise ValueError("unlocked or incomplete unknown mark")
+            break
+        equity = sum((_parse_exact(row[k]) for k in ("cash", "unsettled", "mv")), F(0))
+        if (equity != _parse_exact(row["equity"]) or equity - opening != _parse_exact(row["delta"])
+                or (equity - opening) / initial_cash != _parse_exact(row["ret_fixed_base"])):
+            raise ValueError("mutated prior daily row or invalid daily accounting")
+        gross, fees = daily_totals.get(row["day"], (F(0), F(0)))
+        change = equity - opening - gross + fees
+        prior_floating += change
+        if any(key in row for key in ATTRIBUTION):
+            expected = (gross, change, prior_floating, fees, F(0), F(0),
+                        (equity - opening) / opening if opening > 0 else None)
+            if tuple(_parse_exact(row[k]) for k in ATTRIBUTION) != expected:
+                raise ValueError("daily attribution mismatch")
+        opening = equity
+    if _parse_exact(payload["prev_close_equity"]) != opening:
+        raise ValueError("missing prior daily row or invalid previous equity")
+    if credits or actions != set(payload["applied_actions"]):
+        raise ValueError("orphan credit or action")
     if settled_cash + unsettled_sum != cash_from_events:
         raise ValueError("portfolio cash conservation mismatch")
 
+    if (legs != payload["leg_counters"] or len(closed) != len(payload["closed_positions"])
+            or closed != {c["trade_id"]: _parse_exact(c["realized_net"]) for c in payload["closed_positions"]}):
+        raise ValueError("trade summary mismatch")
     pos_qtys = {k: v["qty"] for k, v in payload["positions"].items()}
     if pos_qtys != holdings:
         raise ValueError("portfolio holdings mismatch")
     for sec, pos in payload["positions"].items():
+        if (pos["trade_id"] != trade_ids[sec] or _parse_exact(pos["basis"]) != bases[sec]
+                or _parse_exact(pos["realized_net"]) != net_by_trade[trade_ids[sec]]):
+            raise ValueError("position basis or realized mismatch")
         if _parse_exact(pos["open_fee_remaining"]) != open_fee_rem[sec]:
             raise ValueError("portfolio open fee mismatch")
         if pos["mark"] is None and not payload["unknown_mark_lock"]:
@@ -278,7 +397,19 @@ def restore_portfolio_step(db, run_id: str, step_seq: int) -> dict | None:
     if sha256(body.encode()).hexdigest() != digest:
         raise ValueError("damaged checkpoint")
     payload = json.loads(body)
+    if payload["run_id"] != run_id or payload["step_seq"] != step_seq:
+        raise ValueError("checkpoint identity mismatch")
     verify_portfolio_payload(payload)
+    latest = not db.execute(
+        "SELECT 1 FROM portfolio_checkpoint WHERE run_id=? AND step_seq>? LIMIT 1",
+        (run_id, step_seq),
+    ).fetchone()
+    if latest:
+        for table, key in (("portfolio_event", "events"), ("portfolio_daily", "daily"),
+                           ("portfolio_action", "applied_actions")):
+            count, = db.execute(f"SELECT COUNT(*) FROM {table} WHERE run_id=?", (run_id,)).fetchone()
+            if count != len(payload[key]):
+                raise ValueError(f"{table} and checkpoint count mismatch")
     recorded = db.execute(
         "SELECT seq, event_id, trade_id, security, reason, event_at, payload "
         "FROM portfolio_event WHERE run_id=? AND seq<? ORDER BY seq",
@@ -297,6 +428,10 @@ def restore_portfolio_step(db, run_id: str, step_seq: int) -> dict | None:
             (run_id, last_day),
         ).fetchall()
         exp_daily = [(d["day"], d["status"], canonical(d)) for d in payload["daily"]]
+        if (not latest and rec_daily and exp_daily[-1][1] == "UNKNOWN_MARK"
+                and rec_daily[-1][:2] == (last_day, "RECONCILED_MARKED")):
+            # Daily projection is mutable only for reconciliation. Original is in the digest.
+            rec_daily[-1] = exp_daily[-1]
         if rec_daily != exp_daily:
             raise ValueError("portfolio daily and checkpoint mismatch")
     for aid, arec in payload["applied_actions"].items():
@@ -319,7 +454,7 @@ def restore_latest_portfolio(db, run_id: str) -> dict | None:
     return restore_portfolio_step(db, run_id, int(row[0]))
 
 
-def save_portfolio_step(db, run_id: str, step_seq: int, step_kind: str, payload: dict) -> bool:
+def save_portfolio_step(db, run_id: str, step_seq: int, step_kind: str, payload: dict, *, outbox=()) -> bool:
     """Atomically persist one portfolio checkpoint, events, daily rows, and actions.
 
     Returns False on an identical verified retry. Raises on conflicts or corruption.
@@ -334,24 +469,45 @@ def save_portfolio_step(db, run_id: str, step_seq: int, step_kind: str, payload:
     try:
         existing = restore_portfolio_step(db, run_id, step_seq)
         if existing is not None:
-            if canonical(existing) != body:
+            kind, = db.execute("SELECT step_kind FROM portfolio_checkpoint WHERE run_id=? AND step_seq=?",
+                               (run_id, step_seq)).fetchone()
+            if kind != step_kind or canonical(existing) != body:
                 raise ValueError("conflicting checkpoint")
             db.commit()
             return False
 
         prior_row = db.execute(
-            "SELECT MAX(step_seq) FROM portfolio_checkpoint WHERE run_id=? AND step_seq<?",
-            (run_id, step_seq),
+            "SELECT MAX(step_seq) FROM portfolio_checkpoint WHERE run_id=?",
+            (run_id,),
         ).fetchone()
         offset = 0
         if prior_row is not None and prior_row[0] is not None:
+            if prior_row[0] >= step_seq:
+                raise ValueError("non-monotonic checkpoint")
             prior = restore_portfolio_step(db, run_id, int(prior_row[0]))
+            for i, old in enumerate(prior["daily"]):
+                if i >= len(payload["daily"]):
+                    raise ValueError("missing prior daily row")
+                new = payload["daily"][i]
+                if old != new and not (
+                    i == len(prior["daily"]) - 1 and old["status"] == "UNKNOWN_MARK"
+                    and new["status"] == "RECONCILED_MARKED" and old["day"] == new["day"]
+                    and all(old[k] == new[k] for k in ("prev_close_equity", "cash", "unsettled"))
+                ):
+                    raise ValueError("mutated prior daily row")
+            for aid, old in prior["applied_actions"].items():
+                if payload["applied_actions"].get(aid) != old:
+                    raise ValueError("mutated prior action")
+            for clock in ("cash_as_of", "last_market_at", "last_visible_at"):
+                if prior.get(clock) and (not payload.get(clock) or
+                        datetime.fromisoformat(payload[clock]) < datetime.fromisoformat(prior[clock])):
+                    raise ValueError("checkpoint clock regression")
             offset = len(prior["events"])
             if (
                 payload["events"][:offset] != prior["events"]
                 or any(
                     payload.get(k) != prior.get(k)
-                    for k in ("initial_cash", "bps", "fee_per_share", "ledger", "run_id", "fee_schedule_id")
+                    for k in ("initial_cash", "bps", "fee_per_share", "ledger", "run_id", "fee_schedule_id", "fee_schedule_digest", "feed", "config_digest")
                 )
             ):
                 raise ValueError("mutated prior portfolio state")
@@ -390,6 +546,10 @@ def save_portfolio_step(db, run_id: str, step_seq: int, step_kind: str, payload:
             "INSERT INTO portfolio_checkpoint VALUES(?,?,?,?,?)",
             (run_id, step_seq, step_kind, body, sha256(body.encode()).hexdigest()),
         )
+        for mode, key, message, expires in outbox:
+            db.execute("INSERT INTO portfolio_outbox VALUES(?,?,?,?,?)",
+                       (run_id, mode, key, canonical(message), expires))
+        restore_portfolio_step(db, run_id, step_seq)
         db.commit()
         return True
     except BaseException:

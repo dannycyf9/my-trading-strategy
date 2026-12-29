@@ -116,6 +116,26 @@ class FeeSchedule:
                 if sides_overlap and dates_overlap:
                     raise ValueError(f"overlapping fee rules for {a.name} ({a.side}/{b.side})")
 
+        if self.label == "SYNTHETIC_ZERO_FEE" and ordered:
+            raise ValueError("synthetic zero schedule must have no rules")
+        if self.profile_id == "scenario-us-equity-reg-2026-v1":
+            if {(r.name, r.side) for r in ordered} != {("SEC_FEE", "SELL"), ("FINRA_TAF", "SELL")}:
+                raise ValueError("FEE_SCHEDULE_GAP: missing or unexpected scenario component")
+        if self.label != "SYNTHETIC_ZERO_FEE":
+            if not ordered:
+                raise ValueError("FEE_SCHEDULE_GAP: empty rules")
+            for name in {r.name for r in ordered}:
+                for side in ("BUY", "SELL"):
+                    rules = [r for r in ordered if r.name == name and r.side in (side, "BOTH")]
+                    if not rules:
+                        continue
+                    cursor = self.covered_from.toordinal()
+                    for rule in rules:
+                        if rule.effective_from.toordinal() > cursor:
+                            break
+                        cursor = max(cursor, rule.effective_to.toordinal() + 1)
+                    if cursor <= self.covered_to.toordinal():
+                        raise ValueError(f"FEE_SCHEDULE_GAP: {name} {side}")
         payload = {
             "profile_id": self.profile_id,
             "label": self.label,

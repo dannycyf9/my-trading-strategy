@@ -22,6 +22,8 @@ from email.utils import parsedate_to_datetime
 from fractions import Fraction as F
 import getpass
 import json
+import math
+import time
 from pathlib import Path
 import re
 import sqlite3
@@ -115,7 +117,7 @@ def _parse_retry_after_seconds(raw: str | None) -> int | None:
     except ValueError:
         pass
     try:
-        secs = int(float(text))
+        secs = math.ceil(float(text))
         return max(0, secs)
     except ValueError:
         pass
@@ -123,7 +125,7 @@ def _parse_retry_after_seconds(raw: str | None) -> int | None:
         dt = parsedate_to_datetime(text)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        delta = int((dt - datetime.now(timezone.utc)).total_seconds())
+        delta = math.ceil((dt - datetime.now(timezone.utc)).total_seconds())
         return max(0, delta)
     except (TypeError, ValueError):
         return None
@@ -551,6 +553,8 @@ class EquitySwingNotifier:
                 )
             if "http_status" not in existing_cols:
                 conn.execute("ALTER TABLE equity_swing_notifications ADD COLUMN http_status INTEGER")
+            if "retry_at" not in existing_cols:
+                conn.execute("ALTER TABLE equity_swing_notifications ADD COLUMN retry_at REAL")
             if "retry_after_s" not in existing_cols:
                 conn.execute("ALTER TABLE equity_swing_notifications ADD COLUMN retry_after_s INTEGER")
             conn.execute("COMMIT")
@@ -572,9 +576,9 @@ class EquitySwingNotifier:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE equity_swing_notifications "
-                "SET status = ?, http_status = ?, retry_after_s = ? "
+                "SET status = ?, http_status = ?, retry_after_s = ?, retry_at = ? "
                 "WHERE dedup_key = ?",
-                (status, http_status, retry_after_s, dedup_key),
+                (status, http_status, retry_after_s, None if retry_after_s is None else time.time() + retry_after_s, dedup_key),
             )
             conn.execute("COMMIT")
 
@@ -651,7 +655,7 @@ class EquitySwingNotifier:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT status FROM equity_swing_notifications WHERE dedup_key = ?",
+                "SELECT status, retry_at FROM equity_swing_notifications WHERE dedup_key = ?",
                 (event.dedup_key,),
             ).fetchone()
             if existing is None:
@@ -671,11 +675,13 @@ class EquitySwingNotifier:
                     ),
                 )
                 proceed = True
-            elif existing["status"] == "RECORDED_DRY_RUN":
+            elif (existing["status"] == "RECORDED_DRY_RUN" or (
+                    existing["status"] == "RATE_LIMITED" and existing["retry_at"] is not None
+                    and time.time() >= existing["retry_at"])):
                 # Upgrade legacy pre-separation dry-run row so real --send is never blocked.
                 conn.execute(
                     "UPDATE equity_swing_notifications "
-                    "SET status = 'PENDING', http_status = NULL, retry_after_s = NULL "
+                    "SET status = 'PENDING', http_status = NULL, retry_after_s = NULL, retry_at = NULL "
                     "WHERE dedup_key = ?",
                     (event.dedup_key,),
                 )
@@ -687,6 +693,7 @@ class EquitySwingNotifier:
         if not proceed:
             return {
                 "status": "DUPLICATE_SUPPRESSED",
+                "previous_status": existing["status"],
                 "dedup_key": event.dedup_key,
                 "webhook_env_key": env_key,
                 "sent": False,

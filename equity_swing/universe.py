@@ -173,10 +173,8 @@ def load_universe(path: Path | str | None = None) -> tuple[tuple[UniverseMember,
 
     for item in raw_items:
         if isinstance(item, str):
-            sym = item.strip().upper()
-            exch = "NASDAQ"
-            kind = "COMMON_STOCK"
-            sec_id = _make_security_id(sym, exch)
+            _exclude("UNKNOWN_CLASSIFICATION")
+            continue
         elif isinstance(item, dict):
             sym = str(item.get("symbol", "")).strip().upper()
             exch = str(item.get("exchange", "")).strip().upper()
@@ -201,6 +199,8 @@ def load_universe(path: Path | str | None = None) -> tuple[tuple[UniverseMember,
         if sec_id in accepted:
             _exclude("DUPLICATE_SECURITY_ID")
             continue
+        if any(m.symbol == sym for m in accepted.values()):
+            raise ValueError("ambiguous symbol mapping")
         accepted[sec_id] = UniverseMember(
             security_id=sec_id,
             symbol=sym,

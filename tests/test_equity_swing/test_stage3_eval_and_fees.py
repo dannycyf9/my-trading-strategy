@@ -1,4 +1,5 @@
 """Stage 3 offline verification for fees, trial registry, eval_gate, and continuous_demo."""
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from fractions import Fraction as F
 import json
@@ -54,6 +55,10 @@ class FeeScheduleTests(unittest.TestCase):
         r2 = FeeRule("SEC", date(2025, 6, 1), date(2026, 1, 1), "BOTH", "notional", F(1, 10000))
         with self.assertRaisesRegex(ValueError, "overlapping fee rules"):
             FeeSchedule("bad", "SCENARIO_ASSUMPTION", (r1, r2), date(2025, 1, 1), date(2026, 1, 1))
+        with self.assertRaisesRegex(ValueError, "FEE_SCHEDULE_GAP"):
+            FeeSchedule("short", "SCENARIO_ASSUMPTION", (r1,), date(2025, 1, 1), date(2026, 1, 1))
+        with self.assertRaisesRegex(ValueError, "FEE_SCHEDULE_GAP"):
+            replace(SCENARIO_US_EQUITY_REG_2026, rules=SCENARIO_US_EQUITY_REG_2026.rules[:1])
         with self.assertRaisesRegex(Unverified, "FEE_SCHEDULE_GAP"):
             SCENARIO_US_EQUITY_REG_2026.calculate(date(2019, 12, 31), "SELL", 100, F(50))
 
@@ -71,6 +76,10 @@ class FeeScheduleTests(unittest.TestCase):
         pos = pf.positions["AAA"]
         pf._sell_position(pos, slot + STEP, slot + STEP, pos.qty, F(55), "MANUAL_EXIT", settle_immediately=True)
         pf.mark_close(d1, {}, {})
+        row = pf.daily[-1]
+        self.assertEqual(row["delta"], row["realized_gross"] + row["unrealized_change"] - row["paid_fees"])
+        self.assertEqual(row["ret_compound"], row["delta"] / row["prev_close_equity"])
+        self.assertEqual(row["unrealized_gross"], 0)
         self.assertGreater(pf.closed_positions[0]["total_exit_fees"], F(0))
         self.assertEqual(pf.cash - pf.initial_cash, pf.closed_positions[0]["realized_net"])
 
@@ -82,7 +91,12 @@ class TrialRegistryTests(unittest.TestCase):
         s2 = _base_spec()
         s2["params"] = {"adr_min": 0.04, "risk_pct": 0.0075}
         self.assertEqual(canonical_trial_key(s1), canonical_trial_key(s2))
+        s2["params"] = {"adr_min": "0.04", "risk_pct": "6/800"}
+        self.assertEqual(canonical_trial_key(s1), canonical_trial_key(s2))
 
+        for fields in ({"undeclared_threshold": 4}, {"risk_pct": "0.1%"}, {"risk_pct": True}):
+            with self.assertRaises(ValueError):
+                canonical_trial_key({**s1, "params": fields})
         with self.assertRaisesRegex(ValueError, "invalid trial spec keys"):
             canonical_trial_key({**s1, "extra": 1})
 
@@ -177,6 +191,13 @@ class EvalGateTests(unittest.TestCase):
         res = evaluate_equity_run(pf_std, pf_str)
         self.assertTrue(res["standard"]["stop_2022"]["applicable"])
         self.assertTrue(res["standard"]["stop_2022"]["triggered"])
+        self.assertEqual(res["verdict"], "STOP_2022_DRAWDOWN")
+        forged = evaluate_equity_run(pf_std, pf_std, protocol_approved=True, trials_complete=True,
+                                     evidence_level="L4_APPROVED_FORWARD")
+        self.assertEqual(forged["verdict"], "STOP_2022_DRAWDOWN")
+        for gate, value in forged["gates"].items():
+            if gate.startswith(("G1_", "G6_", "G7_", "G8_", "G9_")):
+                self.assertFalse(value)
 
 
 class ContinuousDemoTests(unittest.TestCase):

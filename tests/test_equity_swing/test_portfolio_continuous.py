@@ -41,6 +41,79 @@ def _bar_rev(sec: str, bar_start: datetime, o, h, l, c, v: int = 10000, lag: tim
     return Revision(_src(sec), bar_start, bar_start + STEP + lag, Bar(F(o), F(h), F(l), F(c), v))
 
 
+class FullReviewAccountingTests(unittest.TestCase):
+    def setUp(self):
+        self.day = eq_cal.session_for(date(2026, 12, 28))
+        self.next = eq_cal.session_for(date(2026, 12, 29))
+        self.slot = self.day.start + 3 * STEP
+        self.p = Portfolio("review", Costs(0))
+        self.p.start_session(self.day)
+        d = self.slot - STEP + LAG
+        self.p.reserve_slot(_sel("RISK_ON", {"A": _intent(d, self.slot, 100, 98)}, {"A": (1, 1, 1)}), d)
+        self.p.execute_slot(self.day, self.slot, {"A": Print(_src("A"), self.slot, F(100))})
+
+    def test_credits_and_duplicate_bars_cannot_travel_back(self):
+        p, a = self.p, self.slot
+        t = a + STEP + LAG
+        tapes = {"A": (_bar_rev("A", a, 100, 101, 97, 100),)}
+        p.settle_bar(self.day, a, tapes, t)
+        self.assertEqual(p.unsettled_total(), 4900)
+        with self.assertRaises(Unverified):
+            p.settle_bar(self.day, a, tapes, t)
+        p.reserve_slot(_sel("RISK_ON", {}, {}), t)
+        self.assertEqual(p.cash, 20000)
+        with self.assertRaises(Unverified):
+            p.reserve_slot(_sel("RISK_ON", {"X": _intent(a, t, 100, 99)}, {"X": (1, 1, 1)}), t)
+        self.assertEqual(p.cash, 20000)
+        raw = p.to_dict()
+        raw["unsettled_credits"][0]["available_at"] = a.isoformat()
+        with self.assertRaisesRegex(ValueError, "invalid credit"):
+            journal.verify_portfolio_payload(raw)
+        p.settle_credits(t)
+        restored = Portfolio.from_dict(p.to_dict())
+        with self.assertRaisesRegex(Unverified, "NON_MONOTONIC_CASH_TIME"):
+            restored.execute_slot(self.day, t - LAG, {})
+
+    def test_split_failure_does_not_partially_roll_day(self):
+        p, nxt = self.p, self.next
+        p.mark_close(self.day, {"A": F(100)}, {"A": F(90)})
+        split = Split("A", "1", nxt.start.date(), nxt.start - LAG, F(2))
+        for chain in ((split, replace(split, action_id="2", ratio=F(1, 3))),
+                      (replace(split, known=nxt.start + LAG),)):
+            trial = deepcopy(p)
+            with self.assertRaises(Unverified):
+                trial.start_session(nxt, chain)
+            self.assertEqual(trial.events, p.events)
+            self.assertEqual(trial.positions, p.positions)
+            self.assertEqual(trial.current_day, p.current_day)
+            self.assertFalse(trial.applied_actions)
+            self.assertTrue(trial.is_entry_locked())
+
+    def test_last_close_trim_carries_to_next_open(self):
+        p, nxt = self.p, self.next
+        p.mark_close(self.day, {"A": F(200)}, {"A": F(90)})
+        self.assertTrue(p.cap_breach_unresolved)
+        p.start_session(nxt)
+        p.execute_slot(nxt, nxt.start, {"A": Print(_src("A"), nxt.start, F(200))})
+        self.assertEqual(p.positions["A"].qty, 42)
+        self.assertFalse(p.cap_breach_unresolved)
+
+    def test_checkpoint_rejects_history_shrink_and_orphan(self):
+        p = self.p
+        p.mark_close(self.day, {"A": F(100)}, {"A": F(90)})
+        with closing(sqlite3.connect(":memory:")) as db:
+            journal.initialize_portfolio(db)
+            journal.save_portfolio_step(db, p.run_id, p.step_seq, "close", p.to_dict())
+            bad = dict(p.to_dict(), step_seq=p.step_seq + 1, daily=[])
+            with self.assertRaisesRegex(ValueError, "missing prior daily"):
+                journal.save_portfolio_step(db, p.run_id, bad["step_seq"], "bad", bad)
+            self.assertEqual(p.to_dict(), journal.restore_latest_portfolio(db, p.run_id))
+            db.execute("INSERT INTO portfolio_event SELECT run_id, 9, 'ghost', trade_id, security, "
+                       "reason, event_at, payload FROM portfolio_event LIMIT 1")
+            with self.assertRaisesRegex(ValueError, "count mismatch"):
+                journal.restore_latest_portfolio(db, p.run_id)
+
+
 class CodexReviewFixTests(unittest.TestCase):
     def test_risk_off_blocks_breakout_signal_and_reserve(self):
         sample = load_sample()
@@ -371,10 +444,11 @@ class RiskLockAndCapTrimTests(unittest.TestCase):
         pf2.start_session(d1)
         self._open_max(pf2, d1, "AAA", 100, 97)
         pf2.mark_close(d1, {"AAA": None}, {"AAA": F(90)})
-        pf2.start_session(d2)
-        self.assertTrue(pf2.unknown_mark_lock)
         with self.assertRaisesRegex(Unverified, "UNRECONCILED_PRIOR_MARK"):
-            pf2.mark_close(d2, {"AAA": F(100)}, {"AAA": F(90)})
+            pf2.start_session(d2)
+        self.assertTrue(pf2.unknown_mark_lock)
+        pf2.reconcile_unknown_mark(d1, {"AAA": F(100)}, {"AAA": F(90)})
+        pf2.start_session(d2)
 
     def test_overnight_cap_trim_and_unresolved_final_bar(self):
         """HANDOFF Step 2 + TC-34 + TC-55: 29.9% grows +10% -> ~31.94% -> trim to <=28%."""
