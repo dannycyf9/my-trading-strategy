@@ -5,6 +5,14 @@
 - [复验报告](review/opt-0031-2026-12-28.md)。`lab_events.path` 按未舍入价差取首次峰值。65 项相关测试分环境通过，3,320 个历史事件窗口复算一致。无交易规则变动。
 - `work/optimization-release` 仍为 `74bc16f`，状态 APPROVED。若另获发布授权，应以原基线仅应用获批补丁并核对 `release_source`。主工作区包含新增测试与其他开发改动，整体指纹不匹配，不可直接登记部署。
 
+## 2026-12-28 PST · TD-016 本地修复，完整日复验与 TD-017 待办
+
+- [Codex 验收报告](review/td-first-day-acceptance-2026-12-28.md)。6 笔模拟全平 −$1,099.10。已提前执行，14:30 单次任务已暂停，勿重跑。12/31 补录未变。
+- TD-016 的 109,985 个分片大小与 SHA-256 全通过，但 QUEUE_DROP 累计 404,896 条次，持仓期 SPX 指数 tick 缺 88 条。原缺口保留。勿清理、扩采或认定逐笔完整。
+- [队列修复报告](review/td016-queue-fix-2026-12-28.md)。`research_archive.py` 解除了合流结束后持续刷盘，修复关停尾批竞态，Pulse 普通队列 163,840。三组模拟停写零丢弃，最大 133,496 条，749 项测试分环境通过。未重启、未部署。下次从工作树启动后核对完整日 QUEUE_DROP、持仓缺口、慢写日志和内存。
+- TD-017 重开。`flow_monitor.py:585,719,724` 未传浮动盈亏，账本默认 0。下一步验证新鲜估值、同轮多单、缺失停开与事务复检。无证据证明今日误开。两项 P0 通过前停止扫位 CISD 与 TD-026 Phase-0A/B。续办范围见 `review/fractal-ultra-pro-spx-codex-cross-review-2026-12-27.md` 第 5 节。
+- TD-002/005 精确绑定 MAIN 4/4、F1 3/3，扫描 59/78（入场时段 59/59），A/B/K/M 为 4/3/2/0。TD-018、030 无触发样本。TD-007 首日余量差 8,072 点，12/26 归档费用另计。TD-020 首轮通过，224 个窗口复算一致，15 分钟新增 31 个，今日 6/6，OPT-0030 已 STALE。
+
 ## 2026-12-27 PST · Pulse Desktop M0–M6 全部完成（含 Tauri 2 原生 macOS `.app` 与 ADR-045）
 
 - **M6 已完成**（未 commit/push，基线 `main@ae3cfd3`，详情见 [M6 交付报告](review/pulse-desktop-m6-antigravity-report.md) 与 `TRADING_SYSTEM_DESIGN.md ADR-045`）：
@@ -15,11 +23,6 @@
 - **全量验证（全绿）**：`cargo test` **5/5**；`tauri:build` **PASS**（`34.50s`）；`typecheck && build` **PASS**（`554ms`）；隔离全量 Python **`742/742 OK`（`skipped=3`，`23.692s`）**；`test_pulse_m5_acceptance.cjs` **7/7**（`0.00px` 对齐、`tick p95=0.10ms`）；`test_pulse_desktop_v2_e2e.cjs` **8/8**；Mock 双壳与旧 UI 全绿；**137 npm 包 + 380 Rust crates 零 AGPL/GPL-only**、**`secret_hits=0`**、`git diff --check` 通过；冻结模块哈希未变。
 - **使用方式**：先起 `python3 -B spx_pulse_desk.py --host 127.0.0.1 --port 8765`（休市加 `--no-stream --no-research-archive --no-radar`），再执行 `open "pulse-desktop/src-tauri/target/release/bundle/macos/Pulse Desktop.app"`（或继续用浏览器 `/app/` 与手机端）。
 - **下一步**：如需提交推送本次 M6 改动，或让 Codex 按 [M6 终审任务单](review/pulse-desktop-codex-m6-final-review-task.md) 做只读终审，请用户确认。
-
-## 2026-12-26 PST · 12/28 首日验收与 TD-026
-
-- 已核对本机周一调度，12/28 当日证据尚未产生。旧索引两张新表与 Pulse T3 版本列待启动后验证。见本地 `review/fractal-ultra-pro-spx-preflight-2026-12-27.md`。
-- 12/28 14:30 PST 已安排一次本机续办，勿重复调度。先验首日主线，再按 `review/fractal-ultra-pro-spx-codex-cross-review-2026-12-27.md` 第 5 节独立修复扫位回标、通过测试后做 Phase-0A/B。保留在改的 Pulse／Flow 文件，TD-014 仍冻结，不接在线或前端。
 
 ## 2026-12-26 PST · TD-007 夜航社逐笔归档
 
@@ -37,15 +40,14 @@
 ## 2026-12-26 PST · TD-005 入场质量研究已接线
 
 - ADR-043。主工作区新增 `flow_entry_quality.py`、MAIN 价差观察标签与每日 RSI 第九节。原交易规则未改。全量 695 项（694 通过，1 项 macOS 隔离单独通过），历史 1.2 / 1.3 版 A、B 与原价差报告一致。后续登记以 TD-019 为准。
-- 1.2 窄价差净差 +$1,085.80，但压力净额 −$4.10。额外 +$738.20 来自剔除 4 笔过早的 Put，未证实 SPY 方向优势。见本地 `review/td-005-flow-entry-quality-2026-12-26.md`。下一步以 1.4 首批样本核对精确绑定、市场覆盖和日报第九节。盘中与日报读取主工作区，独立优化实例仍为 `74bc16f`，暂不晋级。
+- 1.2 窄价差净差 +$1,085.80，但压力净额 −$4.10。额外 +$738.20 来自剔除 4 笔过早的 Put，未证实 SPY 方向优势。见本地 `review/td-005-flow-entry-quality-2026-12-26.md`。1.4 首批结果见页首。盘中与日报读取主工作区，独立优化实例仍为 `74bc16f`，暂不晋级。
 - 四引擎对照范围见 README。TD-030 已分版，GEX 前向 A 组截至 12/24 包含 16 笔无版本与 2 笔 1.1。1.2 须独立核验。
 
-## 2026-12-26 PST · TD-020 手工补齐 Flow 47 笔，待周一自动调度验收
+## 2026-12-26 PST · TD-020 手工补齐 Flow 47 笔
 
 - `optimization_data.py`、`optimization_loop.py` 按 ADR-042 实现分钟限额等待、暂停与分批续跑。全量 688 项，687 通过，沙箱内跳过的 macOS 隔离测试单独通过。历史缓存离线回放首轮检查 5/60 → 50/60，恢复 15 分钟窗口 7 → 66，模拟等待 540 秒。周末自动调度仍不联网补数。
 - `work/optimization-release` 已从 `6cd2f64` 升至 `74bc16f` 并恢复，21 个调度槽保留。备份在 `work/optimization-backups/6cd2f64-before-74bc16f-20261226/`。已核对部署指纹，实例定向测试 5/5 通过，`loop.sqlite3` 与 OPT-0026 审批文件字节不变。OPT-0030 未批准，下一次有效调度会按基线变化转为 STALE。
 - 12/26 17:07–17:15 ET 经用户指定手动补录。按升级前备份库 12/24 最后一轮 repair 的 Flow 47 笔缺口匹配，43 个组合共 43 次 Alpaca 请求，滚动 60 秒峰值 5，零冲突。去重 649 根原生分钟线，内存重算开仓后 15 分钟覆盖 56/103 → 103/103。补录仅作事后标签，原日报和账本未改。核验见本地 `review/td-020-flow-backfill-2026-12-26.md`。
-- 12/28 13:25 PST 首次盘后自动补数，13:55 PST 已安排一次本机只读核验。检查自动调度与剩余缺口，勿将上述 47 笔重复计入周一恢复量。
 
 ## 2026-12-26 PST · TD-001 周评核对完成
 
@@ -74,7 +76,7 @@
 - **读取端先行对齐**：确认无交易/优化进程运行且 `state/research/index.sqlite3-wal` 为 `0B` 后，备份 `loop.sqlite3` 与 `view.json` 至本机 `work/optimization-backups/9581e75-before-77de11a-20261225/`（目录 `700`、文件 `600`），将 `work/optimization-release` 从 `9581e75` 切换至 `77de11a`（detached HEAD）。软链（`.env`、`knowledge_hub`、`logs`、`state`）完好，`/opt/homebrew/opt/python@3.14/bin/python3.14 -B` 核验 `optimization_worker.clean() == True`、`source=f9ccf3b5a6854cf373162453be84184fbad64d0097acd567f8be55926b890297`。升级前后 `loop.sqlite3`（`a5b055cb…`）与 `view.json`（`2c15e7e2…`）SHA-256 逐字节一致，`index.sqlite3-wal` 仍为 `0B`，旧库未自动迁移新表。
 - **Python 3.14 验证**：在 `work/optimization-release` 用 LaunchAgent 解释器跑通 5 组定向测试（`test_optimization.py`、`test_strategy_lab.py`、`test_td016_remediation.py`、`test_research_replay_safety.py`、`test_research_archive_compaction.py`）**`108/108`**（`4.343s`）；只读冒烟验证旧版 `state/research/index.sqlite3`（缺 `archive_sampling_intervals`）通过（`ResearchIndexReader.status=OK`、`query_stream_anomalies_window=1`、`has_archive_gap_in_window=True`、`has_sampling_interval_in_window=False`、`strategy_lab.build('2026-12-24')` `events=2072`、`optimization_data.coverage` 正常）；主仓 8 个 LaunchAgent 入口脚本 `py_compile` 与 `--help` 全部通过。
 - **实盘前存储基线（2026-12-25 22:13 PST）**：`disk_free_gib=271.6`（`disk_total_gib=460.43`），`research_totals_gib=75.783`（`shards=34.993`、`session_versions=35.77`、`index_sqlite3=2.958`、`gap_chunks=2.062`）。
-- **后续检查点**：① `2026-12-28 06:20–06:26 PST` 核对四大引擎启动版本及 ADR-040 合流归档，`10:25 PST` 优化服务兼容读取；② **`2026-12-28` 收盘后只读验收**：运行 `python3 -B research_archive.py --storage-report` 并只读查询 `2026-12-28` 的 `shards` 增量、`session_versions` 增量、`archive_gaps` 中的 `QUEUE_DROP`、`archive_sampling_intervals` 覆盖与 `stream_health`。历史 `35.77 GiB`（`2026-12-22..24`）**未删未改**，仍待周一实盘验收 + 磁盘流式等价核对 + 用户单独授权。
+- 12/28 首日核查见页首。历史 `35.77 GiB`（`2026-12-22..24`）**未删未改**，仍待队列复验、磁盘流式等价核对和用户单独授权。
 
 ## 2026-12-25 ET · TD-016 第三轮终审闭环修复（ADR-040，已准备提交推送）
 

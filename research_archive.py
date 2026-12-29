@@ -3160,6 +3160,7 @@ class _ArchiveQueue(queue.Queue):
     def __init__(self, capacity: int):
         self.normal_limit = max(16, int(capacity))
         self.position_limit = self.normal_limit + max(16, self.normal_limit // 8)
+        self.peak_depth = 0
         self.positions: frozenset[str] = frozenset()
         self.protected: frozenset[str] = frozenset()
         super().__init__(maxsize=self.position_limit + max(16, self.normal_limit // 16))
@@ -3190,6 +3191,8 @@ class _ArchiveQueue(queue.Queue):
                 if self._qsize() >= self.position_limit:
                     raise queue.Full
         super()._put(item)
+        if item is not None and self._qsize() > self.peak_depth:
+            self.peak_depth = self._qsize()
 
 
 class AsyncArchiveTap:
@@ -3245,6 +3248,8 @@ class AsyncArchiveTap:
         self._drop_agg: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
         self._active_gap_episodes: dict[tuple[str, str, str, str], dict[str, str]] = {}
         self._sampling_lock = threading.Lock()
+        # Closing a sampling interval requests one drain, not a persistent flush().
+        self._sampling_due = threading.Event()
         self._sampling_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._closed_sampling_queue: list[dict[str, Any]] = []
         self._marker_lock = threading.Lock()
@@ -3512,8 +3517,7 @@ class AsyncArchiveTap:
             item = self._sampling_agg.pop(key, None)
             if item is not None:
                 self._closed_sampling_queue.append(item)
-        if item is not None:
-            self._flush_event.set()
+                self._sampling_due.set()
 
     def note_quote_quality_anomaly(
         self,
@@ -3614,6 +3618,7 @@ class AsyncArchiveTap:
                 return
             closed_items = list(self._closed_sampling_queue)
             self._closed_sampling_queue.clear()
+            self._sampling_due.clear()
             agg_items = list(self._sampling_agg.values())
             self._sampling_agg.clear()
         items = closed_items + agg_items
@@ -3806,22 +3811,22 @@ class AsyncArchiveTap:
     def close(self, timeout: float = 20.0, *, raise_on_timeout: bool = False) -> bool:
         """Stop accepting new items, drain queued writes, verify worker exit, and return clean status."""
         deadline = time.monotonic() + max(0.0, float(timeout))
-        # Stop accepting new items BEFORE draining so producers cannot extend shutdown indefinitely.
-        self._stop_event.set()
-        self._flush_event.set()
-        try:
-            with self._idle_cond:
-                while self._active_producers > 0 or self._in_flight > 0 or not self._queue.empty():
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        break
-                    self._idle_cond.wait(timeout=min(0.05, rem))
-        finally:
-            pass
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        # Order the wake-up after every accepted record, under the same lock as
+        # admission. A worker persisting intervals on an idle poll must not exit
+        # before consuming the tail of the queue (including the sentinel).
+        with self._idle_cond:
+            if not self._stop_event.is_set():
+                self._stop_event.set()
+                self._flush_event.set()
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    pass  # The worker also checks for shutdown after an empty poll.
+            while self._active_producers > 0 or self._in_flight > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._idle_cond.wait(timeout=min(0.05, rem))
         join_rem = max(0.05, deadline - time.monotonic())
         self._worker.join(timeout=join_rem)
         self._drain_drop_gaps()
@@ -3890,8 +3895,9 @@ class AsyncArchiveTap:
             except queue.Empty:
                 self._drain_drop_gaps()
                 self._drain_sampling_intervals()
-                if self._stop_event.is_set():
-                    break
+                with self._idle_cond:
+                    if self._stop_event.is_set() and self._queue.empty():
+                        break
                 continue
             if first is None:
                 with self._idle_cond:
@@ -3922,6 +3928,7 @@ class AsyncArchiveTap:
                     if (
                         has_tier2
                         or other_events
+                        or self._sampling_due.is_set()
                         or self._flush_event.is_set()
                         or self._stop_event.is_set()
                     ):
@@ -3938,6 +3945,8 @@ class AsyncArchiveTap:
                     break
                 _collect(nxt)
 
+            write_started = time.monotonic()
+            slowest_stream, slowest_seconds = None, 0.0
             try:
                 if batch_records:
                     # Isolate Tier-2 decision evidence from Tier-1 bulk stream failures.
@@ -3965,6 +3974,7 @@ class AsyncArchiveTap:
                                 self._note_loss("record", data, "WRITE_FAILED")
 
                     for (_ds, _sd), grp in tier1_groups.items():
+                        stream_started = time.monotonic()
                         try:
                             res1 = self.archive.append_records(grp)
                             n1 = res1["written_initial"] + res1["written_revision"]
@@ -3975,6 +3985,9 @@ class AsyncArchiveTap:
                             self._write_failure(exc)
                             for data in grp:
                                 self._note_loss("record", data, "WRITE_FAILED")
+                        duration = time.monotonic() - stream_started
+                        if duration > slowest_seconds:
+                            slowest_stream, slowest_seconds = _ds, duration
                 for kind, data in other_events:
                     try:
                         if kind == "decision":
@@ -3993,6 +4006,21 @@ class AsyncArchiveTap:
                 with self._idle_cond:
                     self._in_flight -= len(batch_records) + len(other_events)
                     self._idle_cond.notify_all()
+            elapsed = time.monotonic() - write_started
+            if elapsed >= 5.0:
+                try:
+                    print(json.dumps({
+                        "status": "ARCHIVE_SLOW_WRITE",
+                        "elapsed_seconds": round(elapsed, 3),
+                        "slowest_stream": slowest_stream,
+                        "stream_seconds": round(slowest_seconds, 3),
+                        "records": len(batch_records),
+                        "queue_depth": self._queue.qsize(),
+                        "queue_peak": self._queue.peak_depth,
+                        "queue_drops": self.dropped_full_count,
+                    }), file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    pass  # A closed stderr must not stop the archive worker.
 
             if stop_seen:
                 break
@@ -4147,12 +4175,18 @@ class LowFreqMetadataCache:
         }
 
 
+# Pulse multiplexes the two quote streams, Flow revisions and index ticks.
+# The largest measured 12/28 stall window represented ~134k messages.
+# Queue slots are allocated on demand. Keep the smaller cap on other engines.
+PULSE_ARCHIVE_QUEUE_SIZE = 163_840
+
+
 def create_engine_archive_tap(
     engine_name: str,
     *,
     root_dir: Path | str = DEFAULT_RESEARCH_DIR,
     enabled: bool = True,
-    max_queue_size: int = 32768,
+    max_queue_size: int | None = None,
     flush_batch_size: int = 25000,
     flush_interval_seconds: float = 5.0,
     min_free_gib: float = 20.0,
@@ -4166,6 +4200,8 @@ def create_engine_archive_tap(
     """
     if not enabled:
         return None, None
+    if max_queue_size is None:
+        max_queue_size = PULSE_ARCHIVE_QUEUE_SIZE if engine_name == "spx_pulse_desk" else 32768
     arch = None
     try:
         arch = ResearchArchive(root_dir, chunk_format=chunk_format)

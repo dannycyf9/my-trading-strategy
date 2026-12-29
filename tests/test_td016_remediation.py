@@ -455,6 +455,122 @@ class TestFilterEdgeCasesAndQualityRecords(unittest.TestCase):
         self.assertEqual(len(tap_p2.records), 2)
 
 
+class TestArchiveBurstHandling(unittest.TestCase):
+    def test_protection_transition_drains_once_and_resumes_batching(self):
+        with tempfile.TemporaryDirectory() as td, closing(ra.ResearchArchive(Path(td))) as arch:
+            saved = threading.Event()
+            persist = arch.record_sampling_intervals_batch
+
+            def notify(items):
+                persist(items)
+                saved.set()
+
+            with patch.object(arch, "record_sampling_intervals_batch", side_effect=notify):
+                with closing(ra.AsyncArchiveTap(arch, poll_interval_seconds=0.02,
+                                                flush_interval_seconds=10, min_free_gib=0)) as tap:
+                    tap.note_coalesced_quote(dataset="ws_option_quote", session_date_et=DAY,
+                                             ticker=SYM, event_at_utc=T0.isoformat())
+                    tap.close_coalesced_episode("ws_option_quote", DAY, SYM)
+                    self.assertTrue(saved.wait(2))
+                    self.assertFalse(tap._flush_event.is_set())
+                    self.assertFalse(tap._sampling_due.is_set())
+                    for n in range(3):
+                        self.assertTrue(tap.tap_record(
+                            record_key="same", dataset="ws_option_quote", session_date_et=DAY,
+                            ticker=SYM, event_at_utc=T0.isoformat(), payload={"bid": 10 + n},
+                            metadata={"archive_protected": True}))
+                        # Let the worker collect this record before sending the next.
+                        with tap._queue.not_full:
+                            self.assertTrue(tap._queue.not_full.wait_for(
+                                lambda: not tap._queue.queue, timeout=2))
+                    self.assertTrue(tap.flush(3))
+                    self.assertEqual(tap.written_count, 3)
+            shards = arch.conn.execute("SELECT * FROM shards").fetchall()
+            self.assertEqual(len(shards), 1)
+            entries, _, _ = ra.verify_and_read_shard(Path(td), shards[0])
+            self.assertEqual([(e["version"], e["payload"]["bid"]) for e in entries],
+                             [(1, 10), (2, 11), (3, 12)])
+
+    def test_new_episode_during_persistence_and_retry_preserve_both_boundaries(self):
+        with tempfile.TemporaryDirectory() as td, closing(ra.ResearchArchive(Path(td))) as arch:
+            started = threading.Event()
+            persist = arch.record_sampling_intervals_batch
+
+            def fail_once(items):
+                if not started.is_set():
+                    started.set()
+                    tap._stop_event.wait(3)
+                    raise OSError("simulated write failure")
+                return persist(items)
+
+            with patch.object(arch, "record_sampling_intervals_batch", side_effect=fail_once):
+                with closing(ra.AsyncArchiveTap(arch, poll_interval_seconds=0.02, min_free_gib=0)) as tap:
+                    for offset in (0, 30):
+                        stamp = (T0 + timedelta(seconds=offset)).isoformat()
+                        tap.note_coalesced_quote(dataset="pulse_option_quote", session_date_et=DAY,
+                                                 ticker=SYM, event_at_utc=stamp)
+                        tap.close_coalesced_episode("pulse_option_quote", DAY, SYM)
+                        self.assertTrue(started.wait(2))
+                    self.assertTrue(tap._sampling_due.is_set())
+                    # Shutdown races with the idle drain. The already accepted
+                    # record must be consumed before the worker exits.
+                    self.assertTrue(tap.tap_record(record_key="tail", dataset="pulse_index_tick",
+                                                   session_date_et=DAY, ticker="SPX",
+                                                   event_at_utc=T0.isoformat(), payload={"spot": 10}))
+            self.assertFalse(tap.close_timed_out)
+            self.assertEqual(tap.written_count, 1)
+            self.assertEqual(tap.gap_persist_error_count, 1)
+            self.assertFalse(tap._sampling_due.is_set())
+            self.assertEqual([tuple(r) for r in arch.conn.execute(
+                "SELECT suppressed_count, window_start_utc=window_end_utc FROM archive_sampling_intervals"
+            )], [(1, 1), (1, 1)])
+
+    def test_pulse_buffer_is_scoped_bounded_and_respects_smaller_overrides(self):
+        for engine, options, limit in (("spx_pulse_desk", {}, 163840),
+                                       ("flow_monitor", {}, 32768),
+                                       ("spx_pulse_desk", {"max_queue_size": 16}, 16)):
+            with self.subTest(engine=engine, options=options), tempfile.TemporaryDirectory() as td:
+                arch, tap = ra.create_engine_archive_tap(engine, root_dir=Path(td), **options)
+                with closing(arch), closing(tap):
+                    self.assertEqual(tap._queue.normal_limit, limit)
+                    self.assertGreater(tap._queue.maxsize, tap._queue.position_limit)
+
+    def test_full_queue_keeps_reserve_and_reports_exact_overflow(self):
+        with tempfile.TemporaryDirectory() as td, closing(ra.ResearchArchive(Path(td))) as arch:
+            blocked, release = threading.Event(), threading.Event()
+            persist = arch.append_records
+
+            def slow(items):
+                blocked.set()
+                release.wait(5)
+                return persist(items)
+
+            with patch.object(arch, "append_records", side_effect=slow):
+                with closing(ra.AsyncArchiveTap(arch, max_queue_size=16, min_free_gib=0)) as tap:
+                    def submit(n, dataset="ws_option_quote", protected=False):
+                        return tap.tap_record(record_key=str(n), dataset=dataset, session_date_et=DAY,
+                                              ticker=SYM, event_at_utc=T0.isoformat(), payload={"n": n},
+                                              metadata={"archive_protected": protected})
+                    try:
+                        self.assertTrue(submit(-1, "pulse_gex_live"))
+                        self.assertTrue(blocked.wait(2))
+                        for n in range(16):
+                            self.assertTrue(submit(n))
+                        self.assertFalse(submit(16))
+                        self.assertTrue(submit(17, "pulse_index_tick"))
+                        for n in range(18, 33):
+                            self.assertTrue(submit(n, protected=True))
+                        self.assertFalse(submit(33, protected=True))
+                        self.assertEqual(tap._queue.peak_depth, 32)
+                    finally:
+                        release.set()
+                    self.assertTrue(tap.flush(5))
+                    self.assertEqual((tap.written_count, tap.dropped_full_count), (33, 2))
+                    self.assertEqual(arch.conn.execute(
+                        "SELECT SUM(lost_count) FROM archive_gaps WHERE gap_kind='QUEUE_DROP'"
+                    ).fetchone()[0], 2)
+
+
 class TestDiskGuardQueueAndIgnition(unittest.TestCase):
     """P1-06, P2-02, P2-03, NEW-04: DISK_GUARD, OSError backoff, Tier-2 isolation, gap visibility, ignition."""
 
