@@ -2,6 +2,110 @@
 
 当前代码**只输出候选信号和退出判断，不会连接 Robinhood 下单**。尚未完成真实行情与订单接口验收，也没有可证明的胜率或日收益。`$100–200/天`不是系统保证或仓位目标。系统架构蓝图、正数学期望门禁、每日闭环 RSI 方法论、Junkman 拆解路线图及架构变更记录见 [TRADING_SYSTEM_DESIGN.md](TRADING_SYSTEM_DESIGN.md)。
 
+## 独立正股研究原型 · TD-031
+
+正股模块 `equity_swing/` 随 `main` 维护，在仓库根目录运行。以下离线命令使用标准库、合成数据和临时 SQLite。Phase 4 的行情与通知命令另见下文。当前版本仅供研究，禁止自动下单或正式晋级。
+
+```sh
+python3 -B -m equity_swing.backtest
+python3 -B -m equity_swing.backtest --scenario hold-and-gap
+python3 -B -m equity_swing.backtest --scenario stop
+python3 -B -m equity_swing.backtest --scenario missing-mark
+python3 -B -m equity_swing.basket_demo
+python3 -B -m unittest discover -s tests/test_equity_swing -t .
+```
+
+默认 `entry` 停在第一个可执行开盘价，不生成日终估值。其余场景分别续接预设的分批退出与隔夜跳空、入场柱止损、收盘标价缺失。查看 `runs` 中独立的 5 / 15 bps 单边成本情景、`position`、`events` 和 `daily`。价格与损益以十进制字符串显示，柱内退出只记录可确认入账时间和触发区间起点。零规费、虚拟本金 25,000 美元仅用于夹具。无真实证券池、真实账户收益或晋级结论。正式历史研究仍受 TD-016/017 和输入审查约束。
+
+多票命令 `equity_swing.basket_demo` 复现一个开盘后撮合槽和首根保护柱。123 个合成代码中 121 个参与排名，7 个入选，6 笔模拟入场、1 笔止损。每个成本档查看 `orders` 的预留与拒绝原因、`opening_cash` 的撮合后余额、`events` 的现金变动及 `verified_event_count` 的重开复核条数。原始行情与拆股全部虚构，不代表真实成分、成交能力或组合业绩。日历是测试用时间轴，不支持导入正式历史数据。
+
+Stage 2 新增模块（仅离线合成验证，零网络/零实盘）：`equity_swing/calendar.py`（冻结 NYSE 2019–2027 交易日与半日市，修正 `2021-12-31` 开市与 `2025-01-09` 休市，支持基准日历交叉核验）、`equity_swing/engine.py`（连续多票/多槽/跨日 `Portfolio` 引擎：因果结算 `unsettled_credits`、精确有理数三视图、`-$750` 日损锁、跨日持久 `UNKNOWN_MARK` 锁、尾盘 `>30%` 压仓至 `<=28%`、原子换基与无损序列化）、`equity_swing/journal.py` 扩展（`WriterLock` 非阻塞写锁与 `save_portfolio_step`/`restore_latest_portfolio` 全状态事务检查点），并修复 `strategy.signal` 与 `portfolio.reserve` 在 `RISK_OFF` 下阻止 `BREAKOUT` 新开的门控。
+
+Stage 3 新增模块（仅离线合成验证，零网络/零实盘）：`equity_swing/fees.py`（显式生效区间规费表 `SCENARIO_US_EQUITY_REG_2026` 与 `SYNTHETIC_ZERO_FEES`，缺口/重叠 fail-closed）、`equity_swing/trials.py` 与 `equity_swing/trials.json`（独立于根登记的规范有理数 SHA-256 试验键与 `n_trials` 计数）、`equity_swing/eval_gate.py`（独立股票评估适配器，禁止调用期权 `$10/unit` 硬钳的 `evaluate_promotion_gate`，仅复用纯数学函数，2022 年回撤达到 20% 即停止，缺全年或上年末覆盖时不放行。G6、G8、G9 维持关闭，任何调用参数都不能产生 `PROMOTE_READY`）以及端到端 5 日连续演练命令 `python3 -B -m equity_swing.continuous_demo`。
+
+Stage 4 新增模块（仅离线合成验证，零网络/零实盘/零密钥读取）：`equity_swing/strategy.py`、`execution.py`、`portfolio.py`、`engine.py` 扩展 Setup 2（`EP` 跳空放量代理：`RISK_OFF` 允许且风险上限严格收紧为 `0.25%` 即 `1/3`、`11:00 ET` 截止、固定 3 根开盘量窗口 `[09:30, 09:45)`、`SMA20` 退出、同票冲突 `merge_long_signals` 保留 `EP` 并合并标签、优先于 `BREAKOUT` 排队）；`equity_swing/short_obs.py`（独立的 `PARABOLIC_SHORT` 观察账本 `qstock_short_obs`，含原生 VWAP、确定性柱内顺序与 `sub_bars` 细化、隔夜借券费与 5 日强平、5 类尾部逼空压力报告且不截断亏损）；`equity_swing/data_adapter.py`（分页/冲突校验、同源 feed 与延迟 TTL 守卫、`20 GiB` 原子快照存储、跨进程 `flock` + SQLite 限流与 `401/403/429` 冷却协调器）；`equity_swing/notify.py`（专属 `#qullamaggie-setup` 通知适配器：默认硬关闭、仅白名单 `equity_swing` -> `DISCORD_EQUITY_SWING_WEBHOOK_URL` 且严禁回退 `spx`、强制 `broker_order_id`、独立 SQLite 去重键与 `UNCERTAIN` 防重发、含信号/模拟开平仓/日终卡片构建器与 opt-in HTTPS 投递）；以及多策略离线汇总入口 `python3 -B -m equity_swing.runner`。
+
+`#qullamaggie-setup` 专属 Webhook 配置与连通测试（切勿把 Webhook URL 粘贴进聊天或提交到 Git）：
+
+```sh
+python3 -B -m equity_swing.notify --check
+python3 -B -m equity_swing.notify --setup
+python3 -B -m equity_swing.notify --test-discord         # 仅预览 JSON，不联网
+python3 -B -m equity_swing.notify --test-discord --send  # 显式发送无交易测试卡到 #qullamaggie-setup
+```
+
+### Moomoo 行情验证（TD-031 接入第 1–2 步）
+
+独立于下方的 Alpaca 监控。先在本机登录 OpenD，保持默认回环端口 11111。当前 Mac 的隔离环境已装 `moomoo-api==10.14.7408`。在仓库根目录使用下列命令。离线测试无需安装 SDK。
+
+```sh
+python3 -B -m unittest tests.test_equity_swing.test_moomoo_client
+~/.codex/venvs/moomoo/bin/python -B -m equity_swing.moomoo_probe --history
+~/.codex/venvs/moomoo/bin/python -B -m equity_swing.moomoo_probe --live
+```
+
+- `--history` 仅查 QQQ、SPY、IWM、AAPL、NVDA。核对截至上一交易日的最近 159 个日线日期、20 个完整交易日各 78 个五分钟时段。盘前和盘后模块从同一内存快照读取 AAPL、NVDA 和相应基准。小池仅验输入，关闭新闻。
+- `--live` 在美东常规交易时段运行，需至少一次非收盘换柱。订阅五只标的的五分钟推送，到下个换柱点后等待至少 5 秒，读取未复权已收柱，与当日历史逐根核对。预计最多约 6 分钟。两种参数可合用，都会查询历史数据。两类配额分别预留 30%，检查失败即停。退出只关闭本次连接。详见 [Moomoo 行情额度](https://openapi.moomoo.com/moomoo-api-doc/en/intro/authority.html)。
+- 结果在标准输出，`before` 和 `before_disconnect` 各项按已用、剩余排列。后者在断开前采样。新柱首推相对边界的秒数为 `next_bar_seconds`，与读取上一根已收柱的 `read_seconds` 分列。检查 `ohlc_diffs`、`volume_diffs` 和缺口，差异不覆盖首次观测。结果仅为 `DIAGNOSTIC_ONLY`。
+- `moomoo_client.py` 将美东五分钟结束标签转成起点，保留结束和实际接收时间。保留 SDK 返回的小数股量 `volume_shares`，只在现有整股字段 `v` 向下取整。原生柱 VWAP 缺失时保留空值。只用独立锁 `state/equity_swing/moomoo/probe.lock`，不写行情、持仓或通知账本。未启用 `live_monitor --feed moomoo`，禁止用此数据运行交易循环。
+
+### Alpaca 影子监控
+
+合并代码不会迁移旧工作目录中的账本、预算、锁或调度。已有定时任务的机器应先核实任务目录和运行状态，避免在不同目录重复启动监控或发送通知。
+
+Phase 4 新增模块（仅离线/本地影子模拟盘研究，零夜航社配额、零券商下单路径）：`equity_swing/alpaca_client.py`（严格只读 `data.alpaca.markets` GET 客户端、禁交易端点、同源 `iex`/`sip` 校验、50 票分批、`30%` 限流余量、`1 GiB` RSS 守卫与 `10 MiB × 5` 轮转日志）、`equity_swing/universe.py`（冻结 L1 普通股名单与资产分类过滤，显式披露幸存者偏差与 `pit_verified=false`）、`equity_swing/live_monitor.py`（单写者 `WriterLock` + SQLite 持久化影子账本与盘中/盘后监控，默认关闭外发，显式 `--discord --send` 才推送至 `#qullamaggie-setup`；dry-run 独立记录至 `equity_swing_dry_run_log` 不占用真实 `--send` 去重键，当日盘前 5Min 轮廓精确缓存秒启，`--watch` 对齐 5Min 边界并支持优雅退出与限流退避；延迟 feed `LABEL_ONLY_TTL_EXPIRED` 禁新开，持仓缺柱立即锁账并推故障告警）。遵循仓库 `AGENTS.md` 与 `TD-027` 硬冻结边界，未接入 Alpaca Paper Trade 或实盘下单 API。
+
+```sh
+python3 -B -m equity_swing.live_monitor --probe
+python3 -B -m equity_swing.live_monitor --status --state-dir state/equity_swing
+python3 -B -m equity_swing.live_monitor --once --feed iex --discord
+python3 -B -m equity_swing.live_monitor --once --feed iex --discord --refresh-premarket
+python3 -B -m equity_swing.live_monitor --watch --feed iex --discord --send
+python3 -B -m equity_swing.live_monitor --print-launchd --feed iex --discord --send
+```
+
+#### 影子模拟的证据和恢复要求
+
+- `--status` 只读。两种 `--print-launchd` 模板默认不带 `--send`。探测和行情共用本地预算库，默认滚动 60 秒最多 140 次。401/403 触发停机，包括探测返回的 403。历史探测成功不能证明实时权限。
+- 真实 GET 逐页检查本地账户预算凭据。缺证、超期或窗口不足以覆盖超时，均在读取凭证前拒绝。监控与 EOD 可用 `--account-budget-db` 指定同一预算库，默认使用 `<state-dir>/alpaca_budget.sqlite3`。同目录的同名 `.access.json` 文件（默认为 `alpaca_budget.access.json`）须由操作员核实，含 `database` 绝对规范路径、整数 `rpm`、含时区的 ISO 时间 `start` 和 `end`、确认在途清零的 `prior_requests_drained=true`。模式字段 `mode` 只能是所有调用方确实共用该库时的 `all_clients_shared` 或已验证独占窗口的 `exclusive_window`。根优化器使用其他预算库，未完成统一接入时只能在已核实独占窗口运行。代码不生成授权文件。
+- 每日从 `<state-dir>/evidence/YYYY-MM-DD-iex.json` 读取人工核实的证据。日期使用美东交易日。下例展示字段格式，禁止用示例代替核实。时间必须含时区。`from` 覆盖至少此前 275 个自然日，`known_at` 在开盘前 24 小时至本次观察时点之间。`unchanged` 只列已核实区间股本口径一致的证券 ID。`normal_open_at` 只列已核实正常开盘的证券及 09:30 ET 时点。证据需要在当天各次运行时可读。
+- 缺证时相应股票禁止新开。EP 另需正常开盘证明。持仓换基不明、持仓缺柱或取数故障时锁账并撤销待开，操作员需立即核对持仓、缺失区间和资金。禁止删除状态或另起运行绕过锁。没有自动公司行动源。持仓可用人工核实的完整 `splits` 列表换基。每项须有 `security`、唯一 `action_id`、交易日 `effective`、含时区的已知时点 `known`、精确比例字符串 `ratio`（新股数/旧股数）及 `version=raw-unadjusted-v1`。该证券不得同时列入 `unchanged`。每个后续交易日继续提供覆盖期内的完整链。开盘后才知、零股、换基链改变均拒绝。持仓退出均线统一换基，涉及拆股的证券暂停新开，排名池证据不全时暂停 BO。SIP 在在线监控中禁新开，EOD 的 SIP 截止为收盘且收盘后至少 20 分钟才可查询。
+- 旧检查点缺少运行身份或费用摘要时拒绝自动续跑。先在离线副本核对旧仓、资金、事件与费用，未完成迁移不得直接切换。有快照库时 QQQ 首次连续 159 个交易日固定种子，之后延续。日线冲突或缺日使门控失效。盘中同一证券同一时间的已见柱出现冲突会阻断处理。已有预留按严格后续槽模拟，过期信号不追补。
+- 账本和待发通知同事务落库，按关闭、预演和外发三种模式隔离。显式 429 且有有效 Retry-After 时，冷却到期后由同模式后续周期重试。过期入场提示丢弃。未确认送达的事件请人工对账。空头观察需要显式借券情景，仅接受可核验的同源五根 1Min 修订细化父柱。
+
+```json
+{
+  "day": "2026-12-28",
+  "feed": "IEX",
+  "from": "2026-03-01",
+  "known_at": "2026-12-28T09:30:00-05:00",
+  "unchanged": ["US:NASDAQ:EXAMPLE"],
+  "normal_open_at": {"US:NASDAQ:EXAMPLE": "2026-12-28T09:30:00-05:00"}
+}
+```
+
+#### 离线恢复与验证
+
+`python3 -B -m equity_swing.runner` 从合成数据计算候选、排名和入场，逐柱保护至收盘。空头通过 `short_journal.ShortReplay` 在临时独立 `short_obs.sqlite3` 中记录输入和摘要，重启重放保守与对照路径并分别计算资金。两条路径仅用于诊断。借券费跨日须提供完整收盘价及更新后的 SMA10，停牌复牌要另附证据。在线 `--with-short-obs` 仍只预留路径。
+
+旧版账本只可从独立、无 WAL 的一致备份迁移。例如下列命令只接受已核实的旧版收盘账、费表和名单，另建文件，不安装到监控目录。自定义名单须同时传入 `--universe-file`。无法核实来源、持仓或时序时保持停用。
+
+```sh
+python3 -B -m equity_swing.migrate_legacy "$OFFLINE_COPY" "$NEW_COPY" --sha256 "$VERIFIED_SHA256" --run-id "$RUN_ID" --feed iex
+```
+
+新日表保存实现毛利、浮盈变化、实付费用、借费、其他现金变动和固定本金及复利收益。旧日表按原始字段保留。历史成交身份使用原型的确定性 UUID5，正式身份协议待评审。
+
+盘后标签只用于观察。“已突破”没有验证完整的盘中开盘区间和量能条件，“临近突破”也不保证进入相对强度排名。
+
+盘后选股与跟踪股诊断卡片（`equity_swing/eod_watchlist.py`）：`universe.py` 已扩展至约 110 只高流动性 NYSE/NASDAQ 普通股；盘后默认用同源 `sip` 1Day 拉取全池并输出 `QQQ` 主门控 + `SPY/IWM` 诊断对照、「已突破（含涨远提示与可选新闻/并购标签）」「临近突破（现价 → 突破位 +X%）」「我的跟踪（按卡点自动分组）」卡片至 `#qullamaggie-setup`。
+
+```sh
+python3 -B -m equity_swing.eod_watchlist --feed sip --track PANW,SHOP,RBLX --discord
+python3 -B -m equity_swing.eod_watchlist --feed sip --track PANW,SHOP,RBLX --discord --send
+python3 -B -m equity_swing.eod_watchlist --print-launchd --feed sip --discord --send  # 周一至周五 13:37 PT (16:37 ET)
+```
+
 ## Antigravity 与 Codex 协作
 
 Codex 的每份报告都保存在本仓库的 `review/` 目录下，Antigravity 直接从该目录读取完整报告。该目录由 Git 忽略，报告仅保存在本地。

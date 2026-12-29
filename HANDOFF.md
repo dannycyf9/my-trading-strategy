@@ -1,5 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-29 PST · TD-031 正股引擎并入 main
+
+- `equity_swing/` 与 `tests/test_equity_swing/` 后续在 `main` 维护，合入点 `2f8afd9`。见 README、ADR-048 至 ADR-052。Moomoo 仅做只读诊断，五票历史 7,800 根完整，盘中 110 根同源对照一致。主仓本地记录见 `review/td-031-equity-swing/moomoo-phase1-2-2026-12-29.md`。
+- 本机两项 LaunchAgent 仍引用 `work/equity-swing-dev`，保留该目录和原状态。后续修改 main 不会自动更新它。未迁移真实账本、预算或调度，不要从两处重复启动。先核实 TD-016/017、股本证据和预算，再另审运行条件。合并不代表部署或晋级。
+
 ## 2026-12-28 PST · OPT-0031 已批准，主工作区已修复
 
 - [复验报告](review/opt-0031-2026-12-28.md)。`lab_events.path` 按未舍入价差取首次峰值。65 项相关测试分环境通过，3,320 个历史事件窗口复算一致。无交易规则变动。
