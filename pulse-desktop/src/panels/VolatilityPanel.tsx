@@ -14,13 +14,15 @@ function isAbortError(err: unknown): boolean {
 
 export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
   const normAsOf = normalizeAsOf(asOf);
-  const key = `${ticker}|${date}|${normAsOf ?? 'LIVE'}`;
+  const sessionKey = `${ticker}|${date}`;
+  const key = `${sessionKey}|${normAsOf ?? 'LIVE'}`;
   const [state, setState] = useState<{
+    sessionKey: string;
     key: string;
     data: VolatilityResponse | null;
     error: string | null;
     loading: boolean;
-  }>({ key, data: null, error: null, loading: false });
+  }>({ sessionKey, key, data: null, error: null, loading: false });
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -30,13 +32,19 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
     const seq = ++reqSeqRef.current;
 
     if (!date) {
-      setState({ key, data: null, error: null, loading: false });
+      setState({ sessionKey, key, data: null, error: null, loading: false });
       return;
     }
 
     const controller = new AbortController();
     abortRef.current = controller;
-    setState({ key, data: null, error: null, loading: true });
+    setState((prev) => ({
+      sessionKey,
+      key,
+      data: prev.sessionKey === sessionKey && !prev.error ? prev.data : null,
+      error: null,
+      loading: true,
+    }));
 
     getVolatility({ ticker, date, asOf: normAsOf, signal: controller.signal })
       .then((res) => {
@@ -44,11 +52,12 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
         if (normAsOf && normalizeAsOf(res.causal_cutoff_iso) !== normAsOf) {
           throw new Error(`波动率截止不匹配: expected ${normAsOf}, got ${res.causal_cutoff_iso ?? 'missing'}`);
         }
-        setState({ key, data: res, error: null, loading: false });
+        setState({ sessionKey, key, data: res, error: null, loading: false });
       })
       .catch((err) => {
         if (isAbortError(err) || reqSeqRef.current !== seq) return;
         setState({
+          sessionKey,
           key,
           data: null,
           error: err instanceof Error ? err.message : String(err),
@@ -59,11 +68,11 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
     return () => {
       controller.abort();
     };
-  }, [key, ticker, date, normAsOf]);
+  }, [sessionKey, key, ticker, date, normAsOf]);
 
-  const data = state.key === key ? state.data : null;
-  const error = state.key === key ? state.error : null;
-  const loading = state.key === key ? state.loading : Boolean(date);
+  const data = state.sessionKey === sessionKey && !state.error ? state.data : null;
+  const error = state.sessionKey === sessionKey ? state.error : null;
+  const loading = state.sessionKey === sessionKey ? state.loading : Boolean(date);
   const available = Boolean(data && data.available !== false && data.status !== 'MISSING' && !error);
   const statusLabel = error
     ? 'ERROR'

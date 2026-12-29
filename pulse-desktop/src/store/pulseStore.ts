@@ -316,6 +316,13 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
     if (!changed) return;
     abortPaneFetch(paneId);
 
+    const keepDataOnReplayStep =
+      nextTicker === cur.ticker &&
+      nextDate === cur.date &&
+      nextTf === cur.tf &&
+      nextAsOf !== cur.asOf &&
+      cur.data !== null;
+
     set((s) => {
       const latest = s.panesById[paneId];
       if (!latest) return s;
@@ -329,11 +336,11 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
             autoFollowDate: nextAutoFollow,
             tf: nextTf,
             asOf: nextAsOf,
-            data: null,
-            dataContextKey: null,
+            data: keepDataOnReplayStep ? latest.data : null,
+            dataContextKey: keepDataOnReplayStep ? latest.dataContextKey : null,
             requestSeq: latest.requestSeq + 1,
             lastError: null,
-            loading: false,
+            loading: keepDataOnReplayStep,
             streamStatus: nextAsOf !== null ? 'CLOSED' : latest.streamStatus,
           },
         },
@@ -353,14 +360,15 @@ export const usePulseStore = create<PulseStoreState>((set, get) => ({
       }
       anyChanged = true;
       abortPaneFetch(id);
+      const keepData = cur.data !== null;
       nextMap[id] = {
         ...cur,
         asOf: nextAsOf,
-        data: null,
-        dataContextKey: null,
+        data: keepData ? cur.data : null,
+        dataContextKey: keepData ? cur.dataContextKey : null,
         requestSeq: cur.requestSeq + 1,
         lastError: null,
-        loading: false,
+        loading: keepData,
         streamStatus: nextAsOf !== null ? 'CLOSED' : cur.streamStatus,
       };
     }

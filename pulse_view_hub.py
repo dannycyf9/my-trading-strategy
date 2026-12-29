@@ -1,6 +1,7 @@
 """Per-request Pulse projections over existing local data. No feed or context writes."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ import json
 import math
 import queue
 import sqlite3
+import threading
 import time
 from zoneinfo import ZoneInfo
 
@@ -187,8 +189,56 @@ def _gex_diag(gex, spot):
 
 
 class PulseViewHub:
+    _GEX_ARCHIVE_CACHE_MAX = 8
+
     def __init__(self, service):
         self.service = service
+        self._gex_archive_lock = threading.Lock()
+        self._gex_archive_cache: OrderedDict[tuple[str, str, str], tuple[tuple[int, str, int], list[dict]]] = OrderedDict()
+
+    def _read_gex_archive_cached(self, root, ticker: str, day: str) -> list[dict]:
+        idx_path = root / "index.sqlite3"
+        fp = None
+        try:
+            with closing(_readonly(idx_path)) as db:
+                row_s = db.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(shard_id), '') FROM shards "
+                    "WHERE dataset='pulse_gex_live' AND session_date_et=? "
+                    "AND state IN ('COMPLETE', 'RECOVERED_COMPLETE')",
+                    (day,),
+                ).fetchone()
+                row_r = db.execute(
+                    "SELECT COUNT(*) FROM records "
+                    "WHERE dataset='pulse_gex_live' AND session_date_et=? AND ticker=?",
+                    (day, ticker.upper()),
+                ).fetchone()
+                fp = (int(row_s[0]), str(row_s[1]), int(row_r[0]))
+        except sqlite3.Error:
+            fp = None
+
+        cache_key = (str(root.resolve()), ticker.upper(), day)
+        if fp is not None:
+            with self._gex_archive_lock:
+                hit = self._gex_archive_cache.get(cache_key)
+                if hit is not None and hit[0] == fp:
+                    self._gex_archive_cache.move_to_end(cache_key)
+                    return hit[1]
+
+        with closing(ra.ResearchArchive(root, read_only=True)) as archive:
+            records = archive.read_latest_records(
+                dataset="pulse_gex_live",
+                ticker=ticker,
+                session_date_et=day,
+                latest_only=False,
+            )
+
+        if fp is not None:
+            with self._gex_archive_lock:
+                self._gex_archive_cache[cache_key] = (fp, records)
+                self._gex_archive_cache.move_to_end(cache_key)
+                while len(self._gex_archive_cache) > self._GEX_ARCHIVE_CACHE_MAX:
+                    self._gex_archive_cache.popitem(last=False)
+        return records
 
     def _query(self, ticker, day, as_of, tf="1m"):
         validate_ticker(ticker)
@@ -268,9 +318,7 @@ class PulseViewHub:
                 consider(row)
             root = self.service.forecast_root
             if q.ticker == "SPX" and (root / "index.sqlite3").is_file():
-                with closing(ra.ResearchArchive(root, read_only=True)) as archive:
-                    records = archive.read_latest_records(dataset="pulse_gex_live", ticker=q.ticker,
-                                                          session_date_et=q.day, latest_only=False)
+                records = self._read_gex_archive_cached(root, q.ticker, q.day)
                 for record in records:
                     if q.replay and (record.get("metadata") or {}).get("received_at_known") is False:
                         continue

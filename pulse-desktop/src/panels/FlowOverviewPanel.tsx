@@ -30,15 +30,16 @@ export function FlowOverviewPanel({ ticker, date, asOf, refreshToken = 0 }: Flow
   const [onlySweep, setOnlySweep] = useState(false);
 
   const normAsOf = normalizeAsOf(asOf);
-  const contextKey = `${ticker}|${date}|${win}|${minPrem}|${right}|${direction}|${only0dte ? 1 : 0}|${onlySweep ? 1 : 0}|${normAsOf ?? 'LIVE'}`;
+  const sessionKey = `${ticker}|${date}`;
+  const contextKey = `${sessionKey}|${win}|${minPrem}|${right}|${direction}|${only0dte ? 1 : 0}|${onlySweep ? 1 : 0}|${normAsOf ?? 'LIVE'}`;
   const [state, setState] = useState<{
+    sessionKey: string;
     key: string;
     data: FlowOverviewResponse | null;
     error: string | null;
     loading: boolean;
-  }>({ key: contextKey, data: null, error: null, loading: false });
+  }>({ sessionKey, key: contextKey, data: null, error: null, loading: false });
 
-  const lastContextRef = useRef<string>(contextKey);
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -46,21 +47,20 @@ export function FlowOverviewPanel({ ticker, date, asOf, refreshToken = 0 }: Flow
     abortRef.current?.abort();
     abortRef.current = null;
     const seq = ++reqSeqRef.current;
-    const contextChanged = lastContextRef.current !== contextKey;
-    lastContextRef.current = contextKey;
 
     if (!date) {
-      setState({ key: contextKey, data: null, error: null, loading: false });
+      setState({ sessionKey, key: contextKey, data: null, error: null, loading: false });
       return;
     }
 
     const controller = new AbortController();
     abortRef.current = controller;
 
-    // Immediately drop stale snapshot on context/asOf/filter switch; keep during same-context live refresh.
+    // Keep previous same-session snapshot while fetching new asOf/filter (no blank flash); drop on ticker/date switch or error.
     setState((prev) => ({
+      sessionKey,
       key: contextKey,
-      data: contextChanged || prev.key !== contextKey ? null : prev.data,
+      data: prev.sessionKey === sessionKey && !prev.error ? prev.data : null,
       error: null,
       loading: true,
     }));
@@ -85,23 +85,23 @@ export function FlowOverviewPanel({ ticker, date, asOf, refreshToken = 0 }: Flow
         if (normAsOf && normalizeAsOf(res.causal_cutoff_iso) !== normAsOf) {
           throw new Error(`大单截止不匹配: expected ${normAsOf}, got ${res.causal_cutoff_iso ?? 'missing'}`);
         }
-        setState({ key: contextKey, data: res, error: null, loading: false });
+        setState({ sessionKey, key: contextKey, data: res, error: null, loading: false });
       })
       .catch((err) => {
         if (isAbortError(err) || reqSeqRef.current !== seq) return;
         const msg = err instanceof Error ? err.message : String(err);
         // Never retain stale data on error.
-        setState({ key: contextKey, data: null, error: msg, loading: false });
+        setState({ sessionKey, key: contextKey, data: null, error: msg, loading: false });
       });
 
     return () => {
       controller.abort();
     };
-  }, [contextKey, ticker, date, win, minPrem, right, direction, only0dte, onlySweep, normAsOf, refreshToken]);
+  }, [sessionKey, contextKey, ticker, date, win, minPrem, right, direction, only0dte, onlySweep, normAsOf, refreshToken]);
 
-  const data = state.key === contextKey ? state.data : null;
-  const error = state.key === contextKey ? state.error : null;
-  const loading = state.key === contextKey ? state.loading : Boolean(date);
+  const data = state.sessionKey === sessionKey && !state.error ? state.data : null;
+  const error = state.sessionKey === sessionKey ? state.error : null;
+  const loading = state.sessionKey === sessionKey ? state.loading : Boolean(date);
 
   const cov = data?.side_coverage ?? 'EMPTY';
   const [covText, covCls] = data ? (COV_MAP[cov] ?? [cov, '']) : [loading ? '加载中' : 'MISSING', ''];

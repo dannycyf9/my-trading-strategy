@@ -839,7 +839,12 @@ export function ChartWorkspacePane({
           </nav>
         )}
 
-        <div className="pd-chart-wrap">
+        <div className={`pd-chart-wrap${pane.loading && pane.data ? ' is-reloading' : ''}`}>
+          {pane.loading && pane.data && (
+            <div className="pd-reloading-badge" aria-live="polite">
+              回放更新中…
+            </div>
+          )}
           <CoreChartPane
             ref={(inst) => {
               chartRef.current = inst;

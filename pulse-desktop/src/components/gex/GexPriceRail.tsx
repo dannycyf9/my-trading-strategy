@@ -82,13 +82,15 @@ export function GexPriceRail({
 
   const normAsOf = normalizeAsOf(asOf);
   const isReplay = normAsOf !== null;
-  const cacheKey = `${ticker}|${date}|${metric}|${normAsOf ?? 'LIVE'}`;
+  const sessionMetricKey = `${ticker}|${date}|${metric}`;
+  const cacheKey = `${sessionMetricKey}|${normAsOf ?? 'LIVE'}`;
   const [heatmapState, setHeatmapState] = useState<{
+    sessionMetricKey: string;
     key: string;
     data: HeatmapResponse | null;
     error: string | null;
     loading: boolean;
-  }>({ key: cacheKey, data: null, error: null, loading: false });
+  }>({ sessionMetricKey, key: cacheKey, data: null, error: null, loading: false });
   const [hoverStrike, setHoverStrike] = useState<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderedItemsRef = useRef<Array<GexRailRow & { y: number; barH: number }>>([]);
@@ -96,10 +98,13 @@ export function GexPriceRail({
 
   const mockMode = isMockRequested();
 
-  // Strictly read active entry ONLY when key matches current (ticker, date, metric, asOf).
-  const activeHeatmap = heatmapState.key === cacheKey ? heatmapState.data : null;
-  const fetchError = heatmapState.key === cacheKey ? heatmapState.error : null;
-  const loading = heatmapState.key === cacheKey ? heatmapState.loading : Boolean(date);
+  // Keep displaying previous same-(ticker, date, metric) snapshot while fetching new asOf; drop on ticker/date/metric switch or error.
+  const activeHeatmap =
+    heatmapState.sessionMetricKey === sessionMetricKey && !heatmapState.error
+      ? heatmapState.data
+      : null;
+  const fetchError = heatmapState.sessionMetricKey === sessionMetricKey ? heatmapState.error : null;
+  const loading = heatmapState.sessionMetricKey === sessionMetricKey ? heatmapState.loading : Boolean(date);
 
   const replayCacheSet = (key: string, val: HeatmapResponse) => {
     const map = replayCacheRef.current;
@@ -133,7 +138,7 @@ export function GexPriceRail({
     prevContextKeyRef.current = cacheKey;
 
     if (!date) {
-      setHeatmapState({ key: cacheKey, data: null, error: null, loading: false });
+      setHeatmapState({ sessionMetricKey, key: cacheKey, data: null, error: null, loading: false });
       return;
     }
 
@@ -141,7 +146,7 @@ export function GexPriceRail({
       const mock = buildMockHeatmap(ticker, date, metric, normAsOf);
       if (isReplay) replayCacheSet(cacheKey, mock);
       else liveCacheRef.current = { key: cacheKey, data: mock, fetchedAt: Date.now() };
-      setHeatmapState({ key: cacheKey, data: mock, error: null, loading: false });
+      setHeatmapState({ sessionMetricKey, key: cacheKey, data: mock, error: null, loading: false });
       return;
     }
 
@@ -149,7 +154,7 @@ export function GexPriceRail({
       const cached = replayCacheRef.current.get(cacheKey);
       if (cached && normalizeAsOf(cached.causal_cutoff_iso) === normAsOf) {
         replayCacheSet(cacheKey, cached); // refresh LRU order
-        setHeatmapState({ key: cacheKey, data: cached, error: null, loading: false });
+        setHeatmapState({ sessionMetricKey, key: cacheKey, data: cached, error: null, loading: false });
         return;
       }
     } else {
@@ -168,17 +173,16 @@ export function GexPriceRail({
         livePollTick === 0 &&
         refreshToken === 0;
       if (isFreshAvailable) {
-        setHeatmapState({ key: cacheKey, data: liveEntry.data, error: null, loading: false });
+        setHeatmapState({ sessionMetricKey, key: cacheKey, data: liveEntry.data, error: null, loading: false });
         return;
       }
     }
 
-    // Clear stale snapshot on context switch or Replay -> LIVE; keep valid data during same-key LIVE refresh.
+    // Keep previous same-(ticker, date, metric) snapshot while fetching new asOf; drop on ticker/date/metric switch or error.
     setHeatmapState((prev) => ({
+      sessionMetricKey,
       key: cacheKey,
-      data: !isReplay && !returnedToLive && !contextChanged && prev.key === cacheKey && prev.data?.available
-        ? prev.data
-        : null,
+      data: prev.sessionMetricKey === sessionMetricKey && !prev.error ? prev.data : null,
       error: null,
       loading: true,
     }));
@@ -202,22 +206,22 @@ export function GexPriceRail({
           // NEVER cache available:false in LIVE mode so subsequent data recovers immediately.
           if (liveCacheRef.current?.key === cacheKey) liveCacheRef.current = null;
         }
-        setHeatmapState({ key: cacheKey, data: res, error: null, loading: false });
+        setHeatmapState({ sessionMetricKey, key: cacheKey, data: res, error: null, loading: false });
       })
       .catch((err) => {
         if (isAbortError(err) || reqSeqRef.current !== seq) return;
         const msg = err instanceof Error ? err.message : String(err);
         if (!isReplay && liveCacheRef.current?.key === cacheKey) liveCacheRef.current = null;
-        setHeatmapState({ key: cacheKey, data: null, error: msg, loading: false });
+        setHeatmapState({ sessionMetricKey, key: cacheKey, data: null, error: msg, loading: false });
       });
 
     return () => {
       controller.abort();
     };
-  }, [cacheKey, ticker, date, metric, normAsOf, isReplay, mockMode, refreshToken, livePollTick]);
+  }, [sessionMetricKey, cacheKey, ticker, date, metric, normAsOf, isReplay, mockMode, refreshToken, livePollTick]);
 
   const rows: GexRailRow[] = useMemo(() => {
-    if (loading || fetchError) return [];
+    if (fetchError) return [];
     if (activeHeatmap?.available && activeHeatmap.rows.length) {
       const out: GexRailRow[] = [];
       for (const r of activeHeatmap.rows) {

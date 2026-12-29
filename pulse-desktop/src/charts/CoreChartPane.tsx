@@ -455,7 +455,7 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
 
     const bars = getActiveBars(data, tf);
     activeBarsRef.current = bars;
-    const contextKey = data ? `${data.mode}|${data.ticker}|${data.session_date_et}|${tf}` : '';
+    const contextKey = data ? `${data.ticker}|${data.session_date_et}|${tf}` : '';
     const isContextSwitch = contextKey !== '' && contextKey !== lastContextKeyRef.current;
 
     const candleData: CandlestickData<Time>[] = bars.map((b) => ({

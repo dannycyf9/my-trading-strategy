@@ -425,9 +425,29 @@ body,
   flex-shrink: 0;
 }
 
+.pd-replay-controls {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pd-replay-scrub {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .pd-replay-slider {
-  width: 140px;
+  flex: 1 1 360px;
+  min-width: 220px;
+  max-width: 560px;
+  width: auto;
+  cursor: pointer;
   accent-color: #f59e0b;
+}
+
+@media (max-width: 640px) {
+  .pd-replay-slider {
+    min-width: 140px;
+  }
 }
 
 .pd-right-panel {
@@ -1422,3 +1442,23 @@ body,
 .pd-hud-val-bad { color: #f87171; font-weight: 600; }
 .pd-hud-val-info { color: #7dd3fc; font-weight: 600; }
 .pd-hud-val-muted { color: #94a3b8; }
+
+.pd-reloading-badge {
+  position: absolute;
+  top: 8px;
+  left: 56px;
+  z-index: 7;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #fbbf24;
+  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  pointer-events: none;
+}
+
+.pd-chart-wrap.is-reloading .pd-hud {
+  opacity: 0.72;
+  transition: opacity 120ms ease;
+}

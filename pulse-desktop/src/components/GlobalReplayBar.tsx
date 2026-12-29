@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { StreamConnectionState } from '../api/stream';
 import type { CandleBar, PanelStatus, PanelTimestamp } from '../types/pulse';
 import { formatEtTime } from '../utils/indicators';
@@ -143,6 +143,26 @@ export function GlobalReplayBar({
     }
   }, [sessionKey]);
 
+  const [dragSec, setDragSec] = useState<number | null>(null);
+  const debounceTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setDragSec(null);
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, [sessionKey, asOf]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const isReplay = Boolean(asOf);
   const isRadarHover = !isReplay && radarCursorTime !== null;
   const isDisconnected = streamStatus === 'RECONNECTING';
@@ -153,10 +173,29 @@ export function GlobalReplayBar({
   const credibleMax =
     rawMax !== null && b.serverNowSec !== null ? Math.min(rawMax, b.serverNowSec) : rawMax;
 
+  const displaySec = dragSec ?? asOfSec;
   const canStepBack = asOfSec !== null && rangeMin !== null && asOfSec > rangeMin;
   const canStepFwd = asOfSec !== null && credibleMax !== null && asOfSec < credibleMax;
 
+  const clearDebounce = () => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  };
+
+  const commitSec = (targetSec: number) => {
+    clearDebounce();
+    let next = targetSec;
+    if (rangeMin !== null) next = Math.max(rangeMin, next);
+    if (credibleMax !== null) next = Math.min(credibleMax, next);
+    if (asOfSec !== null && next === asOfSec) return;
+    onSetAsOf(new Date(next * 1000).toISOString().replace('.000Z', 'Z'));
+  };
+
   const stepTo = (deltaSec: number) => {
+    clearDebounce();
+    setDragSec(null);
     const base = asOfSec ?? credibleMax;
     if (base === null) return;
     let next = base + deltaSec;
@@ -168,6 +207,8 @@ export function GlobalReplayBar({
   };
 
   const enterReplay = () => {
+    clearDebounce();
+    setDragSec(null);
     const anchorEnd = credibleMax ?? lastCloseSec;
     if (anchorEnd === null) return;
     const minVal = rangeMin ?? anchorEnd;
@@ -179,7 +220,7 @@ export function GlobalReplayBar({
   let modeBadge: { text: string; cls: string };
   if (isReplay) {
     modeBadge = {
-      text: `统一因果回放 ${asOfSec !== null ? formatEtTime(asOfSec, true) : ''}`,
+      text: `统一因果回放 ${displaySec !== null ? formatEtTime(displaySec, true) : ''}`,
       cls: 'warn',
     };
   } else if (dataSource === 'mock') {
@@ -201,7 +242,7 @@ export function GlobalReplayBar({
 
   return (
     <div className="pd-replay-bar" data-testid="global-replay-bar">
-      <div className="pd-group">
+      <div className="pd-group pd-replay-controls">
         <span className={`pd-pill ${modeBadge.cls}`} data-testid="replay-mode-badge">
           {modeBadge.text}
         </span>
@@ -217,7 +258,7 @@ export function GlobalReplayBar({
             统一因果回放
           </button>
         ) : (
-          <div className="pd-group">
+          <div className="pd-group pd-replay-scrub">
             <button
               type="button"
               className="pd-btn"
@@ -236,7 +277,7 @@ export function GlobalReplayBar({
             >
               -1m
             </button>
-            {rangeMin !== null && credibleMax !== null && asOfSec !== null && credibleMax > rangeMin && (
+            {rangeMin !== null && credibleMax !== null && displaySec !== null && credibleMax > rangeMin && (
               <input
                 type="range"
                 className="pd-replay-slider"
@@ -244,11 +285,44 @@ export function GlobalReplayBar({
                 min={rangeMin}
                 max={credibleMax}
                 step={60}
-                value={Math.max(rangeMin, Math.min(credibleMax, asOfSec))}
+                value={Math.max(rangeMin, Math.min(credibleMax, displaySec))}
                 onChange={(e) => {
                   const raw = Number(e.target.value);
                   const clamped = Math.max(rangeMin, Math.min(credibleMax, raw));
-                  onSetAsOf(new Date(clamped * 1000).toISOString().replace('.000Z', 'Z'));
+                  setDragSec(clamped);
+                  clearDebounce();
+                  debounceTimerRef.current = window.setTimeout(() => {
+                    debounceTimerRef.current = null;
+                    commitSec(clamped);
+                  }, 180);
+                }}
+                onPointerUp={() => {
+                  if (dragSec !== null) {
+                    const target = dragSec;
+                    setDragSec(null);
+                    commitSec(target);
+                  }
+                }}
+                onMouseUp={() => {
+                  if (dragSec !== null) {
+                    const target = dragSec;
+                    setDragSec(null);
+                    commitSec(target);
+                  }
+                }}
+                onTouchEnd={() => {
+                  if (dragSec !== null) {
+                    const target = dragSec;
+                    setDragSec(null);
+                    commitSec(target);
+                  }
+                }}
+                onKeyUp={() => {
+                  if (dragSec !== null) {
+                    const target = dragSec;
+                    setDragSec(null);
+                    commitSec(target);
+                  }
                 }}
               />
             )}
@@ -274,7 +348,11 @@ export function GlobalReplayBar({
               type="button"
               className="pd-btn active"
               data-testid="exit-replay-btn"
-              onClick={() => onSetAsOf(null)}
+              onClick={() => {
+                clearDebounce();
+                setDragSec(null);
+                onSetAsOf(null);
+              }}
             >
               切回实时
             </button>

@@ -140,6 +140,16 @@ class HubTests(unittest.TestCase):
         self.assertIsNone(self.hub.build_view("SPX", DAY, "1m", at(9))["gex_live"])
         self.assertEqual(self.hub.build_view("SPX", DAY, "1m", at(69))["gex_live"]["spot_usd"], 6900)
         self.assertEqual(self.hub.build_view("SPX", DAY, "1m", at(70))["gex_live"]["spot_usd"], 6960)
+        # Cache hit on same archive fingerprint; auto-invalidates when a new shard is appended
+        with patch.object(desk.ra.ResearchArchive, "read_latest_records", side_effect=AssertionError("should hit cache")):
+            self.assertEqual(self.hub.build_view("SPX", DAY, "1m", at(70))["gex_live"]["spot_usd"], 6960)
+        with closing(desk.ra.ResearchArchive(self.s.forecast_root)) as archive:
+            archive.append_records([
+                dict(dataset="pulse_gex_live", record_key="gex:120", ticker="SPX", session_date_et=DAY,
+                     event_at_utc=at(120), received_at_utc=at(130), metadata={"received_at_known": True},
+                     payload={"data": dict(ticker="SPX", snapshot_at=at(120), spot_usd=7020)})
+            ])
+        self.assertEqual(self.hub.build_view("SPX", DAY, "1m", at(130))["gex_live"]["spot_usd"], 7020)
 
     def test_cutoff_across_bars_orders_ignition_radar_and_derived_fields(self):
         self.s.bars_1m = [bar(0, 6900), bar(60, 6901), bar(120, 9999)]

@@ -278,14 +278,16 @@ export function SpxForecastPanel({ activeDate = '', asOf = null }: SpxForecastPa
   const normAsOf = normalizeAsOf(asOf);
   const isGlobalReplay = normAsOf !== null;
   const effectiveDate = isGlobalReplay ? activeDate : (manualDate ?? (activeDate || null));
-  const reqKey = `${mode}|${effectiveDate ?? ''}|${normAsOf ?? 'LIVE'}`;
+  const sessionKey = `${mode}|${effectiveDate ?? ''}`;
+  const reqKey = `${sessionKey}|${normAsOf ?? 'LIVE'}`;
 
   const [state, setState] = useState<{
+    sessionKey: string;
     key: string;
     resp: ForecastV2Response | null;
     error: string | null;
     loading: boolean;
-  }>({ key: reqKey, resp: null, error: null, loading: false });
+  }>({ sessionKey, key: reqKey, resp: null, error: null, loading: false });
 
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -312,18 +314,24 @@ export function SpxForecastPanel({ activeDate = '', asOf = null }: SpxForecastPa
     const seq = ++reqSeqRef.current;
 
     if (isGlobalReplay && !effectiveDate) {
-      setState({ key: reqKey, resp: null, error: null, loading: false });
+      setState({ sessionKey, key: reqKey, resp: null, error: null, loading: false });
       return;
     }
 
     const controller = new AbortController();
     abortRef.current = controller;
-    setState({ key: reqKey, resp: null, error: null, loading: true });
+    setState((prev) => ({
+      sessionKey,
+      key: reqKey,
+      resp: prev.sessionKey === sessionKey && !prev.error ? prev.resp : null,
+      error: null,
+      loading: true,
+    }));
 
     getForecastV2({ mode, date: effectiveDate, signal: controller.signal })
       .then((r) => {
         if (reqSeqRef.current !== seq) return;
-        setState({ key: reqKey, resp: r, error: null, loading: false });
+        setState({ sessionKey, key: reqKey, resp: r, error: null, loading: false });
         const frames = (r.day?.frames ?? []).filter((f): f is ForecastV2Frame => f !== null);
         setFrameIdx(Math.max(0, frames.length - 1));
         setFocusIdx(null);
@@ -332,6 +340,7 @@ export function SpxForecastPanel({ activeDate = '', asOf = null }: SpxForecastPa
       .catch((err) => {
         if (isAbortError(err) || reqSeqRef.current !== seq) return;
         setState({
+          sessionKey,
           key: reqKey,
           resp: null,
           error: err instanceof Error ? err.message : String(err),
@@ -342,11 +351,11 @@ export function SpxForecastPanel({ activeDate = '', asOf = null }: SpxForecastPa
     return () => {
       controller.abort();
     };
-  }, [reqKey, mode, effectiveDate, isGlobalReplay]);
+  }, [sessionKey, reqKey, mode, effectiveDate, isGlobalReplay]);
 
-  const resp = state.key === reqKey ? state.resp : null;
-  const error = state.key === reqKey ? state.error : null;
-  const loading = state.key === reqKey ? state.loading : false;
+  const resp = state.sessionKey === sessionKey && !state.error ? state.resp : null;
+  const error = state.sessionKey === sessionKey ? state.error : null;
+  const loading = state.sessionKey === sessionKey ? state.loading : false;
 
   const dates = mode === 'forward' ? (resp?.forward_dates ?? []) : (resp?.replay_dates ?? []);
   const rawDay = resp?.day ?? null;
