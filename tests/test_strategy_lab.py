@@ -12,6 +12,17 @@ import strategy_trials as trials
 
 
 class ResearchTests(unittest.TestCase):
+    def test_peak_min_uses_unrounded_move_and_first_exact_tie(self):
+        first = dict(open=5000, close=5000, high=5001, low=4999)
+        better = dict(first, high=5001.00001, low=4998.99999)
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                grid = {0: first, 60: better, 120: better}
+                self.assertEqual(lab.path(grid, 0, 3, sign),
+                                 dict(bp=0, points=0, mfe_bp=2, mae_bp=-2, peak_min=2))
+                self.assertEqual(lab.path({0: first, 60: first}, 0, 2, sign)["peak_min"], 1)
+                self.assertIsNone(lab.path({0: first, 120: better}, 0, 3, sign))
+
     def test_event(self):
         start,end=lab.session_bounds("2026-11-27")
         self.assertEqual(end.hour,13)

@@ -1,5 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2026-12-28 PST · OPT-0031 已批准，主工作区已修复
+
+- [复验报告](review/opt-0031-2026-12-28.md)。`lab_events.path` 按未舍入价差取首次峰值。65 项相关测试分环境通过，3,320 个历史事件窗口复算一致。无交易规则变动。
+- `work/optimization-release` 仍为 `74bc16f`，状态 APPROVED。若另获发布授权，应以原基线仅应用获批补丁并核对 `release_source`。主工作区包含新增测试与其他开发改动，整体指纹不匹配，不可直接登记部署。
+
 ## 2026-12-27 PST · Pulse Desktop M0–M6 全部完成（含 Tauri 2 原生 macOS `.app` 与 ADR-045）
 
 - **M6 已完成**（未 commit/push，基线 `main@ae3cfd3`，详情见 [M6 交付报告](review/pulse-desktop-m6-antigravity-report.md) 与 `TRADING_SYSTEM_DESIGN.md ADR-045`）：

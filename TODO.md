@@ -116,6 +116,8 @@ TD-015 已结案。TD-004/006/019/023/030 核验明细见本地 `review/td-resea
 
 ## 最近完成与已归档事实
 
+- **2026-12-28 · OPT-0031 本地修复完成**。Codex 已登记 APPROVED，修正 Lab 峰值分钟舍入误判。65 项相关测试通过，3,320 个事件复算一致。独立实例仍为 `74bc16f`。若另获发布授权，按原基线核对单文件补丁与发布指纹。[复验报告](review/opt-0031-2026-12-28.md)。
+
 - **2026-12-26 · TD-015 已完成**。独立实例 `74bc16f` 核对原基线与审批后执行 OPT-0026 retire。任务 RETIRED，原审核文件字节不变，approve 与 retire 均保留，quick_check 正常。数据库内存副本验证 GEX 修复可入队，未向实际队列新增任务。
 - **2026-12-26 · TD-030 已完成**。每日 GEX A–E 与 Lab 分版本，保留总计与 unknown。截至 12/24 前向 A 组 18 笔中 16 笔无版本、2 笔 1.1，1.2 暂无合格样本。混合版本核账见 `tests/test_s_tier_review.py`、ADR-044。
 - **2026-12-27 · Pulse Desktop M4 已关闭（`CLOSED`）**。完成 R1–R5 最终整改（波动率仅认本地接收时间白名单、GEX LIVE 缓存失效与时间戳对齐、画线防抖/失败隔离/重试/回滚、Forecast 同日及 `issued` 校验、GlobalReplayBar 可信上界）。隔离六组 Python **`94/94 OK`**、8 阶段真实 v2 HTTP 浏览器 E2E 与双壳 Mock 回归全绿（0 外网/0 出站 REST/0 旧 `/api/volatility`/0 HTTP `400`），冻结模块未改。详见本地 `review/pulse-desktop-m4-antigravity-closure.md`。

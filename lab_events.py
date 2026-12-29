@@ -52,9 +52,10 @@ def path(grid, start, minutes, sign):
     fav, adv = ("high", "low") if sign == 1 else ("low", "high")
     def bp(x):
         return round(sign * (x / price - 1) * 10000, 4)
-    gains = [bp(b[fav]) for b in bars]
+    gains = [sign * (b[fav] - price) for b in bars]
+    peak = gains.index(max(gains))
     return dict(bp=bp(bars[-1]["close"]), points=round(sign*(bars[-1]["close"]-price), 4),
-                mfe_bp=max(gains), mae_bp=min(bp(b[adv]) for b in bars), peak_min=gains.index(max(gains))+1)
+                mfe_bp=bp(bars[peak][fav]), mae_bp=min(bp(b[adv]) for b in bars), peak_min=peak+1)
 
 
 def measure(event, grid, cutoff):
