@@ -4,6 +4,7 @@ import { getRadarHistory, isMockRequested } from '../api/client';
 import { pulseStreamManager } from '../api/stream';
 import { CoreChartPane, type CoreChartHandle } from '../charts/CoreChartPane';
 import { GexPriceRail, type GexRailRow } from '../components/gex/GexPriceRail';
+import { TacticalHudOverlay } from '../components/TacticalHudOverlay';
 import { useDrawingController, type ActiveTool, type FailedDrawingOp } from '../hooks/useDrawingController';
 import {
   getDrawingPoints,
@@ -519,6 +520,8 @@ export function ChartWorkspacePane({
     { key: 'showMagnet', label: 'GEX线' },
     { key: 'showRadar', label: 'Radar' },
     { key: 'showIct', label: 'ICT' },
+    { key: 'showAmtBoxes', label: '箱体' },
+    { key: 'showHud', label: 'HUD' },
     { key: 'showIgnition', label: 'V2点火' },
     { key: 'showPulseMarkers', label: '原始Pulse' },
     { key: 'showFlowPane', label: 'Flow' },
@@ -866,6 +869,11 @@ export function ChartWorkspacePane({
             onPlotPointerDown={handlePlotPointerDown}
             onPlotPointerMove={handlePlotPointerMove}
             onPlotPointerUp={handlePlotPointerUp}
+          />
+          <TacticalHudOverlay
+            data={pane.data}
+            visible={pane.overlayOpts.showHud && pane.tf !== '1d'}
+            defaultCollapsed={compactHeader}
           />
         </div>
 

@@ -46,6 +46,7 @@ export interface VwapSeriesPoint {
 
 export interface VwapPayload {
   label?: string;
+  anchor?: string;
   series?: VwapSeriesPoint[];
 }
 
@@ -61,8 +62,40 @@ export interface IctFvg {
   end_time: number;
   top: number;
   bottom: number;
+  ce_level?: number;
   kind: 'BULL_FVG' | 'BEAR_FVG' | string;
+  is_first_p_fvg?: boolean;
   mitigated?: boolean;
+  inverted?: boolean;
+  inverted_kind?: string | null;
+  fill_pct?: number;
+}
+
+export interface IctAmtBox {
+  start_time: number;
+  end_time: number;
+  vah: number;
+  val: number;
+  poc: number;
+  status: 'ACTIVE' | 'BREAK_BULL' | 'BREAK_BEAR' | string;
+  break_time?: number | null;
+  break_price?: number | null;
+  reclaimed?: boolean;
+  reclaim_time?: number | null;
+  judas_hi?: { time: number; price: number } | null;
+  judas_lo?: { time: number; price: number } | null;
+  tf?: string;
+}
+
+export interface IctCisd {
+  tf: 'M5' | 'M15' | string;
+  direction: 'BULL' | 'BEAR' | string;
+  orig_time: number;
+  break_time: number;
+  end_time: number;
+  price: number;
+  extreme_price: number;
+  invalidated?: boolean;
 }
 
 export interface IctSweep {
@@ -78,7 +111,101 @@ export interface IctPayload {
   gap_mid?: number | null;
   sessions?: IctSession[];
   fvgs?: IctFvg[];
+  first_p_fvg?: IctFvg | null;
   sweeps?: IctSweep[];
+  amt_boxes?: IctAmtBox[];
+  cisds?: IctCisd[];
+}
+
+export interface QtContext {
+  time?: number;
+  daily_q?: number;
+  m90_q?: number;
+  micro_q?: number;
+  nano_q?: number;
+  qt_seq?: string;
+  qt_full_code?: string;
+  is_369?: boolean;
+  is_na369?: boolean;
+  r13_verdict?: 'TRAP_WASH' | 'GOLD_S' | 'LATE_N4_CAUTION' | 'NEUTRAL_A' | string;
+  r13_label?: string;
+  next_inflection_min?: number;
+  next_inflection_label?: string;
+  t90_open?: number | null;
+  ny_lunch_chop?: boolean;
+  q4_climax_lock_dir?: string | null;
+}
+
+export interface DualSweepEvent {
+  time: number;
+  pool?: string;
+  side?: string;
+  kind: string;
+  direction: 'BULL' | 'BEAR' | string;
+  solo_sweeper?: string | null;
+  sibling_solo_high_trap?: boolean;
+  orh_shield_suppressed?: boolean;
+  label?: string;
+}
+
+export interface DualSweepPayload {
+  pools?: Record<string, unknown>;
+  events?: DualSweepEvent[];
+  latest?: DualSweepEvent | null;
+}
+
+export interface CrossIndexSmtPayload {
+  latest?: {
+    smt_bull?: boolean;
+    smt_bear?: boolean;
+    bull_cisd_status?: string;
+    bear_cisd_status?: string;
+  } | null;
+  events?: Array<{ time: number; kind: string; primary_swept?: boolean }>;
+}
+
+export interface Sh2Event {
+  time: number;
+  direction: 'BULL' | 'BEAR' | string;
+  kind: string;
+  wall: number;
+  price: number;
+  dt_min: number;
+  label: string;
+}
+
+export interface RthRegimePayload {
+  time?: number;
+  open_930?: number | null;
+  or15_high?: number | null;
+  or15_low?: number | null;
+  or15_complete?: boolean;
+  anc945?: number | null;
+  vwap_now?: number | null;
+  above_vwap?: boolean | null;
+  orh_broken_before_1030?: boolean;
+  orh_shield_active?: boolean;
+  im_use?: number | null;
+  im_source?: string;
+  pdh?: number | null;
+  pdl?: number | null;
+  pre_ny_high?: number | null;
+  pre_ny_low?: number | null;
+  up_wall_name?: string | null;
+  up_wall_price?: number | null;
+  up_wall_dist?: number | null;
+  up_wall_ratio?: number | null;
+  cliff_zone_up?: 'BLOCK' | 'SCALP_15M' | 'SWING_60M' | 'UNKNOWN' | string;
+  dn_wall_name?: string | null;
+  dn_wall_price?: number | null;
+  dn_wall_dist?: number | null;
+  dn_wall_ratio?: number | null;
+  cliff_zone_dn?: 'BLOCK' | 'SCALP_15M' | 'SWING_60M' | 'UNKNOWN' | string;
+  sh2_sig?: number;
+  is_op15_lock?: boolean;
+  is_late_lock_1430?: boolean;
+  ny_lunch_chop?: boolean;
+  regime_badge?: string;
 }
 
 export interface IntradayRefs {
@@ -289,6 +416,11 @@ export interface PulseViewResponse {
   vwap?: VwapPayload;
   ict?: IctPayload;
   intraday_refs?: IntradayRefs;
+  qt_context?: QtContext | null;
+  cross_index_smt?: CrossIndexSmtPayload | null;
+  dual_sweep?: DualSweepPayload | null;
+  rth_regime?: RthRegimePayload | null;
+  sh2_events?: Sh2Event[];
   pulse?: Record<string, unknown>;
   ignitions?: IgnitionEvent[] | null;
   pulse_markers?: Array<{
@@ -465,6 +597,8 @@ export interface OverlayOptions {
   showFlowPane: boolean;
   showMicroPane: boolean;
   showIct: boolean;
+  showAmtBoxes: boolean;
+  showHud: boolean;
   showRadar: boolean;
   showText: boolean;
   showIgnition: boolean;

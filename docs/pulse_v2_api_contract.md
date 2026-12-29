@@ -108,6 +108,12 @@
 - 当传入 `as_of`（统一因果回放模式）时：
   - `bars`、`flow_cum_1m`、`ignitions`、`radar`、`gex` 全部按同一 `as_of` 因果截断；
   - 缺失面板必须返回 `status: "MISSING"` 与 `null`/空数组，禁止用最新值回填历史。
+- **可选只读结构字段（向后兼容扩展）**：
+  - `vwap.anchor`: `"RTH_0930" | "PREMARKET_ONLY" | "ALL_BARS" | "NONE"`（SPX 仍仅用 `FLOW_VWAP`/`TWAP`，绝不借用 SPY 成交量）。
+  - `ict.fvgs[].fill_pct`: 实体回补比例 `[0.0, 1.0]`；`ict.amt_boxes[]`: 因果 5m AMT 紧凑价值箱体（`vah`/`val`/`poc`/`judas_hi`/`judas_lo`/`status`/`reclaimed`）；`ict.cisds[]`: 已完成 `M5`/`M15` 渐进 CISD 线段（已失效极值自动剔除）。
+  - `qt_context`: 在原有 3 层 QT 基础上新增 `nano_q` (`1..4`, `5.625m`)、`is_na369`、`qt_full_code`、`r13_verdict` (`TRAP_WASH | GOLD_S | LATE_N4_CAUTION | NEUTRAL_A`)、`r13_label`、`next_inflection_min`、`next_inflection_label`。
+  - `dual_sweep.events[]`: 新增 `sibling_solo_high_trap`（QQQ 独扫高点慎空）、`orh_shield_suppressed`、`label`。
+  - `rth_regime`: `open_930`/`or15_high`/`or15_low`/`or15_complete`/`anc945`/`orh_shield_active`/`im_use`/`im_source`/`up_wall_*`/`dn_wall_*`/`cliff_zone_up`/`cliff_zone_dn`/`is_op15_lock`/`is_late_lock_1430`/`regime_badge`；`sh2_events[]`: 反相节拍浅回踩二破事件。
 
 ---
 

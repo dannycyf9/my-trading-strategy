@@ -46,6 +46,7 @@ from desk_overlays import (
     compute_intraday_refs,
     compute_qt_and_climax_state,
     compute_resonance_signals,
+    compute_rth_regime_state,
     compute_vwap_bands,
     format_heatmap_grid,
 )
@@ -4051,7 +4052,18 @@ class PulseDeskService:
             bars_15m = aggregate_candles(bars_1m, 900)
             bars_1d = list(self.bars_1d[-120:])
             flow_1m = list(self.flow_bars_1m[-500:])
-            vwap = compute_vwap_bands(bars_1m, flow_1m, is_index=is_spx)
+            vwap = compute_vwap_bands(
+                bars_1m, flow_1m, is_index=is_spx, session_date_et=self.session_date_et, rth_only=True
+            )
+            rth_regime_pack = compute_rth_regime_state(
+                bars_1m,
+                vwap_series=vwap.get("series"),
+                bars_1d=bars_1d,
+                gex_live=self.gex_live,
+                session_date_et=self.session_date_et,
+                is_index=is_spx,
+                is_nq_like=(tk in ("QQQ", "NDX", "NQ")),
+            )
             ict = compute_ict_overlays(bars_1m, prev_close=self.prev_close, session_date_et=self.session_date_et)
             intraday_refs = compute_intraday_refs(bars_1m, session_date_et=self.session_date_et)
             gex_diag = compute_gex_diagnostics(self.gex_live, self.spot)
@@ -4096,7 +4108,15 @@ class PulseDeskService:
             }
             pulse_markers = list(self.tracker.markers)
             sib_bars = self._fresh_sibling_locked(now_dt) if is_spx else []
-            cross_smt = compute_cross_index_smt(bars_1m, sib_bars) if (is_spx and sib_bars) else {"events": [], "latest": None, "dual_sweep": {"pools": {}, "events": [], "latest": None}}
+            cross_smt = (
+                compute_cross_index_smt(
+                    bars_1m,
+                    sib_bars,
+                    rth_regime_by_time=rth_regime_pack.get("by_time"),
+                )
+                if (is_spx and sib_bars)
+                else {"events": [], "latest": None, "dual_sweep": {"pools": {}, "events": [], "latest": None}}
+            )
             qt_state = compute_qt_and_climax_state(bars_1m)
             resonance_signals = compute_resonance_signals(
                 bars_1m,
@@ -4161,6 +4181,8 @@ class PulseDeskService:
                     "latest": (cross_smt.get("dual_sweep") or {}).get("latest"),
                 },
                 "qt_context": qt_state.get("latest"),
+                "rth_regime": rth_regime_pack.get("latest"),
+                "sh2_events": rth_regime_pack.get("sh2_events") or [],
                 "pulse": dict(self.latest_pulse),
                 "ignitions": (list(self._ignition_for_day().events)
                               if self.enable_ignition and is_spx and self.mode == "LIVE"

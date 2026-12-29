@@ -487,3 +487,13 @@ $$E = p \cdot \overline{W} - (1 - p) \cdot \overline{L} > 0$$
 - 合流结束在采样锁下发出单次请求，写线程取走区间时同时复位，独立于显式 flush 和停机。关停与入队共用接收锁，终止标记排在已接收数据之后，空闲刷盘时也须检查排队尾批。
 - 按 12/28 最高约 13.35 万条的停写压力场景，Pulse 普通 FIFO 上限由 32,768 提至 163,840，沿用持仓和控制预留，其他引擎不变。积压会占用更多内存，超限仍记缺口。保留版本、落盘、校验、采样及回放规则。批写达到 5 秒时输出慢写统计。
 - 本机三组模拟停写零丢弃。不能恢复旧行情，亦不代表完整交易日已通过。下一完整日核查归档缺口、心跳、保护边界、峰值内存与慢写。不改变交易、风险、订阅或审批。
+
+### 2026-12-28 PST · ADR-047 · ICT-AIO v23.11 共享因果结构内核、Pulse Desktop v2 战术面板与零联网离线评估（TD-026）
+
+- **背景**　Junkman 发布的 `ICT-AIO v23.11`（TradingView `indicator()` 主图指标脚本）在现有 `0aab54e` 基础上新增 `09:30 RTH VWAP`、`09:45` 双锚铁壁、`10:30 ORH 护盾`、`imUse` 波幅墙距悬崖、反相节拍浅回踩二破、`Nano Q (N1–N4)` 与 `R13` 评级、非对称 `NQ/QQQ 独扫高点慎空` 及 AMT 紧凑价值箱体。脚本内声称的胜率/PF 均属未核实 ES/NQ 期货外部口径，不得未经验证直上期权引擎。
+- **架构与边界决策（保持所有线上策略/风控/账本完全冻结）**：
+  1. **只读共享因果内核 (`desk_overlays.py`)**：严格纯标准库、前缀因果不变、零外部 REST、缺失返回 `None`。SPX 绝不借用 SPY 成交量（仍用 `FLOW_VWAP`/`TWAP`，仅补 `09:30 ET` RTH 重置）。新增 `compute_rth_regime_state()`（融合 GEX Call/Put Wall 与 `PDH`/`PDL`/`Pre-NY` 计算 Range Cliff），向后兼容扩展 `compute_qt_and_climax_state()`、`compute_dual_index_opening_sweep()` 与 `compute_ict_overlays()`（FVG `fill_pct`、5m AMT 价值箱体、已完成 `M5`/`M15` 渐进 `CISD`）。
+  2. **剔除项（不照搬）**：`15:50–15:58 MOC` 快打（0DTE 点差与强平/禁尾盘彩票红线）、现货 `Auto RR` 盈亏框（期权非线性定价不适用现货 R 倍数）、四指数/隔夜 CME 拉取（控配额 `TD-007`）、右侧高周期 PO3 迷你 K 线簇（防挤压 `GexPriceRail` `0.00px` 对齐区）。
+  3. **Pulse Desktop v2 只读透传与主图/HUD**：`pulse_view_hub.py` 与 `spx_pulse_desk.py` 向后兼容透传 `rth_regime`、`sh2_events` 及增强后的 `ict`/`qt_context`/`dual_sweep`；升级 `IctOverlayPrimitive`（Canvas2D 绘制分层 `09:30 1st FVG`/`iFVG`/CE/百分比、AMT 箱体/Judas/突破回收、多周期 CISD）与 `CoreChartPane`（`OR15 H` 护盾线、跨指扫池/二破标记）；新增左下角可折叠 6 行只读 `TacticalHudOverlay`（桌面默认展开、手机默认折叠）。
+  4. **零联网离线因果评估基线 (`ict_v23_eval.py`)**：只读读取 4 本影子账本（`239/239` 笔 1m 完成 K 线覆盖、`159/239` 笔已完成 GEX 快照覆盖），严格按 `bar_time + 60 <= opened_at_utc` 截断并统一 `$0.65/腿·边` 与 `$10/张` 双边压力滑点。首轮诊断结果（本地 `review/ict-v23-offline-eval-2026-12-28.md`）显示各因子在买/卖方引擎间存在显著异质性且样本均不足 `90` 日（`DIAGNOSTIC_ONLY <= 15/90d`）：**已验证改善 = 0**，暂不改动 `spx_vertical.py` / `flow_strategy.py` / `gex_buyer_strategy.py` / `pulse_t3_paper.py`。
+- **后续门槛**　待 `TD-016` / `TD-017` P0 复验与 `TD-019` 试验登记闭环后，方可针对 `F2_RANGE_CLIFF_WALL`（`gex_buyer` / `flow`）或 `F1_ANCHOR_ORH_SHIELD`（`pulse_t3` / `gex_buyer` / `flow`）等单一引擎因子立项独立小版本与正式 `strategy_eval_gate.py` 样本外验证。

@@ -668,3 +668,18 @@ python3 -B -m unittest tests.test_optimization tests.test_strategy_lab tests.tes
 4. 冻结后固定 90 个交易日，三段各 30 日。候选和可核实样本外各至少 60 个有效交易日，每段至少 10 日。原账对账后统一双边手续费，单引擎按 $5,000 上限、$1,000 储备跨日结转。完整 G0–G9、配对增量、压力、回撤、尾部及同日匹配随机对照均通过后才待审。历史试验登记不完整时继续阻断。不得把方向统计、工程验收或一次历史回放当成盈利证明。
 5. 对话示例为「复核 OPT-0001，批准该版本用于本地影子研究」。由操作员比对详情页与代码后，使用 `optimization_loop.py --control approve --task OPT-0001 --token <审批指纹>` 登记决定，拒绝用 `reject`。指纹只绑定证据，不代表授权。批准生成本机 `state/optimization/OPT-0001/review.json`。上线前另行审批变更范围，验证干净副本、完整测试、敏感信息、持仓和回滚预演。合并、推送、切换、重启均不随批准自动执行。
 6. `deployed` 与 `rollback` 仅在人工实际完成相应操作后登记，使用同一编号和指纹。要求盘后、无未结持仓、干净源版本（仅 `flow_book` 中带合法 `closed_at` 与非空 `exit_reason` 的 `F1_SHADOW EXPIRED_NO_QUOTE` 终态放行，其余非 `CLOSED` 一律阻断）。工程发布必须与获批源文件指纹相同，策略发布提交说明须含 `OPT-编号 审批指纹`，另需独立核对实际实现。对因基线升级已过期的 `APPROVED` 审批单，使用 `optimization_loop.py --control retire --task OPT-XXXX --token <审批指纹>` 保留原审批记录并置为 `RETIRED`（不伪造部署）。发现数据污染、重复执行或权限异常先暂停研究并保持旧仓退出监控，经授权恢复基线、复测后登记回滚。
+
+## ICT-AIO v23.11 因果结构内核、离线评估与 Pulse Desktop v2 战术面板
+
+- **共享因果内核 (`desk_overlays.py`)**：
+  - `compute_vwap_bands(..., session_date_et=..., rth_only=True)`：在当日 `09:30 ET` 重置累计（SPX 仍严格使用 `FLOW_VWAP`/`TWAP`，绝不借用 SPY 成交量）。
+  - `compute_rth_regime_state(...)`：严格因果输出 `OR15`、`09:45` 双锚态（`anc945`）、`10:30 ORH 护盾`、预期日波幅 `im_use`、融合 GEX Call/Put Wall 的墙距悬崖（`cliff_zone_up`/`dn`: `BLOCK` / `SCALP_15M` / `SWING_60M`）、反相节拍浅回踩二破（`sh2_events`）与时段门禁徽标。
+  - `compute_qt_and_climax_state(...)`：扩展第 4 层 Nano Q（`5.625m` `N1–N4`）、`R13` 节拍评级（`TRAP_WASH` / `GOLD_S` / `LATE_N4_CAUTION` / `NEUTRAL_A`）与变盘倒计时。
+  - `compute_dual_index_opening_sweep(...)`：新增非对称 `sibling_solo_high_trap`（QQQ 独扫高点慎空）与 `orh_shield_suppressed` 联动字段。
+  - `compute_ict_overlays(...)`：FVG 新增实时实体回补率 `fill_pct`，并增加已完成 `5m` AMT 紧凑价值箱体（`amt_boxes`：`[VAL..VAH]` / `POC` / `Judas` / 突破与假破回收）及已完成 `M5`/`M15` 渐进 `CISD` 线段（`cisds`）。
+- **Pulse Desktop v2 可视化 (`pulse-desktop/`)**：主图原生 Canvas2D `IctOverlayPrimitive` 渲染分层 `09:30 1st FVG` / `iFVG` / CE 中轴 / 填充度 `%`、AMT 箱体、多周期 `CISD`；`CoreChartPane` 叠加 `09:30 O` / `OR15 H (护盾)` / `OR15 L` 与跨指扫池 / 二破标记；新增左下角可折叠 **6 行只读战术面板 `TacticalHudOverlay`**（桌面默认展开、手机默认折叠，`箱体` 与 `HUD` 均可独立开关）。
+- **零联网离线评估 (`ict_v23_eval.py`)**：只读读取 4 本影子账本（`?mode=ro`），仅切片 `bar_time + 60 <= opened_at_utc` 的已完成 1m K 线与已完成 GEX 快照，按 `engine × strategy_version` 隔离评估 5 个单因子（标准费 `$0.65/腿·边` + `$10/张` 双边压力滑点）。**不会修改任何策略决策或生产账本**：
+  ```sh
+  python3 -B ict_v23_eval.py --output review/ict-v23-offline-eval-2026-12-28.md
+  python3 -B -m unittest tests/test_desk_overlays.py tests/test_ict_v23_eval.py tests/test_pulse_view_hub.py
+  ```

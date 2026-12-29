@@ -505,6 +505,33 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
             size: 1,
           });
         }
+        for (const ds of data.dual_sweep?.events ?? []) {
+          const isBull = ds.direction === 'BULL';
+          const col = ds.sibling_solo_high_trap
+            ? '#f59e0b'
+            : ds.kind === 'DUAL_SWEEP_CONT'
+              ? '#0284c7'
+              : '#dc2626';
+          nextMarkers.push({
+            time: (ds.time - (ds.time % markerStep)) as Time,
+            position: isBull ? 'belowBar' : 'aboveBar',
+            color: col,
+            shape: ds.kind === 'DUAL_SWEEP_CONT' ? 'square' : 'circle',
+            text: overlayOpts.showText ? (ds.label ?? (isBull ? '双扫▲' : '双扫▼')) : '',
+            size: 1,
+          });
+        }
+        for (const sh of data.sh2_events ?? []) {
+          const isBull = sh.direction === 'BULL';
+          nextMarkers.push({
+            time: (sh.time - (sh.time % markerStep)) as Time,
+            position: isBull ? 'belowBar' : 'aboveBar',
+            color: isBull ? '#22c55e' : '#ef4444',
+            shape: isBull ? 'arrowUp' : 'arrowDown',
+            text: overlayOpts.showText ? sh.label : '',
+            size: 1,
+          });
+        }
       }
       nextMarkers.sort((a, b) => Number(a.time) - Number(b.time));
     }
@@ -537,6 +564,19 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
         addLine(refs?.or30_high, 'OR30 H', '#2dd4bf', 1, LineStyle.Solid);
         addLine(refs?.or30_low, 'OR30 L', '#fb7185', 1, LineStyle.Solid);
         addLine(refs?.or30_mid, 'OR30 Mid', '#94a3b8', 1, LineStyle.Dotted);
+      }
+      if ((overlayOpts.showOr30 || overlayOpts.showIct) && data.rth_regime) {
+        const reg = data.rth_regime;
+        addLine(reg.open_930, '09:30 O', '#d97706', 1, LineStyle.Dotted);
+        const shielded = Boolean(reg.orh_shield_active);
+        addLine(
+          reg.or15_high,
+          shielded ? 'OR15 H (护盾)' : 'OR15 H',
+          shielded ? '#10b981' : '#38bdf8',
+          shielded ? 2 : 1,
+          shielded ? LineStyle.Solid : LineStyle.Dotted
+        );
+        addLine(reg.or15_low, 'OR15 L', '#f472b6', 1, LineStyle.Dotted);
       }
     }
 
@@ -635,6 +675,8 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
     });
     ictPrimRef.current?.setState({
       enabled: overlayOpts.showIct,
+      showAmtBoxes: overlayOpts.showAmtBoxes,
+      showText: overlayOpts.showText,
       tf,
       ict: data?.ict ?? null,
     });

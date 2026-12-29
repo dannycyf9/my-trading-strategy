@@ -53,6 +53,8 @@ export const DEFAULT_OVERLAY_OPTIONS: OverlayOptions = {
   showFlowPane: true,
   showMicroPane: false,
   showIct: true,
+  showAmtBoxes: true,
+  showHud: true,
   showRadar: true,
   showText: true,
   showIgnition: true,

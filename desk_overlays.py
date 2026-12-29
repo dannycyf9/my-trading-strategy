@@ -582,24 +582,43 @@ def compute_vwap_bands(
     flow_bars_1m: list[dict[str, Any]] | None = None,
     *,
     is_index: bool = False,
+    session_date_et: str | None = None,
+    rth_only: bool = True,
 ) -> dict[str, Any]:
-    """Compute strictly causal intraday VWAP & ±1σ bands.
+    """Compute strictly causal intraday VWAP & ±1σ/±2σ bands.
 
     - Equities/ETFs with volume: exact volume-weighted VWAP (`VOLUME_VWAP`).
     - Cash index (SPX without volume): weights by option premium flow (`FLOW_VWAP`)
       if matching flow bars exist, otherwise equal-weight (`TWAP`).
+    - When `rth_only=True`, resets accumulation at `09:30:00 ET` of the session date
+      (falling back to all input bars only if no bar is >= 09:30 ET).
     """
     if not bars_1m:
-        return {"basis": "NONE", "label": "无K线", "series": []}
+        return {"basis": "NONE", "label": "无K线", "anchor": "NONE", "series": []}
 
     ordered = sorted(bars_1m, key=lambda x: int(x["time"]))
-    has_vol = (not is_index) and any((b.get("volume") or 0.0) > 0 for b in ordered)
+    anchor = "ALL_BARS"
+    calc_bars = ordered
+    if rth_only:
+        sess = session_date_et or datetime.fromtimestamp(int(ordered[-1]["time"]), tz=timezone.utc).astimezone(ET).date().isoformat()
+        try:
+            rth_start = int(datetime.fromisoformat(f"{sess}T09:30:00").replace(tzinfo=ET).astimezone(timezone.utc).timestamp())
+            rth_bars = [b for b in ordered if int(b["time"]) >= rth_start]
+            if rth_bars:
+                calc_bars = rth_bars
+                anchor = "RTH_0930"
+            else:
+                anchor = "PREMARKET_ONLY"
+        except ValueError:
+            anchor = "ALL_BARS"
+
+    has_vol = (not is_index) and any((b.get("volume") or 0.0) > 0 for b in calc_bars)
     flow_by_t = {
         int(fb["time"]): max(0.0, float(fb.get("call_premium_usd") or 0.0) + float(fb.get("put_premium_usd") or 0.0))
         for fb in (flow_bars_1m or [])
         if fb.get("time") is not None
     }
-    has_flow_weights = (not has_vol) and any(flow_by_t.get(int(b["time"]), 0.0) > 0 for b in ordered)
+    has_flow_weights = (not has_vol) and any(flow_by_t.get(int(b["time"]), 0.0) > 0 for b in calc_bars)
 
     if has_vol:
         basis = "VOLUME_VWAP"
@@ -616,7 +635,7 @@ def compute_vwap_bands(
     cum_wp2 = 0.0
     series: list[dict[str, Any]] = []
 
-    for b in ordered:
+    for b in calc_bars:
         t = int(b["time"])
         tp = (float(b["high"]) + float(b["low"]) + float(b["close"])) / 3.0
         if has_vol:
@@ -646,7 +665,278 @@ def compute_vwap_bands(
             "lower2": round(vwap - 2.0 * sd, 4),
         })
 
-    return {"basis": basis, "label": label, "series": series}
+    return {"basis": basis, "label": label, "anchor": anchor, "series": series}
+
+
+def _compute_amt_value_boxes(bars_5m: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strictly causal AMT compact horizontal value-area boxes ([VAL..VAH], POC, Judas wicks, break/reclaim)."""
+    n = len(bars_5m)
+    if n < 7:
+        return []
+
+    atr5: list[float] = []
+    for i, b in enumerate(bars_5m):
+        h, lo = float(b["high"]), float(b["low"])
+        prev_c = float(bars_5m[i - 1]["close"]) if i > 0 else float(b["close"])
+        tr = (h - lo) if i == 0 else max(h - lo, abs(h - prev_c), abs(lo - prev_c))
+        atr5.append(tr if i == 0 else (atr5[-1] * 13.0 + tr) / 14.0)
+
+    boxes: list[dict[str, Any]] = []
+    active_box: dict[str, Any] | None = None
+    last_done_idx = -2
+
+    for i, b in enumerate(bars_5m):
+        o, h, lo, c = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
+        t = int(b["time"])
+        a5 = max(1e-4, atr5[i])
+        prev_c = float(bars_5m[i - 1]["close"]) if i > 0 else o
+
+        # Check recent broken boxes for 4-bar failed-breakout reclaim
+        for bx in boxes:
+            if bx["status"] in ("BREAK_BULL", "BREAK_BEAR") and not bx.get("reclaimed"):
+                b_idx = bx["_break_idx"]
+                if i > b_idx and i - b_idx <= 4:
+                    box_h = max(1e-4, bx["vah"] - bx["val"])
+                    if bx["status"] == "BREAK_BULL":
+                        if h > bx["_ext_p"]:
+                            bx["_ext_p"] = h
+                            bx["_ext_t"] = t
+                        if (bx["_ext_p"] - bx["vah"]) < box_h * 2.2 and (bx["vah"] - c) > max(a5 * 0.08, box_h * 0.10):
+                            bx["judas_hi"] = {"time": bx["_ext_t"], "price": round(bx["_ext_p"], 4)}
+                            bx["reclaimed"] = True
+                            bx["reclaim_time"] = t
+                            bx["status"] = "ACTIVE"
+                            bx["end_time"] = t
+                            active_box = bx
+                            break
+                    else:
+                        if lo < bx["_ext_p"]:
+                            bx["_ext_p"] = lo
+                            bx["_ext_t"] = t
+                        if (bx["val"] - bx["_ext_p"]) < box_h * 2.2 and (c - bx["val"]) > max(a5 * 0.08, box_h * 0.10):
+                            bx["judas_lo"] = {"time": bx["_ext_t"], "price": round(bx["_ext_p"], 4)}
+                            bx["reclaimed"] = True
+                            bx["reclaim_time"] = t
+                            bx["status"] = "ACTIVE"
+                            bx["end_time"] = t
+                            active_box = bx
+                            break
+
+        if active_box is not None and i > active_box["_last_idx"]:
+            vah, val = active_box["vah"], active_box["val"]
+            box_h = max(1e-4, vah - val)
+            if (c - vah > a5 * 0.15 and prev_c - vah > 0.0) or (c - vah > max(a5 * 0.40, box_h * 0.28) and (c - o) >= a5 * 0.35):
+                active_box["status"] = "BREAK_BULL"
+                active_box["break_time"] = t
+                active_box["break_price"] = round(h, 4)
+                active_box["end_time"] = t
+                active_box["_break_idx"] = i
+                active_box["_ext_p"] = h
+                active_box["_ext_t"] = t
+                last_done_idx = i
+                active_box = None
+            elif (val - c > a5 * 0.15 and val - prev_c > 0.0) or (val - c > max(a5 * 0.40, box_h * 0.28) and (o - c) >= a5 * 0.35):
+                active_box["status"] = "BREAK_BEAR"
+                active_box["break_time"] = t
+                active_box["break_price"] = round(lo, 4)
+                active_box["end_time"] = t
+                active_box["_break_idx"] = i
+                active_box["_ext_p"] = lo
+                active_box["_ext_t"] = t
+                last_done_idx = i
+                active_box = None
+            else:
+                pk_min = max(a5 * 0.16, box_h * 0.12)
+                if h > vah + pk_min and (active_box["judas_hi"] is None or h >= active_box["judas_hi"]["price"]):
+                    active_box["judas_hi"] = {"time": t, "price": round(h, 4)}
+                if lo < val - pk_min and (active_box["judas_lo"] is None or lo <= active_box["judas_lo"]["price"]):
+                    active_box["judas_lo"] = {"time": t, "price": round(lo, 4)}
+                active_box["end_time"] = t
+                active_box["_last_idx"] = i
+
+        if active_box is None and i >= 6:
+            for win_n in (18, 14, 10, 7):
+                s_idx = i - win_n + 1
+                if s_idx < last_done_idx + 2 or s_idx < 0:
+                    continue
+                seg = bars_5m[s_idx : i + 1]
+                body_his = [max(float(x["open"]), float(x["close"])) for x in seg]
+                body_los = [min(float(x["open"]), float(x["close"])) for x in seg]
+                hi_vals = sorted((float(x["high"]) for x in seg), reverse=True)
+                lo_vals = sorted(float(x["low"]) for x in seg)
+                b_t = max(body_his)
+                b_b = min(body_los)
+                sp = max(b_t - b_b, 1e-4)
+                sec_hi = hi_vals[1] if len(hi_vals) >= 2 else hi_vals[0]
+                sec_lo = lo_vals[1] if len(lo_vals) >= 2 else lo_vals[0]
+                vah = max(b_t, min(sec_hi, b_t + 0.25 * sp))
+                val = min(b_b, max(sec_lo, b_b - 0.25 * sp))
+                bx_h = vah - val
+                if bx_h < a5 * 0.75 or bx_h > a5 * 2.4:
+                    continue
+                half_n = win_n / 2.0
+                s_md = 0.0
+                for k, x in enumerate(seg):
+                    mid_k = 0.5 * (max(float(x["open"]), float(x["close"])) + min(float(x["open"]), float(x["close"])))
+                    s_md += (-0.5 if k < half_n else 0.5) * mid_k
+                if abs(s_md) > 0.32 * bx_h * half_n:
+                    continue
+                if abs(float(seg[-1]["close"]) - float(seg[0]["open"])) > 0.62 * bx_h:
+                    continue
+                # Rotation & midpoint visits
+                u_z = vah - 0.26 * bx_h
+                l_z = val + 0.26 * bx_h
+                z_s = 0
+                alt = 0
+                mid_hits = 0
+                for x in seg:
+                    xh, xl, xo, xc = float(x["high"]), float(x["low"]), float(x["open"]), float(x["close"])
+                    if xh >= u_z and xl > l_z:
+                        ns = 1
+                    elif xl <= l_z and xh < u_z:
+                        ns = -1
+                    elif xh >= u_z and xl <= l_z and (xh - xl) <= 0.78 * bx_h:
+                        ns = 1 if xc >= xo else -1
+                    else:
+                        ns = z_s
+                    if ns != z_s:
+                        alt += 1
+                        z_s = ns
+                    if xh >= val + 0.25 * bx_h and xl <= vah - 0.25 * bx_h:
+                        mid_hits += 1
+                if alt < 3 or mid_hits * 2 < win_n:
+                    continue
+                # Record isolated outlier wick as Judas sweep
+                max_hi_x = max(seg, key=lambda x: float(x["high"]))
+                min_lo_x = min(seg, key=lambda x: float(x["low"]))
+                j_hi = (
+                    {"time": int(max_hi_x["time"]), "price": round(float(max_hi_x["high"]), 4)}
+                    if float(max_hi_x["high"]) > vah + a5 * 0.16
+                    else None
+                )
+                j_lo = (
+                    {"time": int(min_lo_x["time"]), "price": round(float(min_lo_x["low"]), 4)}
+                    if float(min_lo_x["low"]) < val - a5 * 0.16
+                    else None
+                )
+                active_box = {
+                    "start_time": int(seg[0]["time"]),
+                    "end_time": t,
+                    "vah": round(vah, 4),
+                    "val": round(val, 4),
+                    "poc": round(0.5 * (vah + val), 4),
+                    "status": "ACTIVE",
+                    "break_time": None,
+                    "break_price": None,
+                    "reclaimed": False,
+                    "reclaim_time": None,
+                    "judas_hi": j_hi,
+                    "judas_lo": j_lo,
+                    "tf": "M5",
+                    "_last_idx": i,
+                    "_break_idx": -1,
+                    "_ext_p": 0.0,
+                    "_ext_t": t,
+                }
+                boxes.append(active_box)
+                break
+
+    cleaned: list[dict[str, Any]] = []
+    for bx in boxes[-6:]:
+        cleaned.append({k: v for k, v in bx.items() if not k.startswith("_")})
+    return cleaned
+
+
+def _compute_mtf_cisds(bars_1m: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strictly causal progressive M5 / M15 CISD segments with invalidation cleanup."""
+    if len(bars_1m) < 10:
+        return []
+    last_bar_end = int(bars_1m[-1]["time"]) + 60
+    results: list[dict[str, Any]] = []
+
+    for tf_label, step in (("M5", 300), ("M15", 900)):
+        agg = aggregate_candles(bars_1m, step)
+        # Strictly exclude any incomplete forming higher-TF bar
+        done_bars = [b for b in agg if int(b["time"]) + step <= last_bar_end]
+        if len(done_bars) < 3:
+            continue
+
+        bull_run_open: float | None = None
+        bull_run_time: int | None = None
+        bull_run_ext: float | None = None
+        bear_run_open: float | None = None
+        bear_run_time: int | None = None
+        bear_run_ext: float | None = None
+        tf_cisds: list[dict[str, Any]] = []
+
+        for i, b in enumerate(done_bars):
+            bt = int(b["time"])
+            op, hi, lo, cl = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
+
+            # Invalidate prior CISDs strictly if subsequent bar pierces extreme_price
+            for rec in tf_cisds:
+                if rec["invalidated"]:
+                    continue
+                if bt > rec["break_time"]:
+                    if rec["direction"] == "BULL" and lo < rec["extreme_price"]:
+                        rec["invalidated"] = True
+                    elif rec["direction"] == "BEAR" and hi > rec["extreme_price"]:
+                        rec["invalidated"] = True
+                    else:
+                        rec["end_time"] = min(bt, rec["break_time"] + 3 * step)
+
+            # Check bullish CISD (close breaks above start open of prior bearish run)
+            if cl > op and bear_run_open is not None and bear_run_time is not None and cl > bear_run_open:
+                tf_cisds.append({
+                    "tf": tf_label,
+                    "direction": "BULL",
+                    "orig_time": bear_run_time,
+                    "break_time": bt,
+                    "end_time": min(int(bars_1m[-1]["time"]), bt + 3 * step),
+                    "price": round(bear_run_open, 4),
+                    "extreme_price": round(min(lo, bear_run_ext if bear_run_ext is not None else lo), 4),
+                    "invalidated": False,
+                })
+                bear_run_open = None
+                bear_run_time = None
+                bear_run_ext = None
+
+            # Check bearish CISD (close breaks below start open of prior bullish run)
+            if cl < op and bull_run_open is not None and bull_run_time is not None and cl < bull_run_open:
+                tf_cisds.append({
+                    "tf": tf_label,
+                    "direction": "BEAR",
+                    "orig_time": bull_run_time,
+                    "break_time": bt,
+                    "end_time": min(int(bars_1m[-1]["time"]), bt + 3 * step),
+                    "price": round(bull_run_open, 4),
+                    "extreme_price": round(max(hi, bull_run_ext if bull_run_ext is not None else hi), 4),
+                    "invalidated": False,
+                })
+                bull_run_open = None
+                bull_run_time = None
+                bull_run_ext = None
+
+            # Update opposite delivery run anchors
+            if cl < op:
+                if i == 0 or float(done_bars[i - 1]["close"]) >= float(done_bars[i - 1]["open"]):
+                    bear_run_open = op
+                    bear_run_time = bt
+                    bear_run_ext = lo
+                else:
+                    bear_run_ext = lo if bear_run_ext is None else min(bear_run_ext, lo)
+            elif cl > op:
+                if i == 0 or float(done_bars[i - 1]["close"]) <= float(done_bars[i - 1]["open"]):
+                    bull_run_open = op
+                    bull_run_time = bt
+                    bull_run_ext = hi
+                else:
+                    bull_run_ext = hi if bull_run_ext is None else max(bull_run_ext, hi)
+
+        results.extend([r for r in tf_cisds if not r["invalidated"]])
+
+    results.sort(key=lambda r: (r["break_time"], 1 if r["tf"] == "M15" else 0))
+    return results[-8:]
 
 
 def compute_ict_overlays(
@@ -655,7 +945,7 @@ def compute_ict_overlays(
     prev_close: float | None = None,
     session_date_et: str | None = None,
 ) -> dict[str, Any]:
-    """Compute strictly causal ICT levels: IBH/IBL, Gap Mid, FVG + mitigation, BSL/SSL sweeps, Killzones."""
+    """Compute strictly causal ICT levels: IBH/IBL, Gap Mid, FVG + fill_pct/mitigation, BSL/SSL sweeps, AMT boxes, MTF CISDs, Killzones."""
     if not bars_1m:
         return {
             "session_open": None,
@@ -664,7 +954,10 @@ def compute_ict_overlays(
             "ibh": None,
             "ibl": None,
             "fvgs": [],
+            "first_p_fvg": None,
             "sweeps": [],
+            "amt_boxes": [],
+            "cisds": [],
             "sessions": [],
         }
 
@@ -716,6 +1009,7 @@ def compute_ict_overlays(
                 "inverted": False,
                 "inverted_time": None,
                 "inverted_kind": None,
+                "fill_pct": 0.0,
                 "_created_idx": i,
             })
         elif float(b2["high"]) < float(b0["low"]) and (float(b0["low"]) - float(b2["high"])) >= min_gap:
@@ -737,43 +1031,57 @@ def compute_ict_overlays(
                 "inverted": False,
                 "inverted_time": None,
                 "inverted_kind": None,
+                "fill_pct": 0.0,
                 "_created_idx": i,
             })
 
-    # Causal mitigation & IFVG inversion pass strictly after FVG creation bar
+    # Causal mitigation, fill_pct & IFVG inversion pass strictly after FVG creation bar
     for fvg in fvgs:
         c_idx = fvg.pop("_created_idx")
-        mid_lvl = 0.5 * (fvg["top"] + fvg["bottom"])
+        f_top, f_bot = float(fvg["top"]), float(fvg["bottom"])
+        f_span = max(1e-6, f_top - f_bot)
+        mid_lvl = 0.5 * (f_top + f_bot)
+        max_fill = 0.0
         for j in range(c_idx + 1, len(ordered)):
             bj = ordered[j]
             bt = int(bj["time"])
+            b_open = float(bj["open"])
             b_close = float(bj["close"])
+            body_lo = min(b_open, b_close)
+            body_hi = max(b_open, b_close)
             if fvg["kind"] == "BULL_FVG":
+                if body_lo < f_top:
+                    max_fill = max(max_fill, min(1.0, (f_top - body_lo) / f_span))
                 if not fvg["mitigated"] and float(bj["low"]) <= mid_lvl:
                     fvg["mitigated"] = True
                     fvg["mitigated_time"] = bt
                     fvg["end_time"] = bt
-                if b_close < fvg["bottom"]:
+                if b_close < f_bot:
                     fvg["inverted"] = True
                     fvg["inverted_time"] = bt
                     fvg["inverted_kind"] = "BEAR_IFVG"
                     fvg["mitigated"] = True
                     fvg["mitigated_time"] = fvg["mitigated_time"] or bt
                     fvg["end_time"] = bt
+                    max_fill = 1.0
                     break
             else:
+                if body_hi > f_bot:
+                    max_fill = max(max_fill, min(1.0, (body_hi - f_bot) / f_span))
                 if not fvg["mitigated"] and float(bj["high"]) >= mid_lvl:
                     fvg["mitigated"] = True
                     fvg["mitigated_time"] = bt
                     fvg["end_time"] = bt
-                if b_close > fvg["top"]:
+                if b_close > f_top:
                     fvg["inverted"] = True
                     fvg["inverted_time"] = bt
                     fvg["inverted_kind"] = "BULL_IFVG"
                     fvg["mitigated"] = True
                     fvg["mitigated_time"] = fvg["mitigated_time"] or bt
                     fvg["end_time"] = bt
+                    max_fill = 1.0
                     break
+        fvg["fill_pct"] = round(max_fill, 3)
 
     first_p_fvg = next((f for f in fvgs if f.get("is_first_p_fvg")), None)
     recent_fvgs = fvgs[-12:]
@@ -840,6 +1148,10 @@ def compute_ict_overlays(
         {"name": "MOC Macro", "start": _et_epoch("15:50"), "end": _et_epoch("16:00"), "color": "rgba(239, 68, 68, 0.07)"},
     ]
 
+    bars_5m_done = [b for b in aggregate_candles(ordered, 300) if int(b["time"]) + 300 <= last_time + 60]
+    amt_boxes = _compute_amt_value_boxes(bars_5m_done)
+    cisds = _compute_mtf_cisds(ordered)
+
     return {
         "session_open": round(session_open, 4),
         "prev_close": round(prev_close, 4) if prev_close is not None else None,
@@ -849,6 +1161,8 @@ def compute_ict_overlays(
         "fvgs": recent_fvgs,
         "first_p_fvg": first_p_fvg,
         "sweeps": sweeps[-10:],
+        "amt_boxes": amt_boxes,
+        "cisds": cisds,
         "precursors": precursors,
         "sessions": sessions,
     }
@@ -907,6 +1221,7 @@ def compute_dual_index_opening_sweep(
     *,
     eval_end_hm: tuple[int, int] = (11, 30),
     obs_bars: int = 8,
+    rth_regime_by_time: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Causal Dual-Index opening pool Dual-Sweep vs Single-Sweep Reversal detector."""
     if not primary_bars_1m or not sibling_bars_1m:
@@ -1036,6 +1351,24 @@ def compute_dual_index_opening_sweep(
 
                 if kind is not None and direction is not None:
                     st["done"] = True
+                    sibling_solo_high_trap = bool(
+                        kind == "SINGLE_SWEEP_REVERSAL" and side_key == "HIGH" and solo_sweeper == "SIBLING"
+                    )
+                    reg = (rth_regime_by_time or {}).get(t)
+                    orh_shield_suppressed = bool(
+                        side_key == "HIGH"
+                        and reg
+                        and reg.get("orh_shield_active")
+                        and kind in ("DUAL_SWEEP_RECLAIM", "SINGLE_SWEEP_REVERSAL")
+                    )
+                    if kind == "DUAL_SWEEP_CONT":
+                        ev_label = "⚡双扫顺势▲" if direction == "BULL" else "⚡双扫顺势▼"
+                    elif kind == "DUAL_SWEEP_RECLAIM":
+                        ev_label = "⚠双扫收回▼" if direction == "BEAR" else "⚠双扫收回▲"
+                    elif sibling_solo_high_trap:
+                        ev_label = "⚠QQQ独扫慎空"
+                    else:
+                        ev_label = "★单扫反转▲" if direction == "BULL" else "★单扫反转▼"
                     ev = {
                         "time": t,
                         "pool": p_name,
@@ -1043,6 +1376,9 @@ def compute_dual_index_opening_sweep(
                         "kind": kind,
                         "direction": direction,
                         "solo_sweeper": solo_sweeper,
+                        "sibling_solo_high_trap": sibling_solo_high_trap,
+                        "orh_shield_suppressed": orh_shield_suppressed,
+                        "label": ev_label,
                         "p_ref": round(p_ref, 4),
                         "s_ref": round(s_ref, 4),
                     }
@@ -1069,8 +1405,326 @@ def compute_dual_index_opening_sweep(
     }
 
 
+def compute_rth_regime_state(
+    bars_1m: list[dict[str, Any]],
+    *,
+    vwap_series: list[dict[str, Any]] | None = None,
+    bars_1d: list[dict[str, Any]] | None = None,
+    gex_live: dict[str, Any] | None = None,
+    session_date_et: str | None = None,
+    is_index: bool = False,
+    is_nq_like: bool = False,
+) -> dict[str, Any]:
+    """Strictly causal v23.11 RTH regime engine: OR15, 09:45 dual-anchor, 10:30 ORH shield, imUse, Range Cliff (incl. GEX walls) & tempo-inverted 2nd break."""
+    if not bars_1m:
+        return {"by_time": {}, "latest": None, "sh2_events": []}
+
+    dedup: dict[int, dict[str, Any]] = {}
+    for b in bars_1m:
+        try:
+            t = int(b["time"])
+            op, hi, lo, cl = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(x) and x > 0 for x in (op, hi, lo, cl)):
+            continue
+        dedup[t] = {"time": t, "open": op, "high": max(hi, lo), "low": min(hi, lo), "close": cl}
+    if not dedup:
+        return {"by_time": {}, "latest": None, "sh2_events": []}
+
+    ordered = [dedup[t] for t in sorted(dedup)]
+    sess = session_date_et or datetime.fromtimestamp(ordered[-1]["time"], tz=timezone.utc).astimezone(ET).date().isoformat()
+    try:
+        sess_date = datetime.fromisoformat(f"{sess}T00:00:00").date()
+        early_close = is_nyse_early_close(sess_date)
+    except ValueError:
+        early_close = False
+
+    # Completed prior trading days only (strictly < sess)
+    pdh: float | None = None
+    pdl: float | None = None
+    hist_daily_range_ema: float | None = None
+    if bars_1d:
+        prior_days = sorted(
+            (b for b in bars_1d if isinstance(b.get("time"), str) and b["time"] < sess),
+            key=lambda b: b["time"],
+        )
+        if prior_days:
+            last_d = prior_days[-1]
+            try:
+                pdh = float(last_d["high"])
+                pdl = float(last_d["low"])
+                if not (math.isfinite(pdh) and math.isfinite(pdl) and pdh > 0 and pdl > 0):
+                    pdh = pdl = None
+            except (KeyError, TypeError, ValueError):
+                pdh = pdl = None
+            ema_r: float | None = None
+            for d_row in prior_days[-20:]:
+                try:
+                    dh, dl = float(d_row["high"]), float(d_row["low"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(dh) and math.isfinite(dl) and dh >= dl > 0:
+                    rng_d = dh - dl
+                    ema_r = rng_d if ema_r is None else (0.8 * ema_r + 0.2 * rng_d)
+            hist_daily_range_ema = ema_r
+
+    vwap_map: dict[int, float] = {}
+    for pt in (vwap_series or []):
+        try:
+            vt = int(pt["time"])
+            vv = float(pt["vwap"])
+            if math.isfinite(vv) and vv > 0:
+                vwap_map[vt] = vv
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    gex_summary = (gex_live or {}).get("summary") or {}
+    gex_cw: float | None = None
+    gex_pw: float | None = None
+    try:
+        raw_cw = gex_summary.get("call_wall_strike_usd")
+        if raw_cw is not None and math.isfinite(float(raw_cw)) and float(raw_cw) > 0:
+            gex_cw = float(raw_cw)
+        raw_pw = gex_summary.get("put_wall_strike_usd")
+        if raw_pw is not None and math.isfinite(float(raw_pw)) and float(raw_pw) > 0:
+            gex_pw = float(raw_pw)
+    except (TypeError, ValueError):
+        pass
+
+    by_time: dict[int, dict[str, Any]] = {}
+    sh2_events: list[dict[str, Any]] = []
+    atr14 = 0.0
+    prev_close: float | None = None
+    prev_vwap: float | None = None
+
+    pre_ny_high: float | None = None
+    pre_ny_low: float | None = None
+    open_930: float | None = None
+    or15_high: float | None = None
+    or15_low: float | None = None
+    or15_complete = False
+    anc945: int | None = None
+    orh_broken_before_1030 = False
+
+    # Tempo-inverted 2nd break state trackers
+    w_res: dict[str, Any] = {"wall": None, "t1": None, "rt": 0.0, "ex": None, "done": False}
+    w_sup: dict[str, Any] = {"wall": None, "t1": None, "rt": 0.0, "ex": None, "done": False}
+    min_bull_dt = 55 if (is_index and not is_nq_like) else 40 if is_nq_like else 25
+
+    last_rec: dict[str, Any] | None = None
+    for i, b in enumerate(ordered):
+        t = b["time"]
+        op, hi, lo, cl = b["open"], b["high"], b["low"], b["close"]
+        rng = max(hi - lo, 1e-4)
+        tr = (hi - lo) if i == 0 else max(hi - lo, abs(hi - prev_close), abs(lo - prev_close))  # type: ignore[operator]
+        atr14 = tr if i == 0 else (atr14 * 13.0 + tr) / 14.0
+        cur_atr = max(atr14, 1e-4)
+        cur_vwap = vwap_map.get(t)
+
+        dt_et = datetime.fromtimestamp(t, tz=timezone.utc).astimezone(ET)
+        clk = dt_et.time()
+
+        if time(8, 0) <= clk < time(9, 30):
+            pre_ny_high = hi if pre_ny_high is None else max(pre_ny_high, hi)
+            pre_ny_low = lo if pre_ny_low is None else min(pre_ny_low, lo)
+        if time(9, 30) <= clk < time(9, 45):
+            if open_930 is None:
+                open_930 = op
+            or15_high = hi if or15_high is None else max(or15_high, hi)
+            or15_low = lo if or15_low is None else min(or15_low, lo)
+        elif clk >= time(9, 45) and not or15_complete and or15_high is not None and or15_low is not None:
+            or15_complete = True
+            if open_930 is None:
+                open_930 = op
+            if prev_close is not None and prev_vwap is not None:
+                anc945 = (1 if prev_close > open_930 else -1) + (1 if prev_close > prev_vwap else -1)
+            else:
+                anc945 = 0
+
+        # Compute expected intraday range (im_use)
+        if or15_complete and or15_high is not None and or15_low is not None:
+            or15_rng = max(or15_high - or15_low, 2.0 * cur_atr)
+            if hist_daily_range_ema is not None:
+                im_use: float | None = 0.65 * hist_daily_range_ema + 0.92 * or15_rng
+                im_source = "HIST_AND_OR15"
+            else:
+                im_use = 1.8 * or15_rng
+                im_source = "OR15_FALLBACK"
+        elif hist_daily_range_ema is not None:
+            im_use = hist_daily_range_ema
+            im_source = "HIST_DAILY_EMA"
+        else:
+            im_use = None
+            im_source = "MISSING"
+
+        # Latch walls for Tempo-Inverted 2nd break right when OR15 completes
+        if or15_complete and im_use is not None and open_930 is not None and w_res["wall"] is None and or15_high is not None and or15_low is not None:
+            mx_w = 0.85 * im_use
+            r_cand = or15_high
+            for p_alt in (pdh, pre_ny_high):
+                if p_alt is not None and p_alt >= or15_high and (p_alt - open_930) <= mx_w:
+                    r_cand = max(r_cand, p_alt)
+            w_res["wall"] = r_cand
+            s_cand = or15_low
+            for p_alt in (pdl, pre_ny_low):
+                if p_alt is not None and p_alt <= or15_low and (open_930 - p_alt) <= mx_w:
+                    s_cand = min(s_cand, p_alt)
+            w_sup["wall"] = s_cand
+
+        # ORH breakout latch (09:45-10:30 ET) & active shield (09:55-10:55 ET)
+        if or15_complete and or15_high is not None and time(9, 45) <= clk <= time(10, 30):
+            if cl > or15_high + 0.15 * cur_atr:
+                orh_broken_before_1030 = True
+        orh_broken_back = bool(
+            (im_use is not None and open_930 is not None and cl < open_930 - 0.12 * im_use)
+            or (or15_low is not None and lo <= or15_low)
+        )
+        orh_shield_active = bool(orh_broken_before_1030 and time(9, 55) <= clk <= time(10, 55) and not orh_broken_back)
+
+        # Tempo-inverted 2nd break step (09:45..14:25 ET)
+        sh2_sig = 0
+        if or15_complete and im_use is not None and cur_vwap is not None and time(9, 45) <= clk <= time(14, 25):
+            for is_up, wt in ((True, w_res), (False, w_sup)):
+                wall_p = wt["wall"]
+                if wall_p is None or wt["done"]:
+                    continue
+                sgn = 1.0 if is_up else -1.0
+                d_w = (cl - wall_p) * sgn
+                d_v = (cl - cur_vwap) * sgn
+                pb = (wall_p - (lo if is_up else hi)) * sgn
+                cur_ext = hi if is_up else lo
+                if wt["t1"] is None:
+                    if (cur_ext - wall_p) * sgn >= -0.05 * cur_atr:
+                        if d_v >= 0:
+                            wt["t1"] = t
+                            wt["rt"] = max(1e-4, pb) if d_w < -0.12 * cur_atr else 0.0
+                            wt["ex"] = lo if is_up else hi
+                        else:
+                            wt["done"] = True
+                else:
+                    if d_v < -0.03 * im_use:
+                        wt["done"] = True
+                    else:
+                        if wt["rt"] > 0.0 or d_w < -0.15 * cur_atr:
+                            wt["rt"] = max(wt["rt"], pb)
+                        wt["ex"] = min(wt["ex"], lo) if is_up else max(wt["ex"], hi)
+                        dt_m = (t - wt["t1"]) / 60.0
+                        in_rt = (0.045 * im_use <= wt["rt"] <= 0.32 * im_use)
+                        body_ok = (cl - op) * sgn >= 0.45 * rng
+                        if is_up:
+                            hit = (
+                                in_rt
+                                and min_bull_dt <= dt_m <= 165.0
+                                and d_w > 0.08 * cur_atr
+                                and prev_close is not None
+                                and prev_close <= wall_p + 0.08 * cur_atr
+                                and body_ok
+                            )
+                        else:
+                            hit = (
+                                in_rt
+                                and 5.0 <= dt_m <= 25.0
+                                and d_w > 0.10 * cur_atr
+                                and (open_930 is None or cl < open_930)
+                                and body_ok
+                            )
+                        if hit:
+                            sh2_sig = 1 if is_up else -1
+                            wt["done"] = True
+                            sh2_events.append({
+                                "time": t,
+                                "direction": "BULL" if is_up else "BEAR",
+                                "kind": "SH2_BULL" if is_up else "SH2_BEAR",
+                                "wall": round(wall_p, 4),
+                                "price": round(cl, 4),
+                                "dt_min": round(dt_m, 1),
+                                "label": "二破▲" if is_up else "二破▼",
+                            })
+                            break
+
+        # Range Cliff: nearest overhead & support walls (incl. GEX Call/Put Wall)
+        up_cands: list[tuple[float, str, float]] = []
+        dn_cands: list[tuple[float, str, float]] = []
+        for nm, wp in (("PDH", pdh), ("Pre-NY H", pre_ny_high), ("Call Wall", gex_cw)):
+            if wp is not None and wp - cl > 0.2 * cur_atr:
+                up_cands.append((wp - cl, nm, wp))
+        for nm, wp in (("PDL", pdl), ("Pre-NY L", pre_ny_low), ("Put Wall", gex_pw)):
+            if wp is not None and cl - wp > 0.2 * cur_atr:
+                dn_cands.append((cl - wp, nm, wp))
+
+        def _cliff_zone(dist: float | None) -> tuple[float | None, str]:
+            if dist is None or im_use is None or im_use <= 0:
+                return None, "UNKNOWN"
+            ratio = dist / im_use
+            if ratio < 0.16:
+                return round(ratio, 3), "BLOCK"
+            if ratio < 0.26:
+                return round(ratio, 3), "SCALP_15M"
+            return round(ratio, 3), "SWING_60M"
+
+        up_best = min(up_cands, key=lambda x: x[0]) if up_cands else None
+        dn_best = min(dn_cands, key=lambda x: x[0]) if dn_cands else None
+        up_ratio, cliff_up = _cliff_zone(up_best[0] if up_best else None)
+        dn_ratio, cliff_dn = _cliff_zone(dn_best[0] if dn_best else None)
+
+        is_op15_lock = time(9, 30) <= clk < time(9, 45)
+        is_late_lock_1430 = clk >= time(14, 30)
+        ny_lunch_chop = (not early_close) and (time(11, 45) <= clk < time(13, 15))
+        if is_op15_lock:
+            regime_badge = "🔒09:30禁追"
+        elif orh_shield_active:
+            regime_badge = "🛡️ORH护盾"
+        elif ny_lunch_chop:
+            regime_badge = "○午休"
+        elif is_late_lock_1430:
+            regime_badge = "⏸14:30锁"
+        else:
+            regime_badge = "★常规窗口"
+
+        rec = {
+            "time": t,
+            "open_930": round(open_930, 4) if open_930 is not None else None,
+            "or15_high": round(or15_high, 4) if or15_high is not None else None,
+            "or15_low": round(or15_low, 4) if or15_low is not None else None,
+            "or15_complete": or15_complete,
+            "anc945": anc945,
+            "vwap_now": round(cur_vwap, 4) if cur_vwap is not None else None,
+            "above_vwap": (cl >= cur_vwap) if cur_vwap is not None else None,
+            "orh_broken_before_1030": orh_broken_before_1030,
+            "orh_shield_active": orh_shield_active,
+            "im_use": round(im_use, 4) if im_use is not None else None,
+            "im_source": im_source,
+            "pdh": round(pdh, 4) if pdh is not None else None,
+            "pdl": round(pdl, 4) if pdl is not None else None,
+            "pre_ny_high": round(pre_ny_high, 4) if pre_ny_high is not None else None,
+            "pre_ny_low": round(pre_ny_low, 4) if pre_ny_low is not None else None,
+            "up_wall_name": up_best[1] if up_best else None,
+            "up_wall_price": round(up_best[2], 4) if up_best else None,
+            "up_wall_dist": round(up_best[0], 4) if up_best else None,
+            "up_wall_ratio": up_ratio,
+            "cliff_zone_up": cliff_up,
+            "dn_wall_name": dn_best[1] if dn_best else None,
+            "dn_wall_price": round(dn_best[2], 4) if dn_best else None,
+            "dn_wall_dist": round(dn_best[0], 4) if dn_best else None,
+            "dn_wall_ratio": dn_ratio,
+            "cliff_zone_dn": cliff_dn,
+            "sh2_sig": sh2_sig,
+            "is_op15_lock": is_op15_lock,
+            "is_late_lock_1430": is_late_lock_1430,
+            "ny_lunch_chop": ny_lunch_chop,
+            "regime_badge": regime_badge,
+        }
+        by_time[t] = rec
+        last_rec = rec
+        prev_close = cl
+        prev_vwap = cur_vwap
+
+    return {"by_time": by_time, "latest": last_rec, "sh2_events": sh2_events[-12:]}
+
+
 def compute_qt_and_climax_state(bars_1m: list[dict[str, Any]]) -> dict[str, Any]:
-    """Strictly causal Daye QT Sequence (Daily/90m/Micro/3-6-9), T90mO, NY Lunch Chop, and Q4 Climax Lock."""
+    """Strictly causal Daye QT Sequence (Daily/90m/Micro/Nano N1-N4/3-6-9), R13 verdict, T90mO, NY Lunch Chop, and Q4 Climax Lock."""
     if not bars_1m:
         return {"by_time": {}, "latest": None}
 
@@ -1108,8 +1762,66 @@ def compute_qt_and_climax_state(bars_1m: list[dict[str, Any]]) -> dict[str, Any]
         daily_q = cme_sec // 21600 + 1
         m90_q = (cme_sec % 21600) // 5400 + 1
         micro_q = (cme_sec % 5400) // 1350 + 1
+        nano_q = min(4, max(1, int((cme_sec % 1350) // 337.5) + 1))
         qt_seq = f"{daily_q}-{m90_q}-{micro_q}"
+        qt_full_code = f"{qt_seq}·N{nano_q}"
         is_369 = ((daily_q + m90_q + micro_q) % 3) == 0
+        is_na369 = ((m90_q + micro_q + nano_q) % 3) == 0
+        qt_any_369 = is_369 or is_na369
+        qt_sc = daily_q * 100 + m90_q * 10 + micro_q
+
+        if (
+            qt_sc in (324, 332)
+            or (qt_sc // 10 == 41 and micro_q != 2)
+            or (micro_q == 4 and nano_q <= 2)
+            or (qt_any_369 and nano_q == 2)
+        ):
+            r13_verdict = "TRAP_WASH"
+            if qt_sc == 324:
+                r13_label = "🚫3-2-4数据乱流"
+            elif qt_sc == 332:
+                r13_label = "⚠️3-3-2开盘诱盘"
+            elif qt_sc // 10 == 41 and micro_q != 2:
+                r13_label = "🚫4-1午休绞肉"
+            elif micro_q == 4 and nano_q <= 2:
+                r13_label = "🚫M4前段洗盘"
+            else:
+                r13_label = "⚠️369·N2禁接刀"
+        elif (
+            (micro_q in (2, 4) and nano_q == 3)
+            or (not qt_any_369 and nano_q == 3)
+            or (qt_sc in (333, 341, 342, 421, 423) and nano_q != 2)
+        ):
+            r13_verdict = "GOLD_S"
+            if qt_sc == 433:
+                r13_label = "⚡S级·MOC窗"
+            elif micro_q in (2, 4) and nano_q == 3:
+                r13_label = "★S级·N3反包✓"
+            elif not qt_any_369 and nano_q == 3:
+                r13_label = "🎯S级·净N3主推"
+            else:
+                r13_label = "🔥S级·黄金窗"
+        elif nano_q == 4:
+            r13_verdict = "LATE_N4_CAUTION"
+            r13_label = "⚠️N4尾钝化慎追"
+        else:
+            r13_verdict = "NEUTRAL_A"
+            r13_label = "✅A级·节拍对齐"
+
+        is_n3_wait = micro_q in (2, 4) and nano_q <= 2
+        if is_n3_wait:
+            sec_left = 675 - (cme_sec % 1350)
+            nx_suffix = "进N3反包★"
+        elif micro_q == 4:
+            sec_left = 5400 - (cme_sec % 5400)
+            nx_suffix = f"换90m·Q{(m90_q % 4) + 1}"
+        else:
+            sec_left = 1350 - (cme_sec % 1350)
+            nx369 = "⚡" if ((daily_q + m90_q + (micro_q % 4) + 1) % 3 == 0) else ""
+            nx_name = "切M3主推" if micro_q == 2 else "切M2猎杀" if micro_q == 1 else "切M4变盘"
+            nx_suffix = f"{nx_name}{nx369}"
+        next_inflection_min = max(1, int((sec_left + 59) // 60))
+        next_inflection_label = f"约{next_inflection_min}m{nx_suffix}"
 
         # T90mO tracking within current 90m cycle
         cme_day = (dt + timedelta(hours=6)).date()
@@ -1181,8 +1893,15 @@ def compute_qt_and_climax_state(bars_1m: list[dict[str, Any]]) -> dict[str, Any]
             "daily_q": daily_q,
             "m90_q": m90_q,
             "micro_q": micro_q,
+            "nano_q": nano_q,
             "qt_seq": qt_seq,
+            "qt_full_code": qt_full_code,
             "is_369": is_369,
+            "is_na369": is_na369,
+            "r13_verdict": r13_verdict,
+            "r13_label": r13_label,
+            "next_inflection_min": next_inflection_min,
+            "next_inflection_label": next_inflection_label,
             "t90_open": t90_open,
             "ny_lunch_chop": ny_lunch_chop,
             "q4_climax_lock_dir": q4_lock_dir,
@@ -1199,9 +1918,14 @@ def compute_cross_index_smt(
     *,
     lookback: int = 15,
     cisd_window_sec: int = 240,
+    rth_regime_by_time: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Strictly causal dual-index SMT divergence & 4-minute Dual-CISD closure evaluator."""
-    dual_sweep = compute_dual_index_opening_sweep(primary_bars_1m, sibling_bars_1m)
+    dual_sweep = compute_dual_index_opening_sweep(
+        primary_bars_1m,
+        sibling_bars_1m,
+        rth_regime_by_time=rth_regime_by_time,
+    )
     if not primary_bars_1m or not sibling_bars_1m:
         return {"events": [], "by_time": {}, "latest": None, "dual_sweep": dual_sweep}
 

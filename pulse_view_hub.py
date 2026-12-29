@@ -368,7 +368,35 @@ class PulseViewHub:
         if ticker == "SPX" and q.historical and bars:
             sibling = self.service.store.load_bars_1m(date, ticker="QQQ")
         sibling = list(_minutes(q, sibling))
-        smt = overlays.compute_cross_index_smt(bars, sibling) if bars and sibling else None
+        vwap = (
+            overlays.compute_vwap_bands(
+                bars, flow, is_index=ticker == "SPX", session_date_et=date, rth_only=True
+            )
+            if bars
+            else None
+        )
+        rth_regime_pack = (
+            overlays.compute_rth_regime_state(
+                bars,
+                vwap_series=(vwap or {}).get("series"),
+                bars_1d=prior,
+                gex_live=gex,
+                session_date_et=date,
+                is_index=ticker == "SPX",
+                is_nq_like=ticker in ("QQQ", "NDX", "NQ"),
+            )
+            if bars
+            else None
+        )
+        smt = (
+            overlays.compute_cross_index_smt(
+                bars,
+                sibling,
+                rth_regime_by_time=(rth_regime_pack or {}).get("by_time"),
+            )
+            if bars and sibling
+            else None
+        )
 
         def candles(step):
             return [b for b in overlays.aggregate_candles(bars, step)
@@ -401,10 +429,12 @@ class PulseViewHub:
             flow_bars_1m=flow, flow_cum_1m=cum["bars"], flow_summary=cum["summary"] if flow else None,
             flow_badge=_badge(q, orders, spot, gex), recent_tape=orders[-40:][::-1],
             gex_live=gex, gex_diag=_gex_diag(gex, spot), radar=radar, forecast=None,
-            vwap=overlays.compute_vwap_bands(bars, flow, is_index=ticker == "SPX") if bars else None,
+            vwap=vwap,
             ict=overlays.compute_ict_overlays(bars, prev_close=prev, session_date_et=date) if bars else None,
             intraday_refs=overlays.compute_intraday_refs(bars, session_date_et=date) if bars else None,
             qt_context=overlays.compute_qt_and_climax_state(bars).get("latest") if bars else None,
+            rth_regime=rth_regime_pack["latest"] if rth_regime_pack else None,
+            sh2_events=rth_regime_pack["sh2_events"] if rth_regime_pack else [],
             cross_index_smt={k: smt[k] for k in ("latest", "events")} if smt else None,
             dual_sweep=smt["dual_sweep"] if smt else None, nday_skew_baseline=None,
             pulse=mem["pulse"] or (markers[-1] if markers else None), pulse_markers=markers,

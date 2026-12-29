@@ -533,6 +533,162 @@ class TestDeskOverlays(unittest.TestCase):
         self.assertEqual(ov_ask["side_coverage"], "ASK_ONLY")
         self.assertEqual(ov_ask["window_anchor_mode"], "FULL_SESSION")
 
+    def test_13_rth_0930_vwap_reset_and_spx_integrity(self) -> None:
+        t_pre = _et_ts("2026-12-03", "09:20")
+        t_930 = _et_ts("2026-12-03", "09:30")
+        t_931 = _et_ts("2026-12-03", "09:31")
+        bars = [
+            # Premarket outlier must NOT pollute RTH 09:30 VWAP
+            {"time": t_pre, "open": 500.0, "high": 600.0, "low": 400.0, "close": 500.0, "volume": 10000.0},
+            {"time": t_930, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 100.0},
+            {"time": t_931, "open": 100.0, "high": 103.0, "low": 101.0, "close": 102.0, "volume": 300.0},
+        ]
+        res = compute_vwap_bands(bars, is_index=False, session_date_et="2026-12-03", rth_only=True)
+        self.assertEqual(res["anchor"], "RTH_0930")
+        self.assertEqual([pt["time"] for pt in res["series"]], [t_930, t_931])
+        self.assertAlmostEqual(res["series"][0]["vwap"], 100.0, places=3)
+        self.assertAlmostEqual(res["series"][1]["vwap"], 101.5, places=3)
+
+        # SPX ignores bar volume and uses TWAP without flow bars
+        res_spx = compute_vwap_bands(bars, flow_bars_1m=[], is_index=True, session_date_et="2026-12-03", rth_only=True)
+        self.assertEqual(res_spx["basis"], "TWAP")
+        self.assertEqual(res_spx["anchor"], "RTH_0930")
+        self.assertAlmostEqual(res_spx["series"][1]["vwap"], 101.0, places=3)
+
+        # Premarket-only fallback preserves output instead of dropping everything
+        res_pre = compute_vwap_bands(bars[:1], is_index=False, session_date_et="2026-12-03", rth_only=True)
+        self.assertEqual(res_pre["anchor"], "PREMARKET_ONLY")
+        self.assertEqual(len(res_pre["series"]), 1)
+
+    def test_14_rth_regime_or15_anc945_orh_shield_cliff_and_sh2(self) -> None:
+        from desk_overlays import compute_rth_regime_state
+
+        t_0930 = _et_ts("2026-12-03", "09:30")
+        bars_1d = [
+            {"time": "2026-12-01", "open": 6980.0, "high": 7010.0, "low": 6970.0, "close": 7000.0},
+            {"time": "2026-12-02", "open": 7000.0, "high": 7025.0, "low": 6985.0, "close": 7005.0},
+        ]
+        bars: list[dict] = []
+        # 09:30..09:44: OR15 [7000..7010], close 7009 > open_930 (7002) and > VWAP -> anc945 = +2
+        for m in range(15):
+            t = t_0930 + m * 60
+            bars.append({
+                "time": t,
+                "open": 7002.0 + m * 0.4,
+                "high": 7010.0 if m == 12 else 7003.5 + m * 0.4,
+                "low": 7000.0 if m == 2 else 7001.5 + m * 0.4,
+                "close": 7009.0 if m == 14 else 7002.5 + m * 0.4,
+            })
+        # 09:45..10:05: break OR15H+0.15*ATR at 09:50 (7012) -> ORH shield active at 10:00
+        for m in range(15, 36):
+            t = t_0930 + m * 60
+            px = 7009.0 + (m - 14) * 0.5
+            bars.append({"time": t, "open": px - 0.3, "high": px + 0.6, "low": px - 0.4, "close": px + 0.3})
+        # 10:06..10:49: gentle pullback holding above VWAP and below wall (7025), then 10:50 strong breakout (SH2_BULL)
+        for m in range(36, 80):
+            t = t_0930 + m * 60
+            px = 7019.0 - (0.08 * (m - 36))
+            bars.append({"time": t, "open": px, "high": px + 0.5, "low": px - 0.5, "close": px + 0.1})
+        bars.append({"time": t_0930 + 80 * 60, "open": 7024.0, "high": 7027.5, "low": 7023.8, "close": 7027.0})
+
+        # Add GEX walls right above current spot to verify Range Cliff fusion
+        gex_live = {"summary": {"call_wall_strike_usd": 7030.0, "put_wall_strike_usd": 7000.0}}
+        vwap = compute_vwap_bands(bars, is_index=True, session_date_et="2026-12-03", rth_only=True)
+        pack = compute_rth_regime_state(
+            bars,
+            vwap_series=vwap["series"],
+            bars_1d=bars_1d,
+            gex_live=gex_live,
+            session_date_et="2026-12-03",
+            is_index=True,
+        )
+        r_945 = pack["by_time"][t_0930 + 15 * 60]
+        self.assertTrue(r_945["or15_complete"])
+        self.assertEqual(r_945["anc945"], 2)
+        self.assertEqual(r_945["im_source"], "HIST_AND_OR15")
+
+        r_1000 = pack["by_time"][t_0930 + 30 * 60]
+        self.assertTrue(r_1000["orh_broken_before_1030"])
+        self.assertTrue(r_1000["orh_shield_active"])
+        self.assertEqual(r_1000["regime_badge"], "🛡️ORH护盾")
+
+        latest = pack["latest"]
+        self.assertEqual(latest["up_wall_name"], "Call Wall")
+        self.assertEqual(latest["cliff_zone_up"], "BLOCK")
+
+        # Strict prefix-causality invariant: appending future bars MUST NOT change t=10:00 output
+        prefix_bars = [b for b in bars if b["time"] <= t_0930 + 30 * 60]
+        vwap_pref = compute_vwap_bands(prefix_bars, is_index=True, session_date_et="2026-12-03", rth_only=True)
+        pack_pref = compute_rth_regime_state(
+            prefix_bars,
+            vwap_series=vwap_pref["series"],
+            bars_1d=bars_1d,
+            gex_live=gex_live,
+            session_date_et="2026-12-03",
+            is_index=True,
+        )
+        self.assertEqual(pack_pref["by_time"][t_0930 + 30 * 60], r_1000)
+
+    def test_15_qt_nano_r13_and_sibling_solo_high_trap(self) -> None:
+        from desk_overlays import compute_dual_index_opening_sweep, compute_qt_and_climax_state
+
+        t_0930 = _et_ts("2026-12-03", "09:30")
+        p_bars: list[dict] = []
+        s_bars: list[dict] = []
+        for m in range(25):
+            t = t_0930 + m * 60
+            p_bars.append({"time": t, "open": 7350.0, "high": 7355.0 if m == 5 else 7352.0, "low": 7348.0 if m == 10 else 7349.5, "close": 7351.0})
+            s_bars.append({"time": t, "open": 501.0, "high": 503.0 if m == 5 else 502.0, "low": 500.0 if m == 10 else 500.5, "close": 501.2})
+        # Sibling (QQQ) sweeps high alone at 09:45, then both reject at 09:46
+        p_bars[15] = {"time": t_0930 + 15 * 60, "open": 7351.0, "high": 7354.5, "low": 7350.5, "close": 7352.0}
+        s_bars[15] = {"time": t_0930 + 15 * 60, "open": 501.5, "high": 504.5, "low": 501.2, "close": 503.5}
+        p_bars[16] = {"time": t_0930 + 16 * 60, "open": 7352.0, "high": 7352.2, "low": 7349.0, "close": 7349.5}
+        s_bars[16] = {"time": t_0930 + 16 * 60, "open": 503.5, "high": 503.6, "low": 501.8, "close": 502.0}
+
+        reg_map = {t_0930 + 16 * 60: {"orh_shield_active": True}}
+        ds = compute_dual_index_opening_sweep(p_bars, s_bars, rth_regime_by_time=reg_map)
+        traps = [e for e in ds["events"] if e.get("sibling_solo_high_trap")]
+        self.assertTrue(traps, f"Expected sibling_solo_high_trap, got {ds['events']}")
+        self.assertTrue(traps[0]["orh_shield_suppressed"])
+        self.assertIn("QQQ独扫慎空", traps[0]["label"])
+
+        qt = compute_qt_and_climax_state(p_bars)
+        latest = qt["latest"]
+        self.assertIn(latest["nano_q"], (1, 2, 3, 4))
+        self.assertIn(latest["r13_verdict"], ("TRAP_WASH", "GOLD_S", "LATE_N4_CAUTION", "NEUTRAL_A"))
+        self.assertTrue(latest["qt_full_code"].startswith(latest["qt_seq"] + "·N"))
+        self.assertGreaterEqual(latest["next_inflection_min"], 1)
+
+    def test_16_ict_fvg_fill_pct_amt_boxes_and_mtf_cisds(self) -> None:
+        t_0930 = _et_ts("2026-12-03", "09:30")
+        bars: list[dict] = []
+        # Create 75 minutes of oscillating 5m bars (15 complete 5m bars) inside [7000..7008]
+        # Even buckets bullish, odd buckets bearish (so bearish runs exist for CISD!), plus one Judas spike at m=22
+        for m in range(75):
+            t = t_0930 + m * 60
+            bucket = m // 5
+            is_bull_b = bucket % 2 == 0
+            base_p = 7004.0 + (2.2 if is_bull_b else -2.2)
+            op_p = base_p - 0.5 if is_bull_b else base_p + 0.5
+            cl_p = base_p + 0.5 if is_bull_b else base_p - 0.5
+            hi = max(op_p, cl_p) + 0.7
+            lo = min(op_p, cl_p) - 0.7
+            if m == 22:
+                hi = 7013.0  # isolated Judas spike above box
+            bars.append({"time": t, "open": op_p, "high": hi, "low": lo, "close": cl_p})
+        # Add bullish displacement at minute 75..80 closing above box and prior bearish 5m run open
+        for m in range(75, 85):
+            t = t_0930 + m * 60
+            px = 7005.0 + (m - 74) * 1.2
+            bars.append({"time": t, "open": px - 0.5, "high": px + 0.8, "low": px - 0.6, "close": px + 0.6})
+
+        ict = compute_ict_overlays(bars, prev_close=6998.0, session_date_et="2026-12-03")
+        self.assertIn("amt_boxes", ict)
+        self.assertIn("cisds", ict)
+        self.assertTrue(all("fill_pct" in f and 0.0 <= f["fill_pct"] <= 1.0 for f in ict["fvgs"]))
+        self.assertTrue(any(bx["judas_hi"] is not None for bx in ict["amt_boxes"]), ict["amt_boxes"])
+        self.assertTrue(any(c["tf"] in ("M5", "M15") and not c["invalidated"] for c in ict["cisds"]), ict["cisds"])
+
 
 if __name__ == "__main__":
     unittest.main()
