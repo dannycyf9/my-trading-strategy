@@ -914,6 +914,96 @@ class TestPulseDesk(unittest.TestCase):
         self.assertFalse(captured_service.get("enable_discord"))
         self.assertEqual(captured_service.get("market_ws"), "OFFLINE_STANDBY")
 
+    def test_pre_open_overnight_restart_enters_standby_and_handoff_same_day(self) -> None:
+        import contextlib
+        import spx_pulse_desk as desk
+
+        overnight_et = datetime(2026, 12, 29, 0, 50, tzinfo=desk.ET)  # 21:50 PST prior night
+        self.assertEqual(
+            desk._next_standby_handoff_dt(overnight_et),
+            datetime(2026, 12, 29, 9, 24, tzinfo=desk.ET),
+        )
+
+        captured_service = {}
+        out_buf = io.StringIO()
+
+        class _FakeServer:
+            def __init__(self, addr, handler_cls):
+                pass
+
+            def serve_forever(self):
+                return None
+
+            def shutdown(self):
+                return None
+
+        def _fake_hydrate(self):
+            captured_service["offline_mode"] = self.offline_mode
+            captured_service["enable_discord"] = self.enable_discord
+            captured_service["market_ws"] = self.ws_status.get("market_ws")
+            return {"ticker": "SPX", "bars_loaded": 0}
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return overnight_et.astimezone(tz) if tz else overnight_et.replace(tzinfo=None)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             contextlib.redirect_stdout(out_buf), \
+             patch("sys.argv", ["spx_pulse_desk.py", "--auto-exit-close", "--standby-after-close", "--discord"]), \
+             patch("spx_pulse_desk.datetime", _FakeDatetime), \
+             patch("spx_pulse_desk.DEFAULT_DB_PATH", Path(tmp) / "spx_pulse_desk.sqlite3"), \
+             patch("spx_pulse_desk.DEFAULT_T3_DB_PATH", Path(tmp) / "t3.sqlite3"), \
+             patch("spx_pulse_desk.is_nyse_trading_day", return_value=True), \
+             patch("spx_pulse_desk.NightwatchClient", side_effect=AssertionError("must not create REST client in pre-open standby")), \
+             patch("spx_pulse_desk.ThreadingHTTPServer", _FakeServer), \
+             patch("spx_pulse_desk.ra.create_engine_archive_tap", return_value=(None, None)), \
+             patch("spx_pulse_desk.deliver_event"), \
+             patch.object(PulseDeskService, "hydrate_local_session", _fake_hydrate):
+            rc = desk.main()
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured_service.get("offline_mode"))
+        self.assertFalse(captured_service.get("enable_discord"))
+        self.assertEqual(captured_service.get("market_ws"), "OFFLINE_STANDBY")
+        out_txt = out_buf.getvalue()
+        self.assertIn("PRE_OPEN_STANDBY", out_txt)
+        self.assertIn("2026-12-29T09:24:00-05:00", out_txt)
+
+        # Normal 09:26 ET launchd startup must NOT enter standby (must attempt live backfill/ready path)
+        market_open_pre = datetime(2026, 12, 29, 9, 26, tzinfo=desk.ET)
+
+        class _FakeOpenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return market_open_pre.astimezone(tz) if tz else market_open_pre.replace(tzinfo=None)
+
+        sent_ops = []
+
+        class _FakeClient:
+            monthly_remaining = 50000
+            _key = "fake"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             contextlib.redirect_stdout(io.StringIO()), \
+             patch("sys.argv", ["spx_pulse_desk.py", "--auto-exit-close", "--standby-after-close", "--discord", "--no-radar"]), \
+             patch("spx_pulse_desk.datetime", _FakeOpenDatetime), \
+             patch("spx_pulse_desk.DEFAULT_DB_PATH", Path(tmp) / "spx_pulse_desk.sqlite3"), \
+             patch("spx_pulse_desk.DEFAULT_T3_DB_PATH", Path(tmp) / "t3.sqlite3"), \
+             patch("spx_pulse_desk.is_nyse_trading_day", return_value=True), \
+             patch("spx_pulse_desk.NightwatchClient", _FakeClient), \
+             patch("spx_pulse_desk.NightwatchStreamManager") as mock_ws, \
+             patch("spx_pulse_desk.ThreadingHTTPServer", _FakeServer), \
+             patch("spx_pulse_desk.ra.create_engine_archive_tap", return_value=(None, None)), \
+             patch("spx_pulse_desk._safe_deliver_ops", side_effect=lambda payload, db_path: sent_ops.append(payload)), \
+             patch.object(PulseDeskService, "backfill_session", return_value={"ticker": "SPX", "session_date_et": "2026-12-29"}):
+            mock_ws.return_value.start.return_value = None
+            mock_ws.return_value.stop.return_value = None
+            rc2 = desk.main()
+
+        self.assertEqual(rc2, 0)
+        self.assertTrue(any(p.get("signal_id") == "pulse-desk-startup" for p in sent_ops), sent_ops)
+
     def test_hydrate_local_session_loads_bars_and_archived_gex_zero_api(self) -> None:
         import spx_pulse_desk as desk
 

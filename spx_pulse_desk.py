@@ -5038,7 +5038,9 @@ def main() -> int:
         is_holiday = not is_nyse_trading_day(today_et)
         ch, cm = nyse_close_hm(today_et)
         close_exit_dt = datetime(today_et.year, today_et.month, today_et.day, ch, cm, tzinfo=ET) + timedelta(minutes=5)
+        pre_open_handoff_dt = datetime(today_et.year, today_et.month, today_et.day, 9, 24, tzinfo=ET)
         post_close_today = (not is_holiday) and now_et_start >= close_exit_dt
+        pre_open_today = (not is_holiday) and now_et_start < pre_open_handoff_dt
         if is_holiday:
             if args.discord:
                 _safe_deliver_ops(
@@ -5061,9 +5063,9 @@ def main() -> int:
             standby_mode = True
             standby_reason = "MARKET_CLOSED_HOLIDAY"
             standby_exit_dt = _next_standby_handoff_dt(now_et_start)
-        elif post_close_today and args.standby_after_close:
+        elif (post_close_today or pre_open_today) and args.standby_after_close:
             standby_mode = True
-            standby_reason = "POST_CLOSE_STANDBY"
+            standby_reason = "POST_CLOSE_STANDBY" if post_close_today else "PRE_OPEN_STANDBY"
             standby_exit_dt = _next_standby_handoff_dt(now_et_start)
 
     effective_no_stream = bool(args.no_stream or standby_mode)
@@ -5284,6 +5286,26 @@ def main() -> int:
             flush=True,
         )
 
+    def _deliver_startup_ready(session_date_et: str, *, rolled_over: bool = False) -> None:
+        if not (args.discord and not effective_no_stream and preflight_ok):
+            return
+        prefix_note = "（跨日自动切换）" if rolled_over else ""
+        _safe_deliver_ops(
+            {
+                "event_type": "ops",
+                "title_prefix": "Pulse 观察台",
+                "signal_id": "pulse-desk-startup",
+                "session_date_et": session_date_et,
+                "quota_remaining": getattr(client, "monthly_remaining", None),
+                "reason": (
+                    f"Pulse 观察台已就绪{prefix_note}（http://{args.host}:{args.port}｜共振推送≥T{args.discord_min_tier}｜"
+                    f"T3+影子单{'开启' if args.t3_shadow else '关闭'}｜收盘自动退出{'开启' if args.auto_exit_close else '关闭'}）"
+                ),
+                "embed_username": "Nightwatch 多指标点火观察台",
+            },
+            db_path=service.store.path.parent / "discord_events.sqlite3",
+        )
+
     def _bg_5s_loop() -> None:
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=5.0):
@@ -5330,6 +5352,8 @@ def main() -> int:
                     and service.session_date_et != latest_sess
                 ):
                     service.switch_context(cur_client, service.ticker, latest_sess)
+                    if service.session_date_et == latest_sess:
+                        _deliver_startup_ready(latest_sess, rolled_over=True)
                 if service.radar is not None:
                     ensure_radar()
                 service.step_5s_frame()
@@ -5395,22 +5419,7 @@ def main() -> int:
         threading.Thread(target=forecast_discord.watch, name="pulse-forecast-discord", daemon=True,
                          args=(service.forecast_root, service.store.path.parent/"discord_events.sqlite3", stop_ev)).start()
 
-    if args.discord and not effective_no_stream and preflight_ok:
-        _safe_deliver_ops(
-            {
-                "event_type": "ops",
-                "title_prefix": "Pulse 观察台",
-                "signal_id": "pulse-desk-startup",
-                "session_date_et": service.session_date_et,
-                "quota_remaining": getattr(client, "monthly_remaining", None),
-                "reason": (
-                    f"Pulse 观察台已就绪（http://{args.host}:{args.port}｜共振推送≥T{args.discord_min_tier}｜"
-                    f"T3+影子单{'开启' if args.t3_shadow else '关闭'}｜收盘自动退出{'开启' if args.auto_exit_close else '关闭'}）"
-                ),
-                "embed_username": "Nightwatch 多指标点火观察台",
-            },
-            db_path=service.store.path.parent / "discord_events.sqlite3",
-        )
+    _deliver_startup_ready(service.session_date_et)
     try:
         server.serve_forever()
     finally:
