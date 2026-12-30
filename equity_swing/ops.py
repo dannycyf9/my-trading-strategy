@@ -34,6 +34,17 @@ def _failure_reason(exc: Exception) -> str:
             "MISSING_ALPACA_CREDENTIALS": "缺少 Alpaca 凭证",
             "ALPACA_TRANSPORT_ERROR": "行情连接失败",
             "PAGINATION_TRUNCATED": "历史行情分页未完成",
+            "NON_CONTIGUOUS_SESSION": "模拟账本缺交易日，禁止跳日或补记无交易",
+            "MISSING_PRIOR_CLOSE": "模拟账本缺上日结算",
+            "MISSING_PREVIOUS_CLOSE": "缺上一交易日的 Moomoo 名单，暂停盘中选股",
+            "INVALID_FROZEN_CLOSE": "Moomoo 盘后名单未通过校验",
+            "MOOMOO_NOT_LOGGED_IN": "请检查本机 OpenD 行情登录",
+            "INCOMPLETE_SCREEN": "筛选分页不完整，未冻结名单",
+            "MOOMOO_QUOTA_RESERVE": "可用日线订阅不足，保留额度余量",
+            "STALE_MARKET_BENCHMARK": "QQQ 或 SPY 缺失、异常或过期",
+            "STALE_MARKET_SCAN": "快照超时，本轮不发选股卡",
+            "STALE_WATCHLIST": "盘中扫描超时，已跳过旧行情",
+            "WATCHLIST_DELIVERY_UNCONFIRMED": "盘中观察卡未确认送达",
             "RUN_CONFIG_MISMATCH": "账本与运行配置不符",
             "INVALID_SESSION_EVIDENCE": "当日证明无效",
             "HELD_BASIS_UNVERIFIED": "持仓股本口径未核实",
@@ -86,6 +97,10 @@ class WatchOps:
         title = "🔴 监控异常退出" if self.started else "🔴 启动失败"
         self._emit("stopped" if self.started else "failed", title,
                    _failure_reason(exc) + "。监控已停止，请立即核对持仓。", 0xEF4444, fault=True)
+
+    def watchlist_failure(self, exc: Exception, *, prepare: bool = False):
+        key, title = ("prepare", "🔴 盘后名单生成异常") if prepare else ("watchlist", "🟡 盘中选股卡异常")
+        self._emit(key, title, _failure_reason(exc), 0xF59E0B, fault=True)
 
     def observe(self, pre: dict, result: dict, read_basis: Callable[[], set[str]]):
         """Only a completed portfolio cycle can confirm startup, including before the bell."""

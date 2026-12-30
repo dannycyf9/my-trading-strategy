@@ -22,7 +22,7 @@ import sys
 
 from .alpaca_client import DEFAULT_HEADROOM_PCT, AlpacaDataClient, configure_rotating_logger
 from .calendar import is_trading_day, trading_days_between
-from .data import ET, Bar
+from .data import ET, STEP, Bar
 from .data_adapter import AlpacaBudgetCoordinator, SnapshotStore
 from .eod_watchlist import extract_risk_tag
 from .live_monitor import DEFAULT_STATE_DIR
@@ -99,6 +99,7 @@ def build_premarket_ep(
         pm_end = min(pm_cap, now_et - timedelta(minutes=20))
     else:
         pm_end = min(pm_cap, now_et)
+    pm_end = pm_start + ((pm_end - pm_start) // STEP) * STEP
     if pm_end <= pm_start:
         raise Unverified("PREMARKET_WINDOW_NOT_OPEN")
 
@@ -130,7 +131,7 @@ def build_premarket_ep(
         for r in daily_raw.get(BENCHMARK_SYMBOL, [])
         if r["t"].astimezone(ET).date() < target_date
     }
-    qqq_closes = tuple(F(qqq_by_day[d]["c"]) for d in prior_dates if d in qqq_by_day)
+    qqq_closes = tuple(F(qqq_by_day[d]["c"]) if d in qqq_by_day else None for d in prior_dates[-159:])
     primary_regime = regime(qqq_closes)
     min_gap = F(10, 100) if primary_regime == "RISK_ON" else F(15, 100)
 
@@ -144,6 +145,8 @@ def build_premarket_ep(
 
     candidates: list[dict] = []
     near_movers: list[dict] = []
+    rejected, active = [], []
+    missing_close, no_trade, stale = [], [], []
     filtered_gap_reasons: dict[str, int] = {}
     with_premarket_bars = 0
     gap_threshold_hits = 0
@@ -154,19 +157,25 @@ def build_premarket_ep(
             for r in daily_raw.get(sym, [])
             if r["t"].astimezone(ET).date() < target_date
         }
-        ordered = tuple(_row_to_bar(by_day[d]) for d in prior_dates if d in by_day)
-        if not ordered:
+        if prior_dates[-1] not in by_day:
+            missing_close.append(sym)
             continue
+        ordered = tuple(_row_to_bar(by_day[d]) for d in prior_dates[-150:] if d in by_day)
         prev_close = ordered[-1].c
 
         pre_bars = [
             r for r in pm_raw.get(sym, [])
-            if pm_start <= r["t"].astimezone(ET) <= pm_end
+            if pm_start <= r["t"] <= pm_end - STEP and (r["t"] - pm_start) % STEP == timedelta(0)
         ]
         if not pre_bars:
+            no_trade.append(sym)
             continue
         with_premarket_bars += 1
         pre_bars.sort(key=lambda r: r["t"])
+        last_end = pre_bars[-1]["t"].astimezone(ET) + STEP
+        if pm_end - last_end > STEP:
+            stale.append(sym)
+            continue
         last_price = F(pre_bars[-1]["c"])
         gap_pct = (last_price - prev_close) / prev_close
         pm_vol = sum(int(b["v"]) for b in pre_bars)
@@ -190,6 +199,7 @@ def build_premarket_ep(
         record = {
             "symbol": sym,
             "last_price": last_price,
+            "last_et": last_end.strftime("%H:%M"),
             "prev_close": prev_close,
             "gap_pct": gap_pct,
             "pm_vol": pm_vol,
@@ -200,29 +210,42 @@ def build_premarket_ep(
             "headline": "原因未查清",
         }
 
-        if primary_regime in {"RISK_ON", "RISK_OFF"} and gap_pct >= min_gap:
+        if gap_pct >= min_gap:
             gap_threshold_hits += 1
-            if liquidity_eligible and neglect_ok:
-                candidates.append(record)
-            else:
-                reason = "LIQUIDITY_OR_HISTORY" if not liquidity_eligible else "NOT_NEGLECTED"
+            reason = None
+            if primary_regime == "UNKNOWN":
+                reason = "REGIME_UNKNOWN"
+            elif not liquidity_eligible:
+                reason = "LIQUIDITY_OR_HISTORY"
+            elif not neglect_ok:
+                reason = "NOT_NEGLECTED"
+            if reason:
+                rejected.append(dict(record, reason=reason))
                 filtered_gap_reasons[reason] = filtered_gap_reasons.get(reason, 0) + 1
+            else:
+                candidates.append(record)
         elif liquidity_eligible and gap_pct >= NEAR_MOVER_MIN_GAP and pm_dollar_vol >= NEAR_MOVER_MIN_DOLLAR_VOL:
             near_movers.append(record)
+        elif pm_dollar_vol > 0:
+            active.append(record)
 
     candidates.sort(key=lambda r: (-r["pm_dollar_vol"], -r["gap_pct"], r["symbol"]))
     near_movers.sort(key=lambda r: (-r["pm_dollar_vol"], -r["gap_pct"], r["symbol"]))
-    candidates = candidates[:8]
-    near_movers = near_movers[:3]
+    rejected.sort(key=lambda r: (-r["gap_pct"], r["symbol"]))
+    active.sort(key=lambda r: (-r["pm_dollar_vol"], r["symbol"]))
+    leaders = active[:3] if not (candidates or rejected or near_movers) else []
 
+    checked_news = 0
     if include_news:
-        news_end = min(now_ref, pm_end + timedelta(minutes=20))
+        news_end = min(now_ref, pm_cap)
         news_start = pm_start - timedelta(days=2)
-        for item in (candidates + near_movers)[:8]:
+        for item in (candidates + rejected[:3] + near_movers[:3])[:8]:
             headlines = client.fetch_news_headlines(
                 item["symbol"], start=news_start, end=news_end, limit=3
             )
+            checked_news += 1
             item["risk_tag"] = extract_risk_tag(headlines)
+            item["has_headline"] = bool(headlines)
             if headlines:
                 item["headline"] = headlines[0][:100]
 
@@ -230,6 +253,8 @@ def build_premarket_ep(
         return {
             "symbol": item["symbol"],
             "last_price": _fmt_price(item["last_price"]),
+            "last_et": item["last_et"],
+            "reason": item.get("reason"),
             "prev_close": _fmt_price(item["prev_close"]),
             "gap_pct": _fmt_signed_pct(item["gap_pct"]),
             "pm_vol": item["pm_vol"],
@@ -237,6 +262,7 @@ def build_premarket_ep(
             "pm_vol_ratio": None if item["pm_vol_ratio"] is None else f"{float(item['pm_vol_ratio']):.2f}x",
             "tracked": bool(item["tracked"]),
             "risk_tag": item.get("risk_tag"),
+            "has_headline": item.get("has_headline"),
             "headline": item.get("headline", "原因未查清"),
         }
 
@@ -249,7 +275,14 @@ def build_premarket_ep(
         "regime": primary_regime,
         "min_gap_pct": f"{int(min_gap * 100)}%",
         "candidates": [_ser(x) for x in candidates],
-        "near_movers": [_ser(x) for x in near_movers],
+        "near_movers": [_ser(x) for x in near_movers[:3]],
+        "rejected": [_ser(x) for x in rejected],
+        "leaders": [_ser(x) for x in leaders],
+        "missing_close": missing_close,
+        "no_trade": no_trade,
+        "stale": stale,
+        "news_as_of_et": news_end.astimezone(ET).strftime("%H:%M") if checked_news else None,
+        "news_attempted": checked_news,
         "funnel": {
             "observed": universe_meta.get("observed", len(uni_syms)),
             "scanned": len(all_syms),
@@ -276,45 +309,53 @@ def event_from_premarket_ep(report: dict) -> NotificationEvent:
     cands = report.get("candidates") or []
     movers = report.get("near_movers") or []
     funnel = report.get("funnel") or {}
-    reasons = report.get("filtered_gap_reasons") or {}
+    rejected = report.get("rejected", [])
+    labels = {"LIQUIDITY_OR_HISTORY": "流动性或历史不足", "NOT_NEGLECTED": "前期已大涨",
+              "REGIME_UNKNOWN": "大盘资料不足"}
 
-    if not cands:
+    usable = funnel.get("with_premarket_bars", 0) - len(report.get("stale", []))
+    if not usable or regime_name == "UNKNOWN":
+        summary = "盘前资料不足，无法完整评估 EP。"
+    elif not cands:
         summary = "今天盘前没有合格的 EP 候选。"
     else:
-        summary = f"今日盘前筛出 {len(cands)} 只合格 EP 候选（QQQ {regime_name}，跳空门槛 ≥{min_gap}）。"
+        summary = f"量价初筛通过 {len(cands)} 只，催化剂仍需核实。"
+    summary += f" 昨收 QQQ {regime_name} · 跳空 ≥{min_gap} 共 {funnel.get('gap_threshold_hits', 0)} 只。"
 
-    fields: list[tuple[str, str, bool]] = []
-    if cands:
-        c_lines = []
-        for item in cands:
-            vr = f" · 盘前量/ADV20={item['pm_vol_ratio']}" if item.get("pm_vol_ratio") else ""
-            news = item.get("risk_tag") or item.get("headline") or "原因未查清"
-            c_lines.append(
-                f"• **{item['symbol']}** {item['last_price']}（{item['gap_pct']}，成交 {item['pm_dollar_vol']}{vr}）· {news}"
-            )
-        fields.append(("🚀 盘前 EP 候选", "\n".join(c_lines), False))
-
-    reason_parts = []
-    if reasons.get("LIQUIDITY_OR_HISTORY"):
-        reason_parts.append(f"流动性/历史不足 {reasons['LIQUIDITY_OR_HISTORY']} 只")
-    if reasons.get("NOT_NEGLECTED"):
-        reason_parts.append(f"前期已大涨非被忽视 {reasons['NOT_NEGLECTED']} 只")
-    reason_suffix = f"（其中：{'，'.join(reason_parts)}）" if reason_parts else ""
-    fields.append((
-        "📊 盘前扫描漏斗",
-        f"观察池 {funnel.get('scanned', 0)} 只 → 有盘前成交 {funnel.get('with_premarket_bars', 0)} 只 → "
-        f"跳空 ≥{min_gap} 共 {funnel.get('gap_threshold_hits', 0)} 只 → 合格 {len(cands)} 只{reason_suffix}",
-        False,
-    ))
-
-    if movers:
-        m_lines = []
-        for item in movers:
-            news = item.get("risk_tag") or item.get("headline") or "原因未查清"
-            m_lines.append(
-                f"• **{item['symbol']}**：盘前 {item['gap_pct']}，{item['last_price']}，成交约 {item['pm_dollar_vol']}，{news}"
-            )
-        fields.append(("👀 未达门槛但盘前放量异动（不算候选）", "\n".join(m_lines), False))
+    fields = []
+    leaders = report.get("leaders", [])
+    with_news = [r for r in cands if r.get("has_headline")]
+    unconfirmed = [r for r in cands if not r.get("has_headline")]
+    for title, rows, limit in (
+        ("盘前 EP 初筛 · 有新闻线索，待核实", with_news, 8),
+        ("仅量价达标 · 催化剂未知", unconfirmed, 8),
+        ("跳空达标但剔除", rejected, 3),
+        ("接近门槛 · 仅观察", movers, 3),
+        ("盘前成交额前三 · 非候选", leaders, 3),
+    ):
+        if not rows:
+            continue
+        lines = []
+        for item in rows[:limit]:
+            sym = item["symbol"] + ("★" if item.get("tracked") else "")
+            ratio = item.get("pm_vol_ratio") or "—"
+            reason = labels.get(item.get("reason"))
+            news = item.get("headline") or "原因未查清"
+            if item.get("has_headline") is None:
+                news = "未检索新闻"
+            if item.get("risk_tag"):
+                news = item["risk_tag"] + " · " + news
+            note = reason or ("" if rows is leaders else news[:60])
+            lines.append(f"**{sym}** {item['last_price']} {item['gap_pct']} · {item['pm_dollar_vol']} "
+                         f"· 量/ADV20 {ratio} · {item.get('last_et', as_of)} {note}".strip())
+        if len(rows) > limit:
+            lines.append(f"另 {len(rows)-limit} 只见本地快照")
+        for start in range(0, len(lines), 4):
+            fields.append((title if not start else title + "（续）", "\n".join(lines[start:start+4]), False))
+    news_time = report.get("news_as_of_et")
+    fields.append(("扫描覆盖", f"观察池 {funnel.get('scanned', 0)} · 可比 {usable} · 缺昨收 {len(report.get('missing_close', []))}"
+                   f" · 无盘前柱 {len(report.get('no_trade', []))} · 报价过旧 {len(report.get('stale', []))}\n"
+                   + (f"尝试检索 {report.get('news_attempted', 0)} 只，截至 {news_time} ET，标题仅作线索。" if news_time else "未检索新闻。"), False))
 
     fields.append((
         "口径说明",

@@ -37,6 +37,7 @@ from .data_adapter import AlpacaBudgetCoordinator, SnapshotStore
 from .engine import Portfolio
 from .execution import Costs
 from .fees import SCENARIO_US_EQUITY_REG_2026
+from .intraday_watchlist import IntradayWatch
 from .journal import (
     WriterLock,
     initialize_portfolio,
@@ -65,7 +66,7 @@ from .strategy import (
     rank_pool,
     regime,
 )
-from .universe import BENCHMARK_SYMBOL, UniverseMember, load_universe
+from .universe import BENCHMARK_SYMBOL, ORIGINAL_L1_MEMBERS, UniverseMember, load_universe
 
 DEFAULT_STATE_DIR = Path("state/equity_swing")
 DEFAULT_RUN_ID = "td031-phase4-shadow-v1"
@@ -112,6 +113,29 @@ def _enc_source(src: Source) -> dict:
 def _universe_fingerprint(universe: tuple[UniverseMember, ...]) -> str:
     rows = [[m.security_id, m.symbol, m.exchange, m.kind] for m in universe]
     return sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _config_digest(universe, feed_label):
+    return _digest({
+        "version": "td031-shadow-v2", "calendar": CALENDAR_SHA256, "feed": feed_label,
+        "universe": _universe_fingerprint(universe),
+    })
+
+
+def _ledger_universe(state_dir, run_id, feed, universe, meta):
+    """Only recognize the exact original built-in portfolio. Never update its digest."""
+    path = state_dir / "portfolio.sqlite3"
+    if run_id == DEFAULT_RUN_ID and meta["source"] == "builtin-l1-v1" and path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='portfolio_checkpoint'").fetchone():
+                return universe, meta
+            if not db.execute("SELECT 1 FROM portfolio_checkpoint WHERE run_id=? LIMIT 1", (run_id,)).fetchone():
+                return universe, meta
+            raw = restore_latest_portfolio(db, run_id)
+        original = tuple(m for m in universe if (m.symbol, m.exchange) in ORIGINAL_L1_MEMBERS)
+        if raw and raw["config_digest"] == _config_digest(original, feed.upper()):
+            return original, dict(meta, source="builtin-l1-original", observed=len(original), classified=len(original))
+    return universe, meta
 
 
 def _digest(data: dict) -> str:
@@ -338,10 +362,7 @@ class EquitySwingMonitor:
         self.log_path = self.state_dir / "logs" / "equity_swing.log"
 
         self._notifier = notifier
-        self.config_digest = _digest({
-            "version": "td031-shadow-v2", "calendar": CALENDAR_SHA256, "feed": self.feed_label,
-            "universe": _universe_fingerprint(self.universe),
-        })
+        self.config_digest = _config_digest(self.universe, self.feed_label)
         self._member_by_sec = {m.security_id: m for m in self.universe}
         self._sym_by_sec = {m.security_id: m.symbol for m in self.universe}
 
@@ -1047,6 +1068,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
     parser.add_argument("--run-id", default=DEFAULT_RUN_ID)
     parser.add_argument("--universe-file", default=None)
+    parser.add_argument("--iex-watchlist", action="store_true", help="Opt in to the separate IEX observation cards")
+    parser.add_argument("--track", default="", help="Extra IEX observation symbols (implies --iex-watchlist)")
     parser.add_argument("--date", default=None, help="Target ET trading date YYYY-MM-DD")
     parser.add_argument("--discord", action="store_true", help="Enable setup cards and --watch ops notices")
     parser.add_argument("--send", action="store_true", help="Send live HTTPS cards (requires --discord)")
@@ -1057,6 +1080,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-file", default=None)
     args = parser.parse_args(argv)
 
+    if (args.iex_watchlist or args.track) and (not args.watch or args.feed != "iex"):
+        parser.error("--iex-watchlist and --track require --watch --feed iex")
     if args.send and not args.discord:
         parser.error("--send requires --discord")
 
@@ -1077,6 +1102,33 @@ def main(argv: list[str] | None = None) -> int:
         if ops:
             ops.failure(exc)
         raise
+
+
+def _observe_watchlist(watch, session, now, pre, result, ops):
+    # Portfolio protection always runs first. Keep observations alive on ledger-only blocks.
+    if result["status"] == "RETRYABLE_BLOCK":
+        code = result["error"]
+        if code not in {"RUN_CONFIG_MISMATCH", "NON_CONTIGUOUS_SESSION", "MISSING_PRIOR_CLOSE"}:
+            return
+        status = f"影子账本受阻 · {code} · 仅观察"
+    elif result["status"] == "OK":
+        status = (f"影子池 {pre['funnel']['classified']} · 股本核实 {result['pool_basis']}/{len(pre['ep_pool'])}"
+                  f" · 正常开盘 {result['pool_normal']} · 严格突破候选 {len(pre['bo_candidates'])}")
+        if result["entry_locked"]:
+            status += " · 已锁账"
+    else:
+        return
+    try:
+        scan = watch.scan(session, now, pre, status, lambda: datetime.now(timezone.utc))
+        if scan:
+            result["watchlist"] = scan
+            print(json.dumps({"watchlist": scan}), flush=True)
+            if scan["status"] not in {"SENT", "RECORDED_DRY_RUN", "DISABLED", "DUPLICATE_SUPPRESSED"}:
+                raise Unverified("WATCHLIST_DELIVERY_UNCONFIRMED")
+    except Exception as exc:
+        print("equity_swing WATCHLIST_UNAVAILABLE", file=sys.stderr, flush=True)
+        if ops:
+            ops.watchlist_failure(exc)
 
 
 def _run(args, target_date: date | None, ops: WatchOps | None) -> int:
@@ -1128,6 +1180,11 @@ def _run(args, target_date: date | None, ops: WatchOps | None) -> int:
         live_http=args.send,
         webhook_resolver=(lambda k: _default_webhook_resolver(k, env_path)) if args.send else None,
     )
+    watch = None
+    if args.iex_watchlist or args.track:
+        track = {t.strip().upper() for t in args.track.split(",") if t.strip()} - {"QQQ", "SPY"}
+        watch = IntradayWatch(client, notifier, [m.symbol for m in universe], track)
+    universe, meta = _ledger_universe(state_dir, args.run_id, args.feed, universe, meta)
     mon = EquitySwingMonitor(
         state_dir=state_dir,
         run_id=args.run_id,
@@ -1188,6 +1245,8 @@ def _run(args, target_date: date | None, ops: WatchOps | None) -> int:
                     ops.observe(premarket, last_out, lambda: mon._session_evidence(session, now)[0])
                 except Exception:
                     print("equity_swing ops STATUS_UNAVAILABLE", file=sys.stderr, flush=True)
+        if watch and not stop_requested and last_out["status"] != "WRITER_LOCK_HELD":
+            _observe_watchlist(watch, session, now, premarket, last_out, ops)
         cycles += 1
         if stop_requested or now >= session.close + LAG or (args.max_cycles > 0 and cycles >= args.max_cycles):
             break

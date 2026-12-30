@@ -15,7 +15,7 @@ from pathlib import Path
 ALLOWED_EXCHANGES = frozenset({"NYSE", "NASDAQ", "AMEX"})
 BENCHMARK_SYMBOL = "QQQ"
 
-DEFAULT_L1_MEMBERS: tuple[tuple[str, str], ...] = (
+ORIGINAL_L1_MEMBERS: tuple[tuple[str, str], ...] = (
     ("NVDA", "NASDAQ"),
     ("AAPL", "NASDAQ"),
     ("MSFT", "NASDAQ"),
@@ -127,6 +127,9 @@ DEFAULT_L1_MEMBERS: tuple[tuple[str, str], ...] = (
     ("LLY", "NYSE"),
     ("VRTX", "NASDAQ"),
     ("REGN", "NASDAQ"),
+)
+
+DEFAULT_L1_MEMBERS = ORIGINAL_L1_MEMBERS + (
     # Second wave: +110 liquid US NYSE/NASDAQ common stocks (total 220)
     ("KLAC", "NASDAQ"),
     ("LRCX", "NASDAQ"),

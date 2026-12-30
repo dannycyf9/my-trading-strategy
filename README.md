@@ -49,9 +49,37 @@ python3 -B -m unittest tests.test_equity_swing.test_moomoo_client
 - 结果在标准输出，`before` 和 `before_disconnect` 各项按已用、剩余排列。后者在断开前采样。新柱首推相对边界的秒数为 `next_bar_seconds`，与读取上一根已收柱的 `read_seconds` 分列。检查 `ohlc_diffs`、`volume_diffs` 和缺口，差异不覆盖首次观测。结果仅为 `DIAGNOSTIC_ONLY`。
 - `moomoo_client.py` 将美东五分钟结束标签转成起点，保留结束和实际接收时间。保留 SDK 返回的小数股量 `volume_shares`，只在现有整股字段 `v` 向下取整。原生柱 VWAP 缺失时保留空值。只用独立锁 `state/equity_swing/moomoo/probe.lock`，不写行情、持仓或通知账本。未启用 `live_monitor --feed moomoo`，禁止用此数据运行交易循环。
 
+### Moomoo 动态领涨股观察（TD-031，独立只读）
+
+`equity_swing/moomoo_market.py` 和 `equity_swing/moomoo_watch.py` 提供独立观察入口。本机盘中观察卡由 OpenD 提供，Alpaca 继续负责盘前 EP、盘后摘要和独立的 IEX 影子账本。保留上面的五票历史接口限制。此处仅使用筛选、基础资料、快照及近期日线。默认不发送 Discord，不自动安装任务。
+
+本机专用 SDK 10.14.7408 的选股器使用 Protobuf 6。已将 6.33.6 放在忽略目录，未改动共享 SDK 环境。新环境需要先安装 SDK，并执行下面的依赖命令一次。OpenD 需在本机 11111 端口登录行情。
+
+```sh
+MOOPY="$HOME/.codex/venvs/moomoo/bin/python"
+DEPS="$PWD/state/equity_swing/moomoo/screen_deps"
+# 仅首次、隔离目录不存在时执行
+test -d "$DEPS/google/protobuf" || "$MOOPY" -m pip install --only-binary=:all: --no-deps --target "$DEPS" protobuf==6.33.6
+PYTHONPATH="$DEPS" "$MOOPY" -B -m equity_swing.moomoo_watch --probe
+PYTHONPATH="$DEPS" "$MOOPY" -B -m equity_swing.moomoo_watch --prepare --track NET,PANW
+PYTHONPATH="$DEPS" "$MOOPY" -B -m equity_swing.moomoo_watch --scan
+PYTHONPATH="$DEPS" "$MOOPY" -B -m equity_swing.moomoo_watch --print-launchd
+```
+
+这些命令分时运行。所有阶段使用同一 `--state-dir`，独立默认位置为 `state/equity_swing/snapshots/moomoo-watch/`。与现有五票探针互斥。不要同时运行多个账户行情任务抢占订阅。
+
+- `--probe` 仅常规时段。即时分页并比较动态池与固定 220 只的快照覆盖，单列 QQQ、SPY。页间总数变化、重复和不支持的代码会使 `complete=false`。诊断不冻结名单。
+- `--prepare` 仅交易日收盘 20 分钟后至 ET 午夜。价格至少 3 美元，20 日累计成交额至少 2 亿美元。OpenD 仅留 NASDAQ、NYSE、AMEX 的 STOCK 类型，剔除退市、非股票或场外代码。没有逐票股本和资产分类证明。按 21、63、126 日涨幅各取前 6% 并集，可用 `--track` 额外关注。分页须完整，原始日线按交易日核对，缺资料的股票单列。OpenD 分页重复或总数不一致时丢弃该轮，等 10 秒后从头重试一次，仍不完整则告警并停止。每源每天只冻结一次。
+- OpenD 按可用额度每批最多临时订阅 60 个 K_DAY，至少保留总额度 30%，每票取最近 210 根未复权日线，等满 61 秒后仅释放本连接这批订阅。异常退出关闭专用连接，自动退订可能需等待。无历史 K 线请求。300 个标的约需 6 分钟。
+- `--scan` 从 09:50 ET 每 45 分钟一个窗口，等待至少 5 秒，迟到 5 分钟跳过。只认上一交易日同源已校验名单，每批最多 400 个代码。常规时段的快照须五分钟内更新、量价有效、未停牌，昨收与冻结价差超过 0.01 美元时排除，基准缺失整轮停止。使用日内累计量和低点，量比按全天均量线性估算，半日市不估。与 IEX 的完整柱统计分开，禁止补柱。首次记录、分组和快照时间保存在本地。单次 `--scan --discord` 仅预演，额外显式指定 `--send` 才外发。
+- `--print-launchd` 只输出太平洋时区 Mac 的模板，默认不发送。生成时可指定 `--state-dir`、`--first-close YYYY-MM-DD`（首次收盘前跳过）和 `--discord --send`（沿用选股频道，异常走系统频道）。`--scheduled` 在各时点后 1 分钟扫描，16:35 ET 生成盘后名单。休市和窗口外跳过。
+- 本机已启用 `com.yifanchen.equity-swing-moomoo-observe`，沿用下方原状态目录。首次收盘为 2026-12-30，次交易日 09:51 ET 起每 45 分钟发送，正常日最后一轮 15:51 ET。需用户登录、Mac 唤醒且 OpenD 行情可用。用 `launchctl print "gui/$(id -u)/com.yifanchen.equity-swing-moomoo-observe"` 和状态目录下的 `moomoo-watch.{stdout,stderr}.log` 检查运行情况。
+- 可选 `--source web` 使用项目密钥加载器中的 `MOOMOO_ACCESS_TOKEN`（OAuth `quote:read`）。不读取朋友的凭证，不会回退 OpenD。Web 使用独立筛选范围，未套用 OpenD 交易所列表，未完成真实授权测试。认证、限频或数据错误停止本轮。详见 [Web 筛选](https://open.moomoo.com/api/quote/screening-and-ranks/stock-screen)、[批量报价](https://open.moomoo.com/api/quote/realtime/stock-quote) 和 [OpenD 快照](https://openapi.moomoo.com/moomoo-api-doc/en/quote/get-market-snapshot.html)。
+- 离线测试 `python3 -B -m unittest tests.test_equity_swing.test_moomoo_watch`。
+
 ### Alpaca 影子监控
 
-本机两项定时任务从主仓运行，继续共用原目录 `work/equity-swing-dev/state/equity_swing`。不要删除该目录或另起同日监控。下方通用示例默认使用当前工作目录下的状态，检查本机现有账本请在主仓运行以下只读命令。
+本机盘前、盘中、盘后三项定时任务从主仓运行，继续共用原目录 `work/equity-swing-dev/state/equity_swing`。不要删除该目录或另起同日监控。下方通用示例默认使用当前工作目录下的状态，检查本机现有账本请在主仓运行以下只读命令。
 
 ```sh
 python3 -B -m equity_swing.live_monitor --status --feed iex --state-dir "$PWD/work/equity-swing-dev/state/equity_swing"
@@ -63,13 +91,23 @@ python3 -B -m equity_swing.live_monitor --status --feed iex --state-dir "$PWD/wo
 - 🔴 启动失败或监控异常退出，即使空仓也尝试告警。可重试的阻断单独提示。⚪ 休市直接通知并退出。通知仅在程序运行后可用。未收到通知时核对 launchd 和本机日志，投递不确定时勿盲目重发。
 - 仅 `--discord` 不加 `--send` 时，系统卡只预览。离线示例 `python3 -B -m equity_swing.live_monitor --watch --discord --date 2026-12-25` 走休市路径，不请求行情。测试 `python3 -B -m unittest tests.test_equity_swing.test_ops`。
 
-**盘前 EP 候选卡片**（`equity_swing/premarket_ep.py`）：默认观察池 `equity_swing/universe.py` 已扩充至 220 只高流动性美股普通股。每个交易日 `05:55 PT`（`08:55 ET`）使用免费延迟 `sip`（严格截断至 `now - 20 分钟` 避开 15 分钟禁查）扫描盘前跳空与成交额，按 `QQQ` 状态（`RISK_ON >= 10%` / `RISK_OFF >= 15%`）+ 流动性 + 前期被忽视条件输出合格候选、漏斗及未达门槛但放量异动 Top 3 至 `#qullamaggie-setup`。仅只读观察，不写影子账本或下单。
+**盘前 EP 候选卡片**（`equity_swing/premarket_ep.py`）。08:55 ET 的任务扫描默认 220 只普通股。SIP 截至当前时间减 20 分钟，只读已经结束的五分钟柱。昨收缺失、没有盘前柱或末柱比截点落后超过五分钟时单列，禁止拿更早的日收盘代替昨收。QQQ 风险开启时跳空门槛 10%，风险关闭时 15%，未知时不出候选。保留流动性和前期涨幅要求。
+
+- 先分有新闻线索和催化剂未知，再列剔除原因与接近门槛的异动。最多尝试查 8 只的标题，不确认催化剂或因果。三组都为空时显示可比股票中盘前成交额前三，标为非候选。金额按每柱收盘价乘成交量估算。行情与新闻分别标时间。
+- 仅观察，数据保存在 `<state-dir>/snapshots/premarket_ep/`。无影子账本写入。
 
 ```sh
 python3 -B -m equity_swing.premarket_ep --feed sip --discord
 python3 -B -m equity_swing.premarket_ep --feed sip --discord --send
 python3 -B -m equity_swing.premarket_ep --print-launchd --feed sip --discord --send  # 周一至周五 05:55 PT (08:55 ET)
 ```
+
+**可选 IEX 盘中观察卡**（`equity_swing/intraday_watchlist.py`）。仅当 `live_monitor --watch --feed iex` 附加 `--iex-watchlist` 或 `--track` 时，在执行持仓保护后检查扫描时点。本机未开启此选项，避免与 OpenD 重复发卡。09:50 ET 起每 45 分钟一次，正常日最后一轮 15:50，半日市在收盘前截止。无新突破也报告覆盖和卡点。沿用 `--discord --send` 才实际发送，勿重复启动现有任务。可在该命令上附加 `--track PANW,NET`，仅标星或追加观察股。没有额外常驻进程。
+
+- 池内观察使用上一交易日及之前的 IEX 日线。↑ 表示近 21、63、126 个交易日任一涨幅在可排名池前 5%。有平台用最长合格平台高，其他股票只标 20 日高。最新收柱超过此前 42 日高单列，可能与平台分组重叠。QQQ 昨收状态与 QQQ、SPY 当日变动分列。
+- 首次突破展示要求五分钟收盘在平台上方、当日上涨、量比 ≥1.5、离日低不超过 20 日平均日内振幅（ADR）。首次记录时间、价格与平台，后续分仍在上方与已跌回。量比优先用过去 20 个完整常规日同时段，缺轮廓时正常交易日用均量按已过时长线性估算并标 ≈，开盘时误差可能较大。当天缺柱不推算累计量或日低，缺最新柱不用旧价。IEX 仅覆盖局部成交。卡片为观察分组，未验证公司行动，不产生交易意图。
+- 本地全量分组与首次记录在 `<state-dir>/snapshots/intraday/YYYY-MM-DD-iex-{preview,live}/`。首次记录表示扫描见到，投递结果另查通知库。按时点去重，超时不补发。卡片异常走系统频道。测试用 `python3 -B -m unittest discover -s tests/test_equity_swing -t .`。
+- 内置观察池 220 只。仅当默认运行的现有影子账本指纹精确匹配原始 110 只时，沿用原池进行影子评估。自定义池、费用、行情源和账本校验不放宽。缺日、缺上日结算或配置不符时单列账本受阻，允许独立观察，严禁跳日、清库重开或记为无交易样本。
 
 日线与单日五分钟线每批最多 50 票，跨美东日期的五分钟线每批最多 5 票。各批独立追踪游标，达到默认 20 页仍有续页就拒绝该次结果。离线回归可运行 `python3 -B -m unittest tests.test_equity_swing.test_recovery tests.test_equity_swing.test_phase4_live_monitor`。
 
@@ -119,7 +157,7 @@ python3 -B -m equity_swing.migrate_legacy "$OFFLINE_COPY" "$NEW_COPY" --sha256 "
 
 盘后标签只用于观察。“已突破”没有验证完整的盘中开盘区间和量能条件，“临近突破”也不保证进入相对强度排名。
 
-盘后选股与跟踪股诊断卡片（`equity_swing/eod_watchlist.py`）：`universe.py` 已扩展至约 110 只高流动性 NYSE/NASDAQ 普通股；盘后默认用同源 `sip` 1Day 拉取全池并输出 `QQQ` 主门控 + `SPY/IWM` 诊断对照、「已突破（含涨远提示与可选新闻/并购标签）」「临近突破（现价 → 突破位 +X%）」「我的跟踪（按卡点自动分组）」卡片至 `#qullamaggie-setup`。
+盘后选股与跟踪股诊断卡片（`equity_swing/eod_watchlist.py`）：`universe.py` 已扩展至 220 只高流动性 NYSE/NASDAQ 普通股；盘后默认用同源 `sip` 1Day 拉取全池并输出 `QQQ` 主门控 + `SPY/IWM` 诊断对照、「已突破（含涨远提示与可选新闻/并购标签）」「临近突破（现价 → 突破位 +X%）」「我的跟踪（按卡点自动分组）」卡片至 `#qullamaggie-setup`。
 
 ```sh
 python3 -B -m equity_swing.eod_watchlist --feed sip --track PANW,SHOP,RBLX --discord

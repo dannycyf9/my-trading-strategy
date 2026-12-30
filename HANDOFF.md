@@ -1,11 +1,10 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
-## 2026-12-29 PST · TD-031 正股引擎并入 main
+## 2026-12-30 PST · TD-031 盘中观察已切换 OpenD
 
-- `equity_swing/` 与 `tests/test_equity_swing/` 后续在 `main` 维护，合入点 `2f8afd9`。见 README、ADR-048 至 ADR-052。Moomoo 仅做只读诊断，五票历史 7,800 根完整，盘中 110 根同源对照一致。主仓本地记录见 `review/td-031-equity-swing/moomoo-phase1-2-2026-12-29.md`。
-- [Alpaca 恢复记录](review/td-031-equity-swing/alpaca-recovery-2026-12-29.md)。两个 LaunchAgent 已改用 main，仍使用 `work/equity-swing-dev/state/equity_swing`，勿清理、重复启动或另建账。空仓迁移已核验，备份在该目录的 `recovery-20261229/`。预算锁与固定优化器协调，授权止于 2028-01-01 00:00 ET，账户调用方改变时须提前重新核实。
-- [状态通知](review/td-031-equity-swing/ops-notifications-2026-12-29.md) 已接入严格 ops 路由。140 项正股与 2 项共享通知测试通过。当日进程未重启，下一次 06:25 PT 启动核对系统频道，不要重复启动。
-- 盘中任务运行。待确认 13:37 PT 盘后任务和每日证据。12/29 当天恢复时零只股票取得股本与正常开盘证明，禁止推断入场或将缺监控的时段纳入完整样本。TD-016/017 与晋级限制不变。
+- [切换记录](review/td-031-equity-swing/moomoo-cutover-2026-12-30.md) · ADR-054–056。已加载 `com.yifanchen.equity-swing-moomoo-observe`，窗口外运行退出 0。168 项正股测试通过。核对 12/30 16:35 ET 名单生成、12/31 09:51 ET 首卡覆盖、去重与实际送达。保持 OpenD 登录，使用 README 隔离依赖。不得用盘中诊断排名补昨收。
+- 四项任务从 main 读代码，共用 `work/equity-swing-dev/state/equity_swing`。SIP 盘前和盘后任务及 IEX 影子监控独立，勿重复启动、开启第二套 IEX 观察卡或另建账。保留 `recovery-20261229/` 和原预算锁，优化器互斥授权止于 2028-01-01 00:00 ET，调用方变更须复核。见[恢复记录](review/td-031-equity-swing/alpaca-recovery-2026-12-29.md)。
+- 扩池后旧进程因 RUN_CONFIG_MISMATCH 受阻。原 110 只账本空仓，无预留，最后日结 12/29。保留 12/30 缺口，禁止推断无交易。另审日结连续性、股本和开盘证据。TD-016/017 限制不变。
 
 ## 2026-12-28 PST · OPT-0031 已批准，主工作区已修复
 
