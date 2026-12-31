@@ -96,6 +96,14 @@ WATCHLIST = (
 )
 
 
+def _has_vol_payload(payload: Any) -> bool:
+    return isinstance(payload, dict) and (
+        payload.get("iv_rank") is not None
+        or payload.get("stats") is not None
+        or bool(payload.get("term_structure"))
+    )
+
+
 def _latest_trading_date_et(now_utc: datetime | None = None) -> str:
     now_et = (now_utc or datetime.now(timezone.utc)).astimezone(ET)
     d = now_et.date()
@@ -606,6 +614,7 @@ class PulseDeskService:
         self.archive_tap = archive_tap
         self._quote_archive_filter = ra.OptionQuoteArchiveFilter(heartbeat_seconds=quote_archive_heartbeat_seconds)
         self._local_protected_ttl: dict[str, float] = {}
+        self._vol_warm_last_attempt: dict[tuple[str, str, bool], float] = {}
         self._t3_open_symbol: str | None = None
         self.tail_observer = tail_observer
         self.radar = None
@@ -1587,13 +1596,16 @@ class PulseDeskService:
         local_now = now.astimezone(ET)
         post = (local_now.hour, local_now.minute) >= nyse_close_hm(local_now.date())
         cached = self.store.load_vol_cache(tk, sess)
-        if cached is not None:
+        if _has_vol_payload(cached):
             stamp = _parse_ts(cached.get("received_at_utc"))
             if (stamp and stamp <= now and stamp.astimezone(ET).date() == local_now.date()
                     and bool(cached.get("postmarket")) == post):
                 return cached
         bundle = volatility_bundle(client, tk, low_freq_cache=self.low_freq_cache,
                                    as_of_utc=now, session_date_et=sess)
+        if isinstance(getattr(client, "monthly_remaining", None), int):
+            with self._lock:
+                self.quota_remaining = client.monthly_remaining
         received = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
         local = received.astimezone(ET)
         bundle["received_at_utc"] = received.astimezone(timezone.utc).isoformat()
@@ -1614,8 +1626,51 @@ class PulseDeskService:
                     bundle["notices"].append("IV rank cache write unavailable")
         bundle["safety"] = SAFETY_TEXT
         bundle["safety_code"] = OBSERVATION_SAFETY
-        self.store.save_vol_cache(tk, sess, bundle)
+        if _has_vol_payload(bundle):
+            self.store.save_vol_cache(tk, sess, bundle)
         return bundle
+
+    def warm_volatility_once(
+        self,
+        client: NightwatchClient | None,
+        *,
+        ticker: str | None = None,
+        session_date_et: str | None = None,
+        min_remaining: int = PULSE_MIN_QUOTA_REMAINING,
+        retry_cooldown_sec: float = 300.0,
+    ) -> bool:
+        """Warm local `vol_cache` once per ET session/phase in LIVE mode with quota and retry guards."""
+        if client is None or self.offline_mode or self.mode != "LIVE" or self._manual_historical:
+            return False
+        tk = str(ticker or self.ticker or "SPX").strip().upper()
+        sess = session_date_et or self.session_date_et or _latest_trading_date_et()
+        rem = getattr(client, "monthly_remaining", None)
+        if not isinstance(rem, int):
+            with self._lock:
+                rem = self.quota_remaining
+        if isinstance(rem, int) and rem < min_remaining:
+            return False
+        now = self.now_fn() if self.now_fn else datetime.now(timezone.utc)
+        local_now = now.astimezone(ET)
+        post = (local_now.hour, local_now.minute) >= nyse_close_hm(local_now.date())
+        cached = self.store.load_vol_cache(tk, sess)
+        if _has_vol_payload(cached):
+            stamp = _parse_ts(cached.get("received_at_utc"))
+            if (stamp and stamp <= now and stamp.astimezone(ET).date() == local_now.date()
+                    and bool(cached.get("postmarket")) == post):
+                return False
+        attempt_key = (tk, sess, post)
+        now_ts = now.timestamp()
+        with self._lock:
+            last_ts = self._vol_warm_last_attempt.get(attempt_key)
+            if last_ts is not None and (now_ts - last_ts) < retry_cooldown_sec:
+                return False
+            self._vol_warm_last_attempt[attempt_key] = now_ts
+            if len(self._vol_warm_last_attempt) > 32:
+                oldest_key = min(self._vol_warm_last_attempt, key=lambda k: self._vol_warm_last_attempt[k])
+                self._vol_warm_last_attempt.pop(oldest_key, None)
+        bundle = self.get_volatility(client, ticker=tk, session_date_et=sess)
+        return _has_vol_payload(bundle)
 
     # ---------- Historical Real 0DTE Ignition Reconstruction ----------
 
@@ -5377,12 +5432,23 @@ def main() -> int:
                 print(json.dumps({"t3_mark_loop_error": str(exc_m)}, ensure_ascii=False), file=sys.stderr, flush=True)
 
     def _bg_gex_loop() -> None:
+        def _maybe_warm_vol(cur_client: NightwatchClient | None) -> None:
+            if cur_client is None or runtime_state["standby"] or effective_no_stream or not preflight_ok:
+                return
+            try:
+                service.warm_volatility_once(cur_client)
+            except Exception as exc:
+                print(json.dumps({"vol_warm_error": str(exc)[:120]}, ensure_ascii=False), file=sys.stderr, flush=True)
+
+        if not stop_ev.is_set() and not runtime_state["standby"] and runtime_state["client"] is not None:
+            _maybe_warm_vol(runtime_state["client"])
         while not stop_ev.is_set():
             if stop_ev.wait(timeout=30.0):
                 break
             cur_client = runtime_state["client"]
             if runtime_state["standby"] or cur_client is None or effective_no_stream or not preflight_ok:
                 break
+            _maybe_warm_vol(cur_client)
             try:
                 service.poll_gex_once(cur_client._key)
             except Exception as exc:

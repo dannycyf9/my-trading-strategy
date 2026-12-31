@@ -568,6 +568,11 @@ class PulseViewHub:
         )
         cached = self.service.store.load_vol_cache(ticker, date)
         if isinstance(cached, dict) and q.matches(cached):
+            has_payload = (
+                cached.get("iv_rank") is not None
+                or cached.get("stats") is not None
+                or bool(cached.get("term_structure"))
+            )
             receipts = []
             valid_receipts = True
             for key in _VOL_RECEIPT_KEYS:
@@ -577,7 +582,7 @@ class PulseViewHub:
                         valid_receipts = False
                         break
                     receipts.append(dt)
-            if valid_receipts and receipts and q.visible(cached, require=False):
+            if has_payload and valid_receipts and receipts and q.visible(cached, require=False):
                 stamp = receipts[0]
                 return {
                     **base,

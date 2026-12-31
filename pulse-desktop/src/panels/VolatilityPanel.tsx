@@ -6,14 +6,23 @@ export interface VolatilityPanelProps {
   ticker: string;
   date: string;
   asOf?: string | null;
+  refreshToken?: number;
 }
 
 function isAbortError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
 }
 
-export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
+function normalizeVolPct(raw: unknown): number | null {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n <= 3 ? n * 100 : n;
+}
+
+export function VolatilityPanel({ ticker, date, asOf, refreshToken = 0 }: VolatilityPanelProps) {
   const normAsOf = normalizeAsOf(asOf);
+  const [manualRev, setManualRev] = useState(0);
   const sessionKey = `${ticker}|${date}`;
   const key = `${sessionKey}|${normAsOf ?? 'LIVE'}`;
   const [state, setState] = useState<{
@@ -68,7 +77,7 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
     return () => {
       controller.abort();
     };
-  }, [sessionKey, key, ticker, date, normAsOf]);
+  }, [sessionKey, key, ticker, date, normAsOf, refreshToken, manualRev]);
 
   const data = state.sessionKey === sessionKey && !state.error ? state.data : null;
   const error = state.sessionKey === sessionKey ? state.error : null;
@@ -83,16 +92,28 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
         : 'MISSING';
   const statusCls = statusLabel === 'LIVE' ? 'ok' : statusLabel === 'HISTORICAL' ? '' : 'err';
 
+  // In LIVE mode only, auto-retry read-only /api/v2/volatility when local cache is still warming up.
+  useEffect(() => {
+    if (normAsOf || loading || error || !data || available || data.status !== 'MISSING') return;
+    const timer = window.setTimeout(() => {
+      setManualRev((v) => v + 1);
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [normAsOf, loading, error, data, available]);
+
   const rawIr = available && data?.iv_rank?.iv_rank != null ? Number(data.iv_rank.iv_rank) : null;
   const ir = rawIr !== null && Number.isFinite(rawIr) ? rawIr : null;
   const irPct = ir !== null ? Math.max(0, Math.min(100, ir)) : 0;
 
   const pts = available
     ? (data?.term_structure ?? [])
-        .map((n, i) => ({
-          lbl: String(n.expiration ?? n.tenor ?? n.dte ?? i).slice(0, 10),
-          val: Number(n.iv_pct ?? n.atm_iv_pct ?? n.iv ?? n.implied_vol_pct ?? NaN),
-        }))
+        .map((n, i) => {
+          const val = normalizeVolPct(n.iv_pct ?? n.atm_iv_pct ?? n.iv ?? n.implied_vol_pct);
+          return {
+            lbl: String(n.expiry ?? n.expiration ?? n.tenor ?? (n.dte != null ? `${n.dte}D` : i)).slice(0, 10),
+            val: val ?? NaN,
+          };
+        })
         .filter((p) => Number.isFinite(p.val) && p.val > 0)
     : [];
 
@@ -101,14 +122,15 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
   const minV = pts.length ? Math.min(...pts.map((p) => p.val)) : 0;
   const maxV = pts.length ? Math.max(...pts.map((p) => p.val)) : 1;
   const span = Math.max(0.5, maxV - minV);
+  const labelStride = coordsStride(pts.length);
   const coords = pts.map((p, idx) => ({
     ...p,
     x: 20 + (pts.length > 1 ? (idx / (pts.length - 1)) * (W - 40) : (W - 40) / 2),
     y: H - 24 - ((p.val - minV) / span) * (H - 40),
   }));
 
-  const iv30 = available ? (data?.stats?.iv30_pct ?? data?.stats?.iv30 ?? null) : null;
-  const rv = available ? (data?.stats?.rv_pct ?? data?.stats?.rv20 ?? null) : null;
+  const iv30 = available ? normalizeVolPct(data?.stats?.iv30_pct ?? data?.stats?.iv30 ?? data?.stats?.iv_pct) : null;
+  const rv = available ? normalizeVolPct(data?.stats?.rv_pct ?? data?.stats?.rv20) : null;
 
   return (
     <div
@@ -126,8 +148,20 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
       <div className="dk-card">
         <div className="dk-head">
           <span>{ticker} IV Rank</span>
-          <span className={`pd-pill ${statusCls}`} data-testid="vol-status-badge">
-            {statusLabel}
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="pd-btn"
+              style={{ padding: '1px 6px', fontSize: 10 }}
+              disabled={loading || !date}
+              onClick={() => setManualRev((v) => v + 1)}
+              title="重新读取本地只读缓存（/api/v2/volatility）"
+            >
+              刷新
+            </button>
+            <span className={`pd-pill ${statusCls}`} data-testid="vol-status-badge">
+              {statusLabel}
+            </span>
           </span>
         </div>
         <div
@@ -146,7 +180,7 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
         <div className="dk-kv">
           <span>IV30 / RV</span>
           <span>
-            {iv30 ?? '--'} / {rv ?? '--'}
+            {iv30 !== null ? `${iv30.toFixed(1)}%` : '--'} / {rv !== null ? `${rv.toFixed(1)}%` : '--'}
           </span>
         </div>
         <div className="dk-kv">
@@ -166,10 +200,14 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
             <polyline fill="none" stroke="#22d3ee" strokeWidth={2} points={coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ')} />
             {coords.map((c, i) => (
               <g key={i}>
-                <circle cx={c.x} cy={c.y} r={3} fill="#3b82f6" />
-                <text x={c.x} y={H - 6} fill="#8b9bb4" fontSize={9} textAnchor="middle">
-                  {c.lbl}
-                </text>
+                <circle cx={c.x} cy={c.y} r={3} fill="#3b82f6">
+                  <title>{`${c.lbl}: ${c.val.toFixed(1)}%`}</title>
+                </circle>
+                {(i % labelStride === 0 || i === coords.length - 1) && (
+                  <text x={c.x} y={H - 6} fill="#8b9bb4" fontSize={9} textAnchor="middle">
+                    {c.lbl}
+                  </text>
+                )}
               </g>
             ))}
           </svg>
@@ -181,4 +219,8 @@ export function VolatilityPanel({ ticker, date, asOf }: VolatilityPanelProps) {
       </div>
     </div>
   );
+}
+
+function coordsStride(len: number): number {
+  return len > 6 ? Math.ceil(len / 5) : 1;
 }

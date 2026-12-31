@@ -683,11 +683,17 @@ export interface VolatilityResponse {
   stats?: {
     iv30_pct?: number | null;
     iv30?: number | null;
+    iv_pct?: number | null;
+    iv_low_pct?: number | null;
+    iv_high_pct?: number | null;
     rv_pct?: number | null;
+    rv_low_pct?: number | null;
+    rv_high_pct?: number | null;
     rv20?: number | null;
     [k: string]: unknown;
   } | null;
   term_structure?: Array<{
+    expiry?: string;
     expiration?: string;
     tenor?: string;
     dte?: number | string;

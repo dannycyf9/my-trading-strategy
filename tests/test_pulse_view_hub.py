@@ -491,6 +491,22 @@ class HubTests(unittest.TestCase):
                     self.assertIsNone(res["as_of"])
                     self.assertIsNone(res["iv_rank"])
 
+        # All-empty cached error row must report MISSING even with valid receipt timestamp
+        self.s.store.save_vol_cache("SPX", DAY, {
+            "ticker": "SPX",
+            "iv_rank": None,
+            "stats": None,
+            "term_structure": [],
+            "notices": ["iv_rank: Nightwatch network error"],
+            "received_at_utc": cutoff,
+        })
+        code, empty_res = self.request(f"/api/v2/volatility?ticker=SPX&date={DAY}&as_of={cutoff}")
+        self.assertEqual(code, 200)
+        self.assertFalse(empty_res["available"])
+        self.assertEqual(empty_res["status"], "MISSING")
+        self.assertIsNone(empty_res["as_of"])
+        self.assertIsNone(empty_res["iv_rank"])
+
     def test_tauri_loopback_cors_and_remote_rejection(self):
         def call(path, method, addr, origin):
             h = object.__new__(self.handler)

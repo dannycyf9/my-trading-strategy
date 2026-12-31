@@ -1842,6 +1842,110 @@ class TestPulseDesk(unittest.TestCase):
             finally:
                 svc.store.close()
 
+    def test_warm_volatility_once_lifecycle_guards_and_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "desk_vol_warm.sqlite3"
+            now = datetime(2026, 12, 3, 10, 0, 0, tzinfo=ET).astimezone(timezone.utc)
+            svc = PulseDeskService(db_path=db_path, now_fn=lambda: now)
+            try:
+                svc.mode = "LIVE"
+                svc.ticker = "SPX"
+                svc.session_date_et = "2026-12-03"
+                svc.offline_mode = False
+                svc._manual_historical = False
+
+                api = MagicMock()
+                api.monthly_remaining = 10000
+                calls: list[str] = []
+
+                def _ok_get(path: str) -> dict:
+                    calls.append(path)
+                    if "iv-rank" in path:
+                        return {"data": {"ticker": "SPX", "iv_rank": 35.0}}
+                    if "term-structure" in path:
+                        return {"data": {"nodes": [{"expiry": "2026-12-04", "implied_vol_pct": 0.22}]}}
+                    if "stats" in path:
+                        return {"data": {"iv_pct": 0.21, "rv_pct": 0.18}}
+                    return {"data": None}
+
+                api.get.side_effect = _ok_get
+
+                # Guard checks: None client, offline_mode, non-LIVE, _manual_historical, low quota
+                self.assertFalse(svc.warm_volatility_once(None))
+                svc.offline_mode = True
+                self.assertFalse(svc.warm_volatility_once(api))
+                svc.offline_mode = False
+                svc.mode = "DEMO"
+                self.assertFalse(svc.warm_volatility_once(api))
+                svc.mode = "LIVE"
+                svc._manual_historical = True
+                self.assertFalse(svc.warm_volatility_once(api))
+                svc._manual_historical = False
+                api.monthly_remaining = 500
+                self.assertFalse(svc.warm_volatility_once(api))
+                self.assertEqual(calls, [])
+
+                # Initial LIVE warm-up populates cache
+                api.monthly_remaining = 10000
+                self.assertTrue(svc.warm_volatility_once(api))
+                self.assertEqual(len(calls), 3)
+                cached = svc.store.load_vol_cache("SPX", "2026-12-03")
+                self.assertIsNotNone(cached)
+                self.assertEqual(cached["iv_rank"]["iv_rank"], 35.0)
+                self.assertFalse(cached["postmarket"])
+
+                # Same session/phase repeat hits cache with 0 REST
+                now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=ET).astimezone(timezone.utc)
+                self.assertFalse(svc.warm_volatility_once(api))
+                self.assertEqual(len(calls), 3)
+
+                # Postmarket rollover warms once more, then hits cache
+                now = datetime(2026, 12, 3, 16, 10, 0, tzinfo=ET).astimezone(timezone.utc)
+                self.assertTrue(svc.warm_volatility_once(api))
+                self.assertEqual(len(calls), 6)
+                self.assertTrue(svc.store.load_vol_cache("SPX", "2026-12-03")["postmarket"])
+                now = datetime(2026, 12, 3, 16, 30, 0, tzinfo=ET).astimezone(timezone.utc)
+                self.assertFalse(svc.warm_volatility_once(api))
+                self.assertEqual(len(calls), 6)
+
+                # Next trading day rollover: all-empty failure does NOT poison cache & respects cooldown
+                svc.session_date_et = "2026-12-04"
+                now = datetime(2026, 12, 4, 9, 45, 0, tzinfo=ET).astimezone(timezone.utc)
+                api.get.side_effect = lambda p: (_ for _ in ()).throw(RuntimeError("transient error"))
+                self.assertFalse(svc.warm_volatility_once(api, retry_cooldown_sec=300.0))
+                self.assertIsNone(svc.store.load_vol_cache("SPX", "2026-12-04"))
+
+                # Within cooldown: 0 REST calls
+                api.get.side_effect = _ok_get
+                calls.clear()
+                now = datetime(2026, 12, 4, 9, 46, 0, tzinfo=ET).astimezone(timezone.utc)
+                self.assertFalse(svc.warm_volatility_once(api, retry_cooldown_sec=300.0))
+                self.assertEqual(calls, [])
+
+                # After cooldown passes: succeeds and caches
+                now = datetime(2026, 12, 4, 9, 51, 0, tzinfo=ET).astimezone(timezone.utc)
+                self.assertTrue(svc.warm_volatility_once(api, retry_cooldown_sec=300.0))
+                self.assertEqual(len(calls), 3)
+                self.assertIsNotNone(svc.store.load_vol_cache("SPX", "2026-12-04"))
+
+                # Pre-existing poisoned all-empty cache row does not block refresh
+                svc.store.save_vol_cache("SPX", "2026-12-07", {
+                    "ticker": "SPX",
+                    "iv_rank": None,
+                    "stats": None,
+                    "term_structure": [],
+                    "received_at_utc": datetime(2026, 12, 7, 9, 40, 0, tzinfo=ET).astimezone(timezone.utc).isoformat(),
+                    "postmarket": False,
+                })
+                svc.session_date_et = "2026-12-07"
+                now = datetime(2026, 12, 7, 9, 45, 0, tzinfo=ET).astimezone(timezone.utc)
+                calls.clear()
+                self.assertTrue(svc.warm_volatility_once(api, retry_cooldown_sec=300.0))
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(svc.store.load_vol_cache("SPX", "2026-12-07")["iv_rank"]["iv_rank"], 35.0)
+            finally:
+                svc.store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
