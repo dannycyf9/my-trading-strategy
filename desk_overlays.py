@@ -1111,7 +1111,7 @@ def compute_ict_overlays(
 
         if hi > prior_hi and cl < prior_hi and cl < op:
             if not sweeps or (t_i - sweeps[-1]["time"]) >= 300:
-                cisd_ok = bear_cisd_at[i] or (i + 1 < len(ordered) and bear_cisd_at[i + 1])
+                cisd_ok = bool(bear_cisd_at[i])
                 ce_broken = cl < box_ce
                 srp_score = (30 if cl < prior_hi else 0) + (30 if cisd_ok else 0) + (15 if ce_broken else 0)
                 sweeps.append({
@@ -1120,7 +1120,7 @@ def compute_ict_overlays(
                 })
         elif lo < prior_lo and cl > prior_lo and cl > op:
             if not sweeps or (t_i - sweeps[-1]["time"]) >= 300:
-                cisd_ok = bull_cisd_at[i] or (i + 1 < len(ordered) and bull_cisd_at[i + 1])
+                cisd_ok = bool(bull_cisd_at[i])
                 ce_broken = cl > box_ce
                 srp_score = (30 if cl > prior_lo else 0) + (30 if cisd_ok else 0) + (15 if ce_broken else 0)
                 sweeps.append({

@@ -689,6 +689,104 @@ class TestDeskOverlays(unittest.TestCase):
         self.assertTrue(any(bx["judas_hi"] is not None for bx in ict["amt_boxes"]), ict["amt_boxes"])
         self.assertTrue(any(c["tf"] in ("M5", "M15") and not c["invalidated"] for c in ict["cisds"]), ict["cisds"])
 
+    def test_17_sweep_cisd_strict_prefix_causality(self) -> None:
+        base = _et_ts("2026-12-03", "10:00")
+
+        def _flat(n: int) -> list[dict]:
+            return [
+                {"time": base + i * 60, "open": 102.0, "high": 105.0, "low": 100.0, "close": 102.0}
+                for i in range(n)
+            ]
+
+        # 1) BSL sweep on bar 18 with CISD only occurring on bar 19 (next bar)
+        bsl_next = _flat(17) + [
+            {"time": base + 17 * 60, "open": 102.0, "high": 104.5, "low": 101.5, "close": 104.0},
+            {"time": base + 18 * 60, "open": 104.5, "high": 106.5, "low": 103.0, "close": 103.5},
+            {"time": base + 19 * 60, "open": 103.5, "high": 103.6, "low": 100.5, "close": 101.0},
+        ]
+        ict_at = compute_ict_overlays(bsl_next[:19], prev_close=102.0, session_date_et="2026-12-03")
+        ict_after = compute_ict_overlays(bsl_next[:20], prev_close=102.0, session_date_et="2026-12-03")
+        self.assertEqual(len(ict_at["sweeps"]), 1)
+        self.assertEqual(ict_at["sweeps"][0]["kind"], "BSL_SWEEP")
+        self.assertFalse(ict_at["sweeps"][0]["cisd_confirmed"])
+        self.assertEqual(ict_at["sweeps"][0]["srp_score"], 30)
+        self.assertEqual(ict_at["precursors"]["srp_latest"], 30)
+        sw_after = next(s for s in ict_after["sweeps"] if s["time"] == base + 18 * 60)
+        self.assertEqual(sw_after, ict_at["sweeps"][0])
+        self.assertEqual(ict_after["precursors"]["srp_latest"], 30)
+
+        # 2) SSL sweep on bar 18 with CISD only occurring on bar 19 (next bar)
+        ssl_next = _flat(17) + [
+            {"time": base + 17 * 60, "open": 102.0, "high": 102.5, "low": 100.2, "close": 100.5},
+            {"time": base + 18 * 60, "open": 100.5, "high": 101.5, "low": 98.5, "close": 101.2},
+            {"time": base + 19 * 60, "open": 101.2, "high": 103.5, "low": 101.0, "close": 103.0},
+        ]
+        ict_at_s = compute_ict_overlays(ssl_next[:19], prev_close=102.0, session_date_et="2026-12-03")
+        ict_after_s = compute_ict_overlays(ssl_next[:20], prev_close=102.0, session_date_et="2026-12-03")
+        self.assertEqual(len(ict_at_s["sweeps"]), 1)
+        self.assertEqual(ict_at_s["sweeps"][0]["kind"], "SSL_SWEEP")
+        self.assertFalse(ict_at_s["sweeps"][0]["cisd_confirmed"])
+        self.assertEqual(ict_at_s["sweeps"][0]["srp_score"], 30)
+        sw_after_s = next(s for s in ict_after_s["sweeps"] if s["time"] == base + 18 * 60)
+        self.assertEqual(sw_after_s, ict_at_s["sweeps"][0])
+        self.assertEqual(ict_after_s["precursors"]["srp_latest"], 30)
+
+        # 3) Same-bar CISD confirmed stays intact for both BSL and SSL
+        bsl_same = _flat(17) + [
+            {"time": base + 17 * 60, "open": 103.5, "high": 104.8, "low": 103.2, "close": 104.5},
+            {"time": base + 18 * 60, "open": 104.5, "high": 106.5, "low": 101.8, "close": 102.0},
+        ]
+        ict_bsl_same = compute_ict_overlays(bsl_same, prev_close=102.0, session_date_et="2026-12-03")
+        self.assertTrue(ict_bsl_same["sweeps"][0]["cisd_confirmed"])
+        self.assertGreaterEqual(ict_bsl_same["sweeps"][0]["srp_score"], 60)
+
+        ssl_same = _flat(17) + [
+            {"time": base + 17 * 60, "open": 101.5, "high": 101.8, "low": 100.2, "close": 100.5},
+            {"time": base + 18 * 60, "open": 100.5, "high": 103.2, "low": 98.5, "close": 103.0},
+        ]
+        ict_ssl_same = compute_ict_overlays(ssl_same, prev_close=102.0, session_date_et="2026-12-03")
+        self.assertTrue(ict_ssl_same["sweeps"][0]["cisd_confirmed"])
+        self.assertGreaterEqual(ict_ssl_same["sweeps"][0]["srp_score"], 60)
+
+        # 4) Timestamp gap (+180s) before bar 19 CISD must not mutate bar 18 sweep
+        bsl_gap = list(bsl_next[:-1]) + [
+            {"time": base + 18 * 60 + 180, "open": 103.5, "high": 103.6, "low": 100.5, "close": 101.0},
+        ]
+        ict_gap_after = compute_ict_overlays(bsl_gap, prev_close=102.0, session_date_et="2026-12-03")
+        self.assertEqual(ict_gap_after["sweeps"][0], ict_at["sweeps"][0])
+
+        # 5) Cooldown (300s), last-bar boundary, and sweeps[-10:] truncation invariance
+        seq: list[dict] = []
+        hi_level = 105.0
+        for m in range(110):
+            seq.append({"time": base + m * 60, "open": 102.0, "high": hi_level, "low": 100.0, "close": 102.0})
+        # 12 spaced BSL sweeps every 7 minutes starting at bar 20, plus 1 cooldown-suppressed candidate at bar 22
+        sweep_bars = [20 + k * 7 for k in range(12)]
+        for k, idx in enumerate(sweep_bars):
+            seq[idx - 1] = {"time": base + (idx - 1) * 60, "open": 102.0, "high": 104.5, "low": 101.5, "close": 104.0}
+            # Raise high progressively only by small amounts so prior 15-bar max is still <= prior bar high
+            peak = 105.5 + k * 0.6
+            seq[idx] = {"time": base + idx * 60, "open": 104.5, "high": peak, "low": 103.0, "close": 103.5}
+            seq[idx + 1] = {"time": base + (idx + 1) * 60, "open": 103.5, "high": 103.6, "low": 100.5, "close": 101.0}
+        # Suppressed candidate inside 300s cooldown after bar 20 (exceeds prior_hi=105.5, stays below bar 27 peak=106.1)
+        seq[22] = {"time": base + 22 * 60, "open": 104.5, "high": 105.6, "low": 103.0, "close": 103.5}
+
+        seen: dict[tuple[int, str], dict] = {}
+        last_sweeps: list[dict] = []
+        for end in range(18, len(seq) + 1):
+            cur = compute_ict_overlays(seq[:end], prev_close=102.0, session_date_et="2026-12-03")["sweeps"]
+            self.assertLessEqual(len(cur), 10)
+            for sw in cur:
+                key = (sw["time"], sw["kind"])
+                if key in seen:
+                    self.assertEqual(sw, seen[key], f"Sweep mutated at prefix end={end}: {key}")
+                else:
+                    seen[key] = dict(sw)
+            last_sweeps = cur
+        self.assertEqual(len(last_sweeps), 10)
+        self.assertNotIn((base + 22 * 60, "BSL_SWEEP"), seen)
+        self.assertGreater(len(seen), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

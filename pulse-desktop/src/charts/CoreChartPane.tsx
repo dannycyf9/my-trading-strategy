@@ -56,7 +56,9 @@ export interface CoreChartHandle {
   timeToCoordinate: (time: number | string) => number | null;
   setPane0Height: (px: number) => void;
   getPane0Metrics: () => Pane0Metrics | null;
-  refreshPriceScale: () => void;
+  refreshPriceScale: (forceAutoScale?: boolean) => void;
+  getPriceVisibleRange: () => { minValue: number; maxValue: number } | null;
+  setPriceVisibleRange: (range: { minValue: number; maxValue: number } | null) => void;
   hitTestDrawing: (x: number, y: number) => { id: string; handleIndex: number | null } | null;
   pointFromPlotCoords: (x: number, y: number, snap?: boolean) => DrawingPoint | null;
   setScrollEnabled: (enabled: boolean) => void;
@@ -144,6 +146,12 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
   const pane0ObserverRef = useRef<ResizeObserver | null>(null);
   const metricsRef = useRef<Pane0Metrics | null>(null);
   const lastContextKeyRef = useRef<string>('');
+  const prevBarsMetaRef = useRef<{ contextKey: string; count: number; firstTime: number | string | null; lastTime: number | string | null }>({
+    contextKey: '',
+    count: 0,
+    firstTime: null,
+    lastTime: null,
+  });
   const autoscaleFnRef = useRef(customAutoscaleProvider);
   autoscaleFnRef.current = customAutoscaleProvider;
 
@@ -206,6 +214,7 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
       });
     },
     resetViewport: () => {
+      chartRef.current?.priceScale('right', 0).setAutoScale(true);
       chartRef.current?.timeScale().fitContent();
     },
     priceToCoordinate: (price) => candleRef.current?.priceToCoordinate(price) ?? null,
@@ -221,12 +230,37 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
       });
     },
     getPane0Metrics: () => metricsRef.current,
-    refreshPriceScale: () => {
-      chartRef.current?.priceScale('right', 0).applyOptions({ autoScale: true });
-      candleRef.current?.applyOptions({
-        autoscaleInfoProvider: (original: () => AutoscaleInfo | null) =>
-          autoscaleFnRef.current ? autoscaleFnRef.current(original) : original(),
-      });
+    refreshPriceScale: (forceAutoScale = false) => {
+      const ps = chartRef.current?.priceScale('right', 0);
+      const isAuto = ps?.options().autoScale ?? true;
+      if (forceAutoScale) {
+        ps?.setAutoScale(true);
+      }
+      if (forceAutoScale || isAuto) {
+        candleRef.current?.applyOptions({
+          autoscaleInfoProvider: (original: () => AutoscaleInfo | null) =>
+            autoscaleFnRef.current ? autoscaleFnRef.current(original) : original(),
+        });
+      }
+      requestAnimationFrame(() => cbInvalidateRef.current?.());
+    },
+    getPriceVisibleRange: () => {
+      const vr = chartRef.current?.priceScale('right', 0).getVisibleRange();
+      if (!vr || !Number.isFinite(vr.from) || !Number.isFinite(vr.to) || vr.to <= vr.from) return null;
+      return { minValue: vr.from, maxValue: vr.to };
+    },
+    setPriceVisibleRange: (range) => {
+      const ps = chartRef.current?.priceScale('right', 0);
+      if (!ps) return;
+      if (range && Number.isFinite(range.minValue) && Number.isFinite(range.maxValue) && range.maxValue > range.minValue) {
+        ps.setVisibleRange({ from: range.minValue, to: range.maxValue });
+      } else {
+        ps.setAutoScale(true);
+        candleRef.current?.applyOptions({
+          autoscaleInfoProvider: (original: () => AutoscaleInfo | null) =>
+            autoscaleFnRef.current ? autoscaleFnRef.current(original) : original(),
+        });
+      }
       requestAnimationFrame(() => cbInvalidateRef.current?.());
     },
     hitTestDrawing: (x, y) => drawPrimRef.current?.hitTestDrawing(x, y) ?? null,
@@ -457,6 +491,10 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
     activeBarsRef.current = bars;
     const contextKey = data ? `${data.ticker}|${data.session_date_et}|${tf}` : '';
     const isContextSwitch = contextKey !== '' && contextKey !== lastContextKeyRef.current;
+    const prevMeta = prevBarsMetaRef.current;
+    const prevLogical = !isContextSwitch ? chart.timeScale().getVisibleLogicalRange() : null;
+    const wasAtRightEdge =
+      prevLogical !== null && prevMeta.count > 0 && prevLogical.to >= prevMeta.count - 1.5;
 
     const candleData: CandlestickData<Time>[] = bars.map((b) => ({
       time: b.time as Time,
@@ -664,7 +702,35 @@ export const CoreChartPane = forwardRef<CoreChartHandle, CoreChartPaneProps>(fun
     if (isContextSwitch && bars.length) {
       lastContextKeyRef.current = contextKey;
       chart.timeScale().fitContent();
+    } else if (
+      !isContextSwitch &&
+      prevLogical !== null &&
+      bars.length > 0 &&
+      prevMeta.contextKey === contextKey
+    ) {
+      const addedRight =
+        bars[0]?.time === prevMeta.firstTime && bars.length > prevMeta.count
+          ? bars.length - prevMeta.count
+          : 0;
+      const target =
+        addedRight > 0 && wasAtRightEdge
+          ? { from: prevLogical.from + addedRight, to: prevLogical.to + addedRight }
+          : { from: prevLogical.from, to: prevLogical.to };
+      const curLogical = chart.timeScale().getVisibleLogicalRange();
+      if (
+        !curLogical ||
+        Math.abs(curLogical.from - target.from) > 1e-4 ||
+        Math.abs(curLogical.to - target.to) > 1e-4
+      ) {
+        chart.timeScale().setVisibleLogicalRange(target);
+      }
     }
+    prevBarsMetaRef.current = {
+      contextKey,
+      count: bars.length,
+      firstTime: bars[0]?.time ?? null,
+      lastTime: bars.length ? bars[bars.length - 1].time : null,
+    };
     radarPrimRef.current?.setState({
       enabled: overlayOpts.showRadar,
       tf,

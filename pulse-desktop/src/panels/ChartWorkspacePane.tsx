@@ -103,6 +103,7 @@ export function ChartWorkspacePane({
 }: ChartWorkspacePaneProps) {
   const resolvedInitialDate = initialDate ?? (isMockRequested() ? '2026-12-15' : '');
   const chartRef = useRef<CoreChartHandle | null>(null);
+  const hadCustomPriceRangeRef = useRef(false);
   const [showGexRail, setShowGexRail] = useState(showGexDefault);
   const [gexMode, setGexMode] = useState<'bars' | 'table'>('bars');
   const [gexRows, setGexRows] = useState<GexRailRow[]>([]);
@@ -372,9 +373,30 @@ export function ChartWorkspacePane({
   );
 
   useEffect(() => {
-    chartRef.current?.refreshPriceScale();
+    if (customPriceRange) {
+      hadCustomPriceRangeRef.current = true;
+      chartRef.current?.setPriceVisibleRange(customPriceRange);
+      setInvalidateToken((t) => t + 1);
+    } else if (hadCustomPriceRangeRef.current) {
+      hadCustomPriceRangeRef.current = false;
+      chartRef.current?.setPriceVisibleRange(null);
+      setInvalidateToken((t) => t + 1);
+    }
+  }, [customPriceRange]);
+
+  useEffect(() => {
+    if (!customPriceRange) {
+      chartRef.current?.refreshPriceScale(true);
+    }
     setInvalidateToken((t) => t + 1);
-  }, [customPriceRange, pane?.overlayOpts.gexFullRange, pane?.overlayOpts.showRadar, gexRows, showGexRail]);
+  }, [pane?.overlayOpts.gexFullRange, pane?.overlayOpts.showRadar, showGexRail]);
+
+  useEffect(() => {
+    if (!customPriceRange) {
+      chartRef.current?.refreshPriceScale(false);
+    }
+    setInvalidateToken((t) => t + 1);
+  }, [gexRows]);
 
   // Expose pane bridge for parent debug/inspection hooks
   useEffect(() => {
@@ -635,6 +657,7 @@ export function ChartWorkspacePane({
               className="pd-btn"
               onClick={() => {
                 setCustomPriceRange(null);
+                chartRef.current?.setPriceVisibleRange(null);
                 chartRef.current?.resetViewport();
                 setInvalidateToken((t) => t + 1);
               }}
@@ -732,6 +755,7 @@ export function ChartWorkspacePane({
               className="pd-btn"
               onClick={() => {
                 setCustomPriceRange(null);
+                chartRef.current?.setPriceVisibleRange(null);
                 chartRef.current?.resetViewport();
                 setInvalidateToken((t) => t + 1);
                 onDrawerClose?.();
@@ -898,6 +922,7 @@ export function ChartWorkspacePane({
             refreshToken={pane.gexRev}
             priceToCoordinate={(p) => chartRef.current?.priceToCoordinate(p) ?? null}
             coordinateToPrice={(y) => chartRef.current?.coordinateToPrice(y) ?? null}
+            getPriceVisibleRange={() => chartRef.current?.getPriceVisibleRange() ?? null}
             onToggleFullRange={() => {
               setCustomPriceRange(null);
               toggleOverlay(paneId, 'gexFullRange');

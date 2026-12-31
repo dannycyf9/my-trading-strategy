@@ -35,6 +35,7 @@ export interface GexPriceRailProps {
   refreshToken?: number;
   priceToCoordinate: (price: number) => number | null;
   coordinateToPrice: (y: number) => number | null;
+  getPriceVisibleRange?: () => { minValue: number; maxValue: number } | null;
   onToggleFullRange: () => void;
   onCustomPriceRangeChange: (next: { minValue: number; maxValue: number } | null) => void;
   onRowsChange?: (rows: GexRailRow[]) => void;
@@ -57,6 +58,7 @@ export function GexPriceRail({
   refreshToken = 0,
   priceToCoordinate,
   coordinateToPrice,
+  getPriceVisibleRange,
   onToggleFullRange,
   onCustomPriceRangeChange,
   onRowsChange,
@@ -95,6 +97,8 @@ export function GexPriceRail({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderedItemsRef = useRef<Array<GexRailRow & { y: number; barH: number }>>([]);
   const dragRef = useRef<{ startY: number; startTop: number; startBot: number; plotH: number } | null>(null);
+  const lastRowsSigRef = useRef<string>('');
+  const wheelHandlerRef = useRef<(ev: WheelEvent) => void>(() => {});
 
   const mockMode = isMockRequested();
 
@@ -250,6 +254,9 @@ export function GexPriceRail({
   }, [activeHeatmap, fetchError, loading, metric, gexLive]);
 
   useEffect(() => {
+    const sig = rows.map((r) => `${r.strike}:${Math.round(r.val)}`).join('|');
+    if (sig === lastRowsSigRef.current) return;
+    lastRowsSigRef.current = sig;
     onRowsChange?.(rows);
   }, [rows, onRowsChange]);
 
@@ -423,27 +430,50 @@ export function GexPriceRail({
     };
   });
 
-  const handleWheel = (ev: React.WheelEvent<HTMLCanvasElement>) => {
-    if (tf === '1d' || mode !== 'bars') return;
-    const topPrice = coordinateToPrice(0);
-    const botPrice = coordinateToPrice(bodyHeight);
+  wheelHandlerRef.current = (ev: WheelEvent) => {
+    if (tf === '1d' || mode !== 'bars' || ev.deltaY === 0) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const vr = getPriceVisibleRange?.() ?? null;
+    const topPrice = vr ? vr.maxValue : coordinateToPrice(0);
+    const botPrice = vr ? vr.minValue : coordinateToPrice(bodyHeight);
     if (topPrice === null || botPrice === null || topPrice <= botPrice) return;
     ev.preventDefault();
-    const rect = ev.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (ev.clientY - rect.top) / bodyHeight));
-    const anchor = topPrice - ratio * (topPrice - botPrice);
     const span = topPrice - botPrice;
-    const factor = ev.deltaY > 0 ? 1.16 : 1 / 1.16;
+    const rect = canvas.getBoundingClientRect();
+    const cursorPx = ev.clientY - rect.top;
+    const rawAnchor = coordinateToPrice(cursorPx);
+    const anchor =
+      rawAnchor !== null && Number.isFinite(rawAnchor)
+        ? Math.max(botPrice, Math.min(topPrice, rawAnchor))
+        : (topPrice + botPrice) / 2;
+    const ratio = Math.max(0, Math.min(1, (topPrice - anchor) / span));
+    const step = Math.abs(ev.deltaY) < 12 ? 1.04 : 1.15;
+    const factor = ev.deltaY > 0 ? step : 1 / step;
     const newSpan = Math.max(Math.max(1, anchor * 0.0005), Math.min(Math.max(50, anchor * 0.35), span * factor));
     onCustomPriceRangeChange({ minValue: anchor - (1 - ratio) * newSpan, maxValue: anchor + ratio * newSpan });
   };
 
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || mode !== 'bars') return;
+    const onNativeWheel = (ev: WheelEvent) => wheelHandlerRef.current(ev);
+    canvas.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [mode]);
+
   const handlePointerDown = (ev: React.PointerEvent<HTMLCanvasElement>) => {
     if (ev.button !== 0 || tf === '1d' || mode !== 'bars') return;
-    const topPrice = coordinateToPrice(0);
-    const botPrice = coordinateToPrice(bodyHeight);
+    const vr = getPriceVisibleRange?.() ?? null;
+    const topPrice = vr ? vr.maxValue : coordinateToPrice(0);
+    const botPrice = vr ? vr.minValue : coordinateToPrice(bodyHeight);
     if (topPrice === null || botPrice === null || topPrice <= botPrice) return;
-    dragRef.current = { startY: ev.clientY, startTop: topPrice, startBot: botPrice, plotH: bodyHeight };
+    const yTop = vr ? priceToCoordinate(topPrice) : 0;
+    const yBot = vr ? priceToCoordinate(botPrice) : bodyHeight;
+    const plotH = yTop !== null && yBot !== null && yBot > yTop ? yBot - yTop : bodyHeight;
+    dragRef.current = { startY: ev.clientY, startTop: topPrice, startBot: botPrice, plotH };
     ev.currentTarget.setPointerCapture(ev.pointerId);
   };
 
@@ -522,7 +552,6 @@ export function GexPriceRail({
             ref={canvasRef}
             className="gex-rail-canvas"
             data-testid="gex-rail-canvas"
-            onWheel={handleWheel}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
