@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import deque
 import base64
 import json
+import logging
 import math
 import os
 import re
@@ -475,7 +476,9 @@ class SimpleWebSocketClient:
         self._sock: ssl.SSLSocket | socket.socket | None = None
         self._send_lock = threading.Lock()
         self._buf = bytearray()
-        self._ready: deque[tuple[int, bytes, datetime]] = deque()
+        self.raw_wire_bytes_in = 0
+        self.last_wire_mono = self.message_received_mono = 0.0
+        self._ready: deque[tuple[int, bytes, datetime, float]] = deque()
         self.message_received_at: datetime | None = None
         self.text_decoded = self.text_delivered = self.batched_extra = 0
         self._dec_state: dict[str, Any] = {}
@@ -522,6 +525,7 @@ class SimpleWebSocketClient:
             chunk = sock.recv(4096)
             if not chunk:
                 raise ConnectionError("WebSocket handshake closed prematurely")
+            self.raw_wire_bytes_in += len(chunk)
             raw.extend(chunk)
         idx = raw.find(b"\r\n\r\n")
         head = bytes(raw[:idx]).decode("utf-8", errors="replace")
@@ -571,11 +575,11 @@ class SimpleWebSocketClient:
                             self.text_decoded += 1
                             if self._ready:
                                 self.batched_extra += 1
-                        self._ready.append((op, payload, received))
+                        self._ready.append((op, payload, received, time.monotonic()))
                         if op == 0x8:
                             break
             if self._ready:
-                op, payload, self.message_received_at = self._ready.popleft()
+                op, payload, self.message_received_at, self.message_received_mono = self._ready.popleft()
                 if op == 0x8:
                     code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else 1005
                     try:
@@ -594,6 +598,8 @@ class SimpleWebSocketClient:
             chunk = sock.recv(16384)
             if not chunk:
                 raise WebSocketClosed("socket EOF")
+            self.raw_wire_bytes_in += len(chunk)
+            self.last_wire_mono = time.monotonic()
             self._buf.extend(chunk)
 
     def close(self) -> None:
@@ -641,6 +647,11 @@ class NightwatchStreamManager:
     exit_contracts: Callable[[], set[str]] | None = None
     quote_archive_heartbeat_seconds: float = 1.0
     position_refresh_interval_seconds: float = 1.0
+    tape_ws: bool = False
+    _research: Any = field(default=None, init=False)
+    _owners: dict[str, set[str]] = field(default_factory=dict, init=False)
+    _pending_unsub: set[str] = field(default_factory=set, init=False)
+    _dashboard_contracts: tuple[str, ...] = field(default=(), init=False)
     _quote_archive_filter: Any = field(default=None, init=False)
     _exit_watch: set[str] = field(default_factory=set, init=False)
     _archive_only: frozenset[str] = field(default_factory=frozenset, init=False)
@@ -678,6 +689,9 @@ class NightwatchStreamManager:
     _status: dict[str, Any] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
+        if self.tape_ws:
+            from tape_research.ws_bridge import Publisher, ResearchSubscriptions
+            self._research = ResearchSubscriptions(Publisher())
         self.active_ticker = str(self.active_ticker or "SPX").strip().upper()
         self.watchlist = tuple(dict.fromkeys(str(t).strip().upper() for t in self.watchlist if str(t).strip()))
         self._view_ticker = self.active_ticker
@@ -713,6 +727,8 @@ class NightwatchStreamManager:
 
     def start(self) -> None:
         self._stop.clear()
+        if self._research:
+            self._research.publisher.start()
         t_mkt = threading.Thread(target=self._run_loop, args=("market",), name="nw-ws-market", daemon=True)
         t_flow = threading.Thread(target=self._run_loop, args=("flow",), name="nw-ws-flow", daemon=True)
         self._threads = [t_mkt, t_flow]
@@ -726,6 +742,8 @@ class NightwatchStreamManager:
                 ws.close()
         for t in self._threads:
             t.join(timeout=2.0)
+        if self._research:
+            self._research.publisher.close()
 
     def _publish_dispatch_snapshot_locked(self) -> frozenset[str]:
         """Publish one immutable snapshot for dispatch threads. Must hold `_sub_lock` (or `__post_init__`)."""
@@ -794,14 +812,29 @@ class NightwatchStreamManager:
 
     def _sync_contracts(self, ws, raw_contracts):
         """Called under _sub_lock. Separate sent subscriptions from server confirmation."""
-        target = self._merged_contracts(raw_contracts)
+        self._dashboard_contracts = tuple(raw_contracts)
+        target = self._merged_contracts(self._dashboard_contracts)
         if self.exit_contracts is not None:
             # Leave every normal subscription in place. Suppress late frames even after expiry.
             extra = sorted(self._exit_watch.difference(target))[:max(0, min(10, 50-len(target)))]
             self._archive_only = self._archive_only.union(extra).difference(target)
             target.extend(extra)
         old = set(self._subscribed_contracts)
-        for op, symbols in (("unsubscribe", sorted(old - set(target))),
+        base = set(target)
+        r = self._research
+        now = time.monotonic()
+        if r:
+            choices, room = r.plan(ws, base, old, self._pending_unsub, now)
+        retained = (old - base) & r.active if r else set()
+        if retained:
+            self._confirmed.difference_update(retained)
+            for rid, (action, waiting) in list(self._pending.items()):
+                remaining = [s for s in waiting if s not in retained]
+                if remaining:
+                    self._pending[rid] = (action, remaining)
+                else:
+                    del self._pending[rid]
+        for op, symbols in (("unsubscribe", sorted(old - base - retained)),
                             ("subscribe", [s for s in target if s not in old])):
             for offset in range(0, len(symbols), 50):
                 chunk = symbols[offset:offset+50]
@@ -820,11 +853,20 @@ class NightwatchStreamManager:
                         self._pending[previous] = (action, remaining)
                     else:
                         del self._pending[previous]
+                if op == "unsubscribe":
+                    self._pending_unsub.update(changed)
+                else:
+                    self._pending_unsub.difference_update(changed)
                 self._confirmed.difference_update(changed)
                 self._publish_dispatch_snapshot_locked()
                 self._pending[rid] = (op, chunk)
                 self._record_ws_control(op, {"id": rid, "contracts": chunk})
         self._subscribed_contracts = target
+        if r:
+            if not old and base:
+                r.deadline = time.monotonic() + 3
+            r.extend(ws, base, choices, room, base <= self._confirmed, now, self._pending_unsub)
+        self._publish_owners()
         protected_snap = self._publish_dispatch_snapshot_locked()
         push_prot = getattr(self.archive_tap, "set_protected_contracts", None)
         if callable(push_prot):
@@ -835,6 +877,27 @@ class NightwatchStreamManager:
             exit_watch_count=len(self._archive_only.intersection(target)),
             protected_count=len(protected_snap),
         )
+
+    def _publish_owners(self):
+        owners = {s: {"baseline"} for s in self._subscribed_contracts}
+        if self._research:
+            for s in self._research.active:
+                owners.setdefault(s, set()).add("research")
+        self._owners = owners
+        if self._research:
+            self._archive_only = self._archive_only.difference(self._research.route[2])
+
+    def _research_tick(self, ws, now):
+        # Reconcile the lease without invoking any baseline callbacks or archive hooks.
+        with self._sub_lock:
+            r = self._research
+            base = set(self._subscribed_contracts)
+            choices, room = r.plan(ws, base, base, self._pending_unsub, now)
+            r.extend(ws, base, choices, room, base <= self._confirmed, now, self._pending_unsub)
+            self._publish_owners()
+            if now >= r.next_beat and r.generation:
+                r.next_beat = now + 2
+                r.emit("HEARTBEAT", ws.last_wire_mono)
 
     def refresh_position_contracts(self, *, reconnect=False):
         if self.position_contracts is None:
@@ -899,8 +962,7 @@ class NightwatchStreamManager:
             if callable(push_prot):
                 push_prot(protected_snap)
             if self._market_ws is not None:
-                status_snap = self._sync_contracts(self._market_ws, [s for s in self._subscribed_contracts
-                                                                      if s not in self._archive_only])
+                status_snap = self._sync_contracts(self._market_ws, self._dashboard_contracts)
             else:
                 status_snap = self._update_status_locked(protected_count=len(protected_snap))
             res = sorted(self._protected_contracts)
@@ -982,6 +1044,9 @@ class NightwatchStreamManager:
         if center_spot > 0:
             self._center_spot = float(center_spot)
         self._market_epoch += 1
+        if self._research:
+            self._research.epoch = self._market_epoch
+            self._research.emit("GAP", ["TICKER_SWITCH", []])
         self._flow_epoch += 1
         self._emit_tail_event({
             "domain": "control",
@@ -1127,6 +1192,10 @@ class NightwatchStreamManager:
                         self._market_ws = ws
                         self._market_epoch += 1
                         mkt_ep = self._market_epoch
+                        self._pending_unsub.clear()
+                        self._owners.clear()
+                        if self._research:
+                            self._research.reset(mkt_ep)
                     self._emit_tail_event({
                         "domain": "control",
                         "event_kind": "connected",
@@ -1265,7 +1334,7 @@ class NightwatchStreamManager:
                         })
 
                 last_ping = time.monotonic()
-                next_stats = last_ping
+                next_research = next_stats = last_ping
                 peak_dispatch_ms = 0.0
                 while not self._stop.is_set():
                     if time.time() >= self._token_exp_ts - 45.0:
@@ -1273,11 +1342,14 @@ class NightwatchStreamManager:
                     if kind == "market" and time.monotonic() >= refresh_at:
                         self.refresh_position_contracts()
                         refresh_at = time.monotonic() + max(0.5, float(self.position_refresh_interval_seconds))
+                    if kind == "market" and self._research and time.monotonic() >= next_research:
+                        self._research_tick(ws, time.monotonic())
+                        next_research = time.monotonic() + .25
                     if time.monotonic() - last_ping >= 20.0:
                         ws.send_ping()
                         last_ping = time.monotonic()
                     try:
-                        msg = ws.recv_message(timeout=5.0 if kind == "market" else 20.0)
+                        msg = ws.recv_message(timeout=(1.0 if self._research else 5.0) if kind == "market" else 20.0)
                     except (TimeoutError, socket.timeout):
                         continue
                     if not isinstance(msg, dict):
@@ -1288,6 +1360,7 @@ class NightwatchStreamManager:
                     peak_dispatch_ms = max(peak_dispatch_ms, elapsed * 1000)
                     if started >= next_stats:
                         self._set_status(**{f"{kind}_receive": {
+                            "raw_wire_bytes_in": ws.raw_wire_bytes_in,
                             "text_decoded": ws.text_decoded, "text_delivered": ws.text_delivered,
                             "batched_extra": ws.batched_extra, "peak_dispatch_ms": round(peak_dispatch_ms, 2),
                         }})
@@ -1298,7 +1371,10 @@ class NightwatchStreamManager:
                 if self.archive_tap is not None:
                     self._record_ws_control("disconnect", {"kind": kind, "error": str(exc)[:160]})
             finally:
+                if kind == "market" and self._research:
+                    self._research.emit("GAP", ["DISCONNECT", []])
                 if ws is not None:
+                    logging.getLogger(__name__).info("%s raw_wire_bytes_in=%s", kind, ws.raw_wire_bytes_in)
                     ws.close()
                 if kind == "market":
                     with self._sub_lock:
@@ -1308,6 +1384,10 @@ class NightwatchStreamManager:
                         self._subscribed_contracts = []
                         self._market_epoch += 1
                         mkt_ep = self._market_epoch
+                        self._pending_unsub.clear()
+                        self._owners.clear()
+                        if self._research:
+                            self._research.reset(mkt_ep)
                         self._publish_dispatch_snapshot_locked()
                     self._quote_archive_filter.reset(reason="market_disconnect")
                     self._emit_tail_event({
@@ -1339,6 +1419,48 @@ class NightwatchStreamManager:
     def _dispatch_message(self, kind: str, msg: dict[str, Any], *, received_at: datetime | None = None) -> None:
         mtype = str(msg.get("type") or "").lower()
         ch = str(msg.get("channel") or "").lower()
+        r = self._research if kind == "market" else None
+        rid = str(msg.get("id"))
+        if rid.startswith("res-opt-") and mtype in (
+                "subscribed", "unsubscribed", "subscribe_rejected", "unsubscribe_rejected", "error"):
+            if not r:
+                return
+            with self._sub_lock:
+                r.ack(msg)
+                r.publish(set(self._subscribed_contracts))
+                self._publish_owners()
+            return
+        if r and mtype in ("subscribed", "unsubscribed", "subscribe_rejected", "unsubscribe_rejected", "error"):
+            names = msg.get("contracts") or msg.get("contract_symbol") or msg.get("contract")
+            if isinstance(names, str):
+                names = [names]
+            if isinstance(names, list) and names:
+                isolated = [s for s in names if isinstance(s, str) and s in r.route[2]]
+                if isolated:
+                    r.emit("GAP", ["UNMATCHED_CONTROL", isolated])
+                    others = [s for s in names if isinstance(s, str) and s not in isolated]
+                    if not others:
+                        return
+                    msg = dict(msg, contracts=others)
+        if mtype in ("subscribe_rejected", "unsubscribe_rejected"):
+            if kind == "market":
+                with self._sub_lock:
+                    pending = self._pending.get(rid)
+                    if pending:
+                        names = msg.get("contracts") or pending[1]
+                        if isinstance(names, str):
+                            names = [names]
+                        if not isinstance(names, list):
+                            return
+                        rejected = set(pending[1]).intersection(s for s in names if isinstance(s, str))
+                        remaining = [s for s in pending[1] if s not in rejected]
+                        if remaining:
+                            self._pending[rid] = (pending[0], remaining)
+                        else:
+                            del self._pending[rid]
+                        if r and rejected & r.active:
+                            r.emit("GAP", [mtype, sorted(rejected & r.active)])
+            return
         if mtype == "ping":
             ws = self._market_ws if kind == "market" else self._flow_ws
             if ws is not None:
@@ -1376,7 +1498,11 @@ class NightwatchStreamManager:
                             del self._pending[rid]
                         if mtype == "subscribed":
                             self._confirmed.update(accepted.intersection(self._subscribed_contracts))
+                            if r and msg.get("contracts"):
+                                r.baseline_ack(accepted, msg)
+                                r.publish(set(self._subscribed_contracts))
                         else:
+                            self._pending_unsub.difference_update(accepted)
                             self._confirmed.difference_update(accepted)
                         self._publish_dispatch_snapshot_locked()
                         status_snap = self._update_status_locked(confirmed_contracts_count=len(self._confirmed))
@@ -1432,6 +1558,11 @@ class NightwatchStreamManager:
         snap_protected = snap.protected
         snap_session_date = snap.session_date_et or self.session_date_et
 
+        if r and ch in ("option-quotes", ""):
+            mono = getattr(self._market_ws, "message_received_mono", 0)
+            if not isinstance(mono, (int, float)) or not mono:
+                mono = time.monotonic()
+            rows = r.copy_rows(rows, msg, received_at, mono, cur_mkt_epoch)
         for payload in rows:
             if not isinstance(payload, dict):
                 continue

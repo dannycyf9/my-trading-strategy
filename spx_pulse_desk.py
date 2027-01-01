@@ -5074,6 +5074,8 @@ def main() -> int:
     parser.add_argument("--auto-exit-close", action="store_true", help="Exit on NYSE holidays or 5m after market close (for launchd daily jobs)")
     parser.add_argument("--standby-after-close", action="store_true", help="Transition to zero-quota offline read-only standby after close/holidays until 09:24 ET next trading day")
     parser.add_argument("--no-research-archive", action="store_true", help="Disable automatic passive research archive tap")
+    parser.add_argument("--tape-ws", action="store_true",
+                        help="Allow low-priority TD-032 subscriptions while the local WS consumer is healthy")
     parser.add_argument("--observe-exits", action="store_true",
                         help="Archive GEX/T3 quotes for 30 minutes after exit in spare WS slots (default OFF)")
     parser.add_argument("--research-archive-dir", default=str(ra.DEFAULT_RESEARCH_DIR), help="Research archive root directory")
@@ -5222,6 +5224,7 @@ def main() -> int:
                     coordinator=getattr(client, "_coordinator", None),
                     archive_tap=research_tap,
                     position_contracts=open_strategy_contracts,
+                    tape_ws=args.tape_ws,
                     exit_contracts=recent_exit_contracts if args.observe_exits and research_tap is not None else None,
                     on_tail_event=service.tap_research if (tail_obs or service.radar) else None,
                     watchlist=WATCHLIST,

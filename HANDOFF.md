@@ -1,5 +1,13 @@
 跨会话任务和下一步见 [TODO.md](TODO.md)。本页保留交接证据。
 
+## 2027-01-01 PST · TD-032 等待 Antigravity 离线验收
+
+- [本机验收报告](review/td032-pulse-ws/antigravity-acceptance.md) · ADR-061。基线 `dae6abd`，全仓 Python 1,013 项通过。重点核对 `nightwatch_stream.py` 和 `tape_research/ws_*.py` 的控制面隔离、退订待确认、换代、时序与 12 组独立状态。WS 默认关闭，未部署，禁止为验收重启 Pulse 或启动第二个采集器。
+- 本机原 `watch --replace-flow` 下次自然启动加载 `tape_research/flow_discord.py`。仅 B-L2 模拟入场和 20% 组退出推至 Flow，开关在本机启用，克隆默认关闭。离线验收只用模拟投递，首条真实送达待核实。
+
+- [Antigravity 评审稿](review/td032-flow-switch/design-review.md) · ADR-060。旧 flow-engine 无 OPEN，已禁用并卸载，历史保留。原 tape-pool-local 已以 `watch --replace-flow` 加载，休市退出 0。四账无仓，Pulse 进程不变。52 项跨日与 125 项旧 Flow 测试通过。不要重装旧服务或并行开第二个采集器。
+- 2027-01-04 ET 先核 `work/tape-research/forward/status.json` 和独立库 requests、报价覆盖、共享限速与预留。上限每日 380 + 100 + 520，名义 17–21 分钟一轮，缺口不能算完整复刻。1/13 核第八交易日未决与双定价差额。无下单、无晋级。旧复盘仍读旧库。
+
 ## 2026-12-30 PST · TD-031 盘中观察已切换 OpenD
 
 - [切换记录](review/td-031-equity-swing/moomoo-cutover-2026-12-30.md) · ADR-054–056。已加载 `com.yifanchen.equity-swing-moomoo-observe`，窗口外运行退出 0。168 项正股测试通过。核对 12/30 16:35 ET 名单生成、12/31 09:51 ET 首卡覆盖、去重与实际送达。保持 OpenD 登录，使用 README 隔离依赖。不得用盘中诊断排名补昨收。

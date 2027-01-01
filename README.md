@@ -2,6 +2,101 @@
 
 当前代码**只输出候选信号和退出判断，不会连接 Robinhood 下单**。尚未完成真实行情与订单接口验收，也没有可证明的胜率或日收益。`$100–200/天`不是系统保证或仓位目标。系统架构蓝图、正数学期望门禁、每日闭环 RSI 方法论、Junkman 拆解路线图及架构变更记录见 [TRADING_SYSTEM_DESIGN.md](TRADING_SYSTEM_DESIGN.md)。
 
+## 跨日期权大单离线研究 · TD-032
+
+下列 `tape_research/` 离线回放命令只读本地归档，用已有 PyArrow 环境运行。A 近似公开规则，B 用三层筛选对照跟单延迟、回撤和张数。取消资金总额限制仅用于此研究，不读写交易账本、不联网、不发通知。结果见本机[报告](review/td032-2026-12-31/report.md)和[交互图](review/td032-2026-12-31/curves.html)。未结仓位不计为零收益，曲线仅统计已平仓。
+
+```bash
+P=work/flow-parquet-env/bin/python
+"$P" -B -m unittest discover -s tests -p 'test_tape_research.py'
+# 新建输入时使用未占用的 run 名。已有 dec31 缓存可跳过两条 inputs 命令。
+"$P" -B -m tape_research.inputs strict --start 2026-12-14 --end 2026-12-31 --run dec31
+"$P" -B -m tape_research.inputs expanded --start 2026-12-16 --end 2026-12-24 --run dec31
+# 每次复算指定新的输出目录名。reference 只用于事后比对。
+REPORT=td032-replay-01
+for MODE in strict expanded; do
+  "$P" -B -m tape_research "$MODE" --run dec31 --report "$REPORT" --reference review/vince-options-audit-2026-12-31.md
+done
+"$P" -B -m tape_research.chart "$REPORT"
+```
+
+### TD-032 第二轮 · 跨日退出和双定价
+
+[本机报告](review/td032-carry-01/report.md) · [双定价曲线](review/td032-carry-01/pricing.html)。离线使用首轮冻结信号和本地研究归档。公开版 A 与 B 的 10% / 15% / 20% 对照都按轮次继承峰值，缺报价保留仓位，缺口和盘口深度另列。两本模拟账采用同一入场和退出，每张往返均扣 $1.30。只计算可观察退出，不代表实际成交或完整净值。
+
+```bash
+P=work/flow-parquet-env/bin/python
+"$P" -B -m unittest discover -s tests -p 'test_tape*.py'
+# 复用 carry01 缓存时跳过这一条。重建时改用未占用的 --out，并同步修改下面的 --supplement。
+"$P" -B -m tape_research.carry_data --run dec31 --out carry01 --reference review/td032-2026-12-31/strict/matches.csv
+REPORT=td032-carry-replay-01
+"$P" -B -m tape_research.carry_replay --run dec31 --supplement carry01 --prior td032-2026-12-31 --report "$REPORT"
+"$P" -B -m tape_research.carry_chart "$REPORT"
+```
+
+新报告目录保留逐笔时刻、价格、来源、缺口、原入场对照与 SHA-256。输入包含 `work/tape-research/dec31`、首轮报告、只读 `state/research`。不接入监控、下单、通知和调度。对新增历史日期必须创建新的输入快照，不能覆盖已冻结的首轮文件。
+
+### TD-032 · Flow 跨日模拟已替换本机旧日内策略
+
+原 `com.mytradingstrategy.flow-engine` 已禁用并卸载，保留原 plist、历史账本与代码。唯一替换任务是 `com.yifanchen.tape-pool-local`，已加载 `watch --replace-flow`。它检查旧任务禁用状态，持有旧引擎锁和采集锁。没有 `--replace-flow` 参数的 watch 仍只读本地，旧服务停用后纯本地模式会缺少信号。详见 [Design Review](review/td032-flow-switch/design-review.md)。
+
+登录且电脑唤醒后每 300 秒检查时段，交易日 09:20 ET 起待机。开盘后每分钟第 30 秒起扫描 Nightwatch 大单至收盘前 10 分钟，第 15 秒起检查持仓。优先复用本地已完成分片中的有效报价，再限额轮询。共享原账户限速，discover 校验权限和余额，主动请求预留后至少保留 3,500 点。每日扫描最多 380 点、入场 100 点、观察 520 点。分钟检查不保证分钟覆盖。该任务不增加 WS 连接或券商订单。可单独启用下方 Flow 频道通知，日报和优化器仍使用旧库。
+
+采用 B-L2 监控信号。每个 OCC 合约在观察期内只入池一次。含开仓日跟踪至第 8 个交易日或到期日，先平仓仍继续采样。10% 和 20% 峰值回撤各比较中价与 Ask 买 Bid 卖，同一报价和张数，往返每张 $1.30。四本均属研究模拟，不计入任何现有账户。未观测的峰值无法事后还原。只有正常采到的时段可以比较，缺价、程序离线和期满未决必须单列。
+
+```bash
+P=work/flow-parquet-env/bin/python
+"$P" -B -m tape_research.pool_watch status
+"$P" -B -m unittest discover -s tests -p 'test_tape*.py'
+"$P" -B -m tape_research.pool_cost review/td032-pool-cost-recheck
+launchctl print "gui/$(id -u)/com.yifanchen.tape-pool-local"
+```
+
+状态快照、独立 SQLite、运行日志和调度配置副本在 `work/tape-research/forward/`。核对 `as_of`、`mode`、`signal_source`、`last_scan`、`reserved` 和 `day_quality`，缺失或未决见 `health.log`。账本明细在 `books`，按 id 联结 `watches` 和 `samples`。非交易时段调度进程正常退出。不得将演示或历史回放写进该目录。
+
+### TD-032 · Tape 信号推送到 Flow 频道
+
+仅 `watch --replace-flow` 加载通知线程。它在采集提交后只读本地账本，向 `DISCORD_FLOW_WEBHOOK_URL` 专用频道发送 B-L2 模拟入场和 20% 回撤组的模拟退出。退出包括硬止损、追踪止盈与时间退出。按 Ask 买、Bid 卖展示一份扣费后净损益。每笔入场与退出各一条，不推未入选候选、缺价、未决、10% 对照、MID 副本或 12 组 WS 实验。所有消息注明本地模拟、未下单。
+
+开关保存在本机忽略文件 `state/tape_flow.enabled`，新环境默认关闭。启用命令仅校验专用配置和写入生效时间，不发送测试卡。现有调度下次自然启动即可加载，无需额外启动采集器。
+
+```bash
+P=work/flow-parquet-env/bin/python
+"$P" -B -m tape_research.flow_discord enable --send
+"$P" -B -m tape_research.flow_discord status
+# 仅关闭 Tape 通知，保留原采集和去重记录
+"$P" -B -m tape_research.flow_discord disable
+"$P" -B -m unittest tests.test_tape_flow_discord
+```
+
+启用前的事件、已退出仓位的旧入场及超过 90 秒的事件均不补发。复用 `discord_notifier.deliver_strict` 与 `state/discord_events.sqlite3` 跨重启去重。缺少 Flow 专用配置时禁止回退其他频道。429 按 Retry-After 等候，在有效期内重试。超时或结果不明时先人工核对频道。日志可查 `TAPE_FLOW` 状态，停用不会撤回已在发送的请求。
+
+### TD-032 · 可选 Pulse WS 退出实验（默认关闭，ADR-061）
+
+仅用于 Paper Trade 模拟诊断。现行 `--replace-flow` 继续独立运行四账。在另行安排的 Pulse 正常启动时，给**原命令**追加 `--tape-ws`，保留原参数和工作目录。不要再起第二个 Pulse 或 Flow。仅加开关不会主动扩订，需在同一仓库根目录另开终端运行消费进程。
+
+```bash
+P=work/flow-parquet-env/bin/python
+"$P" -B -m tape_research.ws_consumer watch
+```
+
+在另一终端查询和回退。
+
+```bash
+work/flow-parquet-env/bin/python -B -m tape_research.ws_consumer status
+work/flow-parquet-env/bin/python -B -m tape_research.ws_consumer stop
+```
+
+也可在前台按 Ctrl-C。退出后撤销名单，卡死后租约最长 5 秒失效，Pulse 在后续同步中仅退研究独占项。无需重启 Pulse。下次正常启动可去掉 `--tape-ws`。研究订阅最多额外 32 张，给基线留 20 张。每次重连先发基线，确认后或 3 秒后每批至多 8 张。查看 WS 接收状态和连接结束日志中的 `raw_wire_bytes_in`，计数按连接，暂无线量自动熔断。
+
+消费端仅以 `mode=ro` 读取 `forward/pool.sqlite3` 的 B-L2 候选 ID、合约和信号时刻。首条符合条件的 WS 盘口决定入场与数量。没有 REST 入场价、补价或旧仓回填，实验和四账可能选中不同样本。独立库 `work/tape-research/ws/experiment.sqlite3` 中，`events` 保存有序报价，`checks` 区分新价、无变化续持与缺口，`gaps` 留原因，`entries.review=1` 提示需要复核。查询 `results` 逐笔核对 12 组，`summary` 按组统计费用后净额与 `zero_drawdown`。未平或未决净额为 NULL。
+
+美东每分钟第 15 秒、每分钟第 15 和 45 秒、逐事件三种频率，各用 10% 和 20% 两档独立追踪，分别按 MID 和 ASK_BID 计价。正常日到期条件从 15:50:15 起生效，含 16:00:00，逐事件只处理真实新报价。半日市到期无 15:50 时记未决。所有轮次均要求正 Bid，区别于公开 `tape_live.py` 允许零 Bid 的最终轮。每张每边 $0.65。研究标记 `UNCONSTRAINED_RESEARCH_ONLY`，不得据此下单或绕过 `strategy_eval_gate.py`。
+
+```bash
+work/flow-parquet-env/bin/python -B -m unittest tests.test_td032_ws
+```
+
 ## 独立正股研究原型 · TD-031
 
 正股模块 `equity_swing/` 随 `main` 维护，在仓库根目录运行。以下离线命令使用标准库、合成数据和临时 SQLite。Phase 4 的行情与通知命令另见下文。当前版本仅供研究，禁止自动下单或正式晋级。
@@ -216,7 +311,7 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
    - 仅使用 `SPX` Heatmap + 5 分钟 K 线（`spx-vertical-2.4`），10:00–12:30 ET 入场、13:00 ET 强平（短腿至少距现价 `1.25 × ATR`、失效价按近两根极值外扩 `0.50 × ATR`）；空仓保持 5 分钟已完成桶扫描，持仓自动切至每 30 秒盯盘退出（新开仓写入 `strategy_version`，历史 NULL 不倒填），推送至 `#spx日内垂直交易`。
 2. **引擎 2 · GEX 0DTE/1DTE 方向买方 (`gex_buyer_monitor.py`)** — `09:22 ET`（`06:22 AM PT`）启动
    - 扫描 15 只高流动性核心标的（`gex-buyer-1.2`，ADR-041 由 `1.1` 升级：手续费统一 `$0.65/张/边`、单笔绝对上限 `MAX_CONTRACTS_PER_TRADE=3`、`day_pnl` 按平仓 ET 日统计并强制 `$5,000` 本金含 `$1,000` 储备即 `$4,000` 可用上限；空仓保持 5 分钟 Heatmap 快照扫描，持仓切至每 30 秒批量报价与 Parity 现货盯盘，2-tick 确认窗口约 1 分钟；新开仓写入 `strategy_version`，历史 NULL 不倒填），3 层评分≥55（含 **`SHORT_GAMMA_AVALANCHE` 下行紫→黄真空瀑布**与 **`10:30 ET` 负 GEX 增仓极性分水岭**防御），-22%/+150% 双轨棘轮管理（**2 次连续确认 + 宽点差 >15% `Stops-on-Hold` 暂停止损 + 标的端 ATR / Delta 自适应吊灯追踪**；扫描与盯市统一按 Heatmap 桶完成时刻 `bucket_at + 5m` 校验防同一快照重复计入止损；对现货来源、当日有效性、鲜度与单调推进执行统一校验，不合格现货不参与结构目标/峰值更新或 `spot_verified`；`SCALE_OUT_50` 半仓分批退出事务持久化确认计数与时间戳；遇重复/乱序/缺失/坏报价时拦截期权端止损追踪同时先推进独立新鲜现货恢复或确认并保留原 `last_mark_option_price` HOLD ROI），`15:40 ET` 强平 0DTE（避开 MOC 尾盘跳空），推送至 `#gex-0dte方向买方`。
-3. **引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — `09:24 ET`（`06:24 AM PT`）启动
+3. **原引擎 3 · Flow 异常大单 × GEX 归因 (`flow_monitor.py`)** — 本机已停用。以下保留原策略说明供历史复核。
    - 空仓每 1 分钟轮询 `/v1/flow/trades`，持仓每 30 秒盯盘退出并每 1 分钟轮询 `/v1/flow/trades`（单腿 Ask/AA ≥ \$20 万、均价 ≥ \$2.00、2–45 DTE、告警年龄 ≤ 5 分钟），**前置过滤 OPRA 绑股多腿/对倒条件码**（`k/n-s/c/d/h/P/QCC`）并划分 **`ISO_OPENING / SWEEP / LOB_OPENING / AUCTION_SMALL / STANDARD`** 确信度层级；**优先复用引擎 2 已缓存的 5 分钟 Heatmap 快照**降低配额消耗；叠加 GEX 三维结构标签、ANCHOR 空间余量、**非对称大紫规则**（区分下方紫→黄吸铁 `+2`、上方破位大紫 `ABOVE_BROKEN_PW` 禁追 Call 扣分与 `ABOVE_SQUEEZE_TRAP` 逼空警示）与执行价差/追高门禁（Ask 入场）。
    - 同时维护 `MAIN`（**事务级 `$5,000` 本金含 `$1,000` 储备 / `$4,000` 可用资金上限 + 严格 Heatmap 完整性 / `ABOVE_BROKEN_PW` / ANCHOR 空间门禁**）与 `F1_SHADOW` 容量拒单对照账本（`state/flow_book.sqlite3` + `logs/flow_decisions.jsonl`），按 `$0.65/张/边` 保守佣金建模；盯市与可执行退出报价鲜度分离（安静持仓 `<= 1800s`、退出强平 `<= 120s` 且按行情时间戳去重防重复计入止损确认），按实时 Bid 执行 `-20%` 双确认硬止损（2-tick 确认约 1 分钟；宽点差 >15% 触发 `Stops-on-Hold` 暂停止损，连续 2 次推送 `#系统监控与报错` 告警）、`+50%` 回吐 `20pp`（底线 `+30%`）优先于未武装硬止损触发移动止盈（百分比严格 `round(..., 4)`）及 NYSE 常规/半日市收盘强平（`15:40` / `12:40 ET`），缺失合约报价自动退避 `1.0s` 重试一次且连续 2 分钟缺失再推送 Discord 故障告警，推送至 `#flow异常大单归因`。
    - **Flow MAIN 实验版 `flow-gex-ict-1.4`**（ADR-041 由 `flow-gex-ict-1.3` 升级，统一 `$5,000` 本金含 `$1,000` 储备 / `$4,000` 可用上限，并支持浮亏同步扣减可用额度与触发日损熔断）每个美东交易日可开 10 笔，同时最多 5 仓。同日同合约不重开，同标的同方向不叠仓。$4,000 可用占用上限扣除当日已实现与未实现净亏损，盈利不扩容，含入场手续费。按实际平仓 ET 日期统计，净损益 ≤ −$500 或平仓时间损坏时停开新仓。已有仓位仍可能继续亏损。实际 `ICT_` 平仓后同标的同方向冷却 20 分钟。常规日 14:30 ET、半日市 11:30 ET 截止。F1 仍最多 15 仓。
@@ -239,7 +334,7 @@ python3 -B agent_review.py flow-o2 --head "$(git rev-parse HEAD)"
 
 ```bash
 # 管理无人值守 LaunchAgent（--service spx | gex-buyer | flow | pulse | distiller | trade-review | discord-relay）
-python3 manage_schedule.py --service flow --install
+# 旧 Flow 日内服务已停，不纳入批量安装。flow-files 是独立的本地索引任务。
 python3 manage_schedule.py --service pulse --install
 python3 manage_schedule.py --service distiller --install
 python3 manage_schedule.py --service discord-relay --install   # 常驻 KeepAlive 守护（127.0.0.1:8787 Discord 转发与 knowledge_hub/raw/ 归档）
