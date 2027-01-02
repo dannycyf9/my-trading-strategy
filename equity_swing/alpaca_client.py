@@ -359,6 +359,18 @@ class AlpacaDataClient:
                 ttl_by_sym[sym] = check_delayed_feed_ttl(latest_end, as_of, max_age_s=300)
         return bars_by_sym, ttl_by_sym
 
+    def fetch_ep_news(self, symbols, *, start: datetime, end: datetime):
+        """Bounded first page with attribution and publication times. Preserve errors."""
+        data = self._get_json("/v1beta1/news", {
+            "symbols": ",".join(sorted(set(symbols))),
+            "start": aware(start).astimezone(timezone.utc).isoformat(),
+            "end": aware(end).astimezone(timezone.utc).isoformat(),
+            "sort": "desc", "limit": 50,
+        })
+        if not isinstance(data.get("news"), list):
+            raise Unverified("MALFORMED_EP_NEWS")
+        return data["news"], bool(data.get("next_page_token"))
+
     def fetch_news_headlines(
         self,
         symbol: str,

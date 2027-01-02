@@ -33,7 +33,7 @@ def _number(x):
     return value
 
 
-def screen(client, *, diagnostic=False, tracked=()):
+def screen(client, *, diagnostic=False, tracked=(), ep_members=None):
     """Top 6% independently in each horizon. Never pad the list to a target size."""
     rows, totals, cursors = {}, [], set()
     cursor, duplicates, excluded = None, 0, 0
@@ -82,6 +82,14 @@ def screen(client, *, diagnostic=False, tracked=()):
         raise Unverified("MISSING_SCREEN_RANKS")
     stats = dict(pages=page, scanned=len(rows)+filtered, filtered=filtered, eligible=len(rows), reported=[min(totals), max(totals)], complete=complete,
                  duplicates=duplicates, excluded=excluded, ranked=ranked, leaders=len(leaders))
+    if ep_members is not None and complete and not diagnostic:
+        # EP needs the liquid population BEFORE any leader ranking cut.
+        stats["excluded_indices"] = sorted(rows.keys() & {"QQQ", "SPY"})
+        names = getattr(client, "names", {})
+        for sym, row in rows.items():
+            if sym not in {"QQQ", "SPY"}:
+                ep_members[sym] = dict(industry=row["industry"] or "",
+                                       names=sorted(names.get(sym, ())) if isinstance(names, dict) else [])
     return leaders, stats
 
 
@@ -123,12 +131,18 @@ class OpenDMarket:
 
     def __init__(self, q, sdk):
         self.q, self.sdk = q, sdk
+        self.names = {}
 
     def listed(self, symbols):
         frame = _checked(self.q.get_stock_basicinfo(self.sdk.Market.US, self.sdk.SecurityType.STOCK), "BASIC")
-        return {r.code[3:] for r in frame.itertuples() if r.code.startswith("US.") and r.code[3:] in symbols
-                and r.stock_type == "STOCK" and r.delisting is False
-                and r.exchange_type in ("US_NASDAQ", "US_NYSE", "US_AMEX")}
+        listed = set()
+        for r in frame.itertuples():
+            if (r.code.startswith("US.") and r.code[3:] in symbols and r.stock_type == "STOCK"
+                    and r.delisting is False and r.exchange_type in ("US_NASDAQ", "US_NYSE", "US_AMEX")):
+                listed.add(r.code[3:])
+                if isinstance(getattr(r, "name", None), str) and r.name.strip():
+                    self.names.setdefault(r.code[3:], set()).add(r.name.strip())
+        return listed
 
     def page(self, offset):
         if offset:
@@ -140,6 +154,7 @@ class OpenDMarket:
         req.add_simple_property(name=2201, lower=3.)
         req.add_cumulative_property(name=3105, days=20, lower=200_000_000.)
         req.add_retrieve_basic(name=1101)
+        req.add_retrieve_basic(name=1102)
         req.add_retrieve_basic(name=1103)
         req.add_retrieve_simple(name=2201)
         req.add_retrieve_cumulative(name=3105, days=20)
@@ -151,6 +166,9 @@ class OpenDMarket:
         for row in rows:
             props = {(v["property"]["name"], v["property"].get("days")):
                      v.get("sval", v.get("dval", v.get("ival"))) for v in row["results"]}
+            name = props.get((1102, None))
+            if isinstance(name, str) and name.strip():
+                self.names.setdefault(props[1101, None], set()).add(name.strip())
             batch.append((props[1101, None], props[2201, None], props[3105, 20],
                           [props.get((3102, n)) for n in WINDOWS], props.get((1103, None))))
         return batch, total, None if last else (offset or 0) + len(rows)

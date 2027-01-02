@@ -24,7 +24,7 @@ from .alpaca_client import DEFAULT_HEADROOM_PCT, AlpacaDataClient, configure_rot
 from .calendar import is_trading_day, trading_days_between
 from .data import ET, STEP, Bar
 from .data_adapter import AlpacaBudgetCoordinator, SnapshotStore
-from .eod_watchlist import extract_risk_tag
+from . import ep_news, ep_universe
 from .live_monitor import DEFAULT_STATE_DIR
 from .notify import (
     DISCORD_CHANNEL_LABEL,
@@ -69,6 +69,38 @@ def _fmt_dollar_vol(val: F | int | float) -> str:
     return f"${num:.0f}"
 
 
+def _completed(rows, start, end):
+    return sorted((r for r in rows if start <= r["t"] <= end - STEP
+                   and (r["t"] - start) % STEP == timedelta(0)), key=lambda r: r["t"])
+
+
+def _expand(client, symbols, prior, daily_start, pm_start, pm_end):
+    """Check the entire extension. Fetch long histories only for fresh potential movers."""
+    def bars(names, tf, start, end):
+        return client.fetch_bars(names, timeframe=tf, start=start, end=end, expected_feed=client.feed_label)
+
+    midnight = datetime.combine(prior.start.date(), time.min, ET)
+    daily = bars(symbols, "1Day", midnight, prior.close)
+    pm = bars(symbols, "5Min", pm_start, pm_end)
+    verify = {}
+    for sym in symbols:
+        quotes = _completed(pm.get(sym, ()), pm_start, pm_end)
+        prev = [r["c"] for r in daily.get(sym, ()) if r["t"].astimezone(ET).date() == prior.start.date()]
+        if len(prev) != 1 or not quotes or pm_end - quotes[-1]["t"] > 2*STEP:
+            continue
+        if F(quotes[-1]["c"]) >= F(prev[0]) * (1 + NEAR_MOVER_MIN_GAP):
+            verify[sym] = prev[0]
+    if verify:
+        history = bars(sorted(verify), "1Day", daily_start, prior.close)
+        for sym, close in verify.items():
+            rows = history.get(sym, [])
+            if [r["c"] for r in rows if r["t"].astimezone(ET).date() == prior.start.date()] != [close]:
+                daily[sym] = []  # never combine conflicting prior closes
+            else:
+                daily[sym] = rows
+    return daily, pm, len(verify)
+
+
 def build_premarket_ep(
     client: AlpacaDataClient,
     *,
@@ -77,6 +109,7 @@ def build_premarket_ep(
     universe_meta: dict,
     tracked_symbols: tuple[str, ...] = (),
     include_news: bool = True,
+    dynamic_store: SnapshotStore | None = None,
     now_utc: datetime | None = None,
 ) -> dict:
     """Scan premarket gaps & dollar volume using strictly prior daily history + safe premarket window."""
@@ -143,6 +176,26 @@ def build_premarket_ep(
         expected_feed=client.feed_label,
     )
 
+    members = {}
+    base = set(all_syms)
+    coverage = {"status": "FIXED"}
+    if dynamic_store is not None and client.feed == "sip":
+        members, coverage = ep_universe.load(dynamic_store, target_date, now_ref)
+        extra = sorted(members.keys() - base)
+        if extra:
+            try:
+                daily, pm, deep = _expand(client, extra, prior_sessions[-1], daily_start, pm_start, pm_end)
+            except Unverified as exc:
+                # A failed page invalidates the extension. The independent L1 scan is intact.
+                coverage.update(status="FETCH_FAILED", error=str(exc).split(":")[0])
+                members = {}
+            else:
+                daily_raw.update(daily)
+                pm_raw.update(pm)
+                all_syms.extend(extra)
+                coverage["extra_histories"] = deep
+    coverage.update(baseline=len(base), liquid=len(members), added=len(all_syms)-len(base))
+
     candidates: list[dict] = []
     near_movers: list[dict] = []
     rejected, active = [], []
@@ -163,15 +216,11 @@ def build_premarket_ep(
         ordered = tuple(_row_to_bar(by_day[d]) for d in prior_dates[-150:] if d in by_day)
         prev_close = ordered[-1].c
 
-        pre_bars = [
-            r for r in pm_raw.get(sym, [])
-            if pm_start <= r["t"] <= pm_end - STEP and (r["t"] - pm_start) % STEP == timedelta(0)
-        ]
+        pre_bars = _completed(pm_raw.get(sym, ()), pm_start, pm_end)
         if not pre_bars:
             no_trade.append(sym)
             continue
         with_premarket_bars += 1
-        pre_bars.sort(key=lambda r: r["t"])
         last_end = pre_bars[-1]["t"].astimezone(ET) + STEP
         if pm_end - last_end > STEP:
             stale.append(sym)
@@ -206,6 +255,8 @@ def build_premarket_ep(
             "pm_dollar_vol": pm_dollar_vol,
             "pm_vol_ratio": pm_vol_ratio,
             "tracked": sym in tracked_clean,
+            "dynamic_only": sym not in base,
+            "industry": members.get(sym, {}).get("industry", ""),
             "risk_tag": None,
             "headline": "原因未查清",
         }
@@ -235,19 +286,17 @@ def build_premarket_ep(
     active.sort(key=lambda r: (-r["pm_dollar_vol"], r["symbol"]))
     leaders = active[:3] if not (candidates or rejected or near_movers) else []
 
-    checked_news = 0
-    if include_news:
-        news_end = min(now_ref, pm_cap)
-        news_start = pm_start - timedelta(days=2)
-        for item in (candidates + rejected[:3] + near_movers[:3])[:8]:
-            headlines = client.fetch_news_headlines(
-                item["symbol"], start=news_start, end=news_end, limit=3
-            )
-            checked_news += 1
-            item["risk_tag"] = extract_risk_tag(headlines)
-            item["has_headline"] = bool(headlines)
-            if headlines:
-                item["headline"] = headlines[0][:100]
+    coverage["added_candidates"] = sum(r["dynamic_only"] for r in candidates)
+    coverage["added_gap_hits"] = sum(r["dynamic_only"] for r in candidates + rejected)
+    comparable = set(all_syms) - set(missing_close) - set(no_trade) - set(stale)
+    coverage["added_comparable"] = len(comparable - base)
+    coverage["baseline_comparable"] = len(comparable & base)
+    coverage["baseline_candidates"] = len(candidates) - coverage["added_candidates"]
+    coverage["baseline_gap_hits"] = gap_threshold_hits - coverage["added_gap_hits"]
+    news_end = min(now_ref, pm_cap)
+    news_summary = (ep_news.enrich(client, candidates, rejected, near_movers, members, daily_end, news_end)
+                    if include_news else {})
+    checked_news = news_summary.get("companies", 0)
 
     def _ser(item: dict) -> dict:
         return {
@@ -261,6 +310,11 @@ def build_premarket_ep(
             "pm_dollar_vol": _fmt_dollar_vol(item["pm_dollar_vol"]),
             "pm_vol_ratio": None if item["pm_vol_ratio"] is None else f"{float(item['pm_vol_ratio']):.2f}x",
             "tracked": bool(item["tracked"]),
+            "dynamic_only": item["dynamic_only"],
+            "industry": item["industry"],
+            "news_status": item.get("news_status", "NOT_CHECKED"),
+            **{k: item[k] for k in ("news_evidence", "news_truncated", "company_status", "sector_peers",
+                                    "sector_tagged", "sector_status", "sector_truncated") if k in item},
             "risk_tag": item.get("risk_tag"),
             "has_headline": item.get("has_headline"),
             "headline": item.get("headline", "原因未查清"),
@@ -271,7 +325,9 @@ def build_premarket_ep(
         "day": target_date.isoformat(),
         "data_as_of_et": pm_end.strftime("%H:%M"),
         "feed": client.feed_label,
-        "evidence_level": universe_meta.get("evidence_level", "L1_CURATED_WATCHLIST"),
+        "evidence_level": ("L1_CURATED_PLUS_OPEND_SCREEN" if coverage["added"]
+                           else universe_meta.get("evidence_level", "L1_CURATED_WATCHLIST")),
+        "universe": coverage,
         "regime": primary_regime,
         "min_gap_pct": f"{int(min_gap * 100)}%",
         "candidates": [_ser(x) for x in candidates],
@@ -283,8 +339,10 @@ def build_premarket_ep(
         "stale": stale,
         "news_as_of_et": news_end.astimezone(ET).strftime("%H:%M") if checked_news else None,
         "news_attempted": checked_news,
+        "news_summary": news_summary,
+        "news_window": [daily_end.isoformat(), news_end.astimezone(ET).isoformat()] if checked_news else None,
         "funnel": {
-            "observed": universe_meta.get("observed", len(uni_syms)),
+            "observed": universe_meta.get("observed", len(uni_syms)) + coverage["added"],
             "scanned": len(all_syms),
             "with_premarket_bars": with_premarket_bars,
             "gap_threshold_hits": gap_threshold_hits,
@@ -322,12 +380,20 @@ def event_from_premarket_ep(report: dict) -> NotificationEvent:
         summary = f"量价初筛通过 {len(cands)} 只，催化剂仍需核实。"
     summary += f" 昨收 QQQ {regime_name} · 跳空 ≥{min_gap} 共 {funnel.get('gap_threshold_hits', 0)} 只。"
 
+    coverage = report.get("universe", {})
+    if coverage.get("status") == "READY":
+        summary += (f" 固定 {coverage['baseline']} + 动态新增（＋）{coverage['added']}，"
+                    f"新增可比 {coverage['added_comparable']}，新增候选 {coverage['added_candidates']}。")
+    elif coverage.get("status") not in (None, "FIXED"):
+        summary = f"动态池不可用（{coverage['status']}），仅固定池。 " + summary
     fields = []
     leaders = report.get("leaders", [])
-    with_news = [r for r in cands if r.get("has_headline")]
+    with_news = [r for r in cands if r.get("has_headline") and r.get("news_status") != "SECTOR"]
+    contextual = [r for r in cands if r.get("news_status") == "SECTOR"]
     unconfirmed = [r for r in cands if not r.get("has_headline")]
     for title, rows, limit in (
-        ("盘前 EP 初筛 · 有新闻线索，待核实", with_news, 8),
+        ("盘前 EP 初筛 · 有新闻线索，个股待核实", with_news, 8),
+        ("行业背景 · 个股是否受益待核实", contextual, 8),
         ("仅量价达标 · 催化剂未知", unconfirmed, 8),
         ("跳空达标但剔除", rejected, 3),
         ("接近门槛 · 仅观察", movers, 3),
@@ -338,11 +404,19 @@ def event_from_premarket_ep(report: dict) -> NotificationEvent:
         lines = []
         for item in rows[:limit]:
             sym = item["symbol"] + ("★" if item.get("tracked") else "")
+            if item.get("dynamic_only"):
+                sym += "＋"
             ratio = item.get("pm_vol_ratio") or "—"
             reason = labels.get(item.get("reason"))
             news = item.get("headline") or "原因未查清"
-            if item.get("has_headline") is None:
-                news = "未检索新闻"
+            status = item.get("news_status")
+            if status == "SECTOR":
+                news = f"{item['industry'][:20]}（关联 {','.join(item['sector_tagged'])[:20]}）· {news}"
+            elif not item.get("has_headline"):
+                news = {"ERROR": "新闻查询失败", "FILTERED": "未找到可信归属",
+                        "EMPTY": "无新闻结果"}.get(status, "未检索新闻")
+                if item.get("sector_status") == "ERROR":
+                    news += " · 行业查询失败"
             if item.get("risk_tag"):
                 news = item["risk_tag"] + " · " + news
             note = reason or ("" if rows is leaders else news[:60])
@@ -353,9 +427,12 @@ def event_from_premarket_ep(report: dict) -> NotificationEvent:
         for start in range(0, len(lines), 4):
             fields.append((title if not start else title + "（续）", "\n".join(lines[start:start+4]), False))
     news_time = report.get("news_as_of_et")
+    stats = report.get("news_summary", {})
+    note = (f"个股 {report.get('news_attempted', 0)} 只，行业 {stats.get('sectors', 0)} 组，"
+            f"失败 {stats.get('errors', 0)}，有后页 {stats.get('truncated', 0)}，截至 {news_time} ET。标题仅作线索。")
     fields.append(("扫描覆盖", f"观察池 {funnel.get('scanned', 0)} · 可比 {usable} · 缺昨收 {len(report.get('missing_close', []))}"
                    f" · 无盘前柱 {len(report.get('no_trade', []))} · 报价过旧 {len(report.get('stale', []))}\n"
-                   + (f"尝试检索 {report.get('news_attempted', 0)} 只，截至 {news_time} ET，标题仅作线索。" if news_time else "未检索新闻。"), False))
+                   + (note if news_time else "未检索新闻。"), False))
 
     fields.append((
         "口径说明",
@@ -383,6 +460,7 @@ def render_premarket_launchd_plist(
     feed: str = "sip",
     state_dir: Path = DEFAULT_STATE_DIR,
     with_send: bool = False,
+    fixed_only: bool = False,
     account_budget_db: Path | None = None,
 ) -> str:
     """Render a macOS LaunchAgent plist for weekday 05:55 PT (08:55 ET)."""
@@ -404,6 +482,8 @@ def render_premarket_launchd_plist(
     ]
     if account_budget_db is not None:
         prog.extend(("--account-budget-db", str(account_budget_db.resolve())))
+    if fixed_only:
+        prog.append("--fixed-only")
     if with_send:
         prog.append("--send")
     intervals = [{"Weekday": wd, "Hour": 5, "Minute": 55} for wd in (1, 2, 3, 4, 5)]
@@ -429,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--feed", choices=("sip", "iex"), default="sip")
     parser.add_argument("--date", default=None, help="ET trading date YYYY-MM-DD")
     parser.add_argument("--universe-file", default=None)
+    parser.add_argument("--fixed-only", action="store_true", help="Skip the frozen EP extension")
     parser.add_argument("--track", default=None, help="Comma-separated extra tickers to include in scan")
     parser.add_argument("--no-news", action="store_true", help="Skip optional news lookup")
     parser.add_argument("--discord", action="store_true", help="Build/record #qullamaggie-setup Discord card")
@@ -451,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                 feed=args.feed,
                 state_dir=state_dir,
                 with_send=args.send,
+                fixed_only=args.fixed_only,
                 account_budget_db=args.account_budget_db,
             ),
             end="",
@@ -483,8 +565,10 @@ def main(argv: list[str] | None = None) -> int:
         universe_meta=universe_meta,
         tracked_symbols=tracked_symbols,
         include_news=not args.no_news,
+        dynamic_store=None if args.fixed_only or args.universe_file else SnapshotStore(store.root / "moomoo-watch"),
     )
-    store.write_json(f"premarket_ep/{target_date.isoformat()}-{args.feed}.json", report)
+    suffix = "-fixed" if args.fixed_only else ""
+    store.write_json(f"premarket_ep/{target_date.isoformat()}-{args.feed}{suffix}.json", report)
 
     output = {"report": report}
     if args.discord:

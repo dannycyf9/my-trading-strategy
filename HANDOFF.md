@@ -8,9 +8,10 @@
 - [Antigravity 评审稿](review/td032-flow-switch/design-review.md) · ADR-060。旧 flow-engine 无 OPEN，已禁用并卸载，历史保留。原 tape-pool-local 已以 `watch --replace-flow` 加载，休市退出 0。四账无仓，Pulse 进程不变。52 项跨日与 125 项旧 Flow 测试通过。不要重装旧服务或并行开第二个采集器。
 - 2027-01-04 ET 先核 `work/tape-research/forward/status.json` 和独立库 requests、报价覆盖、共享限速与预留。上限每日 380 + 100 + 520，名义 17–21 分钟一轮，缺口不能算完整复刻。1/13 核第八交易日未决与双定价差额。无下单、无晋级。旧复盘仍读旧库。
 
-## 2026-12-30 PST · TD-031 盘中观察已切换 OpenD
+## 2027-01-02 PST · TD-031 盘前 EP 扩池与催化剂归属
 
-- [切换记录](review/td-031-equity-swing/moomoo-cutover-2026-12-30.md) · ADR-054–056。已加载 `com.yifanchen.equity-swing-moomoo-observe`，窗口外运行退出 0。168 项正股测试通过。核对 12/30 16:35 ET 名单生成、12/31 09:51 ET 首卡覆盖、去重与实际送达。保持 OpenD 登录，使用 README 隔离依赖。不得用盘中诊断排名补昨收。
+- [实施和验收报告](review/td-031-equity-swing/ep-dynamic-2027-01-02.md) · ADR-062。已为 1/4 ET 冻结 OpenD 名单。剔除优先股后与原池合并 2,334 只，新增 2,114。全仓 1,024 项通过。1/4 08:55 ET 核验 `premarket_ep/2027-01-04-sip.json` 的动态池状态、两池可比和候选数、新闻归属及卡片实收。16:35 ET 查下一日冻结文件。仅名单来自实际筛选，盘前行情和新闻仍待前向核验。
+- [盘中切换记录](review/td-031-equity-swing/moomoo-cutover-2026-12-30.md) · ADR-054–056。保持 OpenD 登录及 README 隔离依赖。盘中前 6% 与盘前池分开，不用诊断排名补昨收。
 - 四项任务从 main 读代码，共用 `work/equity-swing-dev/state/equity_swing`。SIP 盘前和盘后任务及 IEX 影子监控独立，勿重复启动、开启第二套 IEX 观察卡或另建账。保留 `recovery-20261229/` 和原预算锁，优化器互斥授权止于 2028-01-01 00:00 ET，调用方变更须复核。见[恢复记录](review/td-031-equity-swing/alpaca-recovery-2026-12-29.md)。
 - 扩池后旧进程因 RUN_CONFIG_MISMATCH 受阻。原 110 只账本空仓，无预留，最后日结 12/29。保留 12/30 缺口，禁止推断无交易。另审日结连续性、股本和开盘证据。TD-016/017 限制不变。
 

@@ -16,6 +16,7 @@ import time
 from .calendar import is_trading_day, session_for, trading_days_between
 from .data import ET, LAG, STEP, Bar
 from .data_adapter import SnapshotStore
+from . import ep_universe
 from .intraday_watchlist import (daily_level, empty_groups, event_from_intraday, group_observation,
                                  observation_slot, sort_groups)
 from .journal import WriterLock
@@ -98,6 +99,29 @@ def build_levels(client, leaders, tracked, close):
                 no_history=excluded, ready_at=clock().isoformat())
 
 
+def _screen(client, tracked):
+    members = {}
+    try:
+        leaders, stats = screen(client, tracked=tracked, ep_members=members)
+    except Unverified as exc:
+        if client.feed != OpenDMarket.feed or str(exc) != "INCOMPLETE_SCREEN":
+            raise
+        # Rankings can shift between OpenD pages. Discard the entire pass.
+        time.sleep(10)
+        leaders, stats = screen(client, tracked=tracked, ep_members=members)
+        stats["retried"] = True
+    return leaders, stats, members
+
+
+def prepare_ep(client, store):
+    started = clock()
+    _, day = ep_universe.window(started)
+    if (store.root / ep_universe.path(day)).exists():
+        raise Unverified("EP_ALREADY_FROZEN")
+    _, stats, members = _screen(client, ())
+    return ep_universe.freeze(store, members, stats, started, clock())
+
+
 def prepare(client, session, store, tracked):
     now = clock()
     if now < session.close + timedelta(minutes=20) or now.date() != session.start.date():
@@ -105,22 +129,21 @@ def prepare(client, session, store, tracked):
     path = f"{client.feed}/close-{now.date()}.json"
     if (store.root / path).exists():
         raise Unverified("CLOSE_ALREADY_FROZEN")
-    try:
-        leaders, stats = screen(client, tracked=tracked)
-    except Unverified as exc:
-        if client.feed != OpenDMarket.feed or str(exc) != "INCOMPLETE_SCREEN":
-            raise
-        # Rankings can shift between OpenD pages. Discard the entire pass.
-        time.sleep(10)
-        leaders, stats = screen(client, tracked=tracked)
-        stats["retried"] = True
+    leaders, stats, members = _screen(client, tracked)
+    ep = None
+    if client.feed == OpenDMarket.feed:
+        try:
+            ep = ep_universe.freeze(store, members, stats, now, clock())
+        except (Unverified, OSError, ValueError) as exc:
+            # Optional EP publication must not suppress the existing intraday list.
+            ep = {"error": str(exc).split(":")[0] if isinstance(exc, Unverified) else type(exc).__name__}
     baseline = build_levels(client, leaders, tracked, session)
     if clock().date() != now.date():
         raise Unverified("PREPARE_CROSSED_DATE")
     baseline.update(screen=stats, tracked=sorted(tracked))
     store.write_json(path, dict(baseline, digest=_digest(baseline)))
     return dict(screen=stats, usable=len(baseline["levels"]), no_history=len(baseline["no_history"]),
-                ready_at=baseline["ready_at"], path=path)
+                ready_at=baseline["ready_at"], path=path, ep=ep)
 
 
 def load_close(store, feed, session):
@@ -252,6 +275,7 @@ def main(argv=None):
     mode.add_argument("--scheduled", action="store_true", help="Run a due OpenD observation or prepare the closing list")
     mode.add_argument("--print-launchd", action="store_true", help="Print a Pacific-time LaunchAgent template, dry-run by default")
     mode.add_argument("--probe", action="store_true", help="RTH batch coverage only, no subscriptions")
+    mode.add_argument("--prepare-ep", action="store_true", help="Freeze only the upcoming EP pool before 04:00 ET")
     mode.add_argument("--prepare", action="store_true", help="Freeze tonight's list and read daily bars")
     mode.add_argument("--scan", action="store_true", help="Use the previous close at a scheduled RTH slot")
     parser.add_argument("--source", choices=("opend", "web"), default="opend")
@@ -268,7 +292,7 @@ def main(argv=None):
         parser.error("--first-close only applies to scheduled operation")
     if args.track and not args.prepare:
         parser.error("--track requires --prepare")
-    if scheduled and args.source != "opend":
+    if (scheduled or args.prepare_ep) and args.source != "opend":
         parser.error("scheduled templates use OpenD only")
     if args.print_launchd:
         print(launchd_preview(args.state_dir, discord=args.discord, send=args.send,
@@ -299,7 +323,7 @@ def main(argv=None):
 
     ops = WatchOps(now.date(), "MOOMOO_OPEND", send=args.send) if args.scheduled and args.discord else None
     try:
-        session = session_for(now.date())
+        session = None if args.prepare_ep else session_for(now.date())
         if args.probe and not session.start < now < session.close:
             raise Unverified("PROBE_RTH_ONLY")
         with WriterLock(store.root / "observer.lock"):
@@ -307,9 +331,12 @@ def main(argv=None):
                 result = run(WebMarket(), session)
             else:
                 with redirect_stdout(StringIO()), local_quotes() as (q, sdk):
-                    before = quota(q)
-                    result = run(OpenDMarket(q, sdk), session)
-                    result.update(before=before, after=quota(q))
+                    if args.prepare_ep:
+                        result = prepare_ep(OpenDMarket(q, sdk), store)
+                    else:
+                        before = quota(q)
+                        result = run(OpenDMarket(q, sdk), session)
+                        result.update(before=before, after=quota(q))
     except Exception as exc:
         if ops:
             ops.watchlist_failure(exc, prepare=args.prepare)

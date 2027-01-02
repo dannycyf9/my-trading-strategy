@@ -77,7 +77,8 @@ class PremarketEpTests(unittest.TestCase):
                 if "/v1beta1/news" in url:
                     sym = parse_qs(urlparse(url).query)["symbols"][0]
                     if sym == "EP1":
-                        return 200, {}, {"news": [{"headline": "EP1 reports blowout earnings guidance"}]}
+                        return 200, {}, {"news": [{"headline": "EP1 reports blowout earnings guidance",
+                                                       "created_at": now_et.isoformat(), "symbols": ["EP1"]}]}
                     return 200, {}, {"news": []}
                 qs = parse_qs(urlparse(url).query)
                 tf = qs["timeframe"][0]

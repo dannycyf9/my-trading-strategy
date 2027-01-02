@@ -165,6 +165,7 @@ PYTHONPATH="$DEPS" "$MOOPY" -B -m equity_swing.moomoo_watch --print-launchd
 
 - `--probe` 仅常规时段。即时分页并比较动态池与固定 220 只的快照覆盖，单列 QQQ、SPY。页间总数变化、重复和不支持的代码会使 `complete=false`。诊断不冻结名单。
 - `--prepare` 仅交易日收盘 20 分钟后至 ET 午夜。价格至少 3 美元，20 日累计成交额至少 2 亿美元。OpenD 仅留 NASDAQ、NYSE、AMEX 的 STOCK 类型，剔除退市、非股票或场外代码。没有逐票股本和资产分类证明。按 21、63、126 日涨幅各取前 6% 并集，可用 `--track` 额外关注。分页须完整，原始日线按交易日核对，缺资料的股票单列。OpenD 分页重复或总数不一致时丢弃该轮，等 10 秒后从头重试一次，仍不完整则告警并停止。每源每天只冻结一次。
+- 盘后 OpenD `--prepare` 和定时任务同时留下下一交易日盘前 EP 流动性池。沿用同一次分页，保存领涨排名截取前的代码、名称和行业。它与盘中前 6% 名单分别冻结，没有新增日线订阅。需要首次补建时，可在上一交易日收盘后 20 分钟至目标交易日 04:00 ET 前（含周末）运行下方 `--prepare-ep`，只筛选和读取基础资料。按实际时间记录，不覆盖已有文件。
 - OpenD 按可用额度每批最多临时订阅 60 个 K_DAY，至少保留总额度 30%，每票取最近 210 根未复权日线，等满 61 秒后仅释放本连接这批订阅。异常退出关闭专用连接，自动退订可能需等待。无历史 K 线请求。300 个标的约需 6 分钟。
 - `--scan` 从 09:50 ET 每 45 分钟一个窗口，等待至少 5 秒，迟到 5 分钟跳过。只认上一交易日同源已校验名单，每批最多 400 个代码。常规时段的快照须五分钟内更新、量价有效、未停牌，昨收与冻结价差超过 0.01 美元时排除，基准缺失整轮停止。使用日内累计量和低点，量比按全天均量线性估算，半日市不估。与 IEX 的完整柱统计分开，禁止补柱。首次记录、分组和快照时间保存在本地。单次 `--scan --discord` 仅预演，额外显式指定 `--send` 才外发。
 - `--print-launchd` 只输出太平洋时区 Mac 的模板，默认不发送。生成时可指定 `--state-dir`、`--first-close YYYY-MM-DD`（首次收盘前跳过）和 `--discord --send`（沿用选股频道，异常走系统频道）。`--scheduled` 在各时点后 1 分钟扫描，16:35 ET 生成盘后名单。休市和窗口外跳过。
@@ -186,12 +187,17 @@ python3 -B -m equity_swing.live_monitor --status --feed iex --state-dir "$PWD/wo
 - 🔴 启动失败或监控异常退出，即使空仓也尝试告警。可重试的阻断单独提示。⚪ 休市直接通知并退出。通知仅在程序运行后可用。未收到通知时核对 launchd 和本机日志，投递不确定时勿盲目重发。
 - 仅 `--discord` 不加 `--send` 时，系统卡只预览。离线示例 `python3 -B -m equity_swing.live_monitor --watch --discord --date 2026-12-25` 走休市路径，不请求行情。测试 `python3 -B -m unittest tests.test_equity_swing.test_ops`。
 
-**盘前 EP 候选卡片**（`equity_swing/premarket_ep.py`）。08:55 ET 的任务扫描默认 220 只普通股。SIP 截至当前时间减 20 分钟，只读已经结束的五分钟柱。昨收缺失、没有盘前柱或末柱比截点落后超过五分钟时单列，禁止拿更早的日收盘代替昨收。QQQ 风险开启时跳空门槛 10%，风险关闭时 15%，未知时不出候选。保留流动性和前期涨幅要求。
+**盘前 EP 候选卡片**（`equity_swing/premarket_ep.py`）。08:55 ET 的 SIP 任务把固定 220 只及跟踪股与 `snapshots/moomoo-watch/MOOMOO_OPEND/ep-universe-YYYY-MM-DD.json` 合并去重，新增股标「＋」。剔除明确标记的优先股，仍无法证明所有证券均为普通股。核对交易日、完成时间、总数及摘要。名单缺失、无效或扩池行情批次失败时，卡片注明 `MISSING`、`INVALID` 或 `FETCH_FAILED`，保留固定池结果。IEX、自选 `--universe-file` 及 `--fixed-only` 跳过扩池。
 
-- 先分有新闻线索和催化剂未知，再列剔除原因与接近门槛的异动。最多尝试查 8 只的标题，不确认催化剂或因果。三组都为空时显示可比股票中盘前成交额前三，标为非候选。金额按每柱收盘价乘成交量估算。行情与新闻分别标时间。
-- 仅观察，数据保存在 `<state-dir>/snapshots/premarket_ep/`。无影子账本写入。
+- 价格及成交量全用同源未复权数据。SIP 截至当前时间减 20 分钟，只读已经结束的五分钟柱。新增股先查昨收与盘前柱，最新涨幅至少 5% 再补长历史并复核昨收。缺昨收、无柱或末柱结束比截点落后超过五分钟均单列。QQQ 风险开启时跳空门槛 10%，关闭时 15%，未知时不出候选。原流动性、历史和前期涨幅要求不变。固定与新增分别计可比、跳空、候选数。沿用 Alpaca 共享预算与互斥锁。
+- 从上一交易日收盘查到扫描启动时刻，最迟 09:25 ET。行情和新闻分列时间。按候选、剔除前三、近门槛前三的顺序共查最多 8 只，另查最多 4 个行业，每次取最新一页 50 条，标出失败和有后页。仅接受时间有效、标题有公司名或代码且文章标签无矛盾的个股消息。短码及 HBM 需明确代码标记或公司名，过滤纯行情、除息和内部人卖股等。无结果、被过滤、未查询和查询失败分别记录。
+- 同行业至少 3 只达到当日跳空门槛（含后续被剔除者），才用同行代码联合查新闻。标题须提及行业且文章标签至少关联一只同组股。行业背景仅补给个股查询成功且没有可信标题的成员，保留直接消息和失败状态。卡片分列个股、行业、未知、剔除及接近门槛。标题不证明因果，不影响入选。三组量价列表均空时仅列盘前成交额前三，按每柱收盘价乘成交量估算。
+- 仅观察，快照在 `<state-dir>/snapshots/premarket_ep/`，不写影子账本。`--no-news` 跳过新闻，`--fixed-only` 输出独立 `-fixed.json`，可随 `--print-launchd` 生成固定池模板。离线测试 `python3 -B -m unittest tests.test_equity_swing.test_ep_dynamic tests.test_equity_swing.test_premarket_ep`。
 
 ```sh
+# 沿用上文 MOOPY、DEPS，两个任务须使用同一状态目录。仅在名单缺失且窗口开放时补建。
+PYTHONPATH="$DEPS" "$MOOPY" -B -m equity_swing.moomoo_watch --prepare-ep --state-dir "$PWD/work/equity-swing-dev/state/equity_swing"
+python3 -B -m equity_swing.premarket_ep --feed sip --fixed-only
 python3 -B -m equity_swing.premarket_ep --feed sip --discord
 python3 -B -m equity_swing.premarket_ep --feed sip --discord --send
 python3 -B -m equity_swing.premarket_ep --print-launchd --feed sip --discord --send  # 周一至周五 05:55 PT (08:55 ET)
